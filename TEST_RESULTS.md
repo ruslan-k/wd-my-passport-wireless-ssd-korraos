@@ -44,10 +44,13 @@
 | ZRAM & SSD-endurance VM tuning | `/dev/zram0` + `/etc/sysctl.conf` + 128 MiB tmpfs pressure | PASS | `256 MiB` ZRAM (`lzo`) auto-active, `disk_swap_enabled: false`, `swappiness=20`, `dirty_writeback_centisecs=1500`, `vfs_cache_pressure=50`, zero OOM under 128 MiB tmpfs pressure |
 | Samba 4.22.11 SMB3 E2E & security | `smbclient -m SMB3 //192.168.60.1/Storage` over 5 GHz | PASS | Sees full `7.2 TiB` (`7,746,959,788` 1K-blocks); 8 MiB put (1.77 MB/s) + get (1.86 MB/s) SHA-256 match; **SMB1 (`NT1`) rejected**; **anonymous access rejected (`NT_STATUS_ACCESS_DENIED`)** |
 | SFTP E2E | `dropbear` + `gesftpserver` over SSH ED25519 key | PASS | 1 MiB put + get + rm SHA-256 match |
-| Live Web UI & REST API E2E | `http://192.168.60.1` (`korra-webd`) over 5 GHz | PASS | `GET /` (9088 B), `/app.css`, `/app.js` 200; auth login PASS; `/api/system/overview` live metrics PASS; mkdir + upload + 8 MiB download (1.59 MB/s) SHA-256 match |
+| Live Web UI & REST API E2E | `http://192.168.60.1` (`korra-webd`) over 5 GHz | PASS | `GET /` (9088 B), `/app.css`, `/app.js` 200; auth login PASS; `/api/system/overview` live metrics PASS; mkdir + upload + 8 MiB download (1.59 MB/s) SHA-256 match; live browser screenshots captured (`docs/screenshots/`, dark/light/RU/EN) |
+| `korra-import` E2E (copy + dedup + SHA-256) | Virtual FAT32 SD card (`/dev/loop0`, label `TESTSD`) | PASS | Pass 1: `copied: 1, skipped: 0, failed: 0`, SHA-256 match; Pass 2: `copied: 0, skipped: 1, failed: 0` (verified dedup) |
+| Wi-Fi client scan (`iw dev wlan1 scan`) | 5 GHz STA interface concurrent with AP | PASS | Live 5 GHz scan returned surrounding AP SSIDs while AP stayed active |
+| P5 Stock-Revert Round-Trip (`KorraOS -> Stock 1.04.17 -> KorraOS`) | `boot-mode=stock` -> reboot -> verify `/dev/sdd1` 1.04.17 -> `boot-mode=korra` -> reboot | PASS | Cleanly booted stock WD 1.04.17 (`root_hex=831`, 329 MiB rootfs, ~75s boot), then cleanly returned to KorraOS (Boot #4, `21 MiB` idle RAM, 7.2 TiB EXT4, ZRAM 256 MiB, dual-band AP) |
 
 ## Remaining Hardware Acceptance Gates (Before Stable v1.0 Tag)
 
-- [ ] P2 (hands-on physical): Power button short/long press, SD Copy physical button press, SD card & USB flash insertion + `korra-import` E2E, USB-C DAS mode attached to host PC
-- [ ] P5: Stock revert (`echo stock > /config/korraos/boot-mode && reboot`) and OTA Slot-B update round-trip
-- [ ] P6: 10x cold boot (3/10 done), 10x shutdown/reboot, 24h stability soak test, final GitHub release tag
+- [ ] P2 (hands-on physical): Power button short/long press, SD Copy physical button press, physical SD card & USB flash insertion, USB-C DAS mode attached to host PC
+- [ ] P5: Full OTA Slot-B tarball update cycle from running KorraOS
+- [ ] P6: 10x cold boot (4/10 done), 10x shutdown/reboot, 24h stability soak test, final GitHub release tag

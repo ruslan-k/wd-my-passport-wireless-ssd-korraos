@@ -2,7 +2,29 @@
 
 **KorraOS** is a clean, standalone, ultra-lightweight Linux firmware built with Buildroot for the **WD My Passport Wireless SSD** (board codename `KORRA`, Realtek RTD1195PN dual-core Cortex-A7, 512 MiB RAM).
 
-> **Project status**: Active development — P0 Hardware Baseline complete; P1 minimal bootable Buildroot image in progress. See [`STATUS.md`](STATUS.md) and [`TASKS.md`](TASKS.md).
+> **Project status**: Running live on physical WD My Passport Wireless SSD with unlocked **8 TB Samsung 870 QVO** (EXT4, `21 MiB` idle RAM, dual-band Wi-Fi AP, Samba 4.22.11 SMB3, SFTP, live STM32F0 MCU telemetry, verified stock revert round-trip). Final P6 acceptance gates (physical buttons/SD/USB-DAS, 10x boot series, 24h soak) remain before stable v1.0 tag. See [`STATUS.md`](STATUS.md) and [`TEST_RESULTS.md`](TEST_RESULTS.md).
+
+## Live Screenshots (Captured from Physical WD Device)
+
+| Dark Dashboard (EN) | Light Dashboard (EN) |
+|---|---|
+| ![Dashboard Dark](docs/screenshots/02-dashboard-dark.png) | ![Dashboard Light](docs/screenshots/08-dashboard-light.png) |
+
+| Dashboard (RU) | File Manager (7.2 TiB EXT4) |
+|---|---|
+| ![Dashboard RU](docs/screenshots/09-dashboard-ru.png) | ![Files](docs/screenshots/03-files.png) |
+
+## Measured Comparison: Stock WD 1.04.17 vs Live KorraOS (8 TB SSD)
+
+| Metric | Stock WD 1.04.17 | Live KorraOS (Slot B `/dev/sdd2`) |
+|---|---|---|
+| Boot time to Wi-Fi + SSH | ~75 s | **<35 s** |
+| Installed rootfs size on disk | 329 MiB | **66 MiB** (`23 MiB` compressed tarball) |
+| Idle RAM (`used` / `free`) | 342 MiB free (systemd, 7x Apache2, Twonky, wdmcserver) | **`21 MiB` used / `456 MiB` free** |
+| Swap / SSD endurance | 534 MiB swap partition on SSD | **`256 MiB` ZRAM in RAM**, SSD swap **OFF**, `swappiness=20`, `commit=60` |
+| Data volume filesystem | exFAT (`ufsd.ko`) | **EXT4** (`7.2 TiB`, TRIM + SMART verified) |
+| SMB protocol | Legacy SMB1/SMB2 | **Samba 4.22.11 SMB2/SMB3 only** (SMB1 & anonymous rejected) |
+| Web UI stack | Apache2 + PHP (>40 MiB RSS) | **`korra-webd` `480 KiB` RSS**, `28 KiB` offline assets |
 
 ## Goals
 

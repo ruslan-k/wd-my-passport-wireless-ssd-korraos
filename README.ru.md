@@ -2,7 +2,29 @@
 
 **KorraOS** — самостоятельная сверхлёгкая Linux-прошивка на базе Buildroot для **WD My Passport Wireless SSD** (плата `KORRA`, Realtek RTD1195PN, 2 ядра ARMv7 Cortex-A7, 512 МБ RAM).
 
-> **Статус проекта**: активная разработка — этап P0 (Hardware baseline) завершён, идёт этап P1 (минимальный загружаемый образ Buildroot). Подробности в [`STATUS.md`](STATUS.md) и [`TASKS.md`](TASKS.md).
+> **Статус проекта**: работает живьём на физическом WD My Passport Wireless SSD с разблокированным **Samsung 870 QVO 8 ТБ** (EXT4, `21 МиБ` RAM в простое, двухдиапазонный Wi-Fi AP, Samba 4.22.11 SMB3, SFTP, живая телеметрия STM32F0 MCU, проверенный откат в сток и обратно). До стабильного тега v1.0 остались финальные проверки P6 (физические кнопки/SD/USB-DAS, серия 10x загрузок, 24h soak). Подробности в [`STATUS.md`](STATUS.md) и [`TEST_RESULTS.md`](TEST_RESULTS.md).
+
+## Скриншоты реально работающего веб-интерфейса (с физического WD)
+
+| Панель (тёмная, EN) | Панель (светлая, EN) |
+|---|---|
+| ![Dashboard Dark](docs/screenshots/02-dashboard-dark.png) | ![Dashboard Light](docs/screenshots/08-dashboard-light.png) |
+
+| Панель (русская локализация) | Файловый менеджер (7.2 ТБ EXT4) |
+|---|---|
+| ![Dashboard RU](docs/screenshots/09-dashboard-ru.png) | ![Files](docs/screenshots/03-files.png) |
+
+## Измеренное сравнение: сток WD 1.04.17 vs живая KorraOS (8 ТБ SSD)
+
+| Показатель | Сток WD 1.04.17 | Живая KorraOS (Slot B `/dev/sdd2`) |
+|---|---|---|
+| Время загрузки до Wi-Fi + SSH | ~75 с | **<35 с** |
+| Размер rootfs на диске | 329 МиБ | **66 МиБ** (`23 МиБ` сжатый архив) |
+| Память в простое | 342 МиБ свободно (systemd, 7x Apache2, Twonky, wdmcserver) | **`21 МиБ` занято / `456 МиБ` свободно** |
+| Swap и ресурс SSD | 534 МиБ swap-раздел на SSD | **`256 МиБ` ZRAM в RAM**, SSD swap **ВЫКЛ**, `swappiness=20`, `commit=60` |
+| Файловая система данных | exFAT (`ufsd.ko`) | **EXT4** (`7.2 ТБ`, TRIM + SMART проверены) |
+| SMB | Устаревший SMB1/SMB2 | **Samba 4.22.11 только SMB2/SMB3** (SMB1 и анонимный доступ отклоняются) |
+| Веб-интерфейс | Apache2 + PHP (>40 МиБ RSS) | **`korra-webd` `480 КиБ` RSS**, `28 КиБ` локальная статика |
 
 ## Цели проекта
 
