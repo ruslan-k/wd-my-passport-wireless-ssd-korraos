@@ -358,6 +358,72 @@ static void handle_login(int fd, const char *body) {
     send_http(fd, 200, "OK", "application/json; charset=utf-8", extra, ok, strlen(ok));
 }
 
+static void handle_change_password(int fd, const char *body) {
+    char cur_pw[128] = "", new_pw[128] = "";
+    if (!json_get_str(body, "current_password", cur_pw, sizeof(cur_pw)) ||
+        !json_get_str(body, "new_password", new_pw, sizeof(new_pw))) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_fields\"}");
+        return;
+    }
+    if (!verify_password(cur_pw)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"wrong_current_password\"}");
+        return;
+    }
+    if (strlen(new_pw) < 6) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"password_too_short\"}");
+        return;
+    }
+    static const char b64[] = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    uint8_t rnd[16];
+    int rfd = open("/dev/urandom", O_RDONLY);
+    if (rfd >= 0) { ssize_t r = read(rfd, rnd, sizeof(rnd)); (void)r; close(rfd); }
+    char salt[24] = "$6$";
+    for (int i = 0; i < 16; i++) salt[3 + i] = b64[rnd[i] & 63];
+    salt[19] = '$'; salt[20] = '\0';
+
+    char *h = crypt(new_pw, salt);
+    if (!h) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"crypt_failed\"}"); return; }
+
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/auth.hash", g_cfg_dir);
+    FILE *f = fopen(path, "w");
+    if (!f) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}"); return; }
+    fprintf(f, "%s\n", h);
+    fclose(f);
+    chmod(path, 0600);
+    send_json(fd, 200, "OK", "{\"ok\":true}");
+}
+
+static void handle_exec_json(int fd, char *const argv[], const char *fallback) {
+    char out[16384];
+    if (access(argv[0], X_OK) == 0 && run_exec_capture(argv, out, sizeof(out)) == 0 && out[0] == '{') {
+        send_json(fd, 200, "OK", out);
+        return;
+    }
+    send_json(fd, 200, "OK", fallback);
+}
+
+static bool is_pidfile_alive(const char *pidfile) {
+    FILE *f = fopen(pidfile, "r");
+    if (!f) return false;
+    long pid = 0;
+    if (fscanf(f, "%ld", &pid) != 1) pid = 0;
+    fclose(f);
+    return pid > 1 && kill((pid_t)pid, 0) == 0;
+}
+
+static void handle_services(int fd) {
+    char out[512];
+    snprintf(out, sizeof(out),
+        "{\"korra_hwd\":%s,\"korra_webd\":true,\"dropbear\":%s,\"hostapd\":%s,\"dnsmasq\":%s,\"smbd\":%s}",
+        is_pidfile_alive("/run/korra-hwd.pid") ? "true" : "false",
+        is_pidfile_alive("/var/run/dropbear.pid") || is_pidfile_alive("/run/dropbear.pid") ? "true" : "false",
+        is_pidfile_alive("/run/hostapd.pid") ? "true" : "false",
+        is_pidfile_alive("/run/dnsmasq.pid") ? "true" : "false",
+        is_pidfile_alive("/run/samba/smbd.pid") || is_pidfile_alive("/var/run/smbd.pid") ? "true" : "false");
+    send_json(fd, 200, "OK", out);
+}
+
 /* ---- Telemetry API ---- */
 
 static void read_file_str(const char *path, char *out, size_t osz, const char *fallback) {
@@ -835,6 +901,28 @@ static void handle_client(int cfd) {
 
     if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/overview") == 0) {
         handle_overview(cfd);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/services") == 0) {
+        handle_services(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/auth/password") == 0) {
+        handle_change_password(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/storage/info") == 0) {
+        char *argv[] = { "/usr/sbin/korra-storage", "info", NULL };
+        handle_exec_json(cfd, argv, "{\"disks\":[],\"smart\":{\"health\":\"unknown\"},\"trim_supported\":false}");
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/network/status") == 0) {
+        char *argv[] = { "/usr/sbin/korra-net", "status", NULL };
+        handle_exec_json(cfd, argv, "{\"mode\":\"ap\",\"interfaces\":\"\"}");
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/network/scan") == 0) {
+        char *argv[] = { "/usr/sbin/korra-net", "scan", NULL };
+        handle_exec_json(cfd, argv, "{\"ok\":false,\"networks\":[]}");
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/import/status") == 0) {
+        char *argv[] = { "/usr/sbin/korra-import", "status", NULL };
+        handle_exec_json(cfd, argv, "{\"state\":\"idle\",\"copied\":0,\"skipped\":0,\"failed\":0,\"percent\":0}");
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/import/start") == 0) {
+        if (access("/usr/sbin/korra-import", X_OK) == 0 && fork() == 0) {
+            execl("/usr/sbin/korra-import", "korra-import", "start", (char *)NULL);
+            _exit(127);
+        }
+        send_json(cfd, 202, "Accepted", "{\"ok\":true,\"started\":true}");
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/files/list") == 0) {
         handle_files_list(cfd, qs);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/files/download") == 0) {

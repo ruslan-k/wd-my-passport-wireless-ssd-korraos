@@ -1,0 +1,104 @@
+#!/bin/sh
+# korra-net — Safe Wi-Fi AP / Client (STA) / Dual-band manager & network recovery
+# Config: /config/korraos/network/wifi.conf
+set -eu
+
+CFG_DIR="${KORRA_CFG_DIR:-/config/korraos}/network"
+CFG_FILE="${CFG_DIR}/wifi.conf"
+
+MODE="ap"
+AP_SSID="KorraOS-AP"
+AP_PASS="korraos1234"
+AP_BAND="5g"
+AP_IP="192.168.60.1"
+STA_SSID=""
+STA_PASS=""
+
+[ -f "$CFG_FILE" ] && . "$CFG_FILE"
+
+find_iface_by_band() {
+    want="$1" # 5g or 2g
+    for d in /sys/class/net/wlan*; do
+        [ -d "$d" ] || continue
+        iface="$(basename "$d")"
+        phy="$(iw dev "$iface" info 2>/dev/null | awk '/wiphy/{print "phy"$2}')"
+        [ -n "$phy" ] || continue
+        has5=0
+        iw phy "$phy" info 2>/dev/null | grep -q "5180 MHz\|5200 MHz" && has5=1
+        if [ "$want" = "5g" ] && [ "$has5" = "1" ]; then echo "$iface"; return 0; fi
+        if [ "$want" = "2g" ] && [ "$has5" = "0" ]; then echo "$iface"; return 0; fi
+    done
+    for d in /sys/class/net/wlan*; do
+        [ -d "$d" ] && basename "$d" && return 0
+    done
+    return 1
+}
+
+cmd_status() {
+    ifaces="$(ip -br addr 2>/dev/null | awk '$1 != "lo" {printf "%s%s:%s:%s", (n++?",":""), $1, $2, $3}')"
+    clients=0
+    [ -f /var/lib/misc/dnsmasq.leases ] && clients="$(wc -l < /var/lib/misc/dnsmasq.leases | tr -d ' ')"
+    cat <<EOF
+{"mode":"${MODE}","ap_ssid":"${AP_SSID}","ap_band":"${AP_BAND}","ap_ip":"${AP_IP}","sta_ssid":"${STA_SSID}","clients":${clients},"interfaces":"${ifaces}"}
+EOF
+}
+
+cmd_scan() {
+    iface="$(find_iface_by_band 2g || find_iface_by_band 5g || true)"
+    if [ -z "$iface" ]; then
+        echo '{"ok":false,"networks":[]}'
+        return 0
+    fi
+    ip link set "$iface" up 2>/dev/null || true
+    printf '{"ok":true,"iface":"%s","networks":[' "$iface"
+    iw dev "$iface" scan 2>/dev/null | awk '
+        /^BSS / { if (ssid != "") printf "%s{\"ssid\":\"%s\",\"signal\":\"%s\",\"freq\":\"%s\"}", (c++?",":""), ssid, sig, freq; ssid=""; sig=""; freq="" }
+        /freq:/ { freq=$2 }
+        /signal:/ { sig=$2 }
+        /SSID:/ { sub(/^[[:space:]]*SSID:[[:space:]]*/, ""); gsub(/"/, "\\\""); ssid=$0 }
+        END { if (ssid != "") printf "%s{\"ssid\":\"%s\",\"signal\":\"%s\",\"freq\":\"%s\"}", (c++?",":""), ssid, sig, freq }
+    '
+    printf ']}\n'
+}
+
+cmd_reset() {
+    mkdir -p "$CFG_DIR"
+    cat > "$CFG_FILE" <<EOF
+MODE="ap"
+AP_SSID="KorraOS-AP"
+AP_PASS="korraos1234"
+AP_BAND="5g"
+AP_IP="192.168.60.1"
+STA_SSID=""
+STA_PASS=""
+EOF
+    sync
+    /etc/init.d/S40korra-network stop 2>/dev/null || true
+    /etc/init.d/S40korra-network start 2>/dev/null || true
+    echo '{"ok":true,"reset":true}'
+}
+
+cmd_apply() {
+    /etc/init.d/S40korra-network stop 2>/dev/null || true
+    if [ "$MODE" = "sta" ] && [ -n "$STA_SSID" ]; then
+        iface="$(find_iface_by_band "$AP_BAND" || true)"
+        if [ -n "$iface" ]; then
+            ip link set "$iface" up || true
+            wpa_passphrase "$STA_SSID" "$STA_PASS" > /run/wpa_supplicant.conf 2>/dev/null || true
+            wpa_supplicant -B -i "$iface" -D nl80211 -c /run/wpa_supplicant.conf -P /run/wpa.pid 2>/dev/null || true
+            udhcpc -i "$iface" -b -p /run/udhcpc.pid 2>/dev/null || true
+            echo '{"ok":true,"mode":"sta"}'
+            return 0
+        fi
+    fi
+    /etc/init.d/S40korra-network start 2>/dev/null || true
+    echo '{"ok":true,"mode":"ap"}'
+}
+
+case "${1:-status}" in
+  status) cmd_status ;;
+  scan)   cmd_scan ;;
+  apply)  cmd_apply ;;
+  reset)  cmd_reset ;;
+  *) echo "Usage: $0 {status|scan|apply|reset}" >&2; exit 1 ;;
+esac

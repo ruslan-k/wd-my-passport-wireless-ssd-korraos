@@ -1,0 +1,44 @@
+#!/bin/sh
+# korra-storage — Storage inventory, SMART (-d sat), and TRIM status (strictly read-only unless explicit trim)
+set -eu
+
+cmd_info() {
+    printf '{"disks":['
+    first=1
+    for d in /sys/block/sd* /sys/block/mmcblk*; do
+        [ -d "$d" ] || continue
+        name="$(basename "$d")"
+        sz="$(cat "$d/size" 2>/dev/null || echo 0)"
+        model="$(tr -d '\r\n"' < "$d/device/model" 2>/dev/null | sed 's/[[:space:]]*$//' || echo "unknown")"
+        [ "$first" = "1" ] && first=0 || printf ','
+        printf '{"name":"%s","sectors":%s,"bytes":%s,"model":"%s"}' "$name" "$sz" "$((sz * 512))" "$model"
+    done
+    printf '],'
+
+    smart_health="unknown"
+    smart_temp="null"
+    smart_wear="null"
+    if command -v smartctl >/dev/null 2>&1 && [ -b /dev/sda ]; then
+        sm="$(smartctl -d sat -H -A /dev/sda 2>/dev/null || true)"
+        echo "$sm" | grep -qi "PASSED" && smart_health="PASSED"
+        echo "$sm" | grep -qi "FAILED" && smart_health="FAILED"
+        t="$(echo "$sm" | awk '/Temperature_Cel|Airflow_Temperature/ {print $10; exit}')"
+        [ -n "$t" ] && smart_temp="$t"
+        w="$(echo "$sm" | awk '/Wear_Leveling_Count/ {print $4; exit}')"
+        [ -n "$w" ] && smart_wear="$w"
+    fi
+
+    trim_supported=false
+    if command -v hdparm >/dev/null 2>&1 && [ -b /dev/sda ]; then
+        hdparm -I /dev/sda 2>/dev/null | grep -qi "TRIM supported" && trim_supported=true
+    fi
+
+    data_fstype="$(blkid -s TYPE -o value /dev/sda2 2>/dev/null || echo unknown)"
+    printf '"smart":{"health":"%s","temp_c":%s,"wear_level":%s},"trim_supported":%s,"data_fstype":"%s"}\n' \
+        "$smart_health" "$smart_temp" "$smart_wear" "$trim_supported" "$data_fstype"
+}
+
+case "${1:-info}" in
+  info) cmd_info ;;
+  *) echo "Usage: $0 {info}" >&2; exit 1 ;;
+esac

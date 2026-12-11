@@ -110,7 +110,30 @@ def main():
         op.open(urllib.request.Request(f"{base}/api/files/delete", data=b'{"path":"/tdir/b.bin"}', method="POST"))
         op.open(urllib.request.Request(f"{base}/api/files/delete", data=b'{"path":"/tdir"}', method="POST"))
         print(f"6. File Manager CRUD + 1 MiB SHA-256 ({h1[:12]}...): PASS")
-        print("ALL 6 KORRA-WEBD INTEGRATION TESTS PASSED!")
+
+        # 7. Storage, network, import, services endpoints return valid JSON
+        for ep in ("/api/system/services", "/api/storage/info", "/api/network/status", "/api/import/status"):
+            res = json.loads(op.open(f"{base}{ep}").read())
+            assert isinstance(res, dict)
+        print("7. Services/Storage/Network/Import JSON endpoints: PASS")
+
+        # 8. Change password & verify login with new password
+        cp = json.loads(op.open(urllib.request.Request(
+            f"{base}/api/auth/password",
+            data=b'{"current_password":"korra","new_password":"newpass123"}',
+            method="POST",
+        )).read())
+        assert cp["ok"] is True
+        cj2 = http.cookiejar.CookieJar()
+        op2 = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj2))
+        l2 = json.loads(op2.open(urllib.request.Request(
+            f"{base}/api/auth/login",
+            data=b'{"username":"admin","password":"newpass123"}',
+            method="POST",
+        )).read())
+        assert l2["ok"] is True
+        print("8. Password change (SHA-512 crypt) + re-login: PASS")
+        print("ALL 8 KORRA-WEBD INTEGRATION TESTS PASSED!")
     finally:
         proc.terminate()
         proc.wait(timeout=3)
