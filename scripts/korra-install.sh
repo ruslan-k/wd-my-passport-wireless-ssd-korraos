@@ -1,0 +1,246 @@
+#!/bin/sh
+# korra-install.sh — Safe, preflight-checked, reversible KorraOS installer for
+# WD My Passport Wireless SSD (KORRA) using native Slot B (/dev/sdd2).
+#
+# Safety guarantees:
+# - Never touches SPI NOR (/dev/mtd0), U-Boot, ASM1151W bridge firmware, or STM32F0 MCU
+# - Never formats or modifies user data volume (/dev/sda)
+# - Preserves stock WD OS intact on /dev/sdd1 (Slot A)
+# - Installs KorraOS cleanly onto /dev/sdd2 (Slot B)
+# - Uses a fail-safe one-shot boot selector on /dev/sdd1 with automatic fallback
+#   to stock WD OS if KorraOS does not confirm boot health on /config/korraos/boot-ok
+# - Supports --dry-run, --install <bundle.tar.gz>, --enable-korra, --revert-stock
+set -eu
+
+DRY_RUN=0
+ACTION=""
+BUNDLE=""
+VENDOR_MODS=""
+SSH_PUBKEY=""
+
+usage() {
+    cat <<EOF
+KorraOS Safe A/B Installer (WD My Passport Wireless SSD)
+Usage:
+  $0 --preflight
+  $0 --install <korraos-rootfs.tar.gz> [--vendor-mods <dir>] [--ssh-pubkey <file>] [--dry-run]
+  $0 --enable-korra [--dry-run]
+  $0 --revert-stock [--dry-run]
+EOF
+    exit 1
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+      --dry-run) DRY_RUN=1; shift ;;
+      --preflight) ACTION="preflight"; shift ;;
+      --install) ACTION="install"; BUNDLE="${2:-}"; shift 2 ;;
+      --vendor-mods) VENDOR_MODS="${2:-}"; shift 2 ;;
+      --ssh-pubkey) SSH_PUBKEY="${2:-}"; shift 2 ;;
+      --enable-korra) ACTION="enable"; shift ;;
+      --revert-stock) ACTION="revert"; shift ;;
+      *) usage ;;
+    esac
+done
+[ -n "$ACTION" ] || usage
+
+log() { echo "[korra-install] $*"; }
+die() { echo "[korra-install] ERROR: $*" >&2; exit 1; }
+
+preflight() {
+    log "Running preflight hardware & safety checks..."
+    KVER="$(uname -r)"
+    case "$KVER" in
+      3.10.24-rtk-nas*) log "  OK kernel: ${KVER}" ;;
+      *) die "Unexpected kernel '${KVER}' (expected 3.10.24-rtk-nas on KORRA hardware)" ;;
+    esac
+    for dev in /dev/sda /dev/sdb1 /dev/sdc1 /dev/sdd1 /dev/sdd2; do
+        [ -b "$dev" ] || die "Missing expected multi-LUN block device: ${dev}"
+    done
+    ROOT_SRC="$(awk '$2 == "/" {print $1}' /proc/mounts | tail -1)"
+    log "  OK active root: ${ROOT_SRC}"
+    SDD2_SZ="$(cat /sys/block/sdd/sdd2/size 2>/dev/null || echo 0)"
+    [ "$SDD2_SZ" -ge 1048576 ] || die "/dev/sdd2 too small (${SDD2_SZ} sectors)"
+    log "  OK /dev/sdd2 Slot B size: $((SDD2_SZ / 2048)) MiB"
+    SDA_SZ="$(cat /sys/block/sda/size 2>/dev/null || echo 0)"
+    log "  OK /dev/sda UserV size: ${SDA_SZ} sectors (untouched)"
+    log "Preflight PASSED."
+}
+
+install_slot_b() {
+    preflight
+    [ -f "$BUNDLE" ] || die "Bundle not found: ${BUNDLE}"
+    if [ -f "${BUNDLE}.sha256" ]; then
+        log "Verifying bundle SHA-256..."
+        (cd "$(dirname "$BUNDLE")" && sha256sum -c "$(basename "$BUNDLE").sha256") || die "SHA-256 check failed!"
+    fi
+    if [ "$DRY_RUN" = "1" ]; then
+        log "[DRY-RUN] Would format/populate /dev/sdd2 with ${BUNDLE}, copy 3.10.24-rtk-nas modules, and prepare /dev/sdb1 config."
+        return 0
+    fi
+
+    MNT="/tmp/korra_slotb"
+    mkdir -p "$MNT"
+    mountpoint -q "$MNT" && umount "$MNT" || true
+
+    # Ensure /dev/sdd2 is not currently mounted as /
+    if awk '$2 == "/" {print $1}' /proc/mounts | grep -q "/dev/sdd2"; then
+        die "Refusing to overwrite active root /dev/sdd2; boot Slot A (/dev/sdd1) first."
+    fi
+
+    log "Formatting /dev/sdd2 with Linux 3.10-compatible ext4..."
+    mkfs.ext4 -F -L KORRAOS -O ^metadata_csum,^64bit /dev/sdd2 >/dev/null 2>&1 || \
+        mkfs.ext4 -F -L KORRAOS /dev/sdd2 >/dev/null
+    mount -t ext4 /dev/sdd2 "$MNT"
+
+    log "Extracting KorraOS rootfs into /dev/sdd2..."
+    tar -xzf "$BUNDLE" -C "$MNT"
+
+    # Copy verified vendor kernel modules from running stock OS (or provided dir)
+    MOD_DST="${MNT}/lib/modules/3.10.24-rtk-nas/extra"
+    mkdir -p "$MOD_DST"
+    if [ -n "$VENDOR_MODS" ] && [ -d "$VENDOR_MODS" ]; then
+        cp -a "${VENDOR_MODS}"/*.ko "$MOD_DST/" 2>/dev/null || true
+    else
+        for ko in 8189es.ko 8811au.ko rtksd_mod.ko ehci-hcd.ko ohci-hcd.ko sha1_generic.ko ufsd.ko jnl.ko; do
+            src="$(find /lib/modules/3.10.24-rtk-nas -name "$ko" 2>/dev/null | head -1)"
+            [ -n "$src" ] && cp -a "$src" "${MOD_DST}/${ko}"
+        done
+    fi
+
+    # Install authorized SSH public key into persistent /dev/sdb1 config if supplied
+    if [ -n "$SSH_PUBKEY" ] && [ -f "$SSH_PUBKEY" ]; then
+        CFG_MNT="/tmp/korra_cfg"
+        mkdir -p "$CFG_MNT"
+        mount -t ext4 /dev/sdb1 "$CFG_MNT" 2>/dev/null || true
+        if mountpoint -q "$CFG_MNT"; then
+            mkdir -p "${CFG_MNT}/korraos/ssh"
+            cp "$SSH_PUBKEY" "${CFG_MNT}/korraos/ssh/authorized_keys"
+            chmod 600 "${CFG_MNT}/korraos/ssh/authorized_keys"
+            umount "$CFG_MNT"
+        fi
+        rmdir "$CFG_MNT" 2>/dev/null || true
+    fi
+
+    sync
+    df -h "$MNT"
+    umount "$MNT"
+    rmdir "$MNT"
+    log "Slot B (/dev/sdd2) installed cleanly! Stock Slot A (/dev/sdd1) is untouched."
+}
+
+enable_korra_selector() {
+    preflight
+    if [ "$DRY_RUN" = "1" ]; then
+        log "[DRY-RUN] Would install fail-safe one-shot KorraOS boot wrapper at /sbin/init (backing up stock init to /sbin/init.stock) with automatic fallback to stock WD OS."
+        return 0
+    fi
+
+    # Back up original /sbin/init once (stock WD uses /lib/systemd/systemd symlink)
+    if [ ! -e /sbin/init.korra-stock-backup ]; then
+        cp -a /sbin/init /sbin/init.korra-stock-backup
+        log "Backed up stock /sbin/init -> /sbin/init.korra-stock-backup"
+    fi
+
+    # Arm one-shot trial flag on /dev/sdb1
+    CFG_MNT="/tmp/korra_cfg"
+    mkdir -p "$CFG_MNT"
+    mount -t ext4 /dev/sdb1 "$CFG_MNT" 2>/dev/null || true
+    if mountpoint -q "$CFG_MNT"; then
+        mkdir -p "${CFG_MNT}/korraos"
+        echo "try" > "${CFG_MNT}/korraos/boot-mode"
+        touch "${CFG_MNT}/korraos/boot-pending"
+        rm -f "${CFG_MNT}/korraos/boot-ok"
+        sync
+        umount "$CFG_MNT"
+    fi
+    rmdir "$CFG_MNT" 2>/dev/null || true
+
+    # Write minimal fail-safe PID 1 chain-boot selector (zero SPI writes!)
+    cat > /sbin/init.korra-selector <<'EOF'
+#!/bin/sh
+# KorraOS fail-safe PID 1 slot selector (no SPI NOR changes).
+# If KorraOS on /dev/sdd2 fails to confirm /config/korraos/boot-ok,
+# the next boot automatically falls back to stock /sbin/init.korra-stock-backup!
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+
+mkdir -p /mnt/korra_cfg /mnt/korra_newroot
+BOOT_KORRA=0
+if mount -t ext4 /dev/sdb1 /mnt/korra_cfg 2>/dev/null; then
+    MODE="$(cat /mnt/korra_cfg/korraos/boot-mode 2>/dev/null || echo stock)"
+    if [ "$MODE" = "korra" ] || [ "$MODE" = "try" ]; then
+        if [ "$MODE" = "try" ]; then
+            if [ -f /mnt/korra_cfg/korraos/boot-tried ] && [ ! -f /mnt/korra_cfg/korraos/boot-ok ]; then
+                echo "[korra-boot] Previous trial did not complete boot-ok -> AUTO-ROLLBACK to stock!"
+                echo "stock" > /mnt/korra_cfg/korraos/boot-mode
+                sync
+            else
+                touch /mnt/korra_cfg/korraos/boot-tried
+                sync
+                BOOT_KORRA=1
+            fi
+        else
+            BOOT_KORRA=1
+        fi
+    fi
+    umount /mnt/korra_cfg 2>/dev/null || true
+fi
+
+if [ "$BOOT_KORRA" = "1" ] && mount -t ext4 -o ro /dev/sdd2 /mnt/korra_newroot 2>/dev/null; then
+    if [ -x /mnt/korra_newroot/sbin/init ]; then
+        echo "[korra-boot] Switching root to KorraOS (/dev/sdd2)..."
+        mkdir -p /mnt/korra_newroot/proc /mnt/korra_newroot/sys /mnt/korra_newroot/dev
+        mount --move /proc /mnt/korra_newroot/proc 2>/dev/null || umount /proc 2>/dev/null || true
+        mount --move /sys /mnt/korra_newroot/sys 2>/dev/null || umount /sys 2>/dev/null || true
+        mount --move /dev /mnt/korra_newroot/dev 2>/dev/null || umount /dev 2>/dev/null || true
+        cd /mnt/korra_newroot
+        mkdir -p oldroot
+        if pivot_root . oldroot 2>/dev/null; then
+            exec chroot . /sbin/init </dev/console >/dev/console 2>&1
+        fi
+        exec /sbin/switch_root /mnt/korra_newroot /sbin/init
+    fi
+    umount /mnt/korra_newroot 2>/dev/null || true
+fi
+
+echo "[korra-boot] Booting stock WD OS (/sbin/init.korra-stock-backup)..."
+exec /sbin/init.korra-stock-backup "$@"
+EOF
+    chmod 0755 /sbin/init.korra-selector
+    ln -sf init.korra-selector /sbin/init
+    sync
+    log "KorraOS fail-safe trial boot armed! Next reboot boots /dev/sdd2 with automatic stock fallback."
+}
+
+revert_stock() {
+    if [ "$DRY_RUN" = "1" ]; then
+        log "[DRY-RUN] Would restore /sbin/init from /sbin/init.korra-stock-backup and set boot-mode=stock."
+        return 0
+    fi
+    if [ -e /sbin/init.korra-stock-backup ]; then
+        rm -f /sbin/init
+        cp -a /sbin/init.korra-stock-backup /sbin/init
+        log "Restored stock /sbin/init."
+    fi
+    CFG_MNT="/tmp/korra_cfg"
+    mkdir -p "$CFG_MNT"
+    mount -t ext4 /dev/sdb1 "$CFG_MNT" 2>/dev/null || true
+    if mountpoint -q "$CFG_MNT"; then
+        mkdir -p "${CFG_MNT}/korraos"
+        echo "stock" > "${CFG_MNT}/korraos/boot-mode"
+        sync
+        umount "$CFG_MNT"
+    fi
+    rmdir "$CFG_MNT" 2>/dev/null || true
+    sync
+    log "Stock WD OS restored as default."
+}
+
+case "$ACTION" in
+  preflight) preflight ;;
+  install)   install_slot_b ;;
+  enable)    enable_korra_selector ;;
+  revert)    revert_stock ;;
+esac

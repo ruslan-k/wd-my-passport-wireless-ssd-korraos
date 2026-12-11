@@ -1,0 +1,152 @@
+#!/bin/sh
+# korra-import — Safe SD/USB media importer with deduplication, verification, and MCU LED progress
+# Stores imports under /mnt/data/Imports/<YYYY-MM-DD>/<label>/
+# Maintains history log in /config/korraos/import-history.jsonl
+set -eu
+
+DATA_ROOT="${KORRA_DATA_ROOT:-/mnt/data}"
+CFG_DIR="${KORRA_CFG_DIR:-/config/korraos}"
+STATUS_FILE="/run/korra-import.json"
+LOCK_FILE="/run/korra-import.lock"
+HWD_SOCK="/run/korra-hwd.sock"
+
+send_led_progress() {
+    pct="$1"
+    if [ -S "$HWD_SOCK" ] && command -v nc >/dev/null 2>&1; then
+        printf "sync_progress %s\n" "$pct" | nc -U "$HWD_SOCK" >/dev/null 2>&1 || true
+    fi
+}
+
+write_status() {
+    state="$1"; src="$2"; dst="$3"; copied="$4"; skipped="$5"; failed="$6"; pct="$7"
+    cat > "${STATUS_FILE}.tmp" <<EOF
+{"state":"${state}","source":"${src}","dest":"${dst}","copied":${copied},"skipped":${skipped},"failed":${failed},"percent":${pct},"updated_at":$(date +%s)}
+EOF
+    mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
+}
+
+find_import_source() {
+    # Check SD card partitions first, then external USB storage (excluding sda..sdd internal bridge LUNs)
+    for dev in /dev/mmcblk0p1 /dev/mmcblk0p2 /dev/mmcblk0 /dev/sde1 /dev/sdf1; do
+        [ -b "$dev" ] || continue
+        echo "$dev"
+        return 0
+    done
+    return 1
+}
+
+do_import() {
+    if [ -f "$LOCK_FILE" ] && kill -0 "$(cat "$LOCK_FILE" 2>/dev/null)" 2>/dev/null; then
+        echo "[korra-import] Already running."
+        exit 0
+    fi
+    echo $$ > "$LOCK_FILE"
+    trap 'rm -f "$LOCK_FILE"' EXIT
+
+    if ! mountpoint -q "$DATA_ROOT" 2>/dev/null; then
+        write_status "error_no_data_volume" "" "" 0 0 0 0
+        send_led_progress 124
+        echo "[korra-import] ERROR: ${DATA_ROOT} is not mounted" >&2
+        exit 1
+    fi
+
+    SRC_DEV="${1:-}"
+    if [ -z "$SRC_DEV" ]; then
+        SRC_DEV="$(find_import_source || true)"
+    fi
+    if [ -z "$SRC_DEV" ] || [ ! -b "$SRC_DEV" ]; then
+        write_status "no_media" "" "" 0 0 0 0
+        send_led_progress 124
+        echo "[korra-import] No SD or external USB media detected"
+        exit 1
+    fi
+
+    MNT="/mnt/sd"
+    case "$SRC_DEV" in /dev/sd*) MNT="/mnt/usb" ;; esac
+    mkdir -p "$MNT"
+    DID_MOUNT=0
+    if ! mountpoint -q "$MNT" 2>/dev/null; then
+        if ! mount -o ro "$SRC_DEV" "$MNT" 2>/dev/null; then
+            write_status "error_mount" "$SRC_DEV" "" 0 0 0 0
+            send_led_progress 124
+            exit 1
+        fi
+        DID_MOUNT=1
+    fi
+
+    LABEL="$(blkid -s LABEL -o value "$SRC_DEV" 2>/dev/null | tr -cd 'A-Za-z0-9._-' || true)"
+    [ -z "$LABEL" ] && LABEL="$(basename "$SRC_DEV")"
+    DAY="$(date +%Y-%m-%d)"
+    DEST="${DATA_ROOT}/Imports/${DAY}/${LABEL}"
+    mkdir -p "$DEST" "$CFG_DIR"
+
+    TOTAL="$(find "$MNT" -type f | wc -l | tr -d ' ')"
+    COPIED=0; SKIPPED=0; FAILED=0; DONE=0
+    write_status "running" "$SRC_DEV" "$DEST" 0 0 0 0
+    send_led_progress 0
+
+    # Walk files safely without loading directory tree into RAM
+    find "$MNT" -type f | while IFS= read -r f; do
+        rel="${f#${MNT}/}"
+        out="${DEST}/${rel}"
+        mkdir -p "$(dirname "$out")"
+        if [ -f "$out" ]; then
+            s1="$(stat -c%s "$f" 2>/dev/null || echo -1)"
+            s2="$(stat -c%s "$out" 2>/dev/null || echo -2)"
+            if [ "$s1" = "$s2" ]; then
+                h1="$(sha256sum "$f" | awk '{print $1}')"
+                h2="$(sha256sum "$out" | awk '{print $1}')"
+                if [ "$h1" = "$h2" ]; then
+                    SKIPPED=$((SKIPPED + 1))
+                    DONE=$((DONE + 1))
+                    continue
+                fi
+                # Name collision with different content: never overwrite!
+                out="${out}.$(date +%H%M%S)"
+            fi
+        fi
+        tmp="${out}.korra_tmp"
+        if cp -p "$f" "$tmp" && sync "$tmp" 2>/dev/null; then
+            h1="$(sha256sum "$f" | awk '{print $1}')"
+            h2="$(sha256sum "$tmp" | awk '{print $1}')"
+            if [ "$h1" = "$h2" ]; then
+                mv "$tmp" "$out"
+                COPIED=$((COPIED + 1))
+            else
+                rm -f "$tmp"
+                FAILED=$((FAILED + 1))
+            fi
+        else
+            rm -f "$tmp"
+            FAILED=$((FAILED + 1))
+        fi
+        DONE=$((DONE + 1))
+        if [ "$TOTAL" -gt 0 ]; then
+            PCT=$((DONE * 100 / TOTAL))
+        else
+            PCT=100
+        fi
+        write_status "running" "$SRC_DEV" "$DEST" "$COPIED" "$SKIPPED" "$FAILED" "$PCT"
+        send_led_progress "$PCT"
+    done
+
+    sync
+    [ "$DID_MOUNT" = "1" ] && umount "$MNT" 2>/dev/null || true
+    write_status "done" "$SRC_DEV" "$DEST" "$COPIED" "$SKIPPED" "$FAILED" 100
+    send_led_progress 125
+    cat "$STATUS_FILE" >> "${CFG_DIR}/import-history.jsonl"
+    echo "[korra-import] Finished ${SRC_DEV} -> ${DEST}"
+}
+
+case "${1:-status}" in
+  status)
+    [ -f "$STATUS_FILE" ] && cat "$STATUS_FILE" || echo '{"state":"idle","copied":0,"skipped":0,"failed":0,"percent":0}'
+    ;;
+  --button|start)
+    do_import "${2:-}"
+    ;;
+  *)
+    echo "Usage: $0 {status|start [dev]|--button}" >&2
+    exit 1
+    ;;
+esac

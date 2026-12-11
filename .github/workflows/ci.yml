@@ -1,0 +1,37 @@
+name: KorraOS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test korra-hwd
+        run: make -C src/korra-hwd test all clean
+      - name: Build and test korra-webd + Web UI
+        run: |
+          make -C src/korra-webd all
+          python3 tests/test_korra_webd.py
+          make -C src/korra-webd clean
+      - name: Validate shell scripts syntax
+        run: |
+          bash -n scripts/build.sh
+          bash -n scripts/extract-vendor-modules.sh
+          sh -n scripts/korra-install.sh
+          sh -n buildroot-external/board/wd/korra/post-build.sh
+          for s in buildroot-external/board/wd/korra/rootfs-overlay/etc/init.d/S* \
+                   buildroot-external/board/wd/korra/rootfs-overlay/usr/sbin/korra-*; do
+            sh -n "$s"
+          done
+      - name: Verify frontend asset size budget (< 1 MiB)
+        run: |
+          SZ=$(du -sb webui | awk '{print $1}')
+          echo "webui total bytes: $SZ"
+          test "$SZ" -lt 1048576
+      - name: Check for accidental secrets / private identifiers
+        run: |
+          ! grep -rnE "welc0me|B1801260|S5SSNJ|1820B180" . --exclude-dir=.git --exclude-dir=.github
