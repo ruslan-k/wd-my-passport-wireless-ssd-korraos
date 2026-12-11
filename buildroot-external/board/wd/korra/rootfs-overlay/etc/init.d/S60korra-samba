@@ -1,0 +1,34 @@
+#!/bin/sh
+# Optional SMB2/SMB3 service launcher (only runs if smbd is installed and enabled)
+
+CFG="/config/korraos/services.conf"
+ENABLE_SMB=1
+[ -f "$CFG" ] && . "$CFG"
+
+case "$1" in
+  start)
+    [ "$ENABLE_SMB" = "1" ] || exit 0
+    command -v smbd >/dev/null 2>&1 || exit 0
+    mkdir -p /var/log/samba /var/lib/samba/private /run/samba
+    # Symlink Samba password db into persistent /config/korraos/samba
+    if mountpoint -q /config; then
+        mkdir -p /config/korraos/samba
+        rm -rf /var/lib/samba/private
+        ln -s /config/korraos/samba /var/lib/samba/private
+    fi
+    echo "[korra] Starting smbd (SMB2/SMB3 only)..."
+    smbd -D -s /etc/samba/smb.conf
+    ;;
+  stop)
+    [ -f /run/samba/smbd.pid ] && kill "$(cat /run/samba/smbd.pid)" 2>/dev/null || true
+    ;;
+  restart)
+    "$0" stop
+    sleep 1
+    "$0" start
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|restart}"
+    exit 1
+    ;;
+esac
