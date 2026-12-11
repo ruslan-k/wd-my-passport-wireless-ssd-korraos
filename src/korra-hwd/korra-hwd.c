@@ -470,17 +470,12 @@ int main(int argc, char **argv) {
         korra_mcu_send_ack(&ops);
         usleep(100000);
         korra_mcu_send_cmd(&ops, MCU_CMD_DEBUG_CTRL, 0);
-        usleep(50000);
-        korra_mcu_send_cmd(&ops, MCU_CMD_GET_VERSION, 0);
-        usleep(50000);
-        korra_mcu_send_cmd(&ops, MCU_CMD_GET_BATTERY, 0);
-        usleep(50000);
-        korra_mcu_send_cmd(&ops, MCU_CMD_GET_CYCLES, 0);
     }
     write_state_file(state_path, &st);
 
     uint8_t rxbuf[256];
     size_t rxlen = 0;
+    int init_probe_step = 0; /* 0: get_version, 1: get_battery, 2: get_cycles, 3+: normal 60s poll */
 
     while (g_running) {
         struct pollfd pfds[2];
@@ -496,15 +491,29 @@ int main(int argc, char **argv) {
             nfds++;
         }
 
-        int rc = poll(pfds, (nfds_t)nfds, 60000);
+        int timeout_ms = (init_probe_step < 3) ? 1500 : 60000;
+        int rc = poll(pfds, (nfds_t)nfds, timeout_ms);
         if (rc < 0) {
             if (errno == EINTR) continue;
             break;
         }
         if (rc == 0) {
-            /* Low-frequency 60s refresh only */
             if (g_uart_fd >= 0) {
-                korra_mcu_send_cmd(&ops, MCU_CMD_GET_BATTERY, 0);
+                if (init_probe_step == 0 && strcmp(st.mcu_version, "unknown") == 0) {
+                    korra_mcu_send_cmd(&ops, MCU_CMD_GET_VERSION, 0);
+                    init_probe_step = 1;
+                } else if (init_probe_step <= 1) {
+                    korra_mcu_send_cmd(&ops, MCU_CMD_GET_BATTERY, 0);
+                    init_probe_step = 2;
+                } else if (init_probe_step == 2) {
+                    korra_mcu_send_cmd(&ops, MCU_CMD_GET_CYCLES, 0);
+                    init_probe_step = 3;
+                } else {
+                    /* Low-frequency 60s refresh only */
+                    korra_mcu_send_cmd(&ops, MCU_CMD_GET_BATTERY, 0);
+                }
+            } else {
+                init_probe_step = 3;
             }
             continue;
         }

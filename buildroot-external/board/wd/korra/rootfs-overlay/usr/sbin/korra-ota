@@ -1,0 +1,48 @@
+#!/bin/sh
+# korra-ota — Stage a verified KorraOS rootfs.tar.gz OTA update for next reboot.
+# Applied transactionally by Slot A /sbin/init.korra-selector while Slot B (/dev/sdd2)
+# is unmounted, preserving vendor .ko modules, /config, /mnt/data, and stock Slot A.
+set -eu
+
+IMG="${1:-}"
+WANT_SHA="${2:-}"
+OTA_DIR="/config/korraos/ota"
+
+if [ -z "$IMG" ] || [ -z "$WANT_SHA" ]; then
+    echo "Usage: $0 <rootfs.tar.gz> <expected_sha256>" >&2
+    exit 2
+fi
+[ -f "$IMG" ] || { echo "ERROR: file not found: $IMG" >&2; exit 1; }
+
+# 1. Verify SHA-256 before staging
+GOT_SHA="$(sha256sum "$IMG" | awk '{print $1}')"
+if [ "$GOT_SHA" != "$WANT_SHA" ]; then
+    echo "ERROR: SHA-256 mismatch (expected=${WANT_SHA}, got=${GOT_SHA})" >&2
+    exit 1
+fi
+
+# 2. Verify tarball integrity and mandatory /sbin/init (BusyBox-portable via gzip -dc)
+if ! gzip -dc "$IMG" 2>/dev/null | tar -tf - 2>/dev/null | grep -q "^\./sbin/init$"; then
+    echo "ERROR: invalid KorraOS image (missing ./sbin/init)" >&2
+    exit 1
+fi
+
+# 3. Verify free space on /config (need image size + 20 MiB headroom)
+mountpoint -q /config 2>/dev/null || { echo "ERROR: /config is not mounted" >&2; exit 1; }
+IMG_KB=$(( $(wc -c < "$IMG" | tr -d ' ') / 1024 ))
+FREE_KB="$(df -k /config | awk 'NR==2 {print $4}')"
+NEED_KB=$((IMG_KB + 20480))
+if [ "$FREE_KB" -lt "$NEED_KB" ]; then
+    echo "ERROR: insufficient space on /config (free=${FREE_KB} KiB, need=${NEED_KB} KiB)" >&2
+    exit 1
+fi
+
+# 4. Stage atomically (tmp -> mv)
+mkdir -p "$OTA_DIR"
+cp "$IMG" "${OTA_DIR}/rootfs.tar.gz.tmp"
+echo "${WANT_SHA}  ${OTA_DIR}/rootfs.tar.gz" > "${OTA_DIR}/rootfs.tar.gz.sha256.tmp"
+mv "${OTA_DIR}/rootfs.tar.gz.tmp" "${OTA_DIR}/rootfs.tar.gz"
+mv "${OTA_DIR}/rootfs.tar.gz.sha256.tmp" "${OTA_DIR}/rootfs.tar.gz.sha256"
+touch /config/korraos/ota-pending
+sync
+echo "[korra-ota] Staged ${WANT_SHA} (${IMG_KB} KiB). Reboot to apply transactionally."

@@ -48,9 +48,11 @@
 | `korra-import` E2E (copy + dedup + SHA-256) | Virtual FAT32 SD card (`/dev/loop0`, label `TESTSD`) | PASS | Pass 1: `copied: 1, skipped: 0, failed: 0`, SHA-256 match; Pass 2: `copied: 0, skipped: 1, failed: 0` (verified dedup) |
 | Wi-Fi client scan (`iw dev wlan1 scan`) | 5 GHz STA interface concurrent with AP | PASS | Live 5 GHz scan returned surrounding AP SSIDs while AP stayed active |
 | P5 Stock-Revert Round-Trip (`KorraOS -> Stock 1.04.17 -> KorraOS`) | `boot-mode=stock` -> reboot -> verify `/dev/sdd1` 1.04.17 -> `boot-mode=korra` -> reboot | PASS | Cleanly booted stock WD 1.04.17 (`root_hex=831`, 329 MiB rootfs, ~75s boot), then cleanly returned to KorraOS (Boot #4, `21 MiB` idle RAM, 7.2 TiB EXT4, ZRAM 256 MiB, dual-band AP) |
+| P5 Negative OTA Error Handling | `korra-ota` with bad SHA-256 and invalid tarball (missing `./sbin/init`) | PASS | Both bad SHA-256 and invalid tarball cleanly rejected with exit code 1; no `ota-pending` staged |
+| P5 Transactional OTA Update & Settings Persistence (Boot #5) | `korra-ota` -> reboot -> Slot A selector formats `/dev/sdd2`, extracts new `rootfs.tar.gz`, preserves vendor `.ko`, SSH keys, Dropbear host keys, Samba user db | PASS | Booted updated KorraOS in fail-safe `try` mode -> `boot-ok` created; new `korra-hwd` reported live `mcu_version: "5.19 "`; persisted custom `SWAPPINESS=25` survived full Slot-B format; Samba SMB3 creds & SSH ED25519 key survived OTA; staging files auto-cleaned |
+| P6 10x Consecutive Warm Reboot Stress Series (Boots #1–#10) | 10 consecutive clean reboots verifying Wi-Fi AP, SSH, `7.2T` EXT4, `256 MiB` ZRAM, `swappiness=20`, `MCU 5.19`, Web UI HTTP 200, idle RAM | PASS (10/10) | Every cycle (#6–#10 automated after #1–#5): exact `ram=21MiB`, `zram=262140KiB`, `swappiness=20`, `data=7.2T`, `mcu_version="5.19 "`, `web_http=200` |
 
-## Remaining Hardware Acceptance Gates (Before Stable v1.0 Tag)
+## Remaining Hardware Acceptance Gates (Requires Physical Hands-On / Long Soak)
 
-- [ ] P2 (hands-on physical): Power button short/long press, SD Copy physical button press, physical SD card & USB flash insertion, USB-C DAS mode attached to host PC
-- [ ] P5: Full OTA Slot-B tarball update cycle from running KorraOS
-- [ ] P6: 10x cold boot (4/10 done), 10x shutdown/reboot, 24h stability soak test, final GitHub release tag
+- [ ] P2 (hands-on physical): Power button short/long press, SD Copy physical button press, physical SD card & USB flash insertion, USB-C DAS mode attached to host PC, battery-only & low-battery check
+- [ ] P6: 10x physical cold power-off/power-on cycles (10/10 warm reboots DONE), 24h continuous stability soak test, final stable v1.0 GitHub Release tag

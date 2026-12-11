@@ -185,6 +185,50 @@ done
 
 BOOT_KORRA=0
 if [ -b /dev/sdb1 ] && mount -t ext4 /dev/sdb1 /mnt/korra_cfg 2>/dev/null; then
+    # Transactional OTA update staged by korra-ota (Slot B /dev/sdd2 is unmounted here!)
+    if [ -f /mnt/korra_cfg/korraos/ota-pending ] && [ -f /mnt/korra_cfg/korraos/ota/rootfs.tar.gz ] && [ -b /dev/sdd2 ]; then
+        OTA_TAR="/mnt/korra_cfg/korraos/ota/rootfs.tar.gz"
+        OTA_SHA_F="/mnt/korra_cfg/korraos/ota/rootfs.tar.gz.sha256"
+        WANT_SHA="$(awk '{print $1}' "$OTA_SHA_F" 2>/dev/null || true)"
+        GOT_SHA="$(sha256sum "$OTA_TAR" 2>/dev/null | awk '{print $1}' || true)"
+        if [ -n "$WANT_SHA" ] && [ "$WANT_SHA" = "$GOT_SHA" ]; then
+            echo "[korra-boot] Applying verified OTA update to /dev/sdd2..."
+            mount -t tmpfs tmpfs /tmp 2>/dev/null || true
+            mkdir -p /tmp/vmods
+            if mount -t ext4 -o ro /dev/sdd2 /mnt/korra_newroot 2>/dev/null; then
+                cp -a /mnt/korra_newroot/lib/modules/3.10.24-rtk-nas/extra/*.ko /tmp/vmods/ 2>/dev/null || true
+                mkdir -p /tmp/preserve
+                cp -a /mnt/korra_newroot/root/.ssh /tmp/preserve/dot_ssh 2>/dev/null || true
+                cp -a /mnt/korra_newroot/etc/dropbear /tmp/preserve/dropbear 2>/dev/null || true
+                cp -a /mnt/korra_newroot/var/lib/samba/private /tmp/preserve/samba_priv 2>/dev/null || true
+                umount /mnt/korra_newroot 2>/dev/null || true
+            fi
+            if mke2fs -F -t ext4 -L korraos /dev/sdd2 >/dev/null 2>&1 && mount -t ext4 /dev/sdd2 /mnt/korra_newroot 2>/dev/null; then
+                if gzip -dc "$OTA_TAR" 2>/dev/null | tar -xf - -C /mnt/korra_newroot 2>/dev/null; then
+                    mkdir -p /mnt/korra_newroot/lib/modules/3.10.24-rtk-nas/extra /mnt/korra_newroot/oldroot
+                    for ko in /tmp/vmods/*.ko; do
+                        [ -f "$ko" ] || continue
+                        b="$(basename "$ko")"
+                        [ -f "/mnt/korra_newroot/lib/modules/3.10.24-rtk-nas/extra/$b" ] || cp -a "$ko" "/mnt/korra_newroot/lib/modules/3.10.24-rtk-nas/extra/$b"
+                    done
+                    [ -d /tmp/preserve/dot_ssh ] && cp -a /tmp/preserve/dot_ssh /mnt/korra_newroot/root/.ssh 2>/dev/null || true
+                    [ -d /tmp/preserve/dropbear ] && rm -rf /mnt/korra_newroot/etc/dropbear && cp -a /tmp/preserve/dropbear /mnt/korra_newroot/etc/dropbear 2>/dev/null || true
+                    [ -d /tmp/preserve/samba_priv ] && mkdir -p /mnt/korra_newroot/var/lib/samba && rm -rf /mnt/korra_newroot/var/lib/samba/private && cp -a /tmp/preserve/samba_priv /mnt/korra_newroot/var/lib/samba/private 2>/dev/null || true
+                    echo "try" > /mnt/korra_cfg/korraos/boot-mode
+                    rm -f /mnt/korra_cfg/korraos/boot-ok /mnt/korra_cfg/korraos/boot-tried /mnt/korra_cfg/korraos/ota-pending "$OTA_TAR" "$OTA_SHA_F"
+                    echo "[korra-boot] OTA applied cleanly; booting in fail-safe try mode."
+                fi
+                sync
+                umount /mnt/korra_newroot 2>/dev/null || true
+            fi
+            umount /tmp 2>/dev/null || true
+        else
+            echo "[korra-boot] OTA SHA-256 mismatch -> skipping OTA."
+            rm -f /mnt/korra_cfg/korraos/ota-pending
+            sync
+        fi
+    fi
+
     MODE="$(cat /mnt/korra_cfg/korraos/boot-mode 2>/dev/null || echo stock)"
     if [ "$MODE" = "korra" ] || [ "$MODE" = "try" ]; then
         if [ "$MODE" = "try" ]; then

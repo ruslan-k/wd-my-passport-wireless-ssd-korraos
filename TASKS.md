@@ -1,6 +1,6 @@
 # KorraOS — Task Tracker
 
-## P0 — Hardware Baseline
+## P0 — Hardware Baseline (DONE)
 - [x] Verify autonomous boot with Samsung 870 QVO 8 TB and patched ASM1151W bridge (v1007)
 - [x] Verify SMART (`-d sat`) and TRIM support through bridge
 - [x] Back up SPI NOR (`/dev/mtd0`, 8 MiB) privately with SHA-256 verification
@@ -9,38 +9,40 @@
 - [x] Audit stock RAM/CPU/kernel config/partition layout/Wi-Fi capabilities
 - [x] Initialize repository structure and persistent engineering logs (`STATUS.md`, `TASKS.md`, `DECISIONS.md`, `HARDWARE.md`, `TEST_RESULTS.md`)
 
-## P1 — Bootable Minimal Linux
-- [x] Create Buildroot external tree (`buildroot-external/`) with `korraos_defconfig` (ARMv7 Cortex-A7, glibc, Linux 3.10 headers, BusyBox, Dropbear, e2fsprogs, iw, wpa_supplicant, hostapd, dnsmasq)
-- [x] Build `zsmalloc.ko` and `zram.ko` (and verify `squashfs.ko` feasibility) against exact vendor kernel `3.10.24-rtk-nas` (live `insmod` + ZRAM swap verified)
-- [x] Extract clean vendor `.ko` driver bundle script (non-redistributable modules extracted from user's stock firmware)
-- [x] Build minimal KorraOS rootfs image (`8.1 MiB` compressed / `21 MiB` unpacked, BusyBox init, UART shell, Dropbear SSH, Wi-Fi 5GHz/2.4GHz bring-up)
-- [x] Implement safe non-SPI-destructive slot-B (`/dev/sdd2`) boot test path with automatic fallback to stock `/dev/sdd1` (live `--preflight` & `--dry-run` passed)
-- [ ] Boot KorraOS on physical WD device, verify UART/SSH/8 TB block device/RAM/CPU idle metrics (awaiting owner approval to write `/dev/sdd2`)
+## P1 — Bootable Minimal Linux (DONE)
+- [x] Create Buildroot external tree (`buildroot-external/`) with `korraos_defconfig` (ARMv7 Cortex-A7, glibc, Linux 3.10 headers, BusyBox, Dropbear, e2fsprogs, Samba 4.22.11, iw, wpa_supplicant, hostapd, dnsmasq)
+- [x] Build `zsmalloc.ko`, `zram.ko`, and `squashfs.ko` against exact vendor kernel `3.10.24-rtk-nas`
+- [x] Extract clean vendor `.ko` driver bundle script (non-redistributable modules copied from user's stock firmware)
+- [x] Build KorraOS rootfs image (`23 MiB` compressed / `61 MiB` unpacked, `66 MiB` on `/dev/sdd2`)
+- [x] Implement safe non-SPI-destructive Slot B (`/dev/sdd2`) fail-safe selector with automatic fallback to stock `/dev/sdd1`
+- [x] Boot KorraOS on physical WD device, verify SSH/8 TB block device/idle RAM (`21 MiB`) and CPU (`load 0.03`)
 
-## P2 — Hardware Compatibility
+## P2 — Hardware Compatibility (LIVE MCU + DUAL-BAND WIFI VERIFIED; HANDS-ON PHYSICAL REMAINING)
 - [x] Complete STM32F0 MCU UART1 (`/dev/ttyS1`) protocol specification from `mcu_daemon` binary analysis (`docs/MCU_PROTOCOL.md`)
-- [x] Implement native C event-driven hardware daemon (`korra-hwd`, 6/6 host tests + 480 KiB ARMv7 RSS verified)
-- [ ] Verify power button, SD copy button, reset combo, battery/charging/voltage/cycle telemetry, 4-channel temperature, overheat protection, critical battery shutdown, LEDs, DAS/NAS mode on physical device
+- [x] Implement native C event-driven hardware daemon (`korra-hwd`, 6/6 host tests + 484 KiB ARMv7 RSS verified)
+- [x] Verify live STM32F0 MCU telemetry on physical device (`mcu_version: "5.19 "`, battery %, charging, mV, 4-channel temps) & dual-band Wi-Fi AP (`KorraOS-5G` ch 40 HT40 + `KorraOS-2G` ch 6)
+- [ ] Physical hands-on checks: Power button short/long press, SD Copy physical button press, physical SD card & USB flash insertion, LED visual inspection, USB-C DAS cable mode, battery-only & low-battery test
 
-## P3 — NAS Functionality
-- [ ] Safe EXT4 compatibility verification for 8 TB volume on Linux 3.10.24 (>2 TiB and tail-of-disk SHA-256 R/W test)
-- [ ] Wi-Fi AP + Client + dual-band mode switching + persistent network profiles + safe recovery (`korra-net` implemented; live hardware test pending)
-- [ ] Samba4 SMB2/SMB3 server (no SMB1, auth enabled, user & share management) + SFTP + optional DLNA (`smb.conf` & `S60korra-samba` ready; adding `samba4` package)
-- [ ] SD/USB one-button and automatic import service with deduplication, progress, and checksum verification (`korra-import` implemented; live hardware test pending)
-- [ ] ZRAM + SSD swap file/partition manager (CLI + API + safe swapoff guard; `zram.ko` live-verified, full load test pending)
+## P3 — NAS Functionality (DONE — LIVE VERIFIED ON 8 TB EXT4)
+- [x] Linux 3.10.24-compatible EXT4 on 8 TB `/dev/sda2` (`7.2 TiB`, `noatime,nodiratime,commit=60`, full TRIM, backup superblocks at 2.40 TiB & 7.21 TiB, 64 MiB & >4 GiB SHA-256 PASS)
+- [x] Dual-band Wi-Fi AP (`KorraOS-5G` + `KorraOS-2G`) + concurrent 5 GHz STA scan (`iw dev wlan1 scan`) + `korra-net`
+- [x] Samba 4.22.11 SMB2/SMB3 server (8 MiB SHA-256 PASS over 5 GHz, SMB1 & anonymous rejected) + SFTP (SHA-256 PASS)
+- [x] SD/USB import service (`korra-import`) live E2E verified on loopback FAT32 (copy + SHA-256 + deduplication skip)
+- [x] ZRAM (`256 MiB` lzo) + SSD-endurance VM tuning (`swappiness=20`, SSD disk swap OFF, `dirty_writeback_centisecs=1500`, 128 MiB tmpfs load test zero OOM, settings persistence verified across OTA)
 
-## P4 — Web Interface
-- [x] Implement native C HTTP/REST backend (`korra-webd`, 480 KiB ARMv7 RSS, 8/8 host HTTP tests, session auth, path jail, no raw shell injection)
-- [x] Build modern ZimaOS/CasaOS-inspired responsive HTML5/CSS/JS frontend (~25 KiB <1 MiB, zero CDN, EN/RU, light/dark)
-- [ ] Connect & verify remaining live views on booted KorraOS: Dashboard, File Manager (>4 GiB streaming, cancel), Storage (SMART/TRIM), Network, SD/USB Import, System (ZRAM/Swap, Services, Firmware Update, Backup, Diagnostics, Power, LEDs)
+## P4 — Web Interface (DONE — LIVE E2E VERIFIED)
+- [x] Implement native C HTTP/REST backend (`korra-webd`, 480 KiB ARMv7 RSS, 8/8 host HTTP tests, session auth, path jail)
+- [x] Build modern ZimaOS/CasaOS-inspired responsive HTML5/CSS/JS frontend (`28.2 KiB` <1 MiB, zero CDN, EN/RU, light/dark)
+- [x] Live browser verification & real screenshots on `http://192.168.60.1/` (all 6 tabs, dark/light/RU/EN, File Manager 8 MiB download SHA-256 PASS)
 
-## P5 — Installer & Recovery
-- [x] Implement reproducible build & installer/updater scripts with preflight, dry-run, hardware check, transactional A/B Slot B install, auto-rollback
-- [ ] Verify full Slot B boot, UART/USB recovery, and clean revert to stock WD 1.04.17 on physical hardware
+## P5 — Installer & Recovery (DONE — LIVE VERIFIED)
+- [x] Implement reproducible build, Slot B installer (`scripts/korra-install.sh`), transactional OTA (`korra-ota` + Slot A selector), and stock revert
+- [x] Verify Slot B install, Stock WD 1.04.17 revert round-trip (Boot #4), negative OTA checks (bad SHA-256 & invalid tarball), and full transactional OTA update with config/SSH/Samba/vendor-`.ko` preservation (Boot #5)
 
-## P6 — Optimization, Testing & Release
-- [x] Host unit/integration tests + GitHub Actions CI (green)
-- [ ] 10x consecutive cold boot test & 10x shutdown/reboot test
-- [ ] 8 TB >2 TiB and end-of-disk R/W SHA-256 test + >4 GiB file test
-- [ ] 24-hour stability soak test + stock vs KorraOS RAM/CPU/power/network benchmarks
-- [ ] Full English (`README.md`) & Russian (`README.ru.md`) docs, UART pinout, install/recovery/8 TB guides, real UI screenshots, CHANGELOG, LICENSE, GitHub Release
+## P6 — Optimization, Testing & Release (AWAITING PHYSICAL HANDS-ON & 24H SOAK)
+- [x] Host unit/integration tests + GitHub Actions CI
+- [x] 10/10 consecutive warm reboots verified on physical device (`21 MiB` RAM, `MCU 5.19`, `7.2T` EXT4, `256 MiB` ZRAM, HTTP 200 every cycle)
+- [x] 8 TB >2 TiB / 7.21 TiB superblock & 64 MiB / >4 GiB SHA-256 verification
+- [x] English (`README.md`) & Russian (`README.ru.md`) docs, UART/recovery/8 TB/install/build guides, `THIRD_PARTY_LICENSES.md`, live UI screenshots, Stock vs KorraOS benchmarks, `CHANGELOG.md`, `LICENSE`
+- [ ] 10x physical cold power-off/power-on cycles + hands-on P2 button/SD/USB-DAS checks (requires physical user interaction)
+- [ ] 24-hour continuous stability soak test + final stable GitHub Release (`v1.0.0`) with `rootfs.tar.gz` and `SHA256SUMS`
