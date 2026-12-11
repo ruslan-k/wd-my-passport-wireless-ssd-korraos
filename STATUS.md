@@ -2,7 +2,7 @@
 
 Last updated: 2026-12-12
 Target hardware: WD My Passport Wireless SSD (KORRA / Realtek RTD1195PN)
-Repository: https://github.com/ruslan-k/wd-my-passport-wireless-ssd-custom-fw
+Repository: https://github.com/ruslan-k/wd-my-passport-wireless-ssd-korraos
 
 ## Phase Overview
 

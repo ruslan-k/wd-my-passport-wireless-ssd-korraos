@@ -5,8 +5,8 @@
 Prerequisites: `gcc`, `g++`, `make`, `patch`, `perl`, `python3`, `bc`, `cpio`, `unzip`, `rsync`, `curl`, `openssl` development headers.
 
 ```sh
-git clone https://github.com/ruslan-k/wd-my-passport-wireless-ssd-custom-fw.git
-cd wd-my-passport-wireless-ssd-custom-fw
+git clone https://github.com/ruslan-k/wd-my-passport-wireless-ssd-korraos.git
+cd wd-my-passport-wireless-ssd-korraos
 
 # Optional: build out-of-tree Linux 3.10.24 ZRAM + SquashFS kernel modules
 ./scripts/build-zram-module.sh
