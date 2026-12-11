@@ -122,7 +122,7 @@ cmd_apply() {
                     safe_swapoff "$DISK_SWAP_PATH"
                 fi
                 rm -f "$DISK_SWAP_PATH"
-                dd if=/dev/zero of="$DISK_SWAP_PATH" bs=1M count="$DISK_SWAP_SIZE_MB" status=none
+                dd if=/dev/zero of="$DISK_SWAP_PATH" bs=1M count="$DISK_SWAP_SIZE_MB" 2>/dev/null
                 chmod 600 "$DISK_SWAP_PATH"
                 mkswap "$DISK_SWAP_PATH" >/dev/null
             fi

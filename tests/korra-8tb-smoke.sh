@@ -34,7 +34,7 @@ fi
 TEST_FILE="${DATA_MNT}/.korra_smoke_$$.bin"
 trap 'rm -f "$TEST_FILE"' EXIT
 # Write patterned blocks fast without exhausting entropy pool
-dd if=/dev/urandom of="/tmp/korra_seed_$$.bin" bs=1M count=1 status=none
+dd if=/dev/urandom of="/tmp/korra_seed_$$.bin" bs=1M count=1 2>/dev/null
 i=0
 : > "$TEST_FILE"
 while [ "$i" -lt "$SIZE_MB" ]; do
