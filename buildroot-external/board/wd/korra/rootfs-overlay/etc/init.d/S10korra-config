@@ -13,8 +13,8 @@ case "$1" in
             echo "[korra] WARN: failed to mount ${CFG_DEV} on ${CFG_MNT}"
     fi
     if mountpoint -q "$CFG_MNT"; then
-        mkdir -p "${CFG_DIR}/dropbear" "${CFG_DIR}/ssh" "${CFG_DIR}/network" "${CFG_DIR}/samba" "${CFG_DIR}/ota"
-        chmod 0700 "${CFG_DIR}" "${CFG_DIR}/dropbear" "${CFG_DIR}/ssh" "${CFG_DIR}/network" "${CFG_DIR}/samba" "${CFG_DIR}/ota"
+        mkdir -p "${CFG_DIR}/dropbear" "${CFG_DIR}/ssh" "${CFG_DIR}/network" "${CFG_DIR}/samba" "${CFG_DIR}/ota" "${CFG_DIR}/tls"
+        chmod 0700 "${CFG_DIR}" "${CFG_DIR}/dropbear" "${CFG_DIR}/ssh" "${CFG_DIR}/network" "${CFG_DIR}/samba" "${CFG_DIR}/ota" "${CFG_DIR}/tls"
         # Persist Dropbear host keys
         rm -rf /etc/dropbear
         ln -s "${CFG_DIR}/dropbear" /etc/dropbear

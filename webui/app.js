@@ -26,6 +26,9 @@
       ssh_hint: 'Connect: ssh root@192.168.60.1 (port 22). Keys are saved persistently on /config.',
       ssh_enable: 'Enable SSH & SFTP (port 22)', ssh_pw_auth: 'Allow password authentication',
       btn_ssh_save: 'Save SSH Settings', ssh_add_key: 'Add Public Key (ssh-ed25519 / ssh-rsa)', btn_add_key: 'Add Key',
+      tls_title: 'HTTPS / TLS Encryption',
+      tls_hint: 'Native GnuTLS TLS 1.2/1.3 on port 443. Custom cert/key supported in /config/korraos/tls/.',
+      tls_force_lbl: 'Redirect HTTP (80) → HTTPS (443)', btn_tls_save: 'Save TLS Settings',
       ota_title: 'Backup & Firmware Update (OTA)',
       ota_hint: 'Download /config/korraos backup or stage a verified rootfs.tar.gz for transactional Slot-B update.',
       btn_backup: 'Download Config Backup (.tar.gz)', ota_file: 'Firmware Image (rootfs.tar.gz)',
@@ -59,6 +62,9 @@
       ssh_hint: 'Подключение: ssh root@192.168.60.1 (порт 22). Ключи хранятся на /config.',
       ssh_enable: 'Включить SSH и SFTP (порт 22)', ssh_pw_auth: 'Разрешить вход по паролю',
       btn_ssh_save: 'Сохранить SSH', ssh_add_key: 'Добавить публичный ключ (ssh-ed25519 / ssh-rsa)', btn_add_key: 'Добавить ключ',
+      tls_title: 'Шифрование HTTPS / TLS',
+      tls_hint: 'Нативный GnuTLS TLS 1.2/1.3 на порту 443. Поддержка своего сертификата в /config/korraos/tls/.',
+      tls_force_lbl: 'Перенаправлять HTTP (80) → HTTPS (443)', btn_tls_save: 'Сохранить TLS',
       ota_title: 'Бэкап и обновление прошивки (OTA)',
       ota_hint: 'Скачайте бэкап /config/korraos или загрузите rootfs.tar.gz для транзакционного обновления слота B.',
       btn_backup: 'Скачать бэкап конфига (.tar.gz)', ota_file: 'Образ прошивки (rootfs.tar.gz)',
@@ -207,7 +213,7 @@
       if (tab === 'storage') refreshStorage();
       if (tab === 'network') refreshNetwork();
       if (tab === 'import') refreshImport();
-      if (tab === 'system') { refreshMemory(); refreshServices(); refreshSsh(); }
+      if (tab === 'system') { refreshMemory(); refreshServices(); refreshSsh(); refreshTls(); }
     };
   });
 
@@ -355,6 +361,19 @@
   async function refreshSsh() {
     try { renderSsh(await api('/api/system/ssh')); } catch (_) {}
   }
+  function renderTls(d) {
+    if (!d) return;
+    $('tls-force').checked = !!d.force_https;
+    const fp = d.cert_fingerprint ? `${d.cert_fingerprint.slice(0, 29)}...` : 'n/a';
+    fillKv($('tls-detail'), [
+      [tr('HTTPS Status', 'Статус HTTPS'), d.tls_enabled ? `${tr('Active', 'Активен')} (:${d.tls_port})` : tr('Unavailable', 'Недоступен'), d.tls_enabled ? 'ok-txt' : 'err-txt'],
+      [tr('Current Connection', 'Текущее соединение'), d.is_https ? 'HTTPS (TLS)' : 'HTTP', d.is_https ? 'ok-txt' : ''],
+      [tr('Cert SHA-256', 'Отпечаток SHA-256'), fp, ''],
+    ]);
+  }
+  async function refreshTls() {
+    try { renderTls(await api('/api/system/tls')); } catch (_) {}
+  }
 
   $('btn-storage-refresh').onclick = refreshStorage;
   $('btn-net-scan').onclick = async () => {
@@ -436,6 +455,15 @@
     if (res.ok) { $('ssh-key-in').value = ''; $('ssh-msg').textContent = 'Key added.'; renderSsh(res); }
     else $('ssh-msg').textContent = `Error: ${res.error || 'invalid_key'}`;
   };
+  $('tls-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const res = await api('/api/system/tls', {
+      method: 'POST',
+      body: JSON.stringify({ force_https: $('tls-force').checked ? 1 : 0 })
+    });
+    $('tls-msg').textContent = res.ok ? tr('Saved.', 'Сохранено.') : `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
+    if (res.ok) renderTls(res);
+  };
 
   $('ota-form').onsubmit = (ev) => {
     ev.preventDefault();
@@ -476,7 +504,7 @@
     localStorage.setItem('korra_lang', lang);
     applyI18n();
     if (!$('app').classList.contains('hidden')) {
-      refreshStorage(); refreshNetwork(); refreshImport(); refreshServices();
+      refreshStorage(); refreshNetwork(); refreshImport(); refreshServices(); refreshTls();
     }
   };
 

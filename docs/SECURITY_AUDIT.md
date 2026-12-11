@@ -19,8 +19,14 @@ Scope: `korra-webd`, `korra-hwd`, `webui/`, `korra-ota`, `korra-net`, `korra-ssh
 | 10 | **MEDIUM** | `korra-webd` (HTTP Parser / DoS) | Duplicate or negative `Content-Length` not rejected; JSON bodies `>= 8192` silently truncated to empty; `handle_overview` lacked `json_escape(host)` and `hw_json` sanity check; `handle_power("poweroff")` sent MCU `0x19` before `/mnt/data` unmount. | Added duplicate/malformed/negative `Content-Length` `400` rejection, `413 Payload Too Large` on oversized JSON, `json_escape(host)` + `hw_json` validation, and `/run/korra-poweroff` handoff so `S15korra-hwd` cuts rail only after `/mnt/data` unmounts. | `test_korra_webd.py` #14 |
 | 11 | **LOW** | `korra-net`, `korra-import`, `korra-storage`, `webui/app.js`, `sysctl.conf` | Predictable `/tmp` temp files in `korra-net`/`korra-import`; missing control-char/backslash stripping in `j_esc`/`korra-storage`; `tb.innerHTML = ''` in `app.js`; missing network sysctl hardening. | Moved temp files to root-only `/run/`, hardened JSON escaping and CLI SSID length checks, replaced `innerHTML` with `textContent`, added HTTP `429` UX message, and added Linux 3.10 network hardening sysctls (`rp_filter`, `accept_redirects=0`, `tcp_syncookies=1`). | Full CI + live audit |
 
+## Native HTTPS / TLS (Added in v1.0.2)
+
+- **Native GnuTLS TLS 1.2 / 1.3 (`:443`)** built directly into `korra-webd` using the existing `libgnutls.so.30` runtime (zero new library bloat in `rootfs.tar.gz`).
+- **Auto-generated ECDSA P-256 certificate** on first boot in `/config/korraos/tls/{cert.pem,key.pem}` (`0600` key, `0700` dir, excluded from `/api/system/backup`), with SANs for `korraos.local`, `192.168.60.1`, `127.0.0.1`, and active LAN IPv4 interfaces; custom user certificates placed in `/config/korraos/tls/` are loaded automatically.
+- **Session & Transport Hardening:** `Set-Cookie` adds the `Secure` attribute on HTTPS; optional **HTTP (:80) → HTTPS (:443) 301 redirect** + `Strict-Transport-Security` toggleable via `POST /api/system/tls` and Web UI System settings.
+
 ## Remaining Inherent Platform Limitations (Documented)
 
-- **HTTP (cleartext) on LAN/AP:** `korra-webd` serves plain HTTP on port 80 (no TLS/HTTPS certificates for local IP `192.168.60.1`). Do not expose KorraOS to untrusted public networks or the internet.
+- **Self-signed default certificate on local IP:** Public CAs (e.g. Let's Encrypt) cannot issue certificates for private LAN IPs (`192.168.60.1`) offline. Users can trust the displayed SHA-256 fingerprint or drop a custom cert/key into `/config/korraos/tls/`.
 - **First-boot default credentials:** Admin Web UI password defaults to `korra` and fallback AP passphrase defaults to `korraos1234` until changed by the user after initial setup.
 - **Vendor Linux 3.10.24 kernel:** Retained for RTD1195PN hardware/Wi-Fi/SD/USB compatibility; modern kernel hardening features (e.g., newer seccomp/landlock) are unavailable on 3.10.

@@ -10,6 +10,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install GnuTLS dev headers for HTTPS tests
+        run: sudo apt-get update && sudo apt-get install -y libgnutls28-dev pkg-config
       - name: Build and test korra-hwd
         run: make -C src/korra-hwd test all clean
       - name: Build and test korra-webd + Web UI

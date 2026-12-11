@@ -19,8 +19,10 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <limits.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -35,6 +37,10 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef KORRA_TLS
+#include <gnutls/gnutls.h>
+#include <gnutls/x509.h>
+#endif
 
 #define MAX_REQ_HDR   16384
 #define IO_BUF_SZ     65536
@@ -57,6 +63,14 @@ typedef struct {
     time_t   locked_until;
 } login_rate_t;
 
+typedef struct {
+    int  fd;
+    bool is_tls;
+#ifdef KORRA_TLS
+    gnutls_session_t tls;
+#endif
+} client_conn_t;
+
 static volatile sig_atomic_t g_running = 1;
 static char g_web_root[512]   = "/usr/share/korraos/webui";
 static char g_data_root[512]  = "/mnt/data";
@@ -64,6 +78,15 @@ static char g_cfg_dir[512]    = "/config/korraos";
 static char g_hwd_state[512]  = "/run/korra-hwd.json";
 static char g_hwd_sock[104]   = "/run/korra-hwd.sock";
 static bool g_no_auth              = false;
+static bool g_tls_ready            = false;
+static bool g_force_https          = false;
+static int  g_tls_port             = 0;
+static char g_tls_fingerprint[128] = "";
+static client_conn_t g_client_conn = { .fd = -1, .is_tls = false };
+#ifdef KORRA_TLS
+static gnutls_certificate_credentials_t g_tls_cred = NULL;
+static gnutls_priority_t g_tls_prio = NULL;
+#endif
 static session_t g_sessions[MAX_SESSIONS];
 static login_rate_t g_login_rates[MAX_LOGIN_TRACK];
 
@@ -120,9 +143,46 @@ static ssize_t write_all(int fd, const void *buf, size_t len) {
     return (ssize_t)sent;
 }
 
+static ssize_t net_read(int fd, void *buf, size_t len) {
+#ifdef KORRA_TLS
+    if (g_client_conn.is_tls && fd == g_client_conn.fd) {
+        for (;;) {
+            ssize_t r = gnutls_record_recv(g_client_conn.tls, buf, len);
+            if (r == GNUTLS_E_INTERRUPTED) continue;
+            if (r < 0) return -1;
+            return r;
+        }
+    }
+#endif
+    for (;;) {
+        ssize_t r = read(fd, buf, len);
+        if (r < 0 && errno == EINTR) continue;
+        return r;
+    }
+}
+
+static ssize_t net_write_all(int fd, const void *buf, size_t len) {
+#ifdef KORRA_TLS
+    if (g_client_conn.is_tls && fd == g_client_conn.fd) {
+        const uint8_t *p = (const uint8_t *)buf;
+        size_t sent = 0;
+        while (sent < len) {
+            ssize_t r = gnutls_record_send(g_client_conn.tls, p + sent, len - sent);
+            if (r == GNUTLS_E_INTERRUPTED || r == GNUTLS_E_AGAIN) continue;
+            if (r <= 0) return -1;
+            sent += (size_t)r;
+        }
+        return (ssize_t)sent;
+    }
+#endif
+    return write_all(fd, buf, len);
+}
+
 static void send_http(int fd, int code, const char *status, const char *ctype,
                       const char *extra_hdr, const void *body, size_t blen) {
-    char hdr[1536];
+    char hdr[1664];
+    const char *hsts = (g_client_conn.is_tls && g_force_https)
+        ? "Strict-Transport-Security: max-age=31536000\r\n" : "";
     int n = snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: %s\r\n"
@@ -131,12 +191,13 @@ static void send_http(int fd, int code, const char *status, const char *ctype,
         "X-Frame-Options: DENY\r\n"
         "Referrer-Policy: no-referrer\r\n"
         "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'\r\n"
+        "%s"
         "Cache-Control: no-store\r\n"
         "Connection: close\r\n"
         "%s\r\n",
-        code, status, ctype, blen, extra_hdr ? extra_hdr : "");
-    if (n > 0 && (size_t)n < sizeof(hdr)) (void)write_all(fd, hdr, (size_t)n);
-    if (body && blen > 0) (void)write_all(fd, body, blen);
+        code, status, ctype, blen, hsts, extra_hdr ? extra_hdr : "");
+    if (n > 0 && (size_t)n < sizeof(hdr)) (void)net_write_all(fd, hdr, (size_t)n);
+    if (body && blen > 0) (void)net_write_all(fd, body, blen);
 }
 
 static void send_json(int fd, int code, const char *status, const char *json) {
@@ -509,8 +570,8 @@ static void handle_login(int fd, const char *body, uint32_t peer_ip) {
 
     char extra[256];
     snprintf(extra, sizeof(extra),
-             "Set-Cookie: korra_sid=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d\r\n",
-             g_sessions[slot].token, SESSION_TTL_S);
+             "Set-Cookie: korra_sid=%s; Path=/; HttpOnly;%s SameSite=Strict; Max-Age=%d\r\n",
+             g_sessions[slot].token, g_client_conn.is_tls ? " Secure;" : "", SESSION_TTL_S);
     const char *resp = "{\"ok\":true,\"user\":\"admin\"}";
     send_http(fd, 200, "OK", "application/json; charset=utf-8", extra, resp, strlen(resp));
 }
@@ -525,7 +586,10 @@ static void handle_logout(int fd, const char *hdrs) {
         }
         secure_zero(sid, sizeof(sid));
     }
-    const char *extra = "Set-Cookie: korra_sid=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0\r\n";
+    char extra[160];
+    snprintf(extra, sizeof(extra),
+             "Set-Cookie: korra_sid=; Path=/; HttpOnly;%s SameSite=Strict; Max-Age=0\r\n",
+             g_client_conn.is_tls ? " Secure;" : "");
     const char *resp = "{\"ok\":true}";
     send_http(fd, 200, "OK", "application/json; charset=utf-8", extra, resp, strlen(resp));
 }
@@ -974,13 +1038,13 @@ static void handle_files_download(int fd, const char *qs) {
         "Content-Length: %lld\r\n"
         "Connection: close\r\n\r\n",
         safe_name, (long long)st.st_size);
-    if (hn > 0 && (size_t)hn < sizeof(hdr)) (void)write_all(fd, hdr, (size_t)hn);
+    if (hn > 0 && (size_t)hn < sizeof(hdr)) (void)net_write_all(fd, hdr, (size_t)hn);
 
     uint8_t *io = malloc(IO_BUF_SZ);
     if (io) {
         ssize_t n;
         while ((n = read(ffd, io, IO_BUF_SZ)) > 0) {
-            if (write_all(fd, io, (size_t)n) < 0) break;
+            if (net_write_all(fd, io, (size_t)n) < 0) break;
         }
         free(io);
     }
@@ -1012,7 +1076,7 @@ static void handle_files_upload(int fd, const char *qs, const uint8_t *initial, 
     uint8_t *io = malloc(IO_BUF_SZ);
     while (io && written < content_len) {
         size_t want = (content_len - written) > IO_BUF_SZ ? IO_BUF_SZ : (size_t)(content_len - written);
-        ssize_t n = read(fd, io, want);
+        ssize_t n = net_read(fd, io, want);
         if (n <= 0) break;
         if (write_all(ffd, io, (size_t)n) < 0) { written = -1; break; }
         written += n;
@@ -1155,10 +1219,10 @@ static void handle_system_backup(int fd) {
     fchmod(tfd, 0600);
     close(tfd);
 
-    /* Exclude private host keys, password hashes, Samba secret DB, and OTA staging */
+    /* Exclude private host keys, TLS private keys, password hashes, Samba secret DB, and OTA staging */
     char *argv[] = {
         "/bin/sh", "-c",
-        "umask 077; tar -cf - -C \"$1\" --exclude=ota --exclude=dropbear --exclude=samba --exclude=auth.hash --exclude=.auth.hash.tmp --exclude=msg.sock . 2>/dev/null | gzip -c > \"$2\"",
+        "umask 077; tar -cf - -C \"$1\" --exclude=ota --exclude=tls --exclude=dropbear --exclude=samba --exclude=auth.hash --exclude=.auth.hash.tmp --exclude=msg.sock . 2>/dev/null | gzip -c > \"$2\"",
         "_", g_cfg_dir, tmp, NULL
     };
     char dummy[64];
@@ -1177,11 +1241,11 @@ static void handle_system_backup(int fd) {
         "Content-Disposition: attachment; filename=\"korraos-config-backup.tar.gz\"\r\n"
         "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n"
         "Content-Length: %lld\r\nConnection: close\r\n\r\n", (long long)st.st_size);
-    if (n > 0 && (size_t)n < sizeof(hdr)) (void)write_all(fd, hdr, (size_t)n);
+    if (n > 0 && (size_t)n < sizeof(hdr)) (void)net_write_all(fd, hdr, (size_t)n);
     uint8_t buf[16384];
     ssize_t r;
     while ((r = read(bfd, buf, sizeof(buf))) > 0) {
-        if (write_all(fd, buf, (size_t)r) < 0) break;
+        if (net_write_all(fd, buf, (size_t)r) < 0) break;
     }
     close(bfd);
     unlink(tmp);
@@ -1228,7 +1292,7 @@ static void handle_system_ota(int fd, const char *qs, const uint8_t *init, size_
     uint8_t buf[32768];
     while (written < content_len) {
         size_t want = (content_len - written) < (int64_t)sizeof(buf) ? (size_t)(content_len - written) : sizeof(buf);
-        ssize_t n = read(fd, buf, want);
+        ssize_t n = net_read(fd, buf, want);
         if (n <= 0) break;
         if (write_all(tfd, buf, (size_t)n) < 0) { written = -1; break; }
         written += n;
@@ -1330,6 +1394,256 @@ static void serve_static(int fd, const char *url_path) {
     free(data);
 }
 
+/* ---- TLS (GnuTLS TLS 1.2 / 1.3 + Auto ECDSA P-256 Self-Signed Cert) ---- */
+
+static void tls_load_conf(void) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/tls/tls.conf", g_cfg_dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "TLS_FORCE_HTTPS=1", 17) == 0) g_force_https = true;
+        else if (strncmp(line, "TLS_FORCE_HTTPS=0", 17) == 0) g_force_https = false;
+    }
+    fclose(f);
+}
+
+static bool tls_save_conf(bool force_https) {
+    char dir[544], path[600], tmp[620];
+    snprintf(dir, sizeof(dir), "%s/tls", g_cfg_dir);
+    mkdir(dir, 0700);
+    chmod(dir, 0700);
+    snprintf(path, sizeof(path), "%s/tls.conf", dir);
+    snprintf(tmp, sizeof(tmp), "%s/.tls.conf.tmp", dir);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    const char *s = force_https ? "TLS_FORCE_HTTPS=1\n" : "TLS_FORCE_HTTPS=0\n";
+    bool ok = (write_all(fd, s, strlen(s)) == (ssize_t)strlen(s));
+    (void)fsync(fd);
+    close(fd);
+    if (!ok || rename(tmp, path) != 0) { unlink(tmp); return false; }
+    chmod(path, 0600);
+    g_force_https = force_https;
+    return true;
+}
+
+static void handle_tls_status(int fd) {
+    char out[1024];
+    snprintf(out, sizeof(out),
+        "{\"ok\":true,\"tls_enabled\":%s,\"tls_port\":%d,\"force_https\":%s,"
+        "\"is_https\":%s,\"cert_fingerprint\":\"%s\",\"cert_path\":\"%s/tls/cert.pem\"}",
+        g_tls_ready ? "true" : "false",
+        g_tls_ready ? g_tls_port : 0,
+        g_force_https ? "true" : "false",
+        g_client_conn.is_tls ? "true" : "false",
+        g_tls_fingerprint,
+        g_cfg_dir);
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_tls_set(int fd, const char *body) {
+    long force = 0;
+    if (!json_get_int(body, "force_https", &force)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_force_https\"}");
+        return;
+    }
+    if (force && !g_tls_ready) {
+        send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"tls_not_ready\"}");
+        return;
+    }
+    if (!tls_save_conf(force != 0)) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
+        return;
+    }
+    handle_tls_status(fd);
+}
+
+#ifdef KORRA_TLS
+static bool write_file_atomic(const char *path, const void *data, size_t len, mode_t mode) {
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, mode);
+    if (fd < 0) return false;
+    bool ok = (write_all(fd, data, len) == (ssize_t)len);
+    (void)fsync(fd);
+    close(fd);
+    if (!ok || rename(tmp, path) != 0) { unlink(tmp); return false; }
+    chmod(path, mode);
+    return true;
+}
+
+static bool tls_generate_self_signed(const char *cert_path, const char *key_path) {
+    gnutls_x509_privkey_t key = NULL;
+    gnutls_x509_crt_t crt = NULL;
+    gnutls_datum_t kpem = { NULL, 0 }, cpem = { NULL, 0 };
+    bool ok = false;
+
+    if (gnutls_x509_privkey_init(&key) < 0) goto done;
+    if (gnutls_x509_privkey_generate(key, GNUTLS_PK_EC,
+            GNUTLS_CURVE_TO_BITS(GNUTLS_ECC_CURVE_SECP256R1), 0) < 0) goto done;
+
+    if (gnutls_x509_crt_init(&crt) < 0) goto done;
+    if (gnutls_x509_crt_set_version(crt, 3) < 0) goto done;
+
+    uint8_t serial[16];
+    if (!read_urandom(serial, sizeof(serial))) goto done;
+    serial[0] &= 0x7F;
+    if (serial[0] == 0) serial[0] = 1;
+    if (gnutls_x509_crt_set_serial(crt, serial, sizeof(serial)) < 0) goto done;
+
+    (void)gnutls_x509_crt_set_dn_by_oid(crt, GNUTLS_OID_X520_COMMON_NAME, 0, "KorraOS Portable NAS", 20);
+    (void)gnutls_x509_crt_set_dn_by_oid(crt, GNUTLS_OID_X520_ORGANIZATION_NAME, 0, "KorraOS", 7);
+
+    /* Safe validity bounds for 32-bit time_t devices without RTC/NTP (2017..2037) */
+    time_t now = time(NULL);
+    time_t not_before = (now > 1510000000L) ? (time_t)1510000000L : (now > 86400 ? now - 86400 : 1);
+    time_t not_after  = (time_t)2145830400L; /* 2037-12-31 UTC */
+    (void)gnutls_x509_crt_set_activation_time(crt, not_before);
+    (void)gnutls_x509_crt_set_expiration_time(crt, not_after);
+
+    (void)gnutls_x509_crt_set_basic_constraints(crt, 0, -1);
+    (void)gnutls_x509_crt_set_key_usage(crt, GNUTLS_KEY_DIGITAL_SIGNATURE);
+    (void)gnutls_x509_crt_set_key_purpose_oid(crt, GNUTLS_KP_TLS_WWW_SERVER, 0);
+
+    (void)gnutls_x509_crt_set_subject_alt_name(crt, GNUTLS_SAN_DNSNAME, "korraos.local", 13, GNUTLS_FSAN_APPEND);
+    (void)gnutls_x509_crt_set_subject_alt_name(crt, GNUTLS_SAN_DNSNAME, "korraos", 7, GNUTLS_FSAN_APPEND);
+    (void)gnutls_x509_crt_set_subject_alt_name(crt, GNUTLS_SAN_DNSNAME, "localhost", 9, GNUTLS_FSAN_APPEND);
+
+    uint8_t ip_ap[4] = { 192, 168, 60, 1 };
+    uint8_t ip_lo[4] = { 127, 0, 0, 1 };
+    (void)gnutls_x509_crt_set_subject_alt_name(crt, GNUTLS_SAN_IPADDRESS, ip_ap, 4, GNUTLS_FSAN_APPEND);
+    (void)gnutls_x509_crt_set_subject_alt_name(crt, GNUTLS_SAN_IPADDRESS, ip_lo, 4, GNUTLS_FSAN_APPEND);
+
+    /* Also include any currently assigned LAN IPv4 (e.g. Wi-Fi STA uplink) */
+    struct ifaddrs *ifap = NULL;
+    if (getifaddrs(&ifap) == 0) {
+        for (struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+            struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+            uint8_t *b = (uint8_t *)&sin->sin_addr.s_addr;
+            if ((b[0] == 127 && b[1] == 0 && b[2] == 0 && b[3] == 1) ||
+                (b[0] == 192 && b[1] == 168 && b[2] == 60 && b[3] == 1)) continue;
+            (void)gnutls_x509_crt_set_subject_alt_name(crt, GNUTLS_SAN_IPADDRESS, b, 4, GNUTLS_FSAN_APPEND);
+        }
+        freeifaddrs(ifap);
+    }
+
+    if (gnutls_x509_crt_set_key(crt, key) < 0) goto done;
+    if (gnutls_x509_crt_sign2(crt, crt, key, GNUTLS_DIG_SHA256, 0) < 0) goto done;
+
+    if (gnutls_x509_privkey_export2(key, GNUTLS_X509_FMT_PEM, &kpem) < 0) goto done;
+    if (gnutls_x509_crt_export2(crt, GNUTLS_X509_FMT_PEM, &cpem) < 0) goto done;
+
+    if (!write_file_atomic(key_path, kpem.data, kpem.size, 0600)) goto done;
+    if (!write_file_atomic(cert_path, cpem.data, cpem.size, 0644)) { unlink(key_path); goto done; }
+    ok = true;
+
+done:
+    if (kpem.data) { secure_zero(kpem.data, kpem.size); gnutls_free(kpem.data); }
+    if (cpem.data) { gnutls_free(cpem.data); }
+    if (crt) gnutls_x509_crt_deinit(crt);
+    if (key) gnutls_x509_privkey_deinit(key);
+    return ok;
+}
+
+static void tls_compute_fingerprint(const char *cert_path) {
+    FILE *f = fopen(cert_path, "rb");
+    if (!f) return;
+    uint8_t pem[8192];
+    size_t n = fread(pem, 1, sizeof(pem), f);
+    fclose(f);
+    if (n == 0) return;
+    gnutls_x509_crt_t crt = NULL;
+    if (gnutls_x509_crt_init(&crt) < 0) return;
+    gnutls_datum_t d = { pem, (unsigned int)n };
+    if (gnutls_x509_crt_import(crt, &d, GNUTLS_X509_FMT_PEM) == GNUTLS_E_SUCCESS) {
+        uint8_t fp[32];
+        size_t fplen = sizeof(fp);
+        if (gnutls_x509_crt_get_fingerprint(crt, GNUTLS_DIG_SHA256, fp, &fplen) == GNUTLS_E_SUCCESS) {
+            size_t pos = 0;
+            for (size_t i = 0; i < fplen && pos + 4 < sizeof(g_tls_fingerprint); i++) {
+                pos += (size_t)snprintf(g_tls_fingerprint + pos, sizeof(g_tls_fingerprint) - pos,
+                                        "%s%02X", i ? ":" : "", fp[i]);
+            }
+        }
+    }
+    gnutls_x509_crt_deinit(crt);
+}
+
+static bool tls_init(void) {
+    char dir[544], cert_path[600], key_path[600];
+    snprintf(dir, sizeof(dir), "%s/tls", g_cfg_dir);
+    mkdir(dir, 0700);
+    chmod(dir, 0700);
+    snprintf(cert_path, sizeof(cert_path), "%s/cert.pem", dir);
+    snprintf(key_path, sizeof(key_path), "%s/key.pem", dir);
+
+    if (gnutls_global_init() < 0) return false;
+    if (access(cert_path, R_OK) != 0 || access(key_path, R_OK) != 0) {
+        fprintf(stderr, "[korra-webd] Generating ECDSA P-256 TLS certificate in %s...\n", dir);
+        if (!tls_generate_self_signed(cert_path, key_path)) {
+            fprintf(stderr, "[korra-webd] WARN: TLS certificate generation failed\n");
+            return false;
+        }
+    }
+    if (gnutls_certificate_allocate_credentials(&g_tls_cred) < 0) return false;
+    if (gnutls_certificate_set_x509_key_file(g_tls_cred, cert_path, key_path, GNUTLS_X509_FMT_PEM) < 0) {
+        fprintf(stderr, "[korra-webd] WARN: failed to load TLS cert/key\n");
+        gnutls_certificate_free_credentials(g_tls_cred);
+        g_tls_cred = NULL;
+        return false;
+    }
+    if (gnutls_priority_init(&g_tls_prio,
+            "NORMAL:-VERS-ALL:+VERS-TLS1.3:+VERS-TLS1.2:%SERVER_PRECEDENCE", NULL) < 0) {
+        gnutls_certificate_free_credentials(g_tls_cred);
+        g_tls_cred = NULL;
+        return false;
+    }
+    tls_compute_fingerprint(cert_path);
+    return true;
+}
+
+static void tls_cleanup(void) {
+    if (g_tls_prio) { gnutls_priority_deinit(g_tls_prio); g_tls_prio = NULL; }
+    if (g_tls_cred) { gnutls_certificate_free_credentials(g_tls_cred); g_tls_cred = NULL; }
+    gnutls_global_deinit();
+}
+#endif
+
+static void send_https_redirect(int fd, const char *hdrs, const char *raw_target) {
+    char host[192] = "192.168.60.1";
+    const char *h = strcasestr(hdrs, "\r\nHost:");
+    if (h) {
+        h += 7;
+        while (*h == ' ' || *h == '\t') h++;
+        size_t j = 0;
+        while (h[j] && h[j] != '\r' && h[j] != '\n' && h[j] != ':' && h[j] != '/' && h[j] != ' ' && j + 1 < sizeof(host)) {
+            unsigned char ch = (unsigned char)h[j];
+            if (ch < 0x21 || ch > 0x7e) break;
+            host[j] = (char)ch;
+            j++;
+        }
+        if (j > 0) host[j] = '\0';
+    }
+    char safe_target[512] = "/";
+    if (raw_target && raw_target[0] == '/') {
+        size_t tj = 0;
+        for (size_t i = 0; raw_target[i] && tj + 1 < sizeof(safe_target); i++) {
+            unsigned char ch = (unsigned char)raw_target[i];
+            if (ch < 0x20 || ch == 0x7f) break;
+            safe_target[tj++] = (char)ch;
+        }
+        safe_target[tj] = '\0';
+    }
+    char extra[800];
+    if (g_tls_port == 443)
+        snprintf(extra, sizeof(extra), "Location: https://%s%s\r\n", host, safe_target);
+    else
+        snprintf(extra, sizeof(extra), "Location: https://%s:%d%s\r\n", host, g_tls_port, safe_target);
+    send_http(fd, 301, "Moved Permanently", "text/plain", extra, "Redirecting to HTTPS\n", 21);
+}
+
 /* ---- HTTP Connection Handler ---- */
 
 static void handle_client(int cfd, uint32_t peer_ip) {
@@ -1341,7 +1655,7 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     size_t got = 0;
     uint8_t *hdr_end = NULL;
     while (got < MAX_REQ_HDR) {
-        ssize_t n = read(cfd, buf + got, MAX_REQ_HDR - got);
+        ssize_t n = net_read(cfd, buf + got, MAX_REQ_HDR - got);
         if (n <= 0) break;
         got += (size_t)n;
         buf[got] = '\0';
@@ -1356,6 +1670,11 @@ static void handle_client(int cfd, uint32_t peer_ip) {
 
     char method[16] = "", target[PATH_MAX] = "";
     if (sscanf(hdrs, "%15s %4095s", method, target) != 2) return;
+
+    if (!g_client_conn.is_tls && g_tls_ready && g_force_https) {
+        send_https_redirect(cfd, hdrs, target);
+        return;
+    }
 
     char *qs = strchr(target, '?');
     if (qs) { *qs++ = '\0'; } else { qs = ""; }
@@ -1419,7 +1738,7 @@ static void handle_client(int cfd, uint32_t peer_ip) {
             size_t rem = need - copied;
             if (rem > avail) rem = avail;
             if (rem == 0 || rem >= sizeof(body)) break;
-            ssize_t n = read(cfd, body + copied, rem);
+            ssize_t n = net_read(cfd, body + copied, rem);
             if (n <= 0 || (size_t)n > rem) break;
             copied += (size_t)n;
         }
@@ -1457,6 +1776,10 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_overview(cfd);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/services") == 0) {
         handle_services(cfd);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/tls") == 0) {
+        handle_tls_status(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/tls") == 0) {
+        handle_tls_set(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/backup") == 0) {
         handle_system_backup(cfd);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/ssh") == 0) {
@@ -1514,58 +1837,152 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     }
 }
 
-int main(int argc, char **argv) {
-    int port = 80;
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--web-root") == 0 && i + 1 < argc) snprintf(g_web_root, sizeof(g_web_root), "%s", argv[++i]);
-        else if (strcmp(argv[i], "--data-root") == 0 && i + 1 < argc) snprintf(g_data_root, sizeof(g_data_root), "%s", argv[++i]);
-        else if (strcmp(argv[i], "--cfg-dir") == 0 && i + 1 < argc) snprintf(g_cfg_dir, sizeof(g_cfg_dir), "%s", argv[++i]);
-        else if (strcmp(argv[i], "--hwd-state") == 0 && i + 1 < argc) snprintf(g_hwd_state, sizeof(g_hwd_state), "%s", argv[++i]);
-        else if (strcmp(argv[i], "--no-auth") == 0) g_no_auth = true;
-    }
-
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = on_sig;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0; /* Do NOT set SA_RESTART so accept() wakes immediately on SIGTERM */
-    sigaction(SIGINT, &sa, NULL);
-    sigaction(SIGTERM, &sa, NULL);
-    signal(SIGPIPE, SIG_IGN);
-    /* Keep SIGCHLD default so waitpid() in run_exec_capture() gets real exit status */
-
+static int open_listen_socket(int port) {
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (sfd < 0) { perror("socket"); return 1; }
+    if (sfd < 0) return -1;
     int opt = 1;
     setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
-
     if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(sfd, 16) < 0) {
-        perror("bind/listen");
         close(sfd);
+        return -1;
+    }
+    return sfd;
+}
+
+int main(int argc, char **argv) {
+    int port = 80;
+    int tls_port = -1; /* -1 = default (443 when compiled with KORRA_TLS, 0 otherwise) */
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--tls-port") == 0 && i + 1 < argc) tls_port = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--web-root") == 0 && i + 1 < argc) snprintf(g_web_root, sizeof(g_web_root), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--data-root") == 0 && i + 1 < argc) snprintf(g_data_root, sizeof(g_data_root), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--cfg-dir") == 0 && i + 1 < argc) snprintf(g_cfg_dir, sizeof(g_cfg_dir), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--hwd-state") == 0 && i + 1 < argc) snprintf(g_hwd_state, sizeof(g_hwd_state), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--redirect-http") == 0) g_force_https = true;
+        else if (strcmp(argv[i], "--no-auth") == 0) g_no_auth = true;
+    }
+    tls_load_conf();
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sig;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* Do NOT set SA_RESTART so poll()/accept() wake immediately on SIGTERM */
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+    /* Keep SIGCHLD default so waitpid() in run_exec_capture() gets real exit status */
+
+    int http_sfd = open_listen_socket(port);
+    if (http_sfd < 0) {
+        perror("bind/listen HTTP");
         return 1;
     }
+
+    int tls_sfd = -1;
+#ifdef KORRA_TLS
+    if (tls_port < 0) tls_port = (port == 80) ? 443 : 0;
+    if (tls_port > 0 && tls_init()) {
+        tls_sfd = open_listen_socket(tls_port);
+        if (tls_sfd >= 0) {
+            g_tls_ready = true;
+            g_tls_port = tls_port;
+            fprintf(stderr, "[korra-webd] HTTPS enabled on :%d (TLS 1.2/1.3, fp=%.23s...)\n",
+                    tls_port, g_tls_fingerprint);
+        } else {
+            perror("bind/listen HTTPS");
+            tls_cleanup();
+        }
+    }
+#else
+    (void)tls_port;
+#endif
     fprintf(stderr, "[korra-webd] Listening on :%d (web=%s data=%s)\n", port, g_web_root, g_data_root);
 
     while (g_running) {
         while (waitpid(-1, NULL, WNOHANG) > 0) {}
-        struct sockaddr_in peer;
-        socklen_t plen = sizeof(peer);
-        memset(&peer, 0, sizeof(peer));
-        int cfd = accept(sfd, (struct sockaddr *)&peer, &plen);
-        if (cfd < 0) {
+        struct pollfd pfds[2];
+        int nfds = 0;
+        pfds[nfds].fd = http_sfd;
+        pfds[nfds].events = POLLIN;
+        nfds++;
+        int tls_idx = -1;
+        (void)tls_idx;
+        if (tls_sfd >= 0) {
+            tls_idx = nfds;
+            pfds[nfds].fd = tls_sfd;
+            pfds[nfds].events = POLLIN;
+            nfds++;
+        }
+
+        int rc = poll(pfds, (nfds_t)nfds, 1000);
+        if (rc < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        handle_client(cfd, peer.sin_addr.s_addr);
-        close(cfd);
+        if (rc == 0) continue;
+
+        if (pfds[0].revents & POLLIN) {
+            struct sockaddr_in peer;
+            socklen_t plen = sizeof(peer);
+            memset(&peer, 0, sizeof(peer));
+            int cfd = accept(http_sfd, (struct sockaddr *)&peer, &plen);
+            if (cfd >= 0) {
+                memset(&g_client_conn, 0, sizeof(g_client_conn));
+                g_client_conn.fd = cfd;
+                g_client_conn.is_tls = false;
+                handle_client(cfd, peer.sin_addr.s_addr);
+                g_client_conn.fd = -1;
+                close(cfd);
+            }
+        }
+#ifdef KORRA_TLS
+        if (tls_idx >= 0 && (pfds[tls_idx].revents & POLLIN)) {
+            struct sockaddr_in peer;
+            socklen_t plen = sizeof(peer);
+            memset(&peer, 0, sizeof(peer));
+            int cfd = accept(tls_sfd, (struct sockaddr *)&peer, &plen);
+            if (cfd >= 0) {
+                struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
+                setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                gnutls_session_t tls = NULL;
+                if (gnutls_init(&tls, GNUTLS_SERVER) == GNUTLS_E_SUCCESS) {
+                    gnutls_priority_set(tls, g_tls_prio);
+                    gnutls_credentials_set(tls, GNUTLS_CRD_CERTIFICATE, g_tls_cred);
+                    gnutls_transport_set_int(tls, cfd);
+                    gnutls_handshake_set_timeout(tls, 10000);
+                    int hrc;
+                    do {
+                        hrc = gnutls_handshake(tls);
+                    } while (hrc < 0 && gnutls_error_is_fatal(hrc) == 0);
+                    if (hrc == GNUTLS_E_SUCCESS) {
+                        memset(&g_client_conn, 0, sizeof(g_client_conn));
+                        g_client_conn.fd = cfd;
+                        g_client_conn.is_tls = true;
+                        g_client_conn.tls = tls;
+                        handle_client(cfd, peer.sin_addr.s_addr);
+                        (void)gnutls_bye(tls, GNUTLS_SHUT_WR);
+                        g_client_conn.is_tls = false;
+                        g_client_conn.fd = -1;
+                    }
+                    gnutls_deinit(tls);
+                }
+                close(cfd);
+            }
+        }
+#endif
     }
-    close(sfd);
+    if (tls_sfd >= 0) close(tls_sfd);
+    close(http_sfd);
+#ifdef KORRA_TLS
+    if (g_tls_ready) tls_cleanup();
+#endif
     return 0;
 }

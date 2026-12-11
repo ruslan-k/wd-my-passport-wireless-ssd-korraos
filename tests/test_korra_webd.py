@@ -5,6 +5,7 @@ import http.cookiejar
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -34,7 +35,7 @@ def main():
         }, f)
 
     proc = subprocess.Popen([
-        BIN, "--port", "18899",
+        BIN, "--port", "18899", "--tls-port", "18943",
         "--web-root", os.path.join(REPO, "webui"),
         "--data-root", os.path.join(tmpd, "data"),
         "--cfg-dir", os.path.join(tmpd, "cfg"),
@@ -225,22 +226,80 @@ def main():
             assert e.code == 403, e.code
         print("12. Cross-origin CSRF POST rejected 403: PASS")
 
-        # 13. Config backup excludes private keys & password hashes
+        # 13. Config backup excludes private keys (SSH, TLS) & password hashes
         os.makedirs(os.path.join(tmpd, "cfg", "dropbear"), exist_ok=True)
         os.makedirs(os.path.join(tmpd, "cfg", "samba"), exist_ok=True)
+        os.makedirs(os.path.join(tmpd, "cfg", "tls"), exist_ok=True)
         with open(os.path.join(tmpd, "cfg", "dropbear", "dropbear_ed25519_host_key"), "wb") as f:
             f.write(b"PRIVATE_KEY_MATERIAL")
         with open(os.path.join(tmpd, "cfg", "samba", "passdb.tdb"), "wb") as f:
             f.write(b"SAMBA_HASH_DB")
+        key_p = os.path.join(tmpd, "cfg", "tls", "key.pem")
+        if not os.path.exists(key_p):
+            with open(key_p, "wb") as f:
+                f.write(b"TLS_PRIVATE_KEY")
         import io, tarfile
         bak2 = op2.open(f"{base}/api/system/backup").read()
         with tarfile.open(fileobj=io.BytesIO(bak2), mode="r:gz") as tf:
             names = tf.getnames()
-            for secret in ("auth.hash", "dropbear_ed25519_host_key", "passdb.tdb"):
+            for secret in ("auth.hash", "dropbear_ed25519_host_key", "passdb.tdb", "key.pem"):
                 assert not any(secret in n for n in names), (secret, names)
-        print("13. Config backup excludes auth.hash/dropbear/samba secrets: PASS")
+        print("13. Config backup excludes auth.hash/dropbear/samba/tls secrets: PASS")
 
-        # 14. Oversized JSON (413), NUL-byte URL (400/403), and Logout
+        # 14. TLS status / HTTPS (TLS 1.2/1.3, auto ECDSA cert, Secure cookie, HTTP->HTTPS 301)
+        tls_st = json.loads(op2.open(f"{base}/api/system/tls").read())
+        assert tls_st["ok"] is True
+        if tls_st["tls_enabled"]:
+            assert tls_st["tls_port"] == 18943 and len(tls_st["cert_fingerprint"]) > 40
+            assert (os.stat(os.path.join(tmpd, "cfg", "tls", "key.pem")).st_mode & 0o777) == 0o600
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            cj_tls = http.cookiejar.CookieJar()
+            class NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, *a, **kw):
+                    return None
+            op_tls = urllib.request.build_opener(
+                urllib.request.HTTPSHandler(context=ctx),
+                urllib.request.HTTPCookieProcessor(cj_tls),
+                NoRedirect(),
+            )
+            https_base = "https://127.0.0.1:18943"
+            r_login = op_tls.open(urllib.request.Request(
+                f"{https_base}/api/auth/login",
+                data=b'{"username":"admin","password":"newpass123"}',
+                method="POST",
+            ))
+            sc = r_login.headers.get("Set-Cookie") or ""
+            assert "Secure;" in sc and "HttpOnly;" in sc and "SameSite=Strict" in sc, sc
+            st_https = json.loads(op_tls.open(f"{https_base}/api/system/tls").read())
+            assert st_https["is_https"] is True
+            # Enable HTTP -> HTTPS redirect and verify 301 + HSTS
+            op_tls.open(urllib.request.Request(
+                f"{https_base}/api/system/tls",
+                data=b'{"force_https":1}',
+                method="POST",
+            ))
+            r_hsts = op_tls.open(f"{https_base}/")
+            assert "max-age=" in (r_hsts.headers.get("Strict-Transport-Security") or "")
+            op_noredir = urllib.request.build_opener(NoRedirect())
+            try:
+                op_noredir.open(f"{base}/")
+                raise AssertionError("Expected 301 redirect on HTTP")
+            except urllib.error.HTTPError as e:
+                assert e.code == 301, e.code
+                assert (e.headers.get("Location") or "").startswith("https://127.0.0.1:18943/"), e.headers.get("Location")
+            # Restore force_https=0 for remaining HTTP tests
+            op_tls.open(urllib.request.Request(
+                f"{https_base}/api/system/tls",
+                data=b'{"force_https":0}',
+                method="POST",
+            ))
+            print("14a. Native GnuTLS HTTPS (TLS 1.2/1.3, auto ECDSA cert, Secure cookie, 301+HSTS): PASS")
+        else:
+            print("14a. TLS API status check: PASS (host built without GnuTLS)")
+
+        # 14b. Oversized JSON (413), NUL-byte URL (400/403), and Logout
         try:
             op2.open(urllib.request.Request(f"{base}/api/files/mkdir", data=b"A" * 9000, method="POST"))
             raise AssertionError("Expected 413 on oversized JSON")

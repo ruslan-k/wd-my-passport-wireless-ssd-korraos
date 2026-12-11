@@ -2,6 +2,14 @@
 
 All notable changes to KorraOS are documented here.
 
+## [1.0.2] — 2026-12-12 (Native HTTPS / TLS 1.2 & 1.3)
+
+### Added
+- **Native GnuTLS HTTPS (`:443`)** in `korra-webd` (TLS 1.2 / 1.3 only, zero extra library bloat by reusing existing `libgnutls.so.30`).
+- **Auto-generated ECDSA P-256 self-signed X.509v3 certificate** stored persistently in `/config/korraos/tls/` (`0700` dir, `0600` key, excluded from `/api/system/backup`) with SANs (`korraos.local`, `192.168.60.1`, `127.0.0.1`, active LAN IPv4); custom `cert.pem`/`key.pem` supported automatically.
+- **Web UI & API (`GET/POST /api/system/tls`):** Displays HTTPS status & certificate SHA-256 fingerprint, plus persistent toggle to enforce **HTTP (:80) → HTTPS (:443) 301 redirect** with `Strict-Transport-Security` and `Secure` session cookies.
+- **CI & Live Verification:** Added `libgnutls28-dev` to GitHub Actions CI to test full TLS 1.2/1.3 HTTPS, `Secure` cookie, 301 redirect, and HSTS automatically.
+
 ## [1.0.1] — 2026-12-12 (Security Hardening)
 
 ### Security Fixes & Hardening (see `docs/SECURITY_AUDIT.md`)

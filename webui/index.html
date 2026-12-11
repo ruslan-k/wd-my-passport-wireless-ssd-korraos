@@ -213,6 +213,16 @@
           </form>
         </div>
         <div class="card">
+          <div class="card-h" data-i18n="tls_title">HTTPS / TLS Encryption</div>
+          <p class="muted" data-i18n="tls_hint">Native GnuTLS TLS 1.2/1.3 on port 443. Custom cert/key supported in /config/korraos/tls/.</p>
+          <div id="tls-detail" class="kv">Loading...</div>
+          <form id="tls-form" style="margin-top:8px">
+            <label class="row"><input id="tls-force" type="checkbox"> <span data-i18n="tls_force_lbl">Redirect HTTP (80) → HTTPS (443)</span></label>
+            <button type="submit" class="btn primary sm" data-i18n="btn_tls_save">Save TLS Settings</button>
+            <span id="tls-msg" class="muted"></span>
+          </form>
+        </div>
+        <div class="card">
           <div class="card-h" data-i18n="services_title">System Services</div>
           <div id="services-detail" class="kv">Loading...</div>
           <div class="card-h" style="margin-top:12px" data-i18n="power_title">Device Power Control</div>
