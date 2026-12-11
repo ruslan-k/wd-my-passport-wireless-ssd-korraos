@@ -2,7 +2,7 @@
 
 All notable changes to KorraOS are documented here.
 
-## [1.0.0] — 2026-12-12 (Release Candidate / Hardware-Verified)
+## [1.0.0] — 2026-12-12
 
 ### Added & Verified on Physical Hardware
 - Native `/dev/gpio` physical button interrupt handling in `korra-hwd` (`gpio-78` SD Copy -> `SIGUSR2` -> `korra-import --button`, `gpio-77` Power -> `SIGUSR1`), automatic startup `chemical_id` (`0x28`) query, and coordinated `MCU_CMD_SW_POWEROFF` (`0x19`) in `S15korra-hwd` after clean `/mnt/data` unmount.

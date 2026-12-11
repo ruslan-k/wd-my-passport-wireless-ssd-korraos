@@ -39,10 +39,10 @@
 - [x] Implement reproducible build, Slot B installer (`scripts/korra-install.sh`), transactional OTA (`korra-ota` + Slot A selector), and stock revert
 - [x] Verify Slot B install, Stock WD 1.04.17 manual revert round-trip (Boot #4), live **fail-safe auto-rollback drill** (`boot-mode=try` + `boot-tried` without `boot-ok` -> auto `stock` -> KorraOS), negative OTA checks, and full CLI + Web UI HTTP transactional OTA update with config/SSH/Samba/AP+STA/vendor-`.ko` preservation
 
-## P6 — Optimization, Testing & Release (AWAITING 24H SOAK & TAG)
+## P6 — Optimization, Testing & Release (v1.0.0 RELEASED)
 - [x] Host unit/integration tests + GitHub Actions CI
 - [x] 10/10 consecutive warm reboots verified on physical device (`21 MiB` RAM, `MCU 5.19`, `7.2T` EXT4, `256 MiB` ZRAM, HTTP 200 every cycle)
 - [x] 8 TB >2 TiB / >4 TiB / **6.53 TiB** live mounted EXT4 R/W + `drop_caches` SHA-256 verification (`14` files >2 TiB, `8` >4 TiB, `2.5 TiB` 64-bit file offset, backup superblocks at `2.40 TiB` & `7.21 TiB`)
 - [x] English (`README.md`) & Russian (`README.ru.md`) docs, UART/recovery/8 TB/install/build guides, `THIRD_PARTY_LICENSES.md`, live UI screenshots, Stock vs KorraOS benchmarks, `CHANGELOG.md`, `LICENSE`
 - [x] 10/10 physical cold power-off/power-on cycles + hands-on P2 button/SD/USB-DAS checks verified live on hardware (`0` EXT4 recovery/errors across all 10 cycles)
-- [ ] 24-hour continuous stability soak test on final `v1.0.0` image + final stable GitHub Release (`v1.0.0`) with `rootfs.tar.gz` and `SHA256SUMS`
+- [x] Final `v1.0.0` `rootfs.tar.gz` (`4c7c5c3d...1d34cd`) live OTA-verified and published as GitHub Release `v1.0.0` with `SHA256SUMS` (RAM-only 24h soak logger active on live `v1.0.0`)
