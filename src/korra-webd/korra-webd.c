@@ -256,7 +256,7 @@ static int run_exec_capture(char *const argv[], char *out, size_t osz) {
     out[total] = '\0';
     close(pfd[0]);
     int status = 0;
-    waitpid(pid, &status, 0);
+    if (waitpid(pid, &status, 0) < 0) return -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
@@ -906,6 +906,117 @@ static void handle_memory_apply(int fd, const char *body) {
               rc == 0 ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"apply_refused_or_failed\"}");
 }
 
+static void handle_system_backup(int fd) {
+    char tmp[128];
+    snprintf(tmp, sizeof(tmp), "/tmp/korra-cfg-backup-%d.tar.gz", (int)getpid());
+    char *argv[] = {
+        "/bin/sh", "-c",
+        "tar -cf - -C \"$1\" --exclude=ota --exclude=msg.sock . 2>/dev/null | gzip -c > \"$2\"",
+        "_", g_cfg_dir, tmp, NULL
+    };
+    char dummy[64];
+    int rc = run_exec_capture(argv, dummy, sizeof(dummy));
+    struct stat st;
+    if (rc != 0 || stat(tmp, &st) != 0 || st.st_size < 20) {
+        unlink(tmp);
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"backup_failed\"}");
+        return;
+    }
+    FILE *f = fopen(tmp, "rb");
+    if (!f) { unlink(tmp); send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"backup_open_failed\"}"); return; }
+    char hdr[512];
+    int n = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\n"
+        "Content-Disposition: attachment; filename=\"korraos-config-backup.tar.gz\"\r\n"
+        "Content-Length: %lld\r\nConnection: close\r\n\r\n", (long long)st.st_size);
+    write_all(fd, hdr, (size_t)n);
+    uint8_t buf[16384];
+    size_t r;
+    while ((r = fread(buf, 1, sizeof(buf), f)) > 0) {
+        if (write_all(fd, buf, r) < 0) break;
+    }
+    fclose(f);
+    unlink(tmp);
+}
+
+static void handle_system_ota(int fd, const char *qs, const uint8_t *init, size_t init_len, int64_t content_len) {
+    if (content_len <= 0 || content_len > (128LL * 1024 * 1024)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"bad_ota_size\"}");
+        return;
+    }
+    char sha[80] = "";
+    const char *sp = strstr(qs, "sha256=");
+    if (sp) {
+        sp += 7;
+        size_t i = 0;
+        while (sp[i] && sp[i] != '&' && i + 1 < sizeof(sha)) {
+            char c = sp[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+                send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"bad_sha256_format\"}");
+                return;
+            }
+            sha[i++] = (c >= 'A' && c <= 'F') ? (char)(c - 'A' + 'a') : c;
+        }
+        sha[i] = '\0';
+        if (i != 0 && i != 64) {
+            send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"bad_sha256_length\"}");
+            return;
+        }
+    }
+    char ota_dir[544], tmp[600];
+    snprintf(ota_dir, sizeof(ota_dir), "%s/ota", g_cfg_dir);
+    mkdir(ota_dir, 0700);
+    if (access(ota_dir, W_OK) == 0)
+        snprintf(tmp, sizeof(tmp), "%s/.upload-%d.tar.gz", ota_dir, (int)getpid());
+    else
+        snprintf(tmp, sizeof(tmp), "/tmp/korra-ota-%d.tar.gz", (int)getpid());
+    FILE *f = fopen(tmp, "wb");
+    if (!f) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"ota_tmp_failed\"}"); return; }
+    int64_t written = 0;
+    size_t take = init_len > (size_t)content_len ? (size_t)content_len : init_len;
+    if (take > 0) { fwrite(init, 1, take, f); written += (int64_t)take; }
+    uint8_t buf[32768];
+    while (written < content_len) {
+        size_t want = (content_len - written) < (int64_t)sizeof(buf) ? (size_t)(content_len - written) : sizeof(buf);
+        ssize_t n = read(fd, buf, want);
+        if (n <= 0) break;
+        fwrite(buf, 1, (size_t)n, f);
+        written += n;
+    }
+    fclose(f);
+    if (written != content_len) {
+        unlink(tmp);
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"incomplete_upload\"}");
+        return;
+    }
+    if (access("/usr/sbin/korra-ota", X_OK) != 0) {
+        unlink(tmp);
+        send_json(fd, 200, "OK", "{\"ok\":true,\"staged\":false,\"note\":\"host_mode\"}");
+        return;
+    }
+    if (!sha[0]) {
+        char sum_out[128] = "";
+        char *sargv[] = { "/usr/bin/sha256sum", tmp, NULL };
+        if (access(sargv[0], X_OK) != 0) sargv[0] = "/bin/sha256sum";
+        if (run_exec_capture(sargv, sum_out, sizeof(sum_out)) != 0 || strlen(sum_out) < 64) {
+            unlink(tmp);
+            send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"sha256_calc_failed\"}");
+            return;
+        }
+        memcpy(sha, sum_out, 64);
+        sha[64] = '\0';
+    }
+    char out[512];
+    char *argv_sha[] = { "/usr/sbin/korra-ota", tmp, sha, NULL };
+    int rc = run_exec_capture(argv_sha, out, sizeof(out));
+    unlink(tmp);
+    if (rc == 0) {
+        send_json(fd, 200, "OK", "{\"ok\":true,\"staged\":true}");
+    } else {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"ota_verification_failed\"}");
+    }
+}
+
 static void handle_power(int fd, const char *body) {
     char action[32] = "";
     if (!json_get_str(body, "action", action, sizeof(action))) {
@@ -999,13 +1110,16 @@ static void handle_client(int cfd) {
     const uint8_t *body_init = buf + hdr_len;
     size_t body_init_len = got - hdr_len;
 
-    /* Streaming upload skips buffering body in RAM */
-    if (strcmp(method, "POST") == 0 && strcmp(target, "/api/files/upload") == 0) {
+    /* Streaming uploads skip buffering body in RAM */
+    if (strcmp(method, "POST") == 0 && (strcmp(target, "/api/files/upload") == 0 || strcmp(target, "/api/system/ota") == 0)) {
         if (!is_authenticated(hdrs)) {
             send_json(cfd, 401, "Unauthorized", "{\"ok\":false,\"error\":\"auth_required\"}");
             return;
         }
-        handle_files_upload(cfd, qs, body_init, body_init_len, content_len);
+        if (strcmp(target, "/api/system/ota") == 0)
+            handle_system_ota(cfd, qs, body_init, body_init_len, content_len);
+        else
+            handle_files_upload(cfd, qs, body_init, body_init_len, content_len);
         return;
     }
 
@@ -1049,6 +1163,8 @@ static void handle_client(int cfd) {
         handle_overview(cfd);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/services") == 0) {
         handle_services(cfd);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/backup") == 0) {
+        handle_system_backup(cfd);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/ssh") == 0) {
         char *argv[] = { "/usr/sbin/korra-ssh", "status", NULL };
         handle_exec_json(cfd, argv, "{\"ok\":true,\"enabled\":true,\"running\":false,\"password_auth\":false,\"port\":22,\"keys\":[]}");
@@ -1123,7 +1239,7 @@ int main(int argc, char **argv) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGCHLD, SIG_IGN);
+    /* Keep SIGCHLD default so waitpid() in run_exec_capture() gets real exit status */
 
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) { perror("socket"); return 1; }
@@ -1144,6 +1260,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "[korra-webd] Listening on :%d (web=%s data=%s)\n", port, g_web_root, g_data_root);
 
     while (g_running) {
+        while (waitpid(-1, NULL, WNOHANG) > 0) {}
         int cfd = accept(sfd, NULL, NULL);
         if (cfd < 0) {
             if (errno == EINTR) continue;

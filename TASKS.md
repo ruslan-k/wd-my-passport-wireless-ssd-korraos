@@ -37,12 +37,12 @@
 
 ## P5 — Installer & Recovery (DONE — LIVE VERIFIED)
 - [x] Implement reproducible build, Slot B installer (`scripts/korra-install.sh`), transactional OTA (`korra-ota` + Slot A selector), and stock revert
-- [x] Verify Slot B install, Stock WD 1.04.17 revert round-trip (Boot #4), negative OTA checks (bad SHA-256 & invalid tarball), and full transactional OTA update with config/SSH/Samba/vendor-`.ko` preservation (Boot #5)
+- [x] Verify Slot B install, Stock WD 1.04.17 manual revert round-trip (Boot #4), live **fail-safe auto-rollback drill** (`boot-mode=try` + `boot-tried` without `boot-ok` -> auto `stock` -> KorraOS), negative OTA checks, and full CLI + Web UI HTTP transactional OTA update with config/SSH/Samba/AP+STA/vendor-`.ko` preservation
 
 ## P6 — Optimization, Testing & Release (AWAITING PHYSICAL HANDS-ON & 24H SOAK)
 - [x] Host unit/integration tests + GitHub Actions CI
 - [x] 10/10 consecutive warm reboots verified on physical device (`21 MiB` RAM, `MCU 5.19`, `7.2T` EXT4, `256 MiB` ZRAM, HTTP 200 every cycle)
-- [x] 8 TB >2 TiB / 7.21 TiB superblock & 64 MiB / >4 GiB SHA-256 verification
+- [x] 8 TB >2 TiB / >4 TiB / **6.53 TiB** live mounted EXT4 R/W + `drop_caches` SHA-256 verification (`14` files >2 TiB, `8` >4 TiB, `2.5 TiB` 64-bit file offset, backup superblocks at `2.40 TiB` & `7.21 TiB`)
 - [x] English (`README.md`) & Russian (`README.ru.md`) docs, UART/recovery/8 TB/install/build guides, `THIRD_PARTY_LICENSES.md`, live UI screenshots, Stock vs KorraOS benchmarks, `CHANGELOG.md`, `LICENSE`
 - [ ] 10x physical cold power-off/power-on cycles + hands-on P2 button/SD/USB-DAS checks (requires physical user interaction)
 - [ ] 24-hour continuous stability soak test + final stable GitHub Release (`v1.0.0`) with `rootfs.tar.gz` and `SHA256SUMS`

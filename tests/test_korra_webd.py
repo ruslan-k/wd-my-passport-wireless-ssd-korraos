@@ -111,10 +111,12 @@ def main():
         op.open(urllib.request.Request(f"{base}/api/files/delete", data=b'{"path":"/tdir"}', method="POST"))
         print(f"6. File Manager CRUD + 1 MiB SHA-256 ({h1[:12]}...): PASS")
 
-        # 7. Storage, network, import, services, SSH endpoints return valid JSON
+        # 7. Storage, network, import, services, SSH, config backup endpoints
         for ep in ("/api/system/services", "/api/system/ssh", "/api/storage/info", "/api/network/status", "/api/import/status"):
             res = json.loads(op.open(f"{base}{ep}").read())
             assert isinstance(res, dict)
+        bak = op.open(f"{base}/api/system/backup").read()
+        assert bak[:2] == b"\x1f\x8b" and len(bak) > 40, "Invalid gzip config backup"
         # Verify invalid SSH key is rejected with 400 (no shell injection possible)
         try:
             op.open(urllib.request.Request(f"{base}/api/system/ssh/keys", data=b'{"key":"not-a-key; rm -rf /"}', method="POST"))

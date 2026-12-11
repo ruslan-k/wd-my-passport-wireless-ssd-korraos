@@ -26,6 +26,10 @@
       ssh_hint: 'Connect: ssh root@192.168.60.1 (port 22). Keys are saved persistently on /config.',
       ssh_enable: 'Enable SSH & SFTP (port 22)', ssh_pw_auth: 'Allow password authentication',
       btn_ssh_save: 'Save SSH Settings', ssh_add_key: 'Add Public Key (ssh-ed25519 / ssh-rsa)', btn_add_key: 'Add Key',
+      ota_title: 'Backup & Firmware Update (OTA)',
+      ota_hint: 'Download /config/korraos backup or stage a verified rootfs.tar.gz for transactional Slot-B update.',
+      btn_backup: 'Download Config Backup (.tar.gz)', ota_file: 'Firmware Image (rootfs.tar.gz)',
+      ota_sha: 'Expected SHA-256 (optional)', btn_ota_stage: 'Upload & Stage OTA',
       power_title: 'Device Power Control', power_hint: 'Safe sync + MCU power rail control.',
       btn_reboot: 'Reboot', btn_poweroff: 'Power Off'
     },
@@ -55,6 +59,10 @@
       ssh_hint: 'Подключение: ssh root@192.168.60.1 (порт 22). Ключи хранятся на /config.',
       ssh_enable: 'Включить SSH и SFTP (порт 22)', ssh_pw_auth: 'Разрешить вход по паролю',
       btn_ssh_save: 'Сохранить SSH', ssh_add_key: 'Добавить публичный ключ (ssh-ed25519 / ssh-rsa)', btn_add_key: 'Добавить ключ',
+      ota_title: 'Бэкап и обновление прошивки (OTA)',
+      ota_hint: 'Скачайте бэкап /config/korraos или загрузите rootfs.tar.gz для транзакционного обновления слота B.',
+      btn_backup: 'Скачать бэкап конфига (.tar.gz)', ota_file: 'Образ прошивки (rootfs.tar.gz)',
+      ota_sha: 'Ожидаемый SHA-256 (опционально)', btn_ota_stage: 'Загрузить и подготовить OTA',
       power_title: 'Управление питанием', power_hint: 'Безопасная синхронизация и управление питанием MCU.',
       btn_reboot: 'Перезагрузить', btn_poweroff: 'Выключить'
     }
@@ -205,6 +213,7 @@
 
   let lastStorageVol = null;
   let lastStorageInfo = null;
+  const tr = (en, ru) => (lang === 'ru' ? ru : en);
   function fillKv(el, rows) {
     el.textContent = '';
     rows.forEach(([k, v, cls]) => {
@@ -219,14 +228,16 @@
     lastStorageVol = st;
     const pct = st.total_bytes ? ((st.used_bytes / st.total_bytes) * 100) : 0;
     const info = lastStorageInfo || {};
-    $('st-vol-head').textContent = st.mounted ? `${fmtBytes(st.free_bytes)} free of ${fmtBytes(st.total_bytes)}` : 'Not mounted';
+    $('st-vol-head').textContent = st.mounted
+      ? `${fmtBytes(st.free_bytes)} ${tr('free of', 'свободно из')} ${fmtBytes(st.total_bytes)}`
+      : tr('Not mounted', 'Не смонтирован');
     $('st-vol-bar').style.width = `${Math.min(100, Math.round(pct))}%`;
     fillKv($('storage-detail'), [
-      ['Status', st.mounted ? 'Mounted (/mnt/data)' : 'Unmounted', st.mounted ? 'ok-txt' : 'err-txt'],
-      ['Filesystem', (info.data_fstype || 'ext4').toUpperCase(), ''],
-      ['Used / Total', `${fmtBytes(st.used_bytes)} / ${fmtBytes(st.total_bytes)} (${pct.toFixed(1)}%)`, ''],
-      ['Available', fmtBytes(st.free_bytes), ''],
-      ['TRIM / Discard', info.trim_supported ? 'Supported' : (info.trim_supported === false ? 'Not supported' : 'Checking...'), info.trim_supported ? 'ok-txt' : ''],
+      [tr('Status', 'Статус'), st.mounted ? tr('Mounted (/mnt/data)', 'Подключён (/mnt/data)') : tr('Unmounted', 'Отключён'), st.mounted ? 'ok-txt' : 'err-txt'],
+      [tr('Filesystem', 'Файловая система'), (info.data_fstype || 'ext4').toUpperCase(), ''],
+      [tr('Used / Total', 'Занято / Всего'), `${fmtBytes(st.used_bytes)} / ${fmtBytes(st.total_bytes)} (${pct.toFixed(1)}%)`, ''],
+      [tr('Available', 'Доступно'), fmtBytes(st.free_bytes), ''],
+      ['TRIM / Discard', info.trim_supported ? tr('Supported', 'Поддерживается') : (info.trim_supported === false ? tr('Not supported', 'Не поддерживается') : tr('Checking...', 'Проверка...')), info.trim_supported ? 'ok-txt' : ''],
     ]);
   }
   async function refreshStorage() {
@@ -236,42 +247,47 @@
       if (lastStorageVol) renderStorageVol(lastStorageVol);
       const sm = info.smart || {};
       const badge = $('st-smart-badge');
-      badge.textContent = sm.health === 'PASSED' ? 'HEALTHY (PASSED)' : (sm.health || 'UNKNOWN');
+      badge.textContent = sm.health === 'PASSED' ? tr('HEALTHY (PASSED)', 'ИСПРАВЕН (PASSED)') : (sm.health || 'UNKNOWN');
       badge.className = 'big ' + (sm.health === 'PASSED' ? 'ok-txt' : (sm.health === 'FAILED' ? 'err-txt' : ''));
-      const poh = sm.power_on_hours != null ? `${sm.power_on_hours} h (${Math.floor(sm.power_on_hours / 24)} d)` : 'n/a';
+      const poh = sm.power_on_hours != null ? `${sm.power_on_hours} ${tr('h', 'ч')} (${Math.floor(sm.power_on_hours / 24)} ${tr('d', 'д')})` : 'n/a';
       fillKv($('smart-detail'), [
-        ['Overall Health', sm.health || 'unknown', sm.health === 'PASSED' ? 'ok-txt' : 'err-txt'],
-        ['SSD Temperature', sm.temp_c != null ? `${sm.temp_c} °C` : 'n/a', ''],
-        ['SSD Health Remaining', sm.wear_level_pct != null ? `${sm.wear_level_pct}%` : 'n/a', ''],
-        ['Power-On Time', poh, ''],
-        ['Reallocated Sectors', sm.reallocated_sectors != null ? String(sm.reallocated_sectors) : 'n/a', sm.reallocated_sectors === 0 ? 'ok-txt' : ''],
+        [tr('Overall Health', 'Общее состояние'), sm.health || 'unknown', sm.health === 'PASSED' ? 'ok-txt' : 'err-txt'],
+        [tr('SSD Temperature', 'Температура SSD'), sm.temp_c != null ? `${sm.temp_c} °C` : 'n/a', ''],
+        [tr('SSD Health Remaining', 'Остаток ресурса SSD'), sm.wear_level_pct != null ? `${sm.wear_level_pct}%` : 'n/a', ''],
+        [tr('Power-On Time', 'Наработка'), poh, ''],
+        [tr('Reallocated Sectors', 'Переназначенные сектора'), sm.reallocated_sectors != null ? String(sm.reallocated_sectors) : 'n/a', sm.reallocated_sectors === 0 ? 'ok-txt' : ''],
       ]);
-      const roles = { sda: 'User Data (UserV)', sdb: 'Config (HiddenV1)', sdc: 'Boot (HiddenV2)', sdd: 'Firmware A/B (HiddenV3)' };
+      const roles = {
+        sda: tr('User Data (UserV)', 'Данные пользователя (UserV)'),
+        sdb: tr('Config (HiddenV1)', 'Конфигурация (HiddenV1)'),
+        sdc: tr('Boot (HiddenV2)', 'Загрузка (HiddenV2)'),
+        sdd: tr('Firmware A/B (HiddenV3)', 'Прошивка A/B (HiddenV3)'),
+      };
       const tb = $('st-disks-body');
       tb.textContent = '';
       (info.disks || []).forEach((d) => {
-        const tr = document.createElement('tr');
-        [ `/dev/${d.name}`, roles[d.name] || 'External / Media', d.model || '—', fmtBytes(d.bytes || 0), Number(d.sectors || 0).toLocaleString() ].forEach((val) => {
-          const td = document.createElement('td'); td.textContent = val; tr.appendChild(td);
+        const trEl = document.createElement('tr');
+        [ `/dev/${d.name}`, roles[d.name] || tr('External / Media', 'Внешний носитель'), d.model || '—', fmtBytes(d.bytes || 0), Number(d.sectors || 0).toLocaleString() ].forEach((val) => {
+          const td = document.createElement('td'); td.textContent = val; trEl.appendChild(td);
         });
-        tb.appendChild(tr);
+        tb.appendChild(trEl);
       });
     } catch (_) {}
   }
   function renderNetwork(d) {
     if (!d) return;
-    const modeLabel = d.mode === 'ap+sta' ? 'AP + Client Uplink' : 'Dual-Band AP';
+    const modeLabel = d.mode === 'ap+sta' ? tr('AP + Client Uplink', 'Точка доступа + клиент Wi-Fi') : tr('Dual-Band AP', 'Двухдиапазонная AP');
     const staVal = d.sta_ssid
       ? `${d.sta_ssid} (${(d.sta_band || '5g').toUpperCase()})`
-      : 'Not configured';
-    const staIp = d.sta_connected && d.sta_ip ? `${d.sta_ip} (${d.sta_iface || 'wlan0'})` : 'Disconnected';
+      : tr('Not configured', 'Не настроена');
+    const staIp = d.sta_connected && d.sta_ip ? `${d.sta_ip} (${d.sta_iface || 'wlan0'})` : tr('Disconnected', 'Отключено');
     const apBand = (d.mode === 'ap+sta' && d.sta_band === '5g') ? `${d.ap_ssid || 'KorraOS'}-2G (2.4 GHz)` : `${d.ap_ssid || 'KorraOS'}-5G / -2G`;
     fillKv($('net-status-detail'), [
-      ['Mode', modeLabel, ''],
-      ['Home Wi-Fi Uplink', staVal, d.sta_connected ? 'ok-txt' : ''],
-      ['Home Network IP', staIp, d.sta_connected ? 'ok-txt' : ''],
-      ['Local Fallback AP', `${apBand} · ${d.ap_ip || '192.168.60.1'}`, ''],
-      ['AP DHCP Clients', String(d.clients ?? 0), ''],
+      [tr('Mode', 'Режим'), modeLabel, ''],
+      [tr('Home Wi-Fi Uplink', 'Домашняя сеть Wi-Fi'), staVal, d.sta_connected ? 'ok-txt' : ''],
+      [tr('Home Network IP', 'IP в домашней сети'), staIp, d.sta_connected ? 'ok-txt' : ''],
+      [tr('Local Fallback AP', 'Резервная точка доступа'), `${apBand} · ${d.ap_ip || '192.168.60.1'}`, ''],
+      [tr('AP DHCP Clients', 'Клиенты AP (DHCP)'), String(d.clients ?? 0), ''],
     ]);
   }
   async function refreshNetwork() {
@@ -281,7 +297,7 @@
       if (d.sta_ssid && !$('sta-ssid').value) $('sta-ssid').value = d.sta_ssid;
       if (d.sta_band) $('sta-band').value = d.sta_band;
       if (d.sta_connected && d.sta_ip) {
-        $('wifi-msg').textContent = `Connected to ${d.sta_ssid} — http://${d.sta_ip}/`;
+        $('wifi-msg').textContent = `${tr('Connected to', 'Подключено к')} ${d.sta_ssid} — http://${d.sta_ip}/`;
       }
     } catch (_) {}
   }
@@ -290,12 +306,12 @@
       const d = await api('/api/import/status');
       const st = (d.state || 'idle').toUpperCase();
       fillKv($('import-detail'), [
-        ['Status', st, st === 'DONE' || st === 'IDLE' ? 'ok-txt' : ''],
-        ['Destination', '/mnt/data/Imports', ''],
-        ['Copied Files', String(d.copied ?? 0), ''],
-        ['Skipped (SHA-256 Duplicates)', String(d.skipped ?? 0), ''],
-        ['Failed', String(d.failed ?? 0), (d.failed || 0) > 0 ? 'err-txt' : 'ok-txt'],
-        ['Progress', `${d.percent ?? 0}%`, ''],
+        [tr('Status', 'Статус'), st, st === 'DONE' || st === 'IDLE' ? 'ok-txt' : ''],
+        [tr('Destination', 'Папка назначения'), '/mnt/data/Imports', ''],
+        [tr('Copied Files', 'Скопировано файлов'), String(d.copied ?? 0), ''],
+        [tr('Skipped (SHA-256 Duplicates)', 'Пропущено (дубликаты SHA-256)'), String(d.skipped ?? 0), ''],
+        [tr('Failed', 'Ошибок'), String(d.failed ?? 0), (d.failed || 0) > 0 ? 'err-txt' : 'ok-txt'],
+        [tr('Progress', 'Прогресс'), `${d.percent ?? 0}%`, ''],
       ]);
     } catch (_) {}
   }
@@ -303,14 +319,14 @@
     try {
       const d = await api('/api/system/services');
       const names = [
-        ['Hardware Daemon (korra-hwd)', d.korra_hwd],
-        ['Web UI Server (korra-webd)', d.korra_webd],
+        [tr('Hardware Daemon (korra-hwd)', 'Демон оборудования (korra-hwd)'), d.korra_hwd],
+        [tr('Web UI Server (korra-webd)', 'Веб-сервер (korra-webd)'), d.korra_webd],
         ['SSH & SFTP (dropbear)', d.dropbear],
-        ['Wi-Fi Access Point (hostapd)', d.hostapd],
-        ['DHCP Server (dnsmasq)', d.dnsmasq],
-        ['SMB3 File Server (smbd)', d.smbd],
+        [tr('Wi-Fi Access Point (hostapd)', 'Точка доступа Wi-Fi (hostapd)'), d.hostapd],
+        [tr('DHCP Server (dnsmasq)', 'DHCP-сервер (dnsmasq)'), d.dnsmasq],
+        [tr('SMB3 File Server (smbd)', 'Файловый сервер SMB3 (smbd)'), d.smbd],
       ];
-      fillKv($('services-detail'), names.map(([label, ok]) => [label, ok ? 'Running' : 'Stopped', ok ? 'ok-txt' : 'err-txt']));
+      fillKv($('services-detail'), names.map(([label, ok]) => [label, ok ? tr('Running', 'Работает') : tr('Stopped', 'Остановлен'), ok ? 'ok-txt' : 'err-txt']));
     } catch (_) {}
   }
   function renderSsh(d) {
@@ -421,6 +437,32 @@
     else $('ssh-msg').textContent = `Error: ${res.error || 'invalid_key'}`;
   };
 
+  $('ota-form').onsubmit = (ev) => {
+    ev.preventDefault();
+    const f = $('ota-file').files[0];
+    if (!f) return;
+    const sha = $('ota-sha').value.trim();
+    const xhr = new XMLHttpRequest();
+    $('ota-prog').classList.remove('hidden');
+    $('ota-msg').textContent = tr('Uploading & verifying...', 'Загрузка и проверка...');
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) $('ota-prog-fill').style.width = `${Math.round((e.loaded / e.total) * 100)}%`;
+    };
+    xhr.onload = () => {
+      $('ota-prog').classList.add('hidden');
+      try {
+        const res = JSON.parse(xhr.responseText);
+        $('ota-msg').textContent = res.ok
+          ? tr('OTA staged! Click Reboot to install.', 'OTA подготовлено! Нажмите Перезагрузить.')
+          : `${tr('Error', 'Ошибка')}: ${res.error || 'ota_failed'}`;
+      } catch (_) { $('ota-msg').textContent = tr('Upload error', 'Ошибка загрузки'); }
+    };
+    xhr.onerror = () => { $('ota-prog').classList.add('hidden'); $('ota-msg').textContent = tr('Network error', 'Ошибка сети'); };
+    const qs = sha ? `?sha256=${encodeURIComponent(sha)}` : '';
+    xhr.open('POST', `/api/system/ota${qs}`);
+    xhr.send(f);
+  };
+
   $('btn-theme').onclick = () => {
     const cur = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
     document.documentElement.dataset.theme = cur;
@@ -433,6 +475,9 @@
     lang = lang === 'en' ? 'ru' : 'en';
     localStorage.setItem('korra_lang', lang);
     applyI18n();
+    if (!$('app').classList.contains('hidden')) {
+      refreshStorage(); refreshNetwork(); refreshImport(); refreshServices();
+    }
   };
 
   $('fm-up').onclick = () => {

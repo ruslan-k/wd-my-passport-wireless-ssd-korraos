@@ -226,9 +226,23 @@
           <div class="card-h" data-i18n="pw_title">Admin Password</div>
           <label class="field"><span data-i18n="pw_cur">Current Password</span><input id="pw-cur" type="password" required></label>
           <label class="field"><span data-i18n="pw_new">New Password (min 6)</span><input id="pw-new" type="password" minlength="6" required></label>
-          <button type="submit" class="btn primary" data-i18n="btn_save">Save Password</button>
+          <button type="submit" class="btn primary sm" data-i18n="btn_save">Save Password</button>
           <div id="pw-msg" class="muted"></div>
         </form>
+        <div class="card">
+          <div class="card-h" data-i18n="ota_title">Backup &amp; Firmware Update (OTA)</div>
+          <p class="muted" data-i18n="ota_hint">Download /config/korraos backup or stage a verified rootfs.tar.gz for transactional Slot-B update.</p>
+          <div class="actions" style="margin-bottom:10px">
+            <a href="/api/system/backup" class="btn sm" data-i18n="btn_backup">Download Config Backup (.tar.gz)</a>
+          </div>
+          <form id="ota-form">
+            <label class="field"><span data-i18n="ota_file">Firmware Image (rootfs.tar.gz)</span><input id="ota-file" type="file" accept=".gz,.tar.gz" required></label>
+            <label class="field"><span data-i18n="ota_sha">Expected SHA-256 (optional)</span><input id="ota-sha" type="text" placeholder="64-hex SHA-256 checksum"></label>
+            <div id="ota-prog" class="bar hidden"><div id="ota-prog-fill" class="fill accent"></div></div>
+            <button type="submit" class="btn primary sm" data-i18n="btn_ota_stage">Upload &amp; Stage OTA</button>
+            <div id="ota-msg" class="muted" style="margin-top:6px"></div>
+          </form>
+        </div>
       </div>
     </section>
   </main>
