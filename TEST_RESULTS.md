@@ -14,7 +14,22 @@
 | HiddenV1..3 backup | 4.00 GiB system image | PASS | Written to 8 TB LBA `15,619,598,336` and read-back SHA-256 verified |
 | Dual-band Wi-Fi nl80211 | `iw phy` on `8189es` & `8811au` | PASS | Both PHYs report `AP` + `managed`; 5 GHz HTTP transfer reached 3.25 MB/s |
 
-## P1–P6 Test Gates (Pending)
+## P1–P5 Host & Live Pre-Boot Verification (2026-12-11)
+
+| Test | Target | Result | Evidence |
+|---|---|---|---|
+| Buildroot 2025.02.20 full ARMv7 build | `korraos_defconfig` (glibc + Linux 3.10.108 headers) | PASS | `rootfs.tar.gz` = `8.1 MiB` (<=64 MiB goal), unpacked `21 MiB` (<=128 MiB goal), ELF ARM EABI5 for GNU/Linux 3.10.0 |
+| Out-of-tree kernel modules for `3.10.24-rtk-nas` | `zsmalloc.ko`, `zram.ko`, `squashfs.ko` | PASS | Exact `vermagic=3.10.24-rtk-nas SMP preempt mod_unload ARMv7`; live `insmod` PASS on stock WD |
+| Live ZRAM swap on stock `3.10.24-rtk-nas` | `/dev/zram0` (64 MiB, prio 100) | PASS | `mkswap` + `swapon -p 100 /dev/zram0` -> `/proc/swaps` 65532 KiB prio 100, clean `swapoff` + `rmmod` |
+| Live SquashFS registration | `/proc/filesystems` after `insmod squashfs.ko` | PASS | `squashfs` registered in running kernel `3.10.24-rtk-nas` |
+| Live ARMv7 chroot smoke on RTD1195PN | BusyBox 1.37, Dropbear 2026.93, hostapd 2.12, smartctl 7.4, mke2fs 1.47.2 | PASS | All binaries executed natively on `3.10.24-rtk-nas` |
+| `korra-hwd` host tests + live ARMv7 RSS | `tests/test_korra_hwd.c` + live RTD1195PN chroot | PASS | 6/6 host unit test groups PASS; live ARMv7 `VmRSS = 480 kB`, clean `SIGTERM exit=0` |
+| `korra-webd` host tests + live ARMv7 HTTP/RSS | `tests/test_korra_webd.py` + live RTD1195PN chroot | PASS | 8/8 host HTTP tests PASS (auth, CRUD + 1 MiB SHA-256, password change); live ARMv7 `VmRSS = 480 kB`, `GET /` 200 (9088 B), unauth `/api/system/overview` 401, clean `SIGTERM exit=0` |
+| Live 8 TB SSD smoke test | `tests/korra-8tb-smoke.sh` on `/DataVolume` | PASS | 7448 GiB LBA48, SMART PASSED, TRIM confirmed, 64 MiB R/W + `drop_caches` SHA-256 match (`bc785c80...0a4c72`) |
+| Live installer safety check | `scripts/korra-install.sh --preflight` & `--dry-run` | PASS | Kernel `3.10.24-rtk-nas`, active root `/dev/sdd1` (`dev=831`), Slot B `/dev/sdd2` 1023 MiB untouched |
+| GitHub Actions CI | `.github/workflows/ci.yml` | PASS | Build, host unit/HTTP tests, shell syntax, Web UI size budget (<1 MiB), secret-leak check all green |
+
+## Remaining Hardware Acceptance Gates (After Slot B Boot Approval)
 
 - [ ] P1: Minimal KorraOS boot on `/dev/sdd2`, UART + SSH + 8 TB block device + idle RAM/CPU
 - [ ] P2: Full Hardware Feature Matrix verification (buttons, LEDs, MCU, battery, thermal, DAS/NAS)

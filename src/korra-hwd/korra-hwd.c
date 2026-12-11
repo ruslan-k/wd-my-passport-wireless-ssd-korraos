@@ -424,14 +424,20 @@ int main(int argc, char **argv) {
     const char *state_path = KORRA_HWD_DEFAULT_STATE;
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--uart") == 0 && i + 1 < argc) uart_dev = argv[++i];
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            printf("Usage: %s [--uart DEV] [--sock PATH] [--state PATH] [--dry-run]\n", argv[0]);
+            return 0;
+        } else if (strcmp(argv[i], "--uart") == 0 && i + 1 < argc) uart_dev = argv[++i];
         else if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) sock_path = argv[++i];
         else if (strcmp(argv[i], "--state") == 0 && i + 1 < argc) state_path = argv[++i];
         else if (strcmp(argv[i], "--dry-run") == 0) g_dry_run = true;
     }
 
-    signal(SIGINT, handle_signal);
-    signal(SIGTERM, handle_signal);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_signal;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, SIG_IGN);
 

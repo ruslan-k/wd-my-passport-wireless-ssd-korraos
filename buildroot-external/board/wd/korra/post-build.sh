@@ -2,7 +2,7 @@
 set -eu
 TARGET_DIR="$1"
 
-mkdir -p "${TARGET_DIR}/config" "${TARGET_DIR}/mnt/data" "${TARGET_DIR}/mnt/sd" "${TARGET_DIR}/mnt/usb"
+mkdir -p "${TARGET_DIR}/config" "${TARGET_DIR}/mnt/data" "${TARGET_DIR}/mnt/sd" "${TARGET_DIR}/mnt/usb" "${TARGET_DIR}/oldroot"
 chmod +x "${TARGET_DIR}/etc/init.d/"S*korra-* 2>/dev/null || true
 
 # Ensure Dropbear can find gesftpserver at /usr/libexec/sftp-server
@@ -13,4 +13,15 @@ fi
 # Limit syslogd ring buffer / file rotation to prevent RAM/flash growth
 if [ -f "${TARGET_DIR}/etc/init.d/S01syslogd" ]; then
     sed -i 's/SYSLOGD_ARGS=.*/SYSLOGD_ARGS="-s 256 -b 2"/' "${TARGET_DIR}/etc/init.d/S01syslogd" || true
+fi
+
+# Bundle out-of-tree 3.10.24-rtk-nas modules (zsmalloc/zram/squashfs) and optional vendor modules if provided
+MOD_DST="${TARGET_DIR}/lib/modules/3.10.24-rtk-nas/extra"
+if [ -n "${KORRA_KMODS_DIR:-}" ] && [ -d "${KORRA_KMODS_DIR}" ]; then
+    mkdir -p "${MOD_DST}"
+    cp -a "${KORRA_KMODS_DIR}"/*.ko "${MOD_DST}/" 2>/dev/null || true
+fi
+if [ -n "${KORRA_VENDOR_MODS_DIR:-}" ] && [ -d "${KORRA_VENDOR_MODS_DIR}" ]; then
+    mkdir -p "${MOD_DST}"
+    cp -a "${KORRA_VENDOR_MODS_DIR}"/*.ko "${MOD_DST}/" 2>/dev/null || true
 fi

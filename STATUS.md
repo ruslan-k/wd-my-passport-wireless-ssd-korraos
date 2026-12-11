@@ -9,11 +9,11 @@ Repository: https://github.com/ruslan-k/wd-my-passport-wireless-ssd-custom-fw
 | Phase | Name | Status | Summary |
 |---|---|---|---|
 | P0 | Hardware baseline | DONE | Live 8 TB SSD verified on stock FW 1.04.17; SPI NOR (8 MiB), sdc1 boot assets, HiddenV1..3 (4 GiB), and partition tables backed up privately with SHA-256 verification. |
-| P1 | Bootable minimal Linux | IN PROGRESS | Setting up Buildroot 2025.02.20 LTS external tree (`korraos_defconfig`) with Linux 3.10.24 headers, glibc, BusyBox, Dropbear, vendor modules, and safe A/B slot B (`/dev/sdd2`) boot path. |
-| P2 | Hardware compatibility | PENDING | MCU UART1 protocol reverse engineering started; will implement event-driven `korra-hwd` (buttons, LEDs, battery, thermal, safe shutdown, DAS/NAS mode). |
-| P3 | NAS functionality | PENDING | EXT4 8 TB data volume, dual-band Wi-Fi AP/STA, SMB2/SMB3 (Samba4), SFTP, SD/USB import, ZRAM (`zram.ko` for 3.10.24) + swap management. |
-| P4 | Web interface | PENDING | Lightweight C HTTP/API daemon (`korra-webd`) + modern zero-framework responsive HTML5/CSS/JS UI (ZimaOS/CasaOS inspired, EN/RU, light/dark). |
-| P5 | Installer and recovery | PENDING | Preflight, dry-run, checksum verification, transactional A/B install on `/dev/sdd2`, auto-rollback, UART/USB recovery, stock revert. |
+| P1 | Bootable minimal Linux | READY FOR FIRST BOOT | Buildroot 2025.02.20 LTS image built (`8.1 MiB` compressed / `21 MiB` unpacked), `zsmalloc.ko` + `zram.ko` + `squashfs.ko` built & live-loaded on stock `3.10.24-rtk-nas`, ARMv7 chroot verified (`BusyBox 1.37`, `Dropbear 2026.93`, `hostapd 2.12`, `smartctl 7.4`, `korra-hwd` 480 KiB RSS, `korra-webd` 480 KiB RSS). Waiting for owner confirmation to write Slot B (`/dev/sdd2`). |
+| P2 | Hardware compatibility | HOST+CHROOT VERIFIED | STM32F0 MCU UART1 protocol documented (`docs/MCU_PROTOCOL.md`); `korra-hwd` implemented (6/6 host unit tests pass, 480 KiB RSS on ARMv7). Pending live hardware button/LED/MCU run after Slot B boot. |
+| P3 | NAS functionality | IN PROGRESS | `zram.ko` live-tested on 3.10.24 (64 MiB ZRAM swap prio 100 PASS); 8 TB SMART/TRIM/64 MiB SHA-256 live PASS; `korra-zram`, `korra-import`, `korra-net`, `korra-storage`, SMB2/3 `smb.conf` implemented; adding Samba4 to Buildroot image. |
+| P4 | Web interface | HOST+CHROOT VERIFIED | `korra-webd` (480 KiB RSS on ARMv7, 8/8 host HTTP tests PASS) + offline ZimaOS-inspired Web UI (`webui/`, ~25 KiB, EN/RU, light/dark) live-verified on RTD1195PN (`GET /` 200, unauth `/api/*` 401). |
+| P5 | Installer and recovery | PREFLIGHT VERIFIED | `scripts/korra-install.sh` (major:minor active-root guard, preflight, dry-run, Slot B `/dev/sdd2` + `/oldroot` pivot + auto-rollback to stock `/dev/sdd1`) passed live `--preflight` and `--dry-run` on WD. |
 | P6 | Optimization and release | PENDING | 10x cold boot, 10x shutdown/reboot, 8 TB >2 TiB R/W SHA-256, 24h soak test, benchmarks vs stock, GitHub release. |
 
 ## Stock Firmware Baseline Metrics (WD 1.04.17 on 8 TB SSD)

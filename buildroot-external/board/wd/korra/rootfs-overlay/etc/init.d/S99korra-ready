@@ -3,6 +3,8 @@
 
 case "$1" in
   start)
+    # Detach Slot A oldroot left over from pivot_root so stock OS stays clean
+    mountpoint -q /oldroot 2>/dev/null && umount -l /oldroot 2>/dev/null || true
     # Mark KorraOS boot as healthy so fail-safe selector keeps KorraOS on next reboot
     if mountpoint -q /config; then
         mkdir -p /config/korraos

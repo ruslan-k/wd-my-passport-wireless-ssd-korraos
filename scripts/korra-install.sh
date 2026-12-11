@@ -83,9 +83,14 @@ install_slot_b() {
     mkdir -p "$MNT"
     mountpoint -q "$MNT" && umount "$MNT" || true
 
-    # Ensure /dev/sdd2 is not currently mounted as /
-    if awk '$2 == "/" {print $1}' /proc/mounts | grep -q "/dev/sdd2"; then
-        die "Refusing to overwrite active root /dev/sdd2; boot Slot A (/dev/sdd1) first."
+    # Ensure /dev/sdd2 is not currently mounted as / (check device major:minor + cmdline)
+    ROOT_HEX="$(stat -c '%D' / 2>/dev/null || echo '')"
+    SDD2_HEX="$(stat -c '%t%02x' /dev/sdd2 2>/dev/null || echo '')"
+    if [ -n "$ROOT_HEX" ] && [ "$ROOT_HEX" = "$SDD2_HEX" ]; then
+        die "Refusing to overwrite active root /dev/sdd2 (dev=${ROOT_HEX}); boot Slot A (/dev/sdd1) first."
+    fi
+    if grep -q "root=/dev/sdd2" /proc/cmdline 2>/dev/null; then
+        die "Refusing to overwrite /dev/sdd2 (kernel cmdline root=/dev/sdd2)."
     fi
 
     log "Formatting /dev/sdd2 with Linux 3.10-compatible ext4..."
@@ -150,7 +155,7 @@ enable_korra_selector() {
         mkdir -p "${CFG_MNT}/korraos"
         echo "try" > "${CFG_MNT}/korraos/boot-mode"
         touch "${CFG_MNT}/korraos/boot-pending"
-        rm -f "${CFG_MNT}/korraos/boot-ok"
+        rm -f "${CFG_MNT}/korraos/boot-ok" "${CFG_MNT}/korraos/boot-tried"
         sync
         umount "$CFG_MNT"
     fi
