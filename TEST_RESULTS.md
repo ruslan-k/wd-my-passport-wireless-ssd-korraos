@@ -30,11 +30,24 @@
 | Live installer safety check | `scripts/korra-install.sh --preflight` & `--dry-run` | PASS | Kernel `3.10.24-rtk-nas`, active root `/dev/sdd1` (`dev=831`), Slot B `/dev/sdd2` 1023 MiB untouched |
 | GitHub Actions CI | `.github/workflows/ci.yml` | PASS | Build, host unit/HTTP tests, shell syntax, Web UI size budget (<1 MiB), secret-leak check all green |
 
-## Remaining Hardware Acceptance Gates (After Slot B Boot Approval)
+## Live Booted KorraOS Hardware Acceptance Tests (2026-12-11, Slot B `/dev/sdd2`)
 
-- [ ] P1: Minimal KorraOS boot on `/dev/sdd2`, UART + SSH + 8 TB block device + idle RAM/CPU
-- [ ] P2: Full Hardware Feature Matrix verification (buttons, LEDs, MCU, battery, thermal, DAS/NAS)
-- [ ] P3: 8 TB EXT4 >2 TiB & tail-of-disk SHA-256 test, >4 GiB file test, SMB2/SMB3, SFTP, SD/USB import, ZRAM/swap
-- [ ] P4: Full Web UI E2E against live hardware backend
-- [ ] P5: Installer preflight, dry-run, transactional update, rollback, recovery, stock revert
-- [ ] P6: 10x cold boot, 10x reboot/shutdown, 24h stability soak, stock vs KorraOS benchmarks
+| Test | Target | Result | Evidence |
+|---|---|---|---|
+| Slot B installation & fail-safe selector | `scripts/korra-install.sh --install` + `--enable-korra` | PASS | Installed 66 MiB to `/dev/sdd2` (7% used), all 13 `.ko` populated, `/sbin/init.korra-stock-backup` preserved, zero SPI NOR/bridge/MCU writes |
+| Zero-touch KorraOS boot (3 consecutive reboots) | Realtek U-Boot -> `init.korra-selector` -> `pivot_root` -> `/dev/sdd2` | PASS | Booted cleanly in <35s on all 3 reboots; `/config/korraos/boot-ok` created; `/oldroot` cleanly unmounted |
+| Idle RAM & CPU footprint | Full stack (`korra-hwd`, `korra-webd`, 2x `hostapd`, `dnsmasq`, `dropbear`, `smbd`) | PASS | **`21 MiB`** used / `477 MiB` total (`456 MiB` free), load average `0.03`; `korra-hwd` 484 KiB RSS, `korra-webd` 480 KiB RSS, `dropbear` 440 KiB RSS, `smbd` 5.5 MiB RSS |
+| Live STM32F0 MCU telemetry | `/dev/ttyS1` via `korra-hwd` -> `/run/korra-hwd.json` | PASS | Live battery `65%`, `charging: true`, `4149 mV`, 4x thermal sensors `[39, 41, 27, 32] °C` |
+| Dual-band Wi-Fi AP on `br0` (`192.168.60.1`) | `8811au` (5 GHz) + `8189es` (2.4 GHz) + upstream `hostapd 2.12` | PASS | Both `KorraOS-5G` (`5200 MHz`, ch 40 HT40 via `chbw_info` `40 1 2`) and `KorraOS-2G` (`2437 MHz`, ch 6) auto-started after reboot |
+| 8 TB Samsung 870 QVO EXT4 & TRIM | `mkfs.ext4` (`^metadata_csum,^orphan_file,^64bit`) on `/dev/sda2` | PASS | Full-disk TRIM `1,952,398,080` blocks done; auto-mounted `7.2 TiB` (`7.1 TiB` free) with `noatime,nodiratime,commit=60`; SMART PASSED |
+| 8 TB >2 TiB & tail-of-disk verification | `dumpe2fs` backup superblocks + 64 MiB & >4 GiB SHA-256 | PASS | Backup superblocks verified at **2.40 TiB** (`block 644972544`) & **7.21 TiB** (`block 1934917632`, 99.1% of 8 TB); 64 MiB R/W + `drop_caches` SHA-256 match; `4.1 GiB` file (`4200 MiB` offset) SHA-256 match |
+| ZRAM & SSD-endurance VM tuning | `/dev/zram0` + `/etc/sysctl.conf` + 128 MiB tmpfs pressure | PASS | `256 MiB` ZRAM (`lzo`) auto-active, `disk_swap_enabled: false`, `swappiness=20`, `dirty_writeback_centisecs=1500`, `vfs_cache_pressure=50`, zero OOM under 128 MiB tmpfs pressure |
+| Samba 4.22.11 SMB3 E2E & security | `smbclient -m SMB3 //192.168.60.1/Storage` over 5 GHz | PASS | Sees full `7.2 TiB` (`7,746,959,788` 1K-blocks); 8 MiB put (1.77 MB/s) + get (1.86 MB/s) SHA-256 match; **SMB1 (`NT1`) rejected**; **anonymous access rejected (`NT_STATUS_ACCESS_DENIED`)** |
+| SFTP E2E | `dropbear` + `gesftpserver` over SSH ED25519 key | PASS | 1 MiB put + get + rm SHA-256 match |
+| Live Web UI & REST API E2E | `http://192.168.60.1` (`korra-webd`) over 5 GHz | PASS | `GET /` (9088 B), `/app.css`, `/app.js` 200; auth login PASS; `/api/system/overview` live metrics PASS; mkdir + upload + 8 MiB download (1.59 MB/s) SHA-256 match |
+
+## Remaining Hardware Acceptance Gates (Before Stable v1.0 Tag)
+
+- [ ] P2 (hands-on physical): Power button short/long press, SD Copy physical button press, SD card & USB flash insertion + `korra-import` E2E, USB-C DAS mode attached to host PC
+- [ ] P5: Stock revert (`echo stock > /config/korraos/boot-mode && reboot`) and OTA Slot-B update round-trip
+- [ ] P6: 10x cold boot (3/10 done), 10x shutdown/reboot, 24h stability soak test, final GitHub release tag

@@ -10,11 +10,11 @@ set -eu
 CONF="/config/korraos/memory.conf"
 SWAPFILE_DEFAULT="/mnt/data/.korra-swapfile"
 
-# Defaults
+# Defaults (SSD-endurance friendly: ZRAM in RAM enabled, disk swap OFF, low swappiness)
 ZRAM_ENABLED=1
 ZRAM_SIZE_MB=256
 ZRAM_ALGO=lzo
-SWAPPINESS=60
+SWAPPINESS=20
 ZRAM_PRIORITY=100
 DISK_SWAP_ENABLED=0
 DISK_SWAP_SIZE_MB=0
@@ -95,10 +95,10 @@ cmd_apply() {
                 fi
                 echo "$want_sz" > /sys/block/zram0/disksize
                 mkswap /dev/zram0 >/dev/null
-                swapon -p "$ZRAM_PRIORITY" /dev/zram0
+                swapon -p "$ZRAM_PRIORITY" /dev/zram0 2>/dev/null || swapon /dev/zram0
             elif ! grep -q "^/dev/zram0 " /proc/swaps 2>/dev/null; then
                 mkswap /dev/zram0 >/dev/null
-                swapon -p "$ZRAM_PRIORITY" /dev/zram0
+                swapon -p "$ZRAM_PRIORITY" /dev/zram0 2>/dev/null || swapon /dev/zram0
             fi
         else
             echo "[korra-zram] WARN: zram0 not available in kernel" >&2
@@ -110,13 +110,13 @@ cmd_apply() {
         fi
     fi
 
-    # 2. Optional SSD swap file
+    # 2. Optional SSD swap file (OFF by default to preserve SSD endurance)
     if [ "$DISK_SWAP_ENABLED" = "1" ] && [ "$DISK_SWAP_SIZE_MB" -gt 0 ]; then
         mnt="$(dirname "$DISK_SWAP_PATH")"
         if [ -d "$mnt" ] && mountpoint -q /mnt/data 2>/dev/null; then
             want_bytes=$((DISK_SWAP_SIZE_MB * 1024 * 1024))
             cur_bytes=0
-            [ -f "$DISK_SWAP_PATH" ] && cur_bytes="$(stat -c%s "$DISK_SWAP_PATH" 2>/dev/null || echo 0)"
+            [ -f "$DISK_SWAP_PATH" ] && cur_bytes="$(wc -c < "$DISK_SWAP_PATH" 2>/dev/null | tr -d ' ' || echo 0)"
             if [ "$cur_bytes" -ne "$want_bytes" ]; then
                 if grep -q "^${DISK_SWAP_PATH} " /proc/swaps 2>/dev/null; then
                     safe_swapoff "$DISK_SWAP_PATH"
@@ -127,7 +127,7 @@ cmd_apply() {
                 mkswap "$DISK_SWAP_PATH" >/dev/null
             fi
             if ! grep -q "^${DISK_SWAP_PATH} " /proc/swaps 2>/dev/null; then
-                swapon -p "$DISK_SWAP_PRIORITY" "$DISK_SWAP_PATH"
+                swapon -p "$DISK_SWAP_PRIORITY" "$DISK_SWAP_PATH" 2>/dev/null || swapon "$DISK_SWAP_PATH"
             fi
         fi
     else

@@ -20,11 +20,16 @@ case "$1" in
         echo "[korra] WARN: no data partition found on /dev/sda"
         exit 0
     fi
-    FSTYPE="$(blkid -s TYPE -o value "$DEV" 2>/dev/null || true)"
+    FSTYPE="$(blkid "$DEV" 2>/dev/null | sed -n 's/.*TYPE="\([^"]*\)".*/\1/p')"
+    if [ -z "$FSTYPE" ] && dumpe2fs -h "$DEV" >/dev/null 2>&1; then
+        FSTYPE="ext4"
+    fi
     echo "[korra] Data partition ${DEV} detected (fstype=${FSTYPE:-unknown})"
     case "$FSTYPE" in
       ext4)
-        mount -t ext4 -o noatime,nodiratime,discard "$DEV" "$DATA_MNT" || \
+        # SSD-friendly mount: noatime + 60s journal commit to minimize QLC write amplification;
+        # TRIM is performed periodically/on-demand rather than continuous discard on every unlink.
+        mount -t ext4 -o noatime,nodiratime,commit=60 "$DEV" "$DATA_MNT" || \
             echo "[korra] WARN: ext4 mount failed on ${DEV}"
         ;;
       exfat)

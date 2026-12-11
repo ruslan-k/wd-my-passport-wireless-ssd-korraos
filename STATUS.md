@@ -9,19 +9,23 @@ Repository: https://github.com/ruslan-k/wd-my-passport-wireless-ssd-custom-fw
 | Phase | Name | Status | Summary |
 |---|---|---|---|
 | P0 | Hardware baseline | DONE | Live 8 TB SSD verified on stock FW 1.04.17; SPI NOR (8 MiB), sdc1 boot assets, HiddenV1..3 (4 GiB), and partition tables backed up privately with SHA-256 verification. |
-| P1 | Bootable minimal Linux | READY FOR FIRST BOOT | Buildroot 2025.02.20 LTS image built (`23 MiB` compressed / `61 MiB` unpacked incl. Samba 4.22.11), `zsmalloc.ko` + `zram.ko` + `squashfs.ko` built & live-loaded on stock `3.10.24-rtk-nas`, ARMv7 chroot verified (`BusyBox 1.37`, `Dropbear 2026.93`, `Samba 4.22.11`, `hostapd 2.12`, `smartctl 7.4`, `korra-hwd` 480 KiB RSS, `korra-webd` 480 KiB RSS). Waiting for owner confirmation to install into Slot B (`/dev/sdd2`). |
-| P2 | Hardware compatibility | HOST+CHROOT VERIFIED | STM32F0 MCU UART1 protocol documented (`docs/MCU_PROTOCOL.md`); `korra-hwd` implemented (6/6 host unit tests pass, 480 KiB RSS on ARMv7). Pending live hardware button/LED/MCU run after Slot B boot. |
-| P3 | NAS functionality | READY FOR DEVICE TEST | `zram.ko` live-tested on 3.10.24 (64 MiB ZRAM swap prio 100 PASS); `Samba 4.22.11` (`smbd -V` & `testparm` SMB2/3) live-verified on RTD1195PN; 8 TB SMART/TRIM/64 MiB SHA-256 live PASS; `korra-zram`, `korra-import`, `korra-net`, `korra-storage` bundled. |
-| P4 | Web interface | HOST+CHROOT VERIFIED | `korra-webd` (480 KiB RSS on ARMv7, 8/8 host HTTP tests PASS) + offline ZimaOS-inspired Web UI (`webui/`, ~25 KiB, EN/RU, light/dark) live-verified on RTD1195PN (`GET /` 200, unauth `/api/*` 401). |
-| P5 | Installer and recovery | PREFLIGHT VERIFIED | `scripts/korra-install.sh` (major:minor active-root guard, preflight, dry-run, Slot B `/dev/sdd2` + `/oldroot` pivot + auto-rollback to stock `/dev/sdd1`) passed live `--preflight` and `--dry-run` on WD. |
-| P6 | Optimization and release | PENDING | 10x cold boot, 10x shutdown/reboot, 8 TB >2 TiB R/W SHA-256, 24h soak test, benchmarks vs stock, GitHub release. |
+| P1 | Bootable minimal Linux | **LIVE BOOTED ON DEVICE (PASS)** | Installed to Slot B (`/dev/sdd2`, 66 MiB / 991 MiB, stock `/dev/sdd1` untouched, SPI NOR/bridge/MCU untouched). 3 clean zero-touch boots verified. Idle RAM **`21 MiB`** / `477 MiB` (goal <=96 MiB), load average `0.03`. `rootfs.tar.gz` = `23 MiB` (SHA-256 `6bfdb9ce...31d2edb`). |
+| P2 | Hardware compatibility | LIVE MCU + DUAL-BAND WIFI VERIFIED | Live STM32F0 MCU telemetry via `korra-hwd` (`484 KiB` RSS): battery %, charging state, mV (`4149 mV`), 4x thermal sensors (`[39,41,27,32] °C`). Dual-band AP `KorraOS-5G` (5200 MHz, ch 40 HT40) + `KorraOS-2G` (2437 MHz, ch 6) on `br0` (`192.168.60.1`). Pending physical hands-on tests: Power/SD Copy button presses, SD card/USB flash insertion, USB DAS cable mode. |
+| P3 | NAS functionality | **LIVE VERIFIED ON 8 TB EXT4** | `/dev/sda2` formatted to Linux 3.10.24-compatible EXT4 (`7.2 TiB`, `noatime,nodiratime,commit=60`), auto-mounted at `/mnt/data`; full-capacity TRIM (`1,952,398,080` blocks), backup superblocks verified at **2.40 TiB** and **7.21 TiB** (99.1% of 8 TB), 64 MiB & >4 GiB (`4.1G`) SHA-256 PASS. **Samba 4.22.11** SMB3 E2E 8 MiB SHA-256 PASS (SMB1 & anonymous rejected). **SFTP** SHA-256 PASS. **ZRAM 256 MiB** (`lzo`) active with SSD-endurance tuning (`swappiness=20`, `disk_swap=OFF`, `dirty_writeback_centisecs=1500`). |
+| P4 | Web interface | **LIVE E2E VERIFIED ON DEVICE** | `korra-webd` (`480 KiB` RSS) + offline ZimaOS-inspired Web UI (`28 KiB` total) live-verified on `http://192.168.60.1`: auth login, `/api/system/overview`, `/api/storage/info`, `/api/network/status`, `/api/files/*` mkdir/upload/download 8 MiB SHA-256 PASS over 5 GHz. |
+| P5 | Installer and recovery | LIVE SLOT-B INSTALL VERIFIED | `scripts/korra-install.sh` installed KorraOS into `/dev/sdd2`, preserved `/sbin/init.korra-stock-backup`, armed fail-safe one-shot selector, verified `boot-ok` creation and `/oldroot` lazy unmount. Stock revert & OTA update cycle pending final acceptance pass. |
+| P6 | Optimization and release | IN PROGRESS | 3/10 reboots verified zero-touch. Remaining before stable release tag: physical button/SD/USB-DAS checks, stock revert drill, 10x cold/warm boot cycles, 24h soak test. |
 
-## Stock Firmware Baseline Metrics (WD 1.04.17 on 8 TB SSD)
+## Measured Comparison: Stock WD 1.04.17 vs Live KorraOS (on 8 TB Samsung 870 QVO)
 
-- Kernel: `Linux 3.10.24-rtk-nas #58 SMP PREEMPT armv7l`
-- CPU: 2x ARMv7 Cortex-A7 (`rtd1195`), governors `ondemand`/`performance`, current 1.1 GHz
-- Usable RAM (`MemTotal`): `488,260 KiB` (476.8 MiB)
-- Stock idle userspace footprint: systemd + 7x Apache2 + wdmcserver + twonky + avahi + afpd + smbd + nmbd + dbus + rsyslogd (>120 MiB cumulative RSS; ~32 MiB reported free-used after cache/swap, heavy background daemons)
-- Storage: Samsung 870 QVO 8 TB exposed via patched ASM1151W bridge (UserV = 15,619,598,336 sectors / 7.27 TiB; HiddenV1=sdb, HiddenV2=sdc, HiddenV3=sdd)
-- SMART (`smartctl -d sat`) and TRIM (`Data Set Management TRIM`, deterministic zeros) confirmed working through bridge.
-- Wi-Fi hardware: dual adapters — 2.4 GHz SDIO `8189es` (`nl80211` AP+STA) and 5 GHz USB `8811au` (`0bda:a811`, `nl80211` AP+STA). Note: stock 2.4 GHz AP degrades to 1 Mbit/s (~5 KB/s); 5 GHz delivers multi-MB/s.
+| Metric | Stock WD 1.04.17 | Live KorraOS (Slot B) | Target |
+|---|---|---|---|
+| Idle RAM (`-/+ buffers/cache`) | >120 MiB cumulative userspace (systemd, 7x Apache2, wdmcserver, twonky, avahi, afpd, dbus) | **`21 MiB`** (`456 MiB` free) | <= 96 MiB |
+| Rootfs image size (compressed / unpacked) | ~300+ MiB | **`23 MiB` / `61 MiB`** (66 MiB on Slot B with vendor `.ko`) | <= 64 / <= 128 MiB |
+| Web UI bundle size | Multi-MB Apache/PHP/JS | **`28.2 KiB`** (`9.1K` HTML + `4.5K` CSS + `14.6K` JS) | <= 1 MiB |
+| Web daemon RSS | >40 MiB (7x Apache2) | **`480 KiB`** (`korra-webd`) | Minimal |
+| Hardware daemon RSS | Stock MCU daemon + shell polling | **`484 KiB`** (`korra-hwd`, event-driven) | Minimal |
+| ZRAM / SSD swap | No ZRAM | **`256 MiB` ZRAM (`lzo`)**, SSD swap **OFF**, `swappiness=20` | ZRAM ON, SSD swap OFF |
+| Storage filesystem | exFAT (`ufsd.ko`) | **EXT4** (`7.2 TiB`, `noatime,nodiratime,commit=60`, TRIM verified) | EXT4 8 TB |
+| File protocols | SMB1/2, AFP, DLNA | **SMB2/SMB3** (Samba 4.22.11, SMB1 rejected), **SFTP**, **HTTP Web File Manager** | SMB2/3 + SFTP + Web |
+| Wi-Fi AP | 2.4G + 5G (legacy `hostapd v2.0-devel_rtw`) | **Dual-band `KorraOS-5G` (ch 40 HT40) + `KorraOS-2G` (ch 6)** on upstream `hostapd 2.12` | Dual-band AP + STA |

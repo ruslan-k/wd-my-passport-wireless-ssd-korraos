@@ -45,6 +45,7 @@ ssid=${ssid}
 hw_mode=${hwmode}
 channel=${chan}
 ieee80211n=1
+$( [ "$hwmode" = "a" ] && echo "ht_capab=[HT40-][SHORT-GI-20][SHORT-GI-40]" )
 wmm_enabled=1
 auth_algs=1
 max_num_sta=8
@@ -74,6 +75,8 @@ start_ap() {
         ip link set "$IF5" up || true
         write_hostapd_conf /run/hostapd-5g.conf "$IF5" "${AP_SSID}-5G" "a" "40"
         hostapd -B -P /run/hostapd-5g.pid /run/hostapd-5g.conf || echo "[korra] WARN: 5G hostapd failed"
+        # Vendor rtl8821au (8811au.ko) requires chbw_info programming after hostapd 2.12 HT_SCAN
+        (sleep 4; [ -w "/proc/net/rtl8821au/${IF5}/chbw_info" ] && echo "40 1 2" > "/proc/net/rtl8821au/${IF5}/chbw_info") &
     fi
 
     if [ -n "$IF2" ]; then
