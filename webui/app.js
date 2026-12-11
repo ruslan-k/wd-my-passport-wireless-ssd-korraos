@@ -8,7 +8,11 @@
       card_storage: 'SSD Storage', card_power: 'Battery & Thermal', card_zram: 'ZRAM & Swap',
       card_net: 'Network I/O', btn_up: 'Up', btn_mkdir: 'New Folder', btn_upload: 'Upload',
       col_name: 'Name', col_size: 'Size', col_actions: 'Actions',
-      storage_title: 'Internal SSD & Filesystem', network_title: 'Wi-Fi & Interfaces',
+      storage_title: 'Internal SSD & Filesystem', smart_title: 'SMART & Disk Inventory',
+      btn_refresh: 'Refresh', btn_scan: 'Scan Wi-Fi', btn_import_now: 'Start Import Now',
+      services_title: 'System Services', pw_title: 'Admin Password',
+      pw_cur: 'Current Password', pw_new: 'New Password (min 6)', btn_save: 'Save Password',
+      network_title: 'Wi-Fi & Interfaces',
       network_hint: 'Dual-band 5 GHz (8811au) + 2.4 GHz (8189es). Persistent profiles live in /config/korraos/network/.',
       import_title: 'SD / USB Card Import', import_hint: 'Hardware SD Copy button or manual import into /mnt/data/Imports.',
       zram_title: 'ZRAM & Swap Configuration', zram_enable: 'Enable ZRAM', zram_size: 'ZRAM Size (MiB)',
@@ -24,7 +28,11 @@
       card_storage: 'SSD Накопитель', card_power: 'Батарея и температура', card_zram: 'ZRAM и Swap',
       card_net: 'Сетевой трафик', btn_up: 'Наверх', btn_mkdir: 'Новая папка', btn_upload: 'Загрузить',
       col_name: 'Имя', col_size: 'Размер', col_actions: 'Действия',
-      storage_title: 'Внутренний SSD и файловая система', network_title: 'Wi-Fi и интерфейсы',
+      storage_title: 'Внутренний SSD и файловая система', smart_title: 'SMART и диски',
+      btn_refresh: 'Обновить', btn_scan: 'Сканировать Wi-Fi', btn_import_now: 'Запустить импорт',
+      services_title: 'Системные службы', pw_title: 'Пароль администратора',
+      pw_cur: 'Текущий пароль', pw_new: 'Новый пароль (мин. 6)', btn_save: 'Сохранить пароль',
+      network_title: 'Wi-Fi и интерфейсы',
       network_hint: 'Двухдиапазонный Wi-Fi 5 ГГц (8811au) + 2.4 ГГц (8189es). Конфигурация в /config/korraos/network/.',
       import_title: 'Импорт с SD / USB', import_hint: 'Кнопка SD Copy или ручной импорт в /mnt/data/Imports.',
       zram_title: 'Настройки ZRAM и Swap', zram_enable: 'Включить ZRAM', zram_size: 'Размер ZRAM (МиБ)',
@@ -170,9 +178,44 @@
       $(`tab-${tab}`).classList.add('active');
       $('page-title').textContent = btn.textContent;
       if (tab === 'files') loadFiles(curPath);
-      if (tab === 'system') refreshMemory();
+      if (tab === 'storage') refreshStorage();
+      if (tab === 'network') refreshNetwork();
+      if (tab === 'import') refreshImport();
+      if (tab === 'system') { refreshMemory(); refreshServices(); }
     };
   });
+
+  async function refreshStorage() {
+    try { $('smart-detail').textContent = JSON.stringify(await api('/api/storage/info'), null, 2); } catch (_) {}
+  }
+  async function refreshNetwork() {
+    try { $('net-detail').textContent = JSON.stringify(await api('/api/network/status'), null, 2); } catch (_) {}
+  }
+  async function refreshImport() {
+    try { $('import-detail').textContent = JSON.stringify(await api('/api/import/status'), null, 2); } catch (_) {}
+  }
+  async function refreshServices() {
+    try { $('services-detail').textContent = JSON.stringify(await api('/api/system/services'), null, 2); } catch (_) {}
+  }
+
+  $('btn-storage-refresh').onclick = refreshStorage;
+  $('btn-net-scan').onclick = async () => {
+    $('net-scan-out').textContent = 'Scanning...';
+    try { $('net-scan-out').textContent = JSON.stringify(await api('/api/network/scan'), null, 2); } catch (_) {}
+  };
+  $('btn-import-start').onclick = async () => {
+    await api('/api/import/start', { method: 'POST' });
+    setTimeout(refreshImport, 500);
+  };
+  $('pw-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const res = await api('/api/auth/password', {
+      method: 'POST',
+      body: JSON.stringify({ current_password: $('pw-cur').value, new_password: $('pw-new').value })
+    });
+    $('pw-msg').textContent = res.ok ? 'Password updated.' : `Error: ${res.error || 'failed'}`;
+    if (res.ok) { $('pw-cur').value = ''; $('pw-new').value = ''; }
+  };
 
   $('btn-theme').onclick = () => {
     const cur = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
