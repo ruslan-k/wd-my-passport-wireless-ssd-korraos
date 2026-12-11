@@ -1,0 +1,910 @@
+/*
+ * korra-webd — Ultra-lightweight native C HTTP/REST backend for KorraOS
+ *
+ * Features:
+ * - Zero external web frameworks, <2 MiB RSS, 0% idle CPU
+ * - 64-bit file offsets (_FILE_OFFSET_BITS=64) for >4 GiB file upload/download
+ * - Strict canonical path jail inside DATA_ROOT (no path traversal)
+ * - No arbitrary shell execution from user input (validated parameters + execve only)
+ * - Session cookie authentication (crypt() hash stored in /config/korraos/auth.conf)
+ * - Real hardware telemetry from /proc, /sys, statvfs, and /run/korra-hwd.json
+ *
+ * Copyright (c) 2026 Ruslan K. (MIT License)
+ */
+
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <crypt.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_REQ_HDR   16384
+#define IO_BUF_SZ     65536
+#define MAX_SESSIONS  16
+#define SESSION_TTL_S 86400
+
+typedef struct {
+    char   token[65];
+    time_t expires;
+} session_t;
+
+static volatile sig_atomic_t g_running = 1;
+static char g_web_root[512]   = "/usr/share/korraos/webui";
+static char g_data_root[512]  = "/mnt/data";
+static char g_cfg_dir[512]    = "/config/korraos";
+static char g_hwd_state[512]  = "/run/korra-hwd.json";
+static char g_hwd_sock[104]   = "/run/korra-hwd.sock";
+static bool g_no_auth              = false;
+static session_t g_sessions[MAX_SESSIONS];
+
+static void on_sig(int s) { (void)s; g_running = 0; }
+
+/* ---- Safe helpers ---- */
+
+static ssize_t write_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = write(fd, p + sent, len - sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        sent += (size_t)n;
+    }
+    return (ssize_t)sent;
+}
+
+static void send_http(int fd, int code, const char *status, const char *ctype,
+                      const char *extra_hdr, const void *body, size_t blen) {
+    char hdr[1024];
+    int n = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %zu\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "X-Frame-Options: SAMEORIGIN\r\n"
+        "Cache-Control: no-store\r\n"
+        "Connection: close\r\n"
+        "%s\r\n",
+        code, status, ctype, blen, extra_hdr ? extra_hdr : "");
+    if (n > 0) (void)write_all(fd, hdr, (size_t)n);
+    if (body && blen > 0) (void)write_all(fd, body, blen);
+}
+
+static void send_json(int fd, int code, const char *status, const char *json) {
+    send_http(fd, code, status, "application/json; charset=utf-8", NULL, json, strlen(json));
+}
+
+static void json_escape(const char *src, char *dst, size_t dsz) {
+    size_t j = 0;
+    for (size_t i = 0; src[i] && j + 6 < dsz; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '"' || c == '\\') { dst[j++] = '\\'; dst[j++] = (char)c; }
+        else if (c == '\n') { dst[j++] = '\\'; dst[j++] = 'n'; }
+        else if (c == '\r') { dst[j++] = '\\'; dst[j++] = 'r'; }
+        else if (c == '\t') { dst[j++] = '\\'; dst[j++] = 't'; }
+        else if (c < 32) { j += (size_t)snprintf(dst + j, dsz - j, "\\u%04x", c); }
+        else dst[j++] = (char)c;
+    }
+    dst[j] = '\0';
+}
+
+static void url_decode(const char *src, char *dst, size_t dsz) {
+    size_t j = 0;
+    for (size_t i = 0; src[i] && j + 1 < dsz; i++) {
+        if (src[i] == '%' && isxdigit((unsigned char)src[i+1]) && isxdigit((unsigned char)src[i+2])) {
+            char hex[3] = { src[i+1], src[i+2], 0 };
+            dst[j++] = (char)strtol(hex, NULL, 16);
+            i += 2;
+        } else if (src[i] == '+') {
+            dst[j++] = ' ';
+        } else {
+            dst[j++] = src[i];
+        }
+    }
+    dst[j] = '\0';
+}
+
+static bool query_param(const char *qs, const char *key, char *out, size_t osz) {
+    if (!qs || !*qs) return false;
+    size_t klen = strlen(key);
+    const char *p = qs;
+    while (*p) {
+        const char *amp = strchr(p, '&');
+        size_t slen = amp ? (size_t)(amp - p) : strlen(p);
+        if (slen > klen && strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            char raw[PATH_MAX];
+            size_t vlen = slen - klen - 1;
+            if (vlen >= sizeof(raw)) vlen = sizeof(raw) - 1;
+            memcpy(raw, p + klen + 1, vlen);
+            raw[vlen] = '\0';
+            url_decode(raw, out, osz);
+            return true;
+        }
+        if (!amp) break;
+        p = amp + 1;
+    }
+    return false;
+}
+
+/* Simple JSON string/int extractor for small flat payloads */
+static bool json_get_str(const char *json, const char *key, char *out, size_t osz) {
+    char pat[80];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == ':') p++;
+    if (*p != '"') return false;
+    p++;
+    size_t j = 0;
+    while (*p && *p != '"' && j + 1 < osz) {
+        if (*p == '\\' && p[1]) p++;
+        out[j++] = *p++;
+    }
+    out[j] = '\0';
+    return true;
+}
+
+static bool json_get_int(const char *json, const char *key, long *out) {
+    char pat[80];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == ':') p++;
+    if (!*p || (*p != '-' && !isdigit((unsigned char)*p))) return false;
+    *out = strtol(p, NULL, 10);
+    return true;
+}
+
+/* Safe canonical path resolution inside a root directory (prevents ../ escape) */
+static bool resolve_jailed_path(const char *root, const char *rel, char *out, size_t osz, bool allow_missing_leaf) {
+    char root_real[PATH_MAX];
+    if (!realpath(root, root_real)) return false;
+    size_t rlen = strlen(root_real);
+
+    /* Reject null bytes or explicit .. segments */
+    if (!rel) rel = "/";
+    if (strstr(rel, "..") != NULL) return false;
+
+    char combined[PATH_MAX];
+    while (*rel == '/') rel++;
+    if (*rel == '\0') {
+        snprintf(combined, sizeof(combined), "%s", root_real);
+    } else {
+        if (strlen(root_real) + 1 + strlen(rel) >= sizeof(combined)) return false;
+        memcpy(combined, root_real, rlen);
+        combined[rlen] = '/';
+        strcpy(combined + rlen + 1, rel);
+    }
+
+    char resolved[PATH_MAX];
+    if (realpath(combined, resolved)) {
+        if (strncmp(resolved, root_real, rlen) != 0) return false;
+        if (resolved[rlen] != '\0' && resolved[rlen] != '/') return false;
+        if (strlen(resolved) >= osz) return false;
+        strcpy(out, resolved);
+        return true;
+    }
+
+    if (!allow_missing_leaf) return false;
+
+    /* Check parent exists inside jail and leaf has no slashes */
+    char parent[PATH_MAX], leaf[NAME_MAX + 1];
+    const char *slash = strrchr(combined, '/');
+    if (!slash || slash == combined) return false;
+    size_t plen = (size_t)(slash - combined);
+    if (plen >= sizeof(parent)) return false;
+    memcpy(parent, combined, plen);
+    parent[plen] = '\0';
+    snprintf(leaf, sizeof(leaf), "%s", slash + 1);
+    if (!leaf[0] || strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0 || strchr(leaf, '/')) return false;
+
+    if (!realpath(parent, resolved)) return false;
+    if (strncmp(resolved, root_real, rlen) != 0) return false;
+    if (resolved[rlen] != '\0' && resolved[rlen] != '/') return false;
+    size_t res_len = strlen(resolved), leaf_len = strlen(leaf);
+    if (res_len + 1 + leaf_len >= osz) return false;
+    memcpy(out, resolved, res_len);
+    out[res_len] = '/';
+    memcpy(out + res_len + 1, leaf, leaf_len + 1);
+    return true;
+}
+
+/* Safe execve helper capturing stdout (never invokes /bin/sh) */
+static int run_exec_capture(char *const argv[], char *out, size_t osz) {
+    int pfd[2];
+    if (pipe(pfd) < 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) { dup2(devnull, STDERR_FILENO); close(devnull); }
+        close(pfd[1]);
+        execv(argv[0], argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    size_t total = 0;
+    while (total + 1 < osz) {
+        ssize_t n = read(pfd[0], out + total, osz - 1 - total);
+        if (n <= 0) break;
+        total += (size_t)n;
+    }
+    out[total] = '\0';
+    close(pfd[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static bool send_hwd_cmd(const char *cmd, char *resp, size_t rsz) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    struct sockaddr_un sun;
+    memset(&sun, 0, sizeof(sun));
+    sun.sun_family = AF_UNIX;
+    snprintf(sun.sun_path, sizeof(sun.sun_path), "%s", g_hwd_sock);
+    if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0) {
+        close(fd);
+        return false;
+    }
+    (void)write_all(fd, cmd, strlen(cmd));
+    ssize_t n = read(fd, resp, rsz - 1);
+    close(fd);
+    if (n <= 0) return false;
+    resp[n] = '\0';
+    return true;
+}
+
+/* ---- Authentication ---- */
+
+static void gen_token(char out[65]) {
+    uint8_t rnd[32];
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) { (void)read(fd, rnd, sizeof(rnd)); close(fd); }
+    else { for (size_t i = 0; i < sizeof(rnd); i++) rnd[i] = (uint8_t)rand(); }
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 32; i++) {
+        out[i*2]     = hex[rnd[i] >> 4];
+        out[i*2 + 1] = hex[rnd[i] & 0xF];
+    }
+    out[64] = '\0';
+}
+
+static bool verify_password(const char *pw) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/auth.hash", g_cfg_dir);
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        /* First-boot default password: "korra" until user sets one */
+        return strcmp(pw, "korra") == 0;
+    }
+    char stored[256] = {0};
+    if (!fgets(stored, sizeof(stored), f)) { fclose(f); return false; }
+    fclose(f);
+    stored[strcspn(stored, "\r\n")] = '\0';
+    char *hashed = crypt(pw, stored);
+    return hashed && strcmp(hashed, stored) == 0;
+}
+
+static bool is_authenticated(const char *hdrs) {
+    if (g_no_auth) return true;
+    const char *c = strcasestr(hdrs, "\r\nCookie:");
+    if (!c) return false;
+    const char *tok = strstr(c, "korra_sid=");
+    if (!tok) return false;
+    tok += 10;
+    char sid[65];
+    size_t i = 0;
+    while (i < 64 && isxdigit((unsigned char)tok[i])) { sid[i] = tok[i]; i++; }
+    sid[i] = '\0';
+    if (i != 64) return false;
+    time_t now = time(NULL);
+    for (int s = 0; s < MAX_SESSIONS; s++) {
+        if (g_sessions[s].expires > now && strcmp(g_sessions[s].token, sid) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void handle_login(int fd, const char *body) {
+    char user[64] = "admin", pw[128] = "";
+    (void)json_get_str(body, "username", user, sizeof(user));
+    if (!json_get_str(body, "password", pw, sizeof(pw))) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_password\"}");
+        return;
+    }
+    if (strcmp(user, "admin") != 0 || !verify_password(pw)) {
+        send_json(fd, 401, "Unauthorized", "{\"ok\":false,\"error\":\"invalid_credentials\"}");
+        return;
+    }
+    int slot = 0;
+    time_t oldest = g_sessions[0].expires;
+    for (int i = 1; i < MAX_SESSIONS; i++) {
+        if (g_sessions[i].expires < oldest) { oldest = g_sessions[i].expires; slot = i; }
+    }
+    gen_token(g_sessions[slot].token);
+    g_sessions[slot].expires = time(NULL) + SESSION_TTL_S;
+
+    char extra[256];
+    snprintf(extra, sizeof(extra),
+             "Set-Cookie: korra_sid=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d\r\n",
+             g_sessions[slot].token, SESSION_TTL_S);
+    const char *ok = "{\"ok\":true,\"user\":\"admin\"}";
+    send_http(fd, 200, "OK", "application/json; charset=utf-8", extra, ok, strlen(ok));
+}
+
+/* ---- Telemetry API ---- */
+
+static void read_file_str(const char *path, char *out, size_t osz, const char *fallback) {
+    FILE *f = fopen(path, "r");
+    if (!f) { snprintf(out, osz, "%s", fallback); return; }
+    size_t n = fread(out, 1, osz - 1, f);
+    fclose(f);
+    out[n] = '\0';
+}
+
+static void handle_overview(int fd) {
+    /* Memory */
+    long mem_total = 0, mem_free = 0, mem_buf = 0, mem_cached = 0, swap_total = 0, swap_free = 0;
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (f) {
+        char k[64]; long v;
+        while (fscanf(f, "%63[^:]: %ld kB\n", k, &v) == 2) {
+            if (strcmp(k, "MemTotal") == 0) mem_total = v;
+            else if (strcmp(k, "MemFree") == 0) mem_free = v;
+            else if (strcmp(k, "Buffers") == 0) mem_buf = v;
+            else if (strcmp(k, "Cached") == 0) mem_cached = v;
+            else if (strcmp(k, "SwapTotal") == 0) swap_total = v;
+            else if (strcmp(k, "SwapFree") == 0) swap_free = v;
+        }
+        fclose(f);
+    }
+    long mem_used = mem_total - mem_free - mem_buf - mem_cached;
+    if (mem_used < 0) mem_used = 0;
+
+    /* Uptime & loadavg */
+    double uptime_s = 0.0, l1 = 0.0, l5 = 0.0, l15 = 0.0;
+    if ((f = fopen("/proc/uptime", "r"))) { (void)fscanf(f, "%lf", &uptime_s); fclose(f); }
+    if ((f = fopen("/proc/loadavg", "r"))) { (void)fscanf(f, "%lf %lf %lf", &l1, &l5, &l15); fclose(f); }
+
+    /* CPU freq */
+    char freq_str[32];
+    read_file_str("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", freq_str, sizeof(freq_str), "0");
+    long cpu_khz = atol(freq_str);
+
+    /* Data volume stats (64-bit) */
+    uint64_t disk_total = 0, disk_free = 0, disk_used = 0;
+    bool disk_mounted = false;
+    struct statvfs vfs;
+    if (statvfs(g_data_root, &vfs) == 0 && vfs.f_blocks > 0) {
+        disk_total = (uint64_t)vfs.f_blocks * (uint64_t)vfs.f_frsize;
+        disk_free  = (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize;
+        disk_used  = disk_total > disk_free ? disk_total - disk_free : 0;
+        disk_mounted = true;
+    }
+
+    /* Network RX/TX total across non-lo interfaces */
+    uint64_t net_rx = 0, net_tx = 0;
+    if ((f = fopen("/proc/net/dev", "r"))) {
+        char line[256];
+        (void)fgets(line, sizeof(line), f);
+        (void)fgets(line, sizeof(line), f);
+        while (fgets(line, sizeof(line), f)) {
+            char iface[32];
+            unsigned long long rx = 0, tx = 0, d;
+            if (sscanf(line, " %31[^:]: %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                       iface, &rx, &d, &d, &d, &d, &d, &d, &d, &tx) == 10) {
+                if (strcmp(iface, "lo") != 0) { net_rx += rx; net_tx += tx; }
+            }
+        }
+        fclose(f);
+    }
+
+    /* Hardware daemon JSON (battery, temps, MCU) */
+    char hw_json[512];
+    read_file_str(g_hwd_state, hw_json, sizeof(hw_json), "{\"mcu_version\":\"n/a\",\"battery_percent\":-1,\"charging\":false,\"battery_mv\":0,\"temp_c\":[0,0,0,0]}");
+    hw_json[strcspn(hw_json, "\r\n")] = '\0';
+
+    char host[64] = "korraos";
+    gethostname(host, sizeof(host) - 1);
+
+    char out[2048];
+    snprintf(out, sizeof(out),
+        "{\"hostname\":\"%s\",\"uptime_s\":%.0f,\"load\":[%.2f,%.2f,%.2f],\"cpu_khz\":%ld,"
+        "\"mem\":{\"total_kb\":%ld,\"used_kb\":%ld,\"free_kb\":%ld,\"cached_kb\":%ld,"
+        "\"swap_total_kb\":%ld,\"swap_used_kb\":%ld},"
+        "\"storage\":{\"mounted\":%s,\"total_bytes\":%llu,\"used_bytes\":%llu,\"free_bytes\":%llu},"
+        "\"network\":{\"rx_bytes\":%llu,\"tx_bytes\":%llu},"
+        "\"hardware\":%s}",
+        host, uptime_s, l1, l5, l15, cpu_khz,
+        mem_total, mem_used, mem_free, mem_cached + mem_buf,
+        swap_total, swap_total - swap_free,
+        disk_mounted ? "true" : "false",
+        (unsigned long long)disk_total, (unsigned long long)disk_used, (unsigned long long)disk_free,
+        (unsigned long long)net_rx, (unsigned long long)net_tx,
+        hw_json);
+    send_json(fd, 200, "OK", out);
+}
+
+/* ---- File Manager API (64-bit offsets, paginated, jailed) ---- */
+
+static void handle_files_list(int fd, const char *qs) {
+    char rel[PATH_MAX] = "/", off_s[16] = "0", lim_s[16] = "100";
+    (void)query_param(qs, "path", rel, sizeof(rel));
+    (void)query_param(qs, "offset", off_s, sizeof(off_s));
+    (void)query_param(qs, "limit", lim_s, sizeof(lim_s));
+    long offset = atol(off_s); if (offset < 0) offset = 0;
+    long limit = atol(lim_s); if (limit <= 0 || limit > 500) limit = 100;
+
+    char full[PATH_MAX];
+    if (!resolve_jailed_path(g_data_root, rel, full, sizeof(full), false)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+
+    DIR *d = opendir(full);
+    if (!d) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"cannot_open_dir\"}");
+        return;
+    }
+
+    size_t cap = 65536;
+    char *buf = malloc(cap);
+    if (!buf) { closedir(d); send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    char esc_path[PATH_MAX];
+    json_escape(rel, esc_path, sizeof(esc_path));
+    size_t len = (size_t)snprintf(buf, cap, "{\"ok\":true,\"path\":\"%s\",\"offset\":%ld,\"limit\":%ld,\"entries\":[", esc_path, offset, limit);
+
+    struct dirent *de;
+    long idx = 0, emitted = 0;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (idx++ < offset) continue;
+        if (emitted >= limit) continue;
+
+        char ep[PATH_MAX + NAME_MAX + 2];
+        snprintf(ep, sizeof(ep), "%s/%s", full, de->d_name);
+        struct stat st;
+        if (lstat(ep, &st) != 0) continue;
+
+        char ename[NAME_MAX * 2];
+        json_escape(de->d_name, ename, sizeof(ename));
+        if (len + 512 >= cap) {
+            cap *= 2;
+            char *nb = realloc(buf, cap);
+            if (!nb) break;
+            buf = nb;
+        }
+        len += (size_t)snprintf(buf + len, cap - len,
+            "%s{\"name\":\"%s\",\"type\":\"%s\",\"size\":%lld,\"mtime\":%lld}",
+            emitted ? "," : "",
+            ename,
+            S_ISDIR(st.st_mode) ? "dir" : "file",
+            (long long)st.st_size,
+            (long long)st.st_mtime);
+        emitted++;
+    }
+    closedir(d);
+    len += (size_t)snprintf(buf + len, cap - len, "],\"total\":%ld}", idx);
+    send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, buf, len);
+    free(buf);
+}
+
+static void handle_files_download(int fd, const char *qs) {
+    char rel[PATH_MAX] = "";
+    if (!query_param(qs, "path", rel, sizeof(rel))) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_path\"}");
+        return;
+    }
+    char full[PATH_MAX];
+    if (!resolve_jailed_path(g_data_root, rel, full, sizeof(full), false)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+    struct stat st;
+    if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_a_file\"}");
+        return;
+    }
+    int ffd = open(full, O_RDONLY);
+    if (ffd < 0) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"open_failed\"}");
+        return;
+    }
+    const char *base = strrchr(full, '/');
+    base = base ? base + 1 : full;
+    char hdr[512];
+    int hn = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: application/octet-stream\r\n"
+        "Content-Disposition: attachment; filename=\"%s\"\r\n"
+        "Content-Length: %lld\r\n"
+        "Connection: close\r\n\r\n",
+        base, (long long)st.st_size);
+    (void)write_all(fd, hdr, (size_t)hn);
+
+    uint8_t *io = malloc(IO_BUF_SZ);
+    if (io) {
+        ssize_t n;
+        while ((n = read(ffd, io, IO_BUF_SZ)) > 0) {
+            if (write_all(fd, io, (size_t)n) < 0) break;
+        }
+        free(io);
+    }
+    close(ffd);
+}
+
+static void handle_files_upload(int fd, const char *qs, const uint8_t *initial, size_t init_len, int64_t content_len) {
+    char rel[PATH_MAX] = "";
+    if (!query_param(qs, "path", rel, sizeof(rel)) || content_len < 0) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_path_or_length\"}");
+        return;
+    }
+    char full[PATH_MAX];
+    if (!resolve_jailed_path(g_data_root, rel, full, sizeof(full), true)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+    int ffd = open(full, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (ffd < 0) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"create_failed\"}");
+        return;
+    }
+    int64_t written = 0;
+    if (init_len > 0) {
+        size_t take = (int64_t)init_len > content_len ? (size_t)content_len : init_len;
+        if (write_all(ffd, initial, take) < 0) { close(ffd); send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"write_failed\"}"); return; }
+        written += (int64_t)take;
+    }
+    uint8_t *io = malloc(IO_BUF_SZ);
+    while (io && written < content_len) {
+        size_t want = (content_len - written) > IO_BUF_SZ ? IO_BUF_SZ : (size_t)(content_len - written);
+        ssize_t n = read(fd, io, want);
+        if (n <= 0) break;
+        if (write_all(ffd, io, (size_t)n) < 0) { written = -1; break; }
+        written += n;
+    }
+    free(io);
+    close(ffd);
+    if (written != content_len) {
+        unlink(full);
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"incomplete_upload\"}");
+        return;
+    }
+    char resp[128];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"bytes\":%lld}", (long long)written);
+    send_json(fd, 200, "OK", resp);
+}
+
+static void handle_files_mkdir(int fd, const char *body) {
+    char rel[PATH_MAX] = "";
+    if (!json_get_str(body, "path", rel, sizeof(rel))) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_path\"}");
+        return;
+    }
+    char full[PATH_MAX];
+    if (!resolve_jailed_path(g_data_root, rel, full, sizeof(full), true)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+    if (mkdir(full, 0755) != 0) {
+        send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"mkdir_failed\"}");
+        return;
+    }
+    send_json(fd, 200, "OK", "{\"ok\":true}");
+}
+
+static void handle_files_delete(int fd, const char *body) {
+    char rel[PATH_MAX] = "";
+    if (!json_get_str(body, "path", rel, sizeof(rel)) || strcmp(rel, "/") == 0) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+    char full[PATH_MAX];
+    if (!resolve_jailed_path(g_data_root, rel, full, sizeof(full), false)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+    int rc = remove(full);
+    send_json(fd, rc == 0 ? 200 : 409, rc == 0 ? "OK" : "Conflict",
+              rc == 0 ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"remove_failed\"}");
+}
+
+static void handle_files_move(int fd, const char *body) {
+    char src_rel[PATH_MAX] = "", dst_rel[PATH_MAX] = "";
+    if (!json_get_str(body, "from", src_rel, sizeof(src_rel)) ||
+        !json_get_str(body, "to", dst_rel, sizeof(dst_rel))) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_from_or_to\"}");
+        return;
+    }
+    char src_full[PATH_MAX], dst_full[PATH_MAX];
+    if (!resolve_jailed_path(g_data_root, src_rel, src_full, sizeof(src_full), false) ||
+        !resolve_jailed_path(g_data_root, dst_rel, dst_full, sizeof(dst_full), true)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+    int rc = rename(src_full, dst_full);
+    send_json(fd, rc == 0 ? 200 : 409, rc == 0 ? "OK" : "Conflict",
+              rc == 0 ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"rename_failed\"}");
+}
+
+/* ---- ZRAM / Swap / Power / Static ---- */
+
+static void handle_memory_status(int fd) {
+    char out[1024];
+    char *argv[] = { "/usr/sbin/korra-zram", "status", NULL };
+    if (access(argv[0], X_OK) == 0 && run_exec_capture(argv, out, sizeof(out)) == 0 && out[0] == '{') {
+        send_json(fd, 200, "OK", out);
+        return;
+    }
+    send_json(fd, 200, "OK", "{\"zram_supported\":false,\"zram_active\":false,\"swappiness\":60}");
+}
+
+static void handle_memory_apply(int fd, const char *body) {
+    long z_en = 1, z_mb = 256, swap_p = 60, d_en = 0, d_mb = 0;
+    (void)json_get_int(body, "zram_enabled", &z_en);
+    (void)json_get_int(body, "zram_size_mb", &z_mb);
+    (void)json_get_int(body, "swappiness", &swap_p);
+    (void)json_get_int(body, "disk_swap_enabled", &d_en);
+    (void)json_get_int(body, "disk_swap_size_mb", &d_mb);
+
+    if (z_mb < 0 || z_mb > 1024 || swap_p < 0 || swap_p > 100 || d_mb < 0 || d_mb > 8192) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"param_out_of_range\"}");
+        return;
+    }
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/memory.conf", g_cfg_dir);
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
+        return;
+    }
+    fprintf(f, "ZRAM_ENABLED=%ld\nZRAM_SIZE_MB=%ld\nSWAPPINESS=%ld\nDISK_SWAP_ENABLED=%ld\nDISK_SWAP_SIZE_MB=%ld\n",
+            z_en ? 1L : 0L, z_mb, swap_p, d_en ? 1L : 0L, d_mb);
+    fclose(f);
+
+    char out[256];
+    char *argv[] = { "/usr/sbin/korra-zram", "apply", NULL };
+    int rc = (access(argv[0], X_OK) == 0) ? run_exec_capture(argv, out, sizeof(out)) : 0;
+    send_json(fd, rc == 0 ? 200 : 409, rc == 0 ? "OK" : "Conflict",
+              rc == 0 ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"apply_refused_or_failed\"}");
+}
+
+static void handle_power(int fd, const char *body) {
+    char action[32] = "";
+    if (!json_get_str(body, "action", action, sizeof(action))) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_action\"}");
+        return;
+    }
+    char resp[128];
+    if (strcmp(action, "reboot") == 0) {
+        (void)send_hwd_cmd("reboot\n", resp, sizeof(resp));
+        send_json(fd, 200, "OK", "{\"ok\":true,\"action\":\"reboot\"}");
+        sync();
+        if (fork() == 0) { sleep(1); execl("/sbin/reboot", "reboot", (char *)NULL); _exit(0); }
+    } else if (strcmp(action, "poweroff") == 0) {
+        (void)send_hwd_cmd("poweroff\n", resp, sizeof(resp));
+        send_json(fd, 200, "OK", "{\"ok\":true,\"action\":\"poweroff\"}");
+        sync();
+        if (fork() == 0) { sleep(1); execl("/sbin/poweroff", "poweroff", (char *)NULL); _exit(0); }
+    } else {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_action\"}");
+    }
+}
+
+static const char *mime_for(const char *path) {
+    const char *ext = strrchr(path, '.');
+    if (!ext) return "application/octet-stream";
+    if (strcmp(ext, ".html") == 0) return "text/html; charset=utf-8";
+    if (strcmp(ext, ".css") == 0)  return "text/css; charset=utf-8";
+    if (strcmp(ext, ".js") == 0)   return "application/javascript; charset=utf-8";
+    if (strcmp(ext, ".svg") == 0)  return "image/svg+xml";
+    if (strcmp(ext, ".json") == 0) return "application/json; charset=utf-8";
+    if (strcmp(ext, ".png") == 0)  return "image/png";
+    return "application/octet-stream";
+}
+
+static void serve_static(int fd, const char *url_path) {
+    const char *rel = (strcmp(url_path, "/") == 0) ? "index.html" : url_path;
+    char full[PATH_MAX];
+    if (!resolve_jailed_path(g_web_root, rel, full, sizeof(full), false)) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
+        return;
+    }
+    struct stat st;
+    if (stat(full, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 4 * 1024 * 1024) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
+        return;
+    }
+    int ffd = open(full, O_RDONLY);
+    if (ffd < 0) { send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10); return; }
+    char *data = malloc((size_t)st.st_size);
+    if (!data) { close(ffd); send_http(fd, 500, "Error", "text/plain", NULL, "OOM\n", 4); return; }
+    ssize_t n = read(ffd, data, (size_t)st.st_size);
+    close(ffd);
+    if (n > 0) send_http(fd, 200, "OK", mime_for(full), NULL, data, (size_t)n);
+    free(data);
+}
+
+/* ---- HTTP Connection Handler ---- */
+
+static void handle_client(int cfd) {
+    struct timeval tv = { .tv_sec = 15, .tv_usec = 0 };
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    uint8_t buf[MAX_REQ_HDR + 1];
+    size_t got = 0;
+    uint8_t *hdr_end = NULL;
+    while (got < MAX_REQ_HDR) {
+        ssize_t n = read(cfd, buf + got, MAX_REQ_HDR - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+        buf[got] = '\0';
+        hdr_end = (uint8_t *)strstr((char *)buf, "\r\n\r\n");
+        if (hdr_end) break;
+    }
+    if (!hdr_end) return;
+
+    size_t hdr_len = (size_t)(hdr_end - buf) + 4;
+    *hdr_end = '\0';
+    const char *hdrs = (const char *)buf;
+
+    char method[16] = "", target[PATH_MAX] = "";
+    if (sscanf(hdrs, "%15s %4095s", method, target) != 2) return;
+
+    char *qs = strchr(target, '?');
+    if (qs) { *qs++ = '\0'; } else { qs = ""; }
+
+    int64_t content_len = 0;
+    const char *cl = strcasestr(hdrs, "\r\nContent-Length:");
+    if (cl) content_len = strtoll(cl + 17, NULL, 10);
+
+    const uint8_t *body_init = buf + hdr_len;
+    size_t body_init_len = got - hdr_len;
+
+    /* Streaming upload skips buffering body in RAM */
+    if (strcmp(method, "POST") == 0 && strcmp(target, "/api/files/upload") == 0) {
+        if (!is_authenticated(hdrs)) {
+            send_json(cfd, 401, "Unauthorized", "{\"ok\":false,\"error\":\"auth_required\"}");
+            return;
+        }
+        handle_files_upload(cfd, qs, body_init, body_init_len, content_len);
+        return;
+    }
+
+    /* Small JSON request body */
+    char body[8192] = {0};
+    if (content_len > 0 && content_len < (int64_t)sizeof(body)) {
+        size_t copied = body_init_len > (size_t)content_len ? (size_t)content_len : body_init_len;
+        memcpy(body, body_init, copied);
+        while (copied < (size_t)content_len) {
+            ssize_t n = read(cfd, body + copied, (size_t)content_len - copied);
+            if (n <= 0) break;
+            copied += (size_t)n;
+        }
+        body[copied] = '\0';
+    }
+
+    /* Public endpoints */
+    if (strcmp(method, "POST") == 0 && strcmp(target, "/api/auth/login") == 0) {
+        handle_login(cfd, body);
+        return;
+    }
+    if (strcmp(method, "GET") == 0 && strcmp(target, "/api/auth/status") == 0) {
+        send_json(cfd, 200, "OK", is_authenticated(hdrs) ? "{\"authenticated\":true}" : "{\"authenticated\":false}");
+        return;
+    }
+
+    /* Static UI assets */
+    if (strncmp(target, "/api/", 5) != 0) {
+        if (strcmp(method, "GET") == 0) serve_static(cfd, target);
+        else send_http(cfd, 405, "Method Not Allowed", "text/plain", NULL, "Method Not Allowed\n", 19);
+        return;
+    }
+
+    /* Protected API endpoints */
+    if (!is_authenticated(hdrs)) {
+        send_json(cfd, 401, "Unauthorized", "{\"ok\":false,\"error\":\"auth_required\"}");
+        return;
+    }
+
+    if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/overview") == 0) {
+        handle_overview(cfd);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/files/list") == 0) {
+        handle_files_list(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/files/download") == 0) {
+        handle_files_download(cfd, qs);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/files/mkdir") == 0) {
+        handle_files_mkdir(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/files/delete") == 0) {
+        handle_files_delete(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/files/move") == 0) {
+        handle_files_move(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/memory/status") == 0) {
+        handle_memory_status(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/memory/apply") == 0) {
+        handle_memory_apply(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/power") == 0) {
+        handle_power(cfd, body);
+    } else {
+        send_json(cfd, 404, "Not Found", "{\"ok\":false,\"error\":\"unknown_endpoint\"}");
+    }
+}
+
+int main(int argc, char **argv) {
+    int port = 80;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--web-root") == 0 && i + 1 < argc) snprintf(g_web_root, sizeof(g_web_root), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--data-root") == 0 && i + 1 < argc) snprintf(g_data_root, sizeof(g_data_root), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--cfg-dir") == 0 && i + 1 < argc) snprintf(g_cfg_dir, sizeof(g_cfg_dir), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--hwd-state") == 0 && i + 1 < argc) snprintf(g_hwd_state, sizeof(g_hwd_state), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--no-auth") == 0) g_no_auth = true;
+    }
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sig;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; /* Do NOT set SA_RESTART so accept() wakes immediately on SIGTERM */
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGCHLD, SIG_IGN);
+
+    int sfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (sfd < 0) { perror("socket"); return 1; }
+    int opt = 1;
+    setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+
+    if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(sfd, 16) < 0) {
+        perror("bind/listen");
+        close(sfd);
+        return 1;
+    }
+    fprintf(stderr, "[korra-webd] Listening on :%d (web=%s data=%s)\n", port, g_web_root, g_data_root);
+
+    while (g_running) {
+        int cfd = accept(sfd, NULL, NULL);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        handle_client(cfd);
+        close(cfd);
+    }
+    close(sfd);
+    return 0;
+}

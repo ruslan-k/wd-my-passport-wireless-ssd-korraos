@@ -1,0 +1,5 @@
+config BR2_PACKAGE_KORRA_HWD
+	bool "korra-hwd"
+	help
+	  Event-driven native C hardware daemon for WD My Passport Wireless SSD
+	  (STM32F0 MCU UART1 protocol, buttons, battery, thermal, LEDs).

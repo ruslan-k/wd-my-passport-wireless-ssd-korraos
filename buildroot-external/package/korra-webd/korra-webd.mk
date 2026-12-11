@@ -1,0 +1,16 @@
+KORRA_WEBD_VERSION = 0.1.0
+KORRA_WEBD_SITE = $(BR2_EXTERNAL_KORRAOS_PATH)/../src/korra-webd
+KORRA_WEBD_SITE_METHOD = local
+KORRA_WEBD_LICENSE = MIT
+
+define KORRA_WEBD_BUILD_CMDS
+	$(TARGET_MAKE_ENV) $(MAKE) -C $(@D) CC="$(TARGET_CC)" CFLAGS="$(TARGET_CFLAGS) -O2 -Wall -Wextra -std=gnu11 -D_FILE_OFFSET_BITS=64"
+endef
+
+define KORRA_WEBD_INSTALL_TARGET_CMDS
+	$(INSTALL) -D -m 0755 $(@D)/korra-webd $(TARGET_DIR)/usr/sbin/korra-webd
+	mkdir -p $(TARGET_DIR)/usr/share/korraos/webui
+	cp -a $(BR2_EXTERNAL_KORRAOS_PATH)/../webui/* $(TARGET_DIR)/usr/share/korraos/webui/
+endef
+
+$(eval $(generic-package))

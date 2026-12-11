@@ -1,0 +1,527 @@
+/*
+ * korra-hwd — Event-driven hardware daemon for WD My Passport Wireless SSD (KORRA)
+ *
+ * Replaces stock mcu_daemon + polling bash scripts with a single low-memory
+ * poll()-based C daemon communicating with the STM32F0 MCU over /dev/ttyS1,
+ * system LED sysfs, and a local Unix domain control socket (/run/korra-hwd.sock).
+ *
+ * Copyright (c) 2026 Ruslan K. (MIT License)
+ */
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+#define KORRA_HWD_DEFAULT_UART   "/dev/ttyS1"
+#define KORRA_HWD_DEFAULT_SOCK   "/run/korra-hwd.sock"
+#define KORRA_HWD_DEFAULT_STATE  "/run/korra-hwd.json"
+
+#define MCU_RX_HDR   0xA0
+#define MCU_TX_HDR   0xB0
+#define MCU_ACK_BYTE 0xEE
+#define MCU_NAK_BYTE 0xEA
+
+/* Verified TX command IDs */
+#define MCU_CMD_GET_VERSION      0x01
+#define MCU_CMD_FW_UPG_START     0x0A
+#define MCU_CMD_FW_UPG_STOP      0x0B
+#define MCU_CMD_GET_BATTERY      0x0C
+#define MCU_CMD_DEBUG_CTRL       0x0F
+#define MCU_CMD_SD_RW_LED        0x12
+#define MCU_CMD_NAS_MODE_ACK     0x15
+#define MCU_CMD_NET_LED          0x18
+#define MCU_CMD_SW_POWEROFF      0x19
+#define MCU_CMD_DAS_LOCK         0x1D
+#define MCU_CMD_GET_DAS_LOCK     0x1E
+#define MCU_CMD_SOC_RESET        0x1F
+#define MCU_CMD_GET_CYCLES       0x20
+#define MCU_CMD_STANDBY_ENTER    0x25
+#define MCU_CMD_STANDBY_EXIT     0x26
+#define MCU_CMD_RECOVERY_LED     0x27
+#define MCU_CMD_GET_CHEM_ID      0x28
+#define MCU_CMD_USB_HOST_NOTICE  0x29
+#define MCU_CMD_SYNC_PROGRESS    0x2A
+#define MCU_CMD_QUERY_BTN        0x2C
+
+/* Thermal thresholds (Celsius) matching Korra safe envelope */
+#define TEMP_WARN_BAT_C   52
+#define TEMP_CRIT_BAT_C   58
+#define TEMP_CRIT_SOC_C   85
+#define BAT_CRIT_PERCENT  5
+
+typedef struct {
+    char     mcu_version[16];
+    int      battery_percent;
+    bool     charging;
+    bool     ac_present;
+    int      battery_mv;
+    int      battery_cycles;
+    char     chemical_id[8];
+    int      temp_c[4];
+    bool     das_locked;
+    bool     overheat_warn;
+    bool     fw_updating;
+    bool     shutdown_requested;
+    char     last_event[64];
+    time_t   updated_at;
+} korra_hw_state_t;
+
+typedef struct {
+    int  (*send_bytes)(void *ctx, const uint8_t *buf, size_t len);
+    void (*on_event)(void *ctx, const char *event, const korra_hw_state_t *st);
+    void *ctx;
+} korra_hw_ops_t;
+
+static size_t mcu_rx_payload_len(uint8_t cmd) {
+    switch (cmd) {
+        case 0x01: case 0x07: case 0x08: case 0x09:
+        case 0x0A: case 0x10: case 0x12: case 0x20:
+            return 0;
+        case 0x02: case 0x05: case 0x06: case 0x0C:
+        case 0x0E: case 0x15:
+            return 1;
+        case 0x0D: case 0x11: case 0x14:
+            return 2;
+        case 0x04:
+            return 3;
+        case 0x0F:
+            return 4;
+        default:
+            return 0;
+    }
+}
+
+int korra_mcu_send_cmd(const korra_hw_ops_t *ops, uint8_t cmd, uint8_t arg) {
+    /* Hard safety guard: never send MCU firmware flash or factory test commands */
+    if (cmd == 0x1B || cmd == 0x1C || cmd == 0x22 || cmd == 0x23 || cmd == 0x24) {
+        return -EPERM;
+    }
+    uint8_t frame[3] = { MCU_TX_HDR, cmd, arg };
+    return ops->send_bytes(ops->ctx, frame, sizeof(frame));
+}
+
+int korra_mcu_send_ack(const korra_hw_ops_t *ops) {
+    uint8_t ack = MCU_ACK_BYTE;
+    return ops->send_bytes(ops->ctx, &ack, 1);
+}
+
+/*
+ * Parse as many complete MCU packets as available in buf[0..len).
+ * Returns number of bytes consumed from buf.
+ */
+size_t korra_mcu_parse_rx(korra_hw_state_t *st, const korra_hw_ops_t *ops,
+                          const uint8_t *buf, size_t len) {
+    size_t pos = 0;
+    while (pos < len) {
+        if (buf[pos] == MCU_NAK_BYTE) {
+            snprintf(st->last_event, sizeof(st->last_event), "mcu_nak");
+            st->updated_at = time(NULL);
+            pos += 1;
+            continue;
+        }
+        if (buf[pos] != MCU_RX_HDR) {
+            pos += 1;
+            continue;
+        }
+        if (pos + 2 > len) {
+            break; /* wait for command byte */
+        }
+        uint8_t cmd = buf[pos + 1];
+        size_t plen = mcu_rx_payload_len(cmd);
+        if (pos + 2 + plen > len) {
+            break; /* wait for full payload */
+        }
+        const uint8_t *p = &buf[pos + 2];
+        korra_mcu_send_ack(ops);
+        st->updated_at = time(NULL);
+
+        switch (cmd) {
+            case 0x01:
+            case 0x10:
+                if (!st->fw_updating) {
+                    st->shutdown_requested = true;
+                    snprintf(st->last_event, sizeof(st->last_event), "power_button_off");
+                    if (ops->on_event) ops->on_event(ops->ctx, "power_button_off", st);
+                }
+                break;
+            case 0x04: {
+                char c = (p[2] >= 32 && p[2] < 127) ? (char)p[2] : '\0';
+                if (c)
+                    snprintf(st->mcu_version, sizeof(st->mcu_version), "%u.%02u%c", p[0], p[1], c);
+                else
+                    snprintf(st->mcu_version, sizeof(st->mcu_version), "%u.%02u", p[0], p[1]);
+                snprintf(st->last_event, sizeof(st->last_event), "mcu_version");
+                break;
+            }
+            case 0x05:
+                st->charging = (p[0] & 0x80) != 0;
+                st->battery_percent = p[0] & 0x7F;
+                snprintf(st->last_event, sizeof(st->last_event), "battery_update");
+                if (!st->charging && st->battery_percent > 0 && st->battery_percent <= BAT_CRIT_PERCENT) {
+                    st->shutdown_requested = true;
+                    snprintf(st->last_event, sizeof(st->last_event), "battery_critical");
+                    if (ops->on_event) ops->on_event(ops->ctx, "battery_critical", st);
+                }
+                break;
+            case 0x07:
+                snprintf(st->last_event, sizeof(st->last_event), "factory_reset_combo");
+                if (ops->on_event) ops->on_event(ops->ctx, "factory_reset_combo", st);
+                break;
+            case 0x0A:
+                st->shutdown_requested = true;
+                snprintf(st->last_event, sizeof(st->last_event), "switch_to_das");
+                if (ops->on_event) ops->on_event(ops->ctx, "switch_to_das", st);
+                break;
+            case 0x0C:
+                st->das_locked = (p[0] != 0);
+                snprintf(st->last_event, sizeof(st->last_event), "das_status");
+                break;
+            case 0x0D:
+                st->battery_cycles = ((int)p[0] << 8) | (int)p[1];
+                snprintf(st->last_event, sizeof(st->last_event), "battery_cycles");
+                break;
+            case 0x0F:
+                st->temp_c[0] = (int)(int8_t)p[0];
+                st->temp_c[1] = (int)(int8_t)p[1];
+                st->temp_c[2] = (int)(int8_t)p[2];
+                st->temp_c[3] = (int)(int8_t)p[3];
+                st->overheat_warn = (st->temp_c[3] >= TEMP_WARN_BAT_C || st->temp_c[0] >= TEMP_CRIT_SOC_C - 10);
+                snprintf(st->last_event, sizeof(st->last_event), "temperature_update");
+                if (st->temp_c[3] >= TEMP_CRIT_BAT_C || st->temp_c[0] >= TEMP_CRIT_SOC_C) {
+                    st->shutdown_requested = true;
+                    snprintf(st->last_event, sizeof(st->last_event), "overheat_critical");
+                    if (ops->on_event) ops->on_event(ops->ctx, "overheat_critical", st);
+                }
+                break;
+            case 0x11:
+                st->ac_present = (p[0] & 0x80) != 0;
+                st->battery_mv = (((int)p[0] & 0x7F) << 8) | (int)p[1];
+                snprintf(st->last_event, sizeof(st->last_event), "voltage_update");
+                break;
+            case 0x12:
+                st->overheat_warn = true;
+                st->shutdown_requested = true;
+                snprintf(st->last_event, sizeof(st->last_event), "battery_overheat");
+                if (ops->on_event) ops->on_event(ops->ctx, "battery_overheat", st);
+                break;
+            case 0x14:
+                snprintf(st->chemical_id, sizeof(st->chemical_id), "%02x%02x", p[0], p[1]);
+                snprintf(st->last_event, sizeof(st->last_event), "chemical_id");
+                break;
+            case 0x15:
+                snprintf(st->last_event, sizeof(st->last_event), "sd_copy_button");
+                if (ops->on_event) ops->on_event(ops->ctx, "sd_copy_button", st);
+                break;
+            case 0x20:
+                snprintf(st->last_event, sizeof(st->last_event), "usb_eject");
+                if (ops->on_event) ops->on_event(ops->ctx, "usb_eject", st);
+                break;
+            default:
+                snprintf(st->last_event, sizeof(st->last_event), "mcu_cmd_0x%02x", cmd);
+                break;
+        }
+        pos += 2 + plen;
+    }
+    return pos;
+}
+
+int korra_hw_state_to_json(const korra_hw_state_t *st, char *out, size_t out_sz) {
+    return snprintf(
+        out, out_sz,
+        "{\"mcu_version\":\"%s\",\"battery_percent\":%d,\"charging\":%s,"
+        "\"ac_present\":%s,\"battery_mv\":%d,\"battery_cycles\":%d,"
+        "\"chemical_id\":\"%s\",\"temp_c\":[%d,%d,%d,%d],"
+        "\"das_locked\":%s,\"overheat_warn\":%s,\"last_event\":\"%s\","
+        "\"updated_at\":%lld}\n",
+        st->mcu_version,
+        st->battery_percent,
+        st->charging ? "true" : "false",
+        st->ac_present ? "true" : "false",
+        st->battery_mv,
+        st->battery_cycles,
+        st->chemical_id,
+        st->temp_c[0], st->temp_c[1], st->temp_c[2], st->temp_c[3],
+        st->das_locked ? "true" : "false",
+        st->overheat_warn ? "true" : "false",
+        st->last_event,
+        (long long)st->updated_at
+    );
+}
+
+#ifndef KORRA_HWD_UNIT_TEST
+
+static volatile sig_atomic_t g_running = 1;
+
+static void handle_signal(int sig) {
+    (void)sig;
+    g_running = 0;
+}
+
+static int g_uart_fd = -1;
+static bool g_dry_run = false;
+
+static int uart_send_bytes(void *ctx, const uint8_t *buf, size_t len) {
+    int fd = *(int *)ctx;
+    if (fd < 0) return -EBADF;
+    ssize_t n = write(fd, buf, len);
+    return (n == (ssize_t)len) ? 0 : -EIO;
+}
+
+static void write_state_file(const char *path, const korra_hw_state_t *st) {
+    char tmp[256];
+    char json[512];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    int n = korra_hw_state_to_json(st, json, sizeof(json));
+    if (n <= 0) return;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+    (void)write(fd, json, (size_t)n);
+    close(fd);
+    rename(tmp, path);
+}
+
+static void set_system_led(const char *color, const char *blink) {
+    int fd = open("/sys/class/leds/system_led/color", O_WRONLY);
+    if (fd >= 0) {
+        (void)write(fd, color, strlen(color));
+        close(fd);
+    }
+    if (blink) {
+        fd = open("/sys/class/leds/system_led/blink", O_WRONLY);
+        if (fd >= 0) {
+            (void)write(fd, blink, strlen(blink));
+            close(fd);
+        }
+    }
+}
+
+static void dispatch_hw_event(void *ctx, const char *event, const korra_hw_state_t *st) {
+    (void)ctx;
+    (void)st;
+    fprintf(stderr, "[korra-hwd] event: %s\n", event);
+    if (g_dry_run) return;
+
+    if (strcmp(event, "power_button_off") == 0 ||
+        strcmp(event, "battery_critical") == 0 ||
+        strcmp(event, "overheat_critical") == 0 ||
+        strcmp(event, "battery_overheat") == 0 ||
+        strcmp(event, "switch_to_das") == 0) {
+        set_system_led("off", "off");
+        sync();
+        if (fork() == 0) {
+            execl("/sbin/poweroff", "poweroff", (char *)NULL);
+            _exit(127);
+        }
+    } else if (strcmp(event, "sd_copy_button") == 0) {
+        if (access("/usr/sbin/korra-import", X_OK) == 0) {
+            if (fork() == 0) {
+                execl("/usr/sbin/korra-import", "korra-import", "--button", (char *)NULL);
+                _exit(127);
+            }
+        }
+    } else if (strcmp(event, "factory_reset_combo") == 0) {
+        if (access("/usr/sbin/korra-net-reset", X_OK) == 0) {
+            if (fork() == 0) {
+                execl("/usr/sbin/korra-net-reset", "korra-net-reset", (char *)NULL);
+                _exit(127);
+            }
+        }
+    }
+}
+
+static int open_uart(const char *dev) {
+    int fd = open(dev, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct termios tio;
+    memset(&tio, 0, sizeof(tio));
+    tio.c_cflag = B115200 | CS8 | CREAD | CLOCAL;
+    tio.c_iflag = 0;
+    tio.c_oflag = 0;
+    tio.c_lflag = 0;
+    tio.c_cc[VMIN] = 1;
+    tio.c_cc[VTIME] = 0;
+    tcflush(fd, TCIFLUSH);
+    tcsetattr(fd, TCSANOW, &tio);
+    return fd;
+}
+
+static int open_control_socket(const char *sock_path) {
+    unlink(sock_path);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un sun;
+    memset(&sun, 0, sizeof(sun));
+    sun.sun_family = AF_UNIX;
+    strncpy(sun.sun_path, sock_path, sizeof(sun.sun_path) - 1);
+    if (bind(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0 || listen(fd, 8) < 0) {
+        close(fd);
+        return -1;
+    }
+    chmod(sock_path, 0660);
+    return fd;
+}
+
+static void handle_client_cmd(int cfd, korra_hw_state_t *st, const korra_hw_ops_t *ops) {
+    char req[128];
+    ssize_t n = read(cfd, req, sizeof(req) - 1);
+    if (n <= 0) return;
+    req[n] = '\0';
+    while (n > 0 && (req[n - 1] == '\n' || req[n - 1] == '\r')) req[--n] = '\0';
+
+    char resp[512];
+    if (strcmp(req, "status") == 0) {
+        int r = korra_hw_state_to_json(st, resp, sizeof(resp));
+        (void)write(cfd, resp, (size_t)r);
+    } else if (strncmp(req, "net_led ", 8) == 0) {
+        int v = atoi(req + 8);
+        int rc = korra_mcu_send_cmd(ops, MCU_CMD_NET_LED, (uint8_t)v);
+        snprintf(resp, sizeof(resp), "{\"ok\":%s}\n", rc == 0 ? "true" : "false");
+        (void)write(cfd, resp, strlen(resp));
+    } else if (strncmp(req, "sync_progress ", 14) == 0) {
+        int v = atoi(req + 14);
+        int rc = korra_mcu_send_cmd(ops, MCU_CMD_SYNC_PROGRESS, (uint8_t)v);
+        snprintf(resp, sizeof(resp), "{\"ok\":%s}\n", rc == 0 ? "true" : "false");
+        (void)write(cfd, resp, strlen(resp));
+    } else if (strncmp(req, "sys_led ", 8) == 0) {
+        char col[16] = "blue", blk[16] = "on";
+        sscanf(req + 8, "%15s %15s", col, blk);
+        set_system_led(col, blk);
+        (void)write(cfd, "{\"ok\":true}\n", 12);
+    } else if (strcmp(req, "poweroff") == 0) {
+        (void)korra_mcu_send_cmd(ops, MCU_CMD_SW_POWEROFF, 0);
+        (void)write(cfd, "{\"ok\":true}\n", 12);
+    } else if (strcmp(req, "reboot") == 0) {
+        (void)korra_mcu_send_cmd(ops, MCU_CMD_SOC_RESET, 0);
+        (void)write(cfd, "{\"ok\":true}\n", 12);
+    } else if (strcmp(req, "poll_mcu") == 0) {
+        (void)korra_mcu_send_cmd(ops, MCU_CMD_GET_BATTERY, 0);
+        (void)write(cfd, "{\"ok\":true}\n", 12);
+    } else {
+        (void)write(cfd, "{\"ok\":false,\"error\":\"unknown_cmd\"}\n", 35);
+    }
+}
+
+int main(int argc, char **argv) {
+    const char *uart_dev = KORRA_HWD_DEFAULT_UART;
+    const char *sock_path = KORRA_HWD_DEFAULT_SOCK;
+    const char *state_path = KORRA_HWD_DEFAULT_STATE;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--uart") == 0 && i + 1 < argc) uart_dev = argv[++i];
+        else if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc) sock_path = argv[++i];
+        else if (strcmp(argv[i], "--state") == 0 && i + 1 < argc) state_path = argv[++i];
+        else if (strcmp(argv[i], "--dry-run") == 0) g_dry_run = true;
+    }
+
+    signal(SIGINT, handle_signal);
+    signal(SIGTERM, handle_signal);
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGCHLD, SIG_IGN);
+
+    korra_hw_state_t st;
+    memset(&st, 0, sizeof(st));
+    strcpy(st.mcu_version, "unknown");
+    strcpy(st.chemical_id, "0000");
+    strcpy(st.last_event, "startup");
+    st.battery_percent = -1;
+    st.updated_at = time(NULL);
+
+    g_uart_fd = open_uart(uart_dev);
+    if (g_uart_fd < 0) {
+        fprintf(stderr, "[korra-hwd] WARN: failed to open %s: %s (running socket-only)\n",
+                uart_dev, strerror(errno));
+    }
+    int sock_fd = open_control_socket(sock_path);
+    if (sock_fd < 0) {
+        fprintf(stderr, "[korra-hwd] ERROR: failed to bind %s: %s\n", sock_path, strerror(errno));
+        return 1;
+    }
+
+    korra_hw_ops_t ops = {
+        .send_bytes = uart_send_bytes,
+        .on_event = dispatch_hw_event,
+        .ctx = &g_uart_fd,
+    };
+
+    if (g_uart_fd >= 0) {
+        korra_mcu_send_ack(&ops);
+        usleep(100000);
+        korra_mcu_send_cmd(&ops, MCU_CMD_DEBUG_CTRL, 0);
+        usleep(50000);
+        korra_mcu_send_cmd(&ops, MCU_CMD_GET_VERSION, 0);
+        usleep(50000);
+        korra_mcu_send_cmd(&ops, MCU_CMD_GET_BATTERY, 0);
+        usleep(50000);
+        korra_mcu_send_cmd(&ops, MCU_CMD_GET_CYCLES, 0);
+    }
+    write_state_file(state_path, &st);
+
+    uint8_t rxbuf[256];
+    size_t rxlen = 0;
+
+    while (g_running) {
+        struct pollfd pfds[2];
+        int nfds = 0;
+        pfds[nfds].fd = sock_fd;
+        pfds[nfds].events = POLLIN;
+        nfds++;
+        int uart_idx = -1;
+        if (g_uart_fd >= 0) {
+            uart_idx = nfds;
+            pfds[nfds].fd = g_uart_fd;
+            pfds[nfds].events = POLLIN;
+            nfds++;
+        }
+
+        int rc = poll(pfds, (nfds_t)nfds, 60000);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (rc == 0) {
+            /* Low-frequency 60s refresh only */
+            if (g_uart_fd >= 0) {
+                korra_mcu_send_cmd(&ops, MCU_CMD_GET_BATTERY, 0);
+            }
+            continue;
+        }
+        if (pfds[0].revents & POLLIN) {
+            int cfd = accept(sock_fd, NULL, NULL);
+            if (cfd >= 0) {
+                handle_client_cmd(cfd, &st, &ops);
+                close(cfd);
+            }
+        }
+        if (uart_idx >= 0 && (pfds[uart_idx].revents & POLLIN)) {
+            ssize_t r = read(g_uart_fd, rxbuf + rxlen, sizeof(rxbuf) - rxlen);
+            if (r > 0) {
+                rxlen += (size_t)r;
+                size_t used = korra_mcu_parse_rx(&st, &ops, rxbuf, rxlen);
+                if (used > 0) {
+                    memmove(rxbuf, rxbuf + used, rxlen - used);
+                    rxlen -= used;
+                    write_state_file(state_path, &st);
+                }
+                if (rxlen == sizeof(rxbuf)) rxlen = 0; /* resync */
+            }
+        }
+    }
+
+    unlink(sock_path);
+    if (g_uart_fd >= 0) close(g_uart_fd);
+    close(sock_fd);
+    return 0;
+}
+#endif

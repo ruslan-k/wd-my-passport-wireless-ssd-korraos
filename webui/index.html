@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KorraOS</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div id="login-screen" class="login-wrap hidden">
+  <form id="login-form" class="card login-card">
+    <div class="brand">
+      <svg viewBox="0 0 24 24" class="logo"><rect x="3" y="4" width="18" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="8" cy="12" r="1.5" fill="currentColor"/><line x1="12" y1="12" x2="17" y2="12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      <span>KorraOS</span>
+    </div>
+    <p class="muted" data-i18n="login_sub">Portable NAS · WD My Passport Wireless SSD</p>
+    <input id="login-user" type="text" value="admin" autocomplete="username" required>
+    <input id="login-pass" type="password" placeholder="Password" autocomplete="current-password" required>
+    <div id="login-err" class="err-msg hidden"></div>
+    <button type="submit" class="btn primary" data-i18n="sign_in">Sign In</button>
+  </form>
+</div>
+
+<div id="app" class="app hidden">
+  <aside class="sidebar">
+    <div class="brand">
+      <svg viewBox="0 0 24 24" class="logo"><rect x="3" y="4" width="18" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="8" cy="12" r="1.5" fill="currentColor"/><line x1="12" y1="12" x2="17" y2="12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      <span>KorraOS</span>
+    </div>
+    <nav id="nav">
+      <button data-tab="dashboard" class="active" data-i18n="nav_dashboard">Dashboard</button>
+      <button data-tab="files" data-i18n="nav_files">Files</button>
+      <button data-tab="storage" data-i18n="nav_storage">Storage</button>
+      <button data-tab="network" data-i18n="nav_network">Network</button>
+      <button data-tab="import" data-i18n="nav_import">SD / USB Import</button>
+      <button data-tab="system" data-i18n="nav_system">System &amp; ZRAM</button>
+    </nav>
+    <div class="sidebar-foot">
+      <button id="btn-lang" class="btn ghost sm">RU / EN</button>
+      <button id="btn-theme" class="btn ghost sm" data-i18n="theme_toggle">Theme</button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <h1 id="page-title" data-i18n="nav_dashboard">Dashboard</h1>
+      <div class="top-pills">
+        <span id="pill-bat" class="pill">--%</span>
+        <span id="pill-temp" class="pill">--°C</span>
+        <span id="pill-up" class="pill">up --</span>
+      </div>
+    </header>
+
+    <section id="tab-dashboard" class="tab active">
+      <div class="grid">
+        <div class="card">
+          <div class="card-h" data-i18n="card_cpu">CPU &amp; Load</div>
+          <div id="val-load" class="big">--</div>
+          <div id="sub-cpu" class="muted">-- MHz · RTD1195PN</div>
+        </div>
+        <div class="card">
+          <div class="card-h" data-i18n="card_ram">Memory (RAM)</div>
+          <div id="val-ram" class="big">--</div>
+          <div class="bar"><div id="bar-ram" class="fill"></div></div>
+          <div id="sub-ram" class="muted">--</div>
+        </div>
+        <div class="card">
+          <div class="card-h" data-i18n="card_storage">SSD Storage</div>
+          <div id="val-ssd" class="big">--</div>
+          <div class="bar"><div id="bar-ssd" class="fill accent"></div></div>
+          <div id="sub-ssd" class="muted">--</div>
+        </div>
+        <div class="card">
+          <div class="card-h" data-i18n="card_power">Battery &amp; Thermal</div>
+          <div id="val-bat" class="big">--</div>
+          <div id="sub-bat" class="muted">--</div>
+        </div>
+        <div class="card">
+          <div class="card-h" data-i18n="card_zram">ZRAM &amp; Swap</div>
+          <div id="val-swap" class="big">--</div>
+          <div id="sub-swap" class="muted">--</div>
+        </div>
+        <div class="card">
+          <div class="card-h" data-i18n="card_net">Network I/O</div>
+          <div id="val-net" class="big">--</div>
+          <div id="sub-net" class="muted">--</div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-files" class="tab">
+      <div class="toolbar">
+        <div id="fm-crumb" class="crumb">/</div>
+        <div class="actions">
+          <button id="fm-up" class="btn sm" data-i18n="btn_up">Up</button>
+          <button id="fm-mkdir" class="btn sm" data-i18n="btn_mkdir">New Folder</button>
+          <label class="btn primary sm">
+            <span data-i18n="btn_upload">Upload</span>
+            <input id="fm-upload" type="file" hidden>
+          </label>
+        </div>
+      </div>
+      <div id="fm-prog" class="bar hidden"><div id="fm-prog-fill" class="fill accent"></div></div>
+      <div class="card table-wrap">
+        <table class="tbl">
+          <thead><tr><th data-i18n="col_name">Name</th><th data-i18n="col_size">Size</th><th data-i18n="col_actions">Actions</th></tr></thead>
+          <tbody id="fm-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="tab-storage" class="tab">
+      <div class="card">
+        <div class="card-h" data-i18n="storage_title">Internal SSD &amp; Filesystem</div>
+        <pre id="storage-detail" class="mono">Loading...</pre>
+      </div>
+    </section>
+
+    <section id="tab-network" class="tab">
+      <div class="card">
+        <div class="card-h" data-i18n="network_title">Wi-Fi &amp; Interfaces</div>
+        <p class="muted" data-i18n="network_hint">Dual-band 5 GHz (8811au) + 2.4 GHz (8189es). Persistent profiles live in /config/korraos/network/.</p>
+        <div id="net-detail" class="mono">--</div>
+      </div>
+    </section>
+
+    <section id="tab-import" class="tab">
+      <div class="card">
+        <div class="card-h" data-i18n="import_title">SD / USB Card Import</div>
+        <p class="muted" data-i18n="import_hint">Hardware SD Copy button or manual import with SHA-256 deduplication into /mnt/data/Imports.</p>
+        <div id="import-detail" class="mono">Idle</div>
+      </div>
+    </section>
+
+    <section id="tab-system" class="tab">
+      <div class="grid">
+        <form id="zram-form" class="card">
+          <div class="card-h" data-i18n="zram_title">ZRAM &amp; Swap Configuration</div>
+          <label class="row"><input id="z-en" type="checkbox" checked> <span data-i18n="zram_enable">Enable ZRAM</span></label>
+          <label class="field"><span data-i18n="zram_size">ZRAM Size (MiB)</span><input id="z-mb" type="number" min="0" max="512" value="256"></label>
+          <label class="field"><span>Swappiness (0–100)</span><input id="z-swap" type="number" min="0" max="100" value="60"></label>
+          <label class="row"><input id="d-en" type="checkbox"> <span data-i18n="dswap_enable">Enable SSD Swap File</span></label>
+          <label class="field"><span data-i18n="dswap_size">SSD Swap Size (MiB)</span><input id="d-mb" type="number" min="0" max="4096" value="0"></label>
+          <button type="submit" class="btn primary" data-i18n="btn_apply">Apply</button>
+          <div id="zram-msg" class="muted"></div>
+        </form>
+        <div class="card">
+          <div class="card-h" data-i18n="power_title">Device Power Control</div>
+          <p class="muted" data-i18n="power_hint">Safe sync + MCU power rail control.</p>
+          <div class="actions">
+            <button id="btn-reboot" class="btn" data-i18n="btn_reboot">Reboot</button>
+            <button id="btn-poweroff" class="btn danger" data-i18n="btn_poweroff">Power Off</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

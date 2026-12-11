@@ -1,0 +1,151 @@
+#!/bin/sh
+# korra-zram — Manage ZRAM and optional SSD swap file safely on KorraOS
+# Config file: /config/korraos/memory.conf
+#
+# Guardrails (per spec):
+# - Default: ZRAM enabled (~256 MiB, lzo), disk swap disabled
+# - Refuses swapoff if free/available RAM cannot safely absorb swapped-out pages
+set -eu
+
+CONF="/config/korraos/memory.conf"
+SWAPFILE_DEFAULT="/mnt/data/.korra-swapfile"
+
+# Defaults
+ZRAM_ENABLED=1
+ZRAM_SIZE_MB=256
+ZRAM_ALGO=lzo
+SWAPPINESS=60
+ZRAM_PRIORITY=100
+DISK_SWAP_ENABLED=0
+DISK_SWAP_SIZE_MB=0
+DISK_SWAP_PATH="$SWAPFILE_DEFAULT"
+DISK_SWAP_PRIORITY=10
+
+[ -f "$CONF" ] && . "$CONF"
+
+mem_available_kb() {
+    awk '/^(MemFree|Buffers|Cached):/ {sum += $2} END {print sum+0}' /proc/meminfo
+}
+
+swap_used_kb() {
+    dev="$1"
+    awk -v d="$dev" '$1 == d {print $4+0; found=1} END {if (!found) print 0}' /proc/swaps
+}
+
+safe_swapoff() {
+    dev="$1"
+    used="$(swap_used_kb "$dev")"
+    if [ "$used" -eq 0 ]; then
+        swapoff "$dev" 2>/dev/null || true
+        return 0
+    fi
+    avail="$(mem_available_kb)"
+    # Require at least 32 MiB headroom above currently swapped pages
+    need=$((used + 32768))
+    if [ "$avail" -lt "$need" ]; then
+        echo "ERROR: refusing unsafe swapoff on ${dev}: swap_used=${used} KiB, reclaimable_mem=${avail} KiB (need >= ${need} KiB)" >&2
+        return 1
+    fi
+    swapoff "$dev"
+}
+
+cmd_status() {
+    zram_active=false
+    zram_disksize=0
+    zram_orig=0
+    zram_compr=0
+    zram_algo="$ZRAM_ALGO"
+    if [ -d /sys/block/zram0 ]; then
+        zram_disksize="$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)"
+        if [ "$zram_disksize" -gt 0 ]; then
+            zram_active=true
+        fi
+        zram_orig="$(cat /sys/block/zram0/orig_data_size 2>/dev/null || echo 0)"
+        zram_compr="$(cat /sys/block/zram0/compr_data_size 2>/dev/null || echo 0)"
+        if [ -f /sys/block/zram0/comp_algorithm ]; then
+            zram_algo="$(cat /sys/block/zram0/comp_algorithm 2>/dev/null | tr -d '[]' | awk '{print $1}')"
+        fi
+    fi
+    swappiness_cur="$(cat /proc/sys/vm/swappiness 2>/dev/null || echo 60)"
+    zram_used_kb="$(swap_used_kb /dev/zram0)"
+    disk_used_kb="$(swap_used_kb "$DISK_SWAP_PATH")"
+    cat <<EOF
+{"zram_supported":$([ -e /sys/block/zram0 ] && echo true || echo false),"zram_active":${zram_active},"zram_config_enabled":$([ "$ZRAM_ENABLED" = "1" ] && echo true || echo false),"zram_size_mb":${ZRAM_SIZE_MB},"zram_disksize_bytes":${zram_disksize},"zram_orig_bytes":${zram_orig},"zram_compr_bytes":${zram_compr},"zram_used_kb":${zram_used_kb},"zram_algo":"${zram_algo}","swappiness":${swappiness_cur},"disk_swap_enabled":$([ "$DISK_SWAP_ENABLED" = "1" ] && echo true || echo false),"disk_swap_size_mb":${DISK_SWAP_SIZE_MB},"disk_swap_used_kb":${disk_used_kb}}
+EOF
+}
+
+cmd_apply() {
+    # Validate swappiness (0..100)
+    if [ "$SWAPPINESS" -ge 0 ] && [ "$SWAPPINESS" -le 100 ]; then
+        echo "$SWAPPINESS" > /proc/sys/vm/swappiness 2>/dev/null || true
+    fi
+
+    # 1. ZRAM
+    if [ "$ZRAM_ENABLED" = "1" ] && [ "$ZRAM_SIZE_MB" -gt 0 ]; then
+        if [ -e /dev/zram0 ] && [ -d /sys/block/zram0 ]; then
+            cur_sz="$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)"
+            want_sz=$((ZRAM_SIZE_MB * 1024 * 1024))
+            if [ "$cur_sz" -ne "$want_sz" ]; then
+                if grep -q "^/dev/zram0 " /proc/swaps 2>/dev/null; then
+                    safe_swapoff /dev/zram0
+                fi
+                echo 1 > /sys/block/zram0/reset 2>/dev/null || true
+                if [ -f /sys/block/zram0/comp_algorithm ]; then
+                    echo "$ZRAM_ALGO" > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+                fi
+                echo "$want_sz" > /sys/block/zram0/disksize
+                mkswap /dev/zram0 >/dev/null
+                swapon -p "$ZRAM_PRIORITY" /dev/zram0
+            elif ! grep -q "^/dev/zram0 " /proc/swaps 2>/dev/null; then
+                mkswap /dev/zram0 >/dev/null
+                swapon -p "$ZRAM_PRIORITY" /dev/zram0
+            fi
+        else
+            echo "[korra-zram] WARN: zram0 not available in kernel" >&2
+        fi
+    else
+        if grep -q "^/dev/zram0 " /proc/swaps 2>/dev/null; then
+            safe_swapoff /dev/zram0
+            echo 1 > /sys/block/zram0/reset 2>/dev/null || true
+        fi
+    fi
+
+    # 2. Optional SSD swap file
+    if [ "$DISK_SWAP_ENABLED" = "1" ] && [ "$DISK_SWAP_SIZE_MB" -gt 0 ]; then
+        mnt="$(dirname "$DISK_SWAP_PATH")"
+        if [ -d "$mnt" ] && mountpoint -q /mnt/data 2>/dev/null; then
+            want_bytes=$((DISK_SWAP_SIZE_MB * 1024 * 1024))
+            cur_bytes=0
+            [ -f "$DISK_SWAP_PATH" ] && cur_bytes="$(stat -c%s "$DISK_SWAP_PATH" 2>/dev/null || echo 0)"
+            if [ "$cur_bytes" -ne "$want_bytes" ]; then
+                if grep -q "^${DISK_SWAP_PATH} " /proc/swaps 2>/dev/null; then
+                    safe_swapoff "$DISK_SWAP_PATH"
+                fi
+                rm -f "$DISK_SWAP_PATH"
+                dd if=/dev/zero of="$DISK_SWAP_PATH" bs=1M count="$DISK_SWAP_SIZE_MB" status=none
+                chmod 600 "$DISK_SWAP_PATH"
+                mkswap "$DISK_SWAP_PATH" >/dev/null
+            fi
+            if ! grep -q "^${DISK_SWAP_PATH} " /proc/swaps 2>/dev/null; then
+                swapon -p "$DISK_SWAP_PRIORITY" "$DISK_SWAP_PATH"
+            fi
+        fi
+    else
+        if grep -q "^${DISK_SWAP_PATH} " /proc/swaps 2>/dev/null; then
+            safe_swapoff "$DISK_SWAP_PATH"
+        fi
+    fi
+}
+
+case "${1:-status}" in
+  status) cmd_status ;;
+  apply|start) cmd_apply ;;
+  stop)
+    grep -q "^/dev/zram0 " /proc/swaps 2>/dev/null && safe_swapoff /dev/zram0 || true
+    grep -q "^${DISK_SWAP_PATH} " /proc/swaps 2>/dev/null && safe_swapoff "$DISK_SWAP_PATH" || true
+    ;;
+  *)
+    echo "Usage: $0 {status|apply|start|stop}" >&2
+    exit 1
+    ;;
+esac

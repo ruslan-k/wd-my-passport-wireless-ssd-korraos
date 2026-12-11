@@ -18,6 +18,7 @@ if [ ! -d "${BR_SRC}" ]; then
     tar -xf "${BUILD_BASE}/buildroot-${BR_VERSION}.tar.xz" -C "${BUILD_BASE}"
 fi
 
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export BR2_EXTERNAL="${REPO_ROOT}/buildroot-external"
 export BR2_DL_DIR="${BR_DL}"
 

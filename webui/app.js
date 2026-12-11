@@ -1,0 +1,253 @@
+(() => {
+  const I18N = {
+    en: {
+      login_sub: 'Portable NAS · WD My Passport Wireless SSD', sign_in: 'Sign In',
+      nav_dashboard: 'Dashboard', nav_files: 'Files', nav_storage: 'Storage',
+      nav_network: 'Network', nav_import: 'SD / USB Import', nav_system: 'System & ZRAM',
+      theme_toggle: 'Theme', card_cpu: 'CPU & Load', card_ram: 'Memory (RAM)',
+      card_storage: 'SSD Storage', card_power: 'Battery & Thermal', card_zram: 'ZRAM & Swap',
+      card_net: 'Network I/O', btn_up: 'Up', btn_mkdir: 'New Folder', btn_upload: 'Upload',
+      col_name: 'Name', col_size: 'Size', col_actions: 'Actions',
+      storage_title: 'Internal SSD & Filesystem', network_title: 'Wi-Fi & Interfaces',
+      network_hint: 'Dual-band 5 GHz (8811au) + 2.4 GHz (8189es). Persistent profiles live in /config/korraos/network/.',
+      import_title: 'SD / USB Card Import', import_hint: 'Hardware SD Copy button or manual import into /mnt/data/Imports.',
+      zram_title: 'ZRAM & Swap Configuration', zram_enable: 'Enable ZRAM', zram_size: 'ZRAM Size (MiB)',
+      dswap_enable: 'Enable SSD Swap File', dswap_size: 'SSD Swap Size (MiB)', btn_apply: 'Apply',
+      power_title: 'Device Power Control', power_hint: 'Safe sync + MCU power rail control.',
+      btn_reboot: 'Reboot', btn_poweroff: 'Power Off'
+    },
+    ru: {
+      login_sub: 'Портативный NAS · WD My Passport Wireless SSD', sign_in: 'Войти',
+      nav_dashboard: 'Панель', nav_files: 'Файлы', nav_storage: 'Накопитель',
+      nav_network: 'Сеть', nav_import: 'Импорт SD / USB', nav_system: 'Система и ZRAM',
+      theme_toggle: 'Тема', card_cpu: 'Процессор и нагрузка', card_ram: 'Оперативная память',
+      card_storage: 'SSD Накопитель', card_power: 'Батарея и температура', card_zram: 'ZRAM и Swap',
+      card_net: 'Сетевой трафик', btn_up: 'Наверх', btn_mkdir: 'Новая папка', btn_upload: 'Загрузить',
+      col_name: 'Имя', col_size: 'Размер', col_actions: 'Действия',
+      storage_title: 'Внутренний SSD и файловая система', network_title: 'Wi-Fi и интерфейсы',
+      network_hint: 'Двухдиапазонный Wi-Fi 5 ГГц (8811au) + 2.4 ГГц (8189es). Конфигурация в /config/korraos/network/.',
+      import_title: 'Импорт с SD / USB', import_hint: 'Кнопка SD Copy или ручной импорт в /mnt/data/Imports.',
+      zram_title: 'Настройки ZRAM и Swap', zram_enable: 'Включить ZRAM', zram_size: 'Размер ZRAM (МиБ)',
+      dswap_enable: 'Включить swap-файл на SSD', dswap_size: 'Размер swap-файла (МиБ)', btn_apply: 'Применить',
+      power_title: 'Управление питанием', power_hint: 'Безопасная синхронизация и управление питанием MCU.',
+      btn_reboot: 'Перезагрузить', btn_poweroff: 'Выключить'
+    }
+  };
+
+  let lang = localStorage.getItem('korra_lang') || (navigator.language.startsWith('ru') ? 'ru' : 'en');
+  let curPath = '/';
+  let timer = null;
+
+  const $ = (id) => document.getElementById(id);
+  const fmtBytes = (b) => {
+    if (!b || b < 0) return '0 B';
+    const u = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    let i = 0; while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
+    return `${b.toFixed(i >= 3 ? 2 : 1)} ${u[i]}`;
+  };
+  const fmtUptime = (s) => {
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+    return h > 0 ? `${h}h ${m}m` : `${m}m`;
+  };
+
+  function applyI18n() {
+    const d = I18N[lang] || I18N.en;
+    document.querySelectorAll('[data-i18n]').forEach((el) => {
+      const k = el.getAttribute('data-i18n');
+      if (d[k]) el.textContent = d[k];
+    });
+  }
+
+  async function api(url, opts = {}) {
+    const r = await fetch(url, opts);
+    if (r.status === 401) { showLogin(); throw new Error('auth'); }
+    return r.json();
+  }
+
+  function showLogin() {
+    clearInterval(timer);
+    $('app').classList.add('hidden');
+    $('login-screen').classList.remove('hidden');
+  }
+
+  function showApp() {
+    $('login-screen').classList.add('hidden');
+    $('app').classList.remove('hidden');
+    refreshOverview();
+    refreshMemory();
+    timer = setInterval(refreshOverview, 5000);
+  }
+
+  async function refreshOverview() {
+    try {
+      const d = await api('/api/system/overview');
+      $('val-load').textContent = d.load.map((v) => v.toFixed(2)).join(' / ');
+      $('sub-cpu').textContent = `${Math.round((d.cpu_khz || 0) / 1000)} MHz · ${d.hostname}`;
+
+      const ramUsedMb = (d.mem.used_kb / 1024).toFixed(1);
+      const ramTotMb = (d.mem.total_kb / 1024).toFixed(0);
+      const ramPct = d.mem.total_kb ? Math.min(100, Math.round((d.mem.used_kb / d.mem.total_kb) * 100)) : 0;
+      $('val-ram').textContent = `${ramUsedMb} / ${ramTotMb} MiB`;
+      $('bar-ram').style.width = `${ramPct}%`;
+      $('sub-ram').textContent = `Cache ${(d.mem.cached_kb / 1024).toFixed(0)} MiB · Free ${(d.mem.free_kb / 1024).toFixed(0)} MiB`;
+
+      const ssdPct = d.storage.total_bytes ? Math.min(100, Math.round((d.storage.used_bytes / d.storage.total_bytes) * 100)) : 0;
+      $('val-ssd').textContent = d.storage.mounted ? `${fmtBytes(d.storage.free_bytes)} free` : 'Unmounted';
+      $('bar-ssd').style.width = `${ssdPct}%`;
+      $('sub-ssd').textContent = `${fmtBytes(d.storage.used_bytes)} / ${fmtBytes(d.storage.total_bytes)}`;
+      $('storage-detail').textContent = JSON.stringify(d.storage, null, 2);
+
+      const hw = d.hardware || {};
+      const bat = hw.battery_percent >= 0 ? `${hw.battery_percent}%` : 'n/a';
+      const chg = hw.charging ? 'Charging' : 'Battery';
+      $('val-bat').textContent = `${bat} (${chg})`;
+      const temps = (hw.temp_c || []).join(' / ');
+      $('sub-bat').textContent = `${hw.battery_mv || 0} mV · Temps: ${temps} °C · MCU ${hw.mcu_version || 'n/a'}`;
+      $('pill-bat').textContent = `BAT ${bat}`;
+      $('pill-temp').textContent = `${(hw.temp_c && hw.temp_c[0]) || '--'}°C`;
+      $('pill-up').textContent = `up ${fmtUptime(d.uptime_s || 0)}`;
+
+      $('val-swap').textContent = `${(d.mem.swap_used_kb / 1024).toFixed(1)} / ${(d.mem.swap_total_kb / 1024).toFixed(0)} MiB`;
+      $('val-net').textContent = `↓ ${fmtBytes(d.network.rx_bytes)}`;
+      $('sub-net').textContent = `↑ ${fmtBytes(d.network.tx_bytes)}`;
+      $('net-detail').textContent = `RX: ${fmtBytes(d.network.rx_bytes)}   TX: ${fmtBytes(d.network.tx_bytes)}`;
+    } catch (_) {}
+  }
+
+  async function refreshMemory() {
+    try {
+      const m = await api('/api/memory/status');
+      $('z-en').checked = !!m.zram_config_enabled;
+      if (m.zram_size_mb !== undefined) $('z-mb').value = m.zram_size_mb;
+      if (m.swappiness !== undefined) $('z-swap').value = m.swappiness;
+      $('d-en').checked = !!m.disk_swap_enabled;
+      if (m.disk_swap_size_mb !== undefined) $('d-mb').value = m.disk_swap_size_mb;
+      $('sub-swap').textContent = `ZRAM: ${m.zram_active ? 'active' : 'off'} (${m.zram_algo || 'lzo'}) · swappiness ${m.swappiness}`;
+    } catch (_) {}
+  }
+
+  async function loadFiles(path) {
+    curPath = path || '/';
+    $('fm-crumb').textContent = curPath;
+    const d = await api(`/api/files/list?path=${encodeURIComponent(curPath)}&offset=0&limit=200`);
+    const tb = $('fm-body');
+    tb.innerHTML = '';
+    (d.entries || []).sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === 'dir' ? -1 : 1)).forEach((e) => {
+      const tr = document.createElement('tr');
+      const full = curPath === '/' ? `/${e.name}` : `${curPath}/${e.name}`;
+      const tdN = document.createElement('td');
+      const a = document.createElement('a');
+      a.textContent = (e.type === 'dir' ? '📁 ' : '📄 ') + e.name;
+      a.onclick = () => {
+        if (e.type === 'dir') loadFiles(full);
+        else window.location = `/api/files/download?path=${encodeURIComponent(full)}`;
+      };
+      tdN.appendChild(a);
+      const tdS = document.createElement('td');
+      tdS.textContent = e.type === 'dir' ? '—' : fmtBytes(e.size);
+      const tdA = document.createElement('td');
+      const del = document.createElement('button');
+      del.className = 'btn ghost sm';
+      del.textContent = '×';
+      del.onclick = async () => {
+        if (!confirm(`Delete ${e.name}?`)) return;
+        await api('/api/files/delete', { method: 'POST', body: JSON.stringify({ path: full }) });
+        loadFiles(curPath);
+      };
+      tdA.appendChild(del);
+      tr.append(tdN, tdS, tdA);
+      tb.appendChild(tr);
+    });
+  }
+
+  // Navigation & controls
+  document.querySelectorAll('#nav button').forEach((btn) => {
+    btn.onclick = () => {
+      document.querySelectorAll('#nav button').forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('.tab').forEach((t) => t.classList.remove('active'));
+      btn.classList.add('active');
+      const tab = btn.dataset.tab;
+      $(`tab-${tab}`).classList.add('active');
+      $('page-title').textContent = btn.textContent;
+      if (tab === 'files') loadFiles(curPath);
+      if (tab === 'system') refreshMemory();
+    };
+  });
+
+  $('btn-theme').onclick = () => {
+    const cur = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+    document.documentElement.dataset.theme = cur;
+    localStorage.setItem('korra_theme', cur);
+  };
+  const savedTheme = localStorage.getItem('korra_theme');
+  if (savedTheme) document.documentElement.dataset.theme = savedTheme;
+
+  $('btn-lang').onclick = () => {
+    lang = lang === 'en' ? 'ru' : 'en';
+    localStorage.setItem('korra_lang', lang);
+    applyI18n();
+  };
+
+  $('fm-up').onclick = () => {
+    if (curPath === '/') return;
+    const p = curPath.replace(/\/[^/]+$/, '') || '/';
+    loadFiles(p);
+  };
+  $('fm-mkdir').onclick = async () => {
+    const name = prompt('Folder name:');
+    if (!name) return;
+    const full = curPath === '/' ? `/${name}` : `${curPath}/${name}`;
+    await api('/api/files/mkdir', { method: 'POST', body: JSON.stringify({ path: full }) });
+    loadFiles(curPath);
+  };
+  $('fm-upload').onchange = (ev) => {
+    const f = ev.target.files[0];
+    if (!f) return;
+    const full = curPath === '/' ? `/${f.name}` : `${curPath}/${f.name}`;
+    const xhr = new XMLHttpRequest();
+    $('fm-prog').classList.remove('hidden');
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) $('fm-prog-fill').style.width = `${Math.round((e.loaded / e.total) * 100)}%`;
+    };
+    xhr.onload = () => { $('fm-prog').classList.add('hidden'); loadFiles(curPath); };
+    xhr.open('POST', `/api/files/upload?path=${encodeURIComponent(full)}`);
+    xhr.send(f);
+  };
+
+  $('zram-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const res = await api('/api/memory/apply', {
+      method: 'POST',
+      body: JSON.stringify({
+        zram_enabled: $('z-en').checked ? 1 : 0,
+        zram_size_mb: Number($('z-mb').value),
+        swappiness: Number($('z-swap').value),
+        disk_swap_enabled: $('d-en').checked ? 1 : 0,
+        disk_swap_size_mb: Number($('d-mb').value)
+      })
+    });
+    $('zram-msg').textContent = res.ok ? 'Saved & applied.' : `Failed: ${res.error || 'error'}`;
+    refreshMemory();
+  };
+
+  $('btn-reboot').onclick = async () => {
+    if (confirm('Reboot KorraOS?')) await api('/api/system/power', { method: 'POST', body: JSON.stringify({ action: 'reboot' }) });
+  };
+  $('btn-poweroff').onclick = async () => {
+    if (confirm('Power off KorraOS?')) await api('/api/system/power', { method: 'POST', body: JSON.stringify({ action: 'poweroff' }) });
+  };
+
+  $('login-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const r = await fetch('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username: $('login-user').value, password: $('login-pass').value })
+    });
+    const d = await r.json();
+    if (d.ok) { $('login-err').classList.add('hidden'); showApp(); }
+    else { $('login-err').textContent = 'Invalid credentials'; $('login-err').classList.remove('hidden'); }
+  };
+
+  applyI18n();
+  fetch('/api/auth/status').then((r) => r.json()).then((d) => d.authenticated ? showApp() : showLogin()).catch(showLogin);
+})();

@@ -75,6 +75,15 @@ BR2_PACKAGE_CA_CERTIFICATES=y
 BR2_PACKAGE_LIBCURL=y
 BR2_PACKAGE_LIBCURL_CURL=y
 
+# Download mirror & fast IPv4 timeouts (avoids Savannah/IPv6 stalls)
+BR2_WGET="wget -nd -t 2 --timeout=15 -4"
+BR2_PRIMARY_SITE="https://sources.buildroot.net"
+BR2_PRIMARY_SITE_ONLY=n
+
+# KorraOS native daemons
+BR2_PACKAGE_KORRA_HWD=y
+BR2_PACKAGE_KORRA_WEBD=y
+
 # Rootfs output
 BR2_TARGET_ROOTFS_TAR=y
 BR2_TARGET_ROOTFS_TAR_GZIP=y

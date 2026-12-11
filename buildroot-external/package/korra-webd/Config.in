@@ -1,0 +1,5 @@
+config BR2_PACKAGE_KORRA_WEBD
+	bool "korra-webd"
+	help
+	  Ultra-lightweight native C HTTP/REST backend and modern offline Web UI
+	  for KorraOS (WD My Passport Wireless SSD).
