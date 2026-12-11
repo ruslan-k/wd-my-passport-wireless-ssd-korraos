@@ -18,6 +18,10 @@
 |---|---|
 | ![Network](docs/screenshots/05-network.png) | ![System](docs/screenshots/07-system.png) |
 
+| Хранилище (8 ТБ EXT4, SMART и TRIM) | Импорт с SD / USB |
+|---|---|
+| ![Storage](docs/screenshots/04-storage.png) | ![Import](docs/screenshots/06-import.png) |
+
 ## Измеренное сравнение: сток WD 1.04.17 vs живая KorraOS (8 ТБ SSD)
 
 | Показатель | Сток WD 1.04.17 | Живая KorraOS (Slot B `/dev/sdd2`) |

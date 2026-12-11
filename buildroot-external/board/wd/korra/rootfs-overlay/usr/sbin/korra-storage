@@ -18,14 +18,20 @@ cmd_info() {
     smart_health="unknown"
     smart_temp="null"
     smart_wear="null"
+    smart_poh="null"
+    smart_realloc="null"
     if command -v smartctl >/dev/null 2>&1 && [ -b /dev/sda ]; then
         sm="$(smartctl -d sat -H -A /dev/sda 2>/dev/null || true)"
-        echo "$sm" | grep -qi "PASSED" && smart_health="PASSED"
-        echo "$sm" | grep -qi "FAILED" && smart_health="FAILED"
-        t="$(echo "$sm" | awk '/Temperature_Cel|Airflow_Temperature/ {print $10; exit}')"
+        echo "$sm" | grep -qi "overall-health.*PASSED" && smart_health="PASSED"
+        echo "$sm" | grep -qi "overall-health.*FAILED" && smart_health="FAILED"
+        t="$(echo "$sm" | awk '/Temperature_Cel|Airflow_Temperature/ {print $10+0; exit}')"
         [ -n "$t" ] && smart_temp="$t"
-        w="$(echo "$sm" | awk '/Wear_Leveling_Count/ {print $4; exit}')"
+        w="$(echo "$sm" | awk '/Wear_Leveling_Count/ {print $4+0; exit}')"
         [ -n "$w" ] && smart_wear="$w"
+        poh="$(echo "$sm" | awk '/Power_On_Hours/ {print $10+0; exit}')"
+        [ -n "$poh" ] && smart_poh="$poh"
+        re="$(echo "$sm" | awk '/Reallocated_Sector_Ct/ {print $10+0; exit}')"
+        [ -n "$re" ] && smart_realloc="$re"
     fi
 
     trim_supported=false
@@ -33,9 +39,11 @@ cmd_info() {
         hdparm -I /dev/sda 2>/dev/null | grep -qi "TRIM supported" && trim_supported=true
     fi
 
-    data_fstype="$(blkid -s TYPE -o value /dev/sda2 2>/dev/null || echo unknown)"
-    printf '"smart":{"health":"%s","temp_c":%s,"wear_level":%s},"trim_supported":%s,"data_fstype":"%s"}\n' \
-        "$smart_health" "$smart_temp" "$smart_wear" "$trim_supported" "$data_fstype"
+    data_fstype="$(awk '$2 == "/mnt/data" {print $3; exit}' /proc/mounts 2>/dev/null || true)"
+    [ -n "$data_fstype" ] || data_fstype="$(blkid /dev/sda2 2>/dev/null | sed -n 's/.*TYPE="\([^"]*\)".*/\1/p' | head -n1)"
+    [ -n "$data_fstype" ] || data_fstype="unknown"
+    printf '"smart":{"health":"%s","temp_c":%s,"wear_level_pct":%s,"power_on_hours":%s,"reallocated_sectors":%s},"trim_supported":%s,"data_fstype":"%s"}\n' \
+        "$smart_health" "$smart_temp" "$smart_wear" "$smart_poh" "$smart_realloc" "$trim_supported" "$data_fstype"
 }
 
 case "${1:-info}" in

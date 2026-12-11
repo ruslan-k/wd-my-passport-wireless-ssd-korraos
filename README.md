@@ -18,6 +18,10 @@
 |---|---|
 | ![Network](docs/screenshots/05-network.png) | ![System](docs/screenshots/07-system.png) |
 
+| Storage (8 TB EXT4, SMART & TRIM) | SD / USB Card Import |
+|---|---|
+| ![Storage](docs/screenshots/04-storage.png) | ![Import](docs/screenshots/06-import.png) |
+
 ## Measured Comparison: Stock WD 1.04.17 vs Live KorraOS (8 TB SSD)
 
 | Metric | Stock WD 1.04.17 | Live KorraOS (Slot B `/dev/sdd2`) |
