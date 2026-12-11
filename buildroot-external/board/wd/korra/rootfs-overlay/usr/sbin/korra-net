@@ -1,5 +1,5 @@
 #!/bin/sh
-# korra-net — Safe Wi-Fi AP / Client (STA) / Dual-band manager & network recovery
+# korra-net — Dual-band AP + Client (STA) Wi-Fi manager & network recovery
 # Config: /config/korraos/network/wifi.conf
 set -eu
 
@@ -7,12 +7,13 @@ CFG_DIR="${KORRA_CFG_DIR:-/config/korraos}/network"
 CFG_FILE="${CFG_DIR}/wifi.conf"
 
 MODE="ap"
-AP_SSID="KorraOS-AP"
+AP_SSID="KorraOS"
 AP_PASS="korraos1234"
 AP_BAND="5g"
 AP_IP="192.168.60.1"
 STA_SSID=""
 STA_PASS=""
+STA_BAND="5g"
 
 [ -f "$CFG_FILE" ] && . "$CFG_FILE"
 
@@ -28,77 +29,231 @@ find_iface_by_band() {
         if [ "$want" = "5g" ] && [ "$has5" = "1" ]; then echo "$iface"; return 0; fi
         if [ "$want" = "2g" ] && [ "$has5" = "0" ]; then echo "$iface"; return 0; fi
     done
-    for d in /sys/class/net/wlan*; do
-        [ -d "$d" ] && basename "$d" && return 0
-    done
     return 1
+}
+
+find_sta_iface() {
+    want="${1:-5g}"
+    find_iface_by_band "$want" || find_iface_by_band 5g || find_iface_by_band 2g || true
+}
+
+get_iface_ip() {
+    iface="$1"
+    [ -n "$iface" ] || return 0
+    ip -4 addr show dev "$iface" 2>/dev/null | awk '/inet /{sub(/\/.*/, "", $2); print $2; exit}'
+}
+
+write_cfg() {
+    mkdir -p "$CFG_DIR"
+    chmod 0700 "$CFG_DIR"
+    s_esc() { printf '%s' "$1" | sed "s/'/'\\\\''/g"; }
+    cat > "$CFG_FILE" <<EOF
+MODE='$(s_esc "$MODE")'
+AP_SSID='$(s_esc "$AP_SSID")'
+AP_PASS='$(s_esc "$AP_PASS")'
+AP_BAND='$(s_esc "$AP_BAND")'
+AP_IP='$(s_esc "$AP_IP")'
+STA_SSID='$(s_esc "$STA_SSID")'
+STA_PASS='$(s_esc "$STA_PASS")'
+STA_BAND='$(s_esc "$STA_BAND")'
+EOF
+    chmod 0600 "$CFG_FILE"
+    sync
+}
+
+stop_sta() {
+    for pf in /run/udhcpc.pid /run/wpa.pid; do
+        if [ -f "$pf" ]; then
+            kill "$(cat "$pf")" 2>/dev/null || true
+            rm -f "$pf"
+        fi
+    done
+    rm -f /run/wpa_supplicant.conf
+}
+
+start_sta_only() {
+    [ -n "$STA_SSID" ] || return 0
+    band="${STA_BAND:-5g}"
+    iface="$(find_sta_iface "$band")"
+    [ -n "$iface" ] || return 1
+
+    # Free the chosen radio from hostapd so STA locks to the upstream AP's channel,
+    # while keeping the OTHER band's AP alive on br0 (192.168.60.1)!
+    if [ "$band" = "5g" ] && [ -f /run/hostapd-5g.pid ]; then
+        kill "$(cat /run/hostapd-5g.pid)" 2>/dev/null || true
+        rm -f /run/hostapd-5g.pid
+        brctl delif br0 "$iface" 2>/dev/null || true
+        sleep 1
+    elif [ "$band" = "2g" ] && [ -f /run/hostapd-2g.pid ]; then
+        kill "$(cat /run/hostapd-2g.pid)" 2>/dev/null || true
+        rm -f /run/hostapd-2g.pid
+        brctl delif br0 "$iface" 2>/dev/null || true
+        sleep 1
+    fi
+
+    stop_sta
+    ip addr flush dev "$iface" 2>/dev/null || true
+    ip link set "$iface" down 2>/dev/null || true
+    iw dev "$iface" set type managed 2>/dev/null || true
+    ip link set "$iface" up || true
+
+    umask 077
+    wpa_esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+    if [ -n "$STA_PASS" ]; then
+        cat > /run/wpa_supplicant.conf <<EOF
+ctrl_interface=/var/run/wpa_supplicant
+network={
+    ssid="$(wpa_esc "$STA_SSID")"
+    psk="$(wpa_esc "$STA_PASS")"
+    key_mgmt=WPA-PSK
+}
+EOF
+    else
+        cat > /run/wpa_supplicant.conf <<EOF
+ctrl_interface=/var/run/wpa_supplicant
+network={
+    ssid="$(wpa_esc "$STA_SSID")"
+    key_mgmt=NONE
+}
+EOF
+    fi
+    chmod 0600 /run/wpa_supplicant.conf
+
+    wpa_supplicant -B -i "$iface" -D nl80211 -c /run/wpa_supplicant.conf -P /run/wpa.pid >/dev/null 2>&1 || true
+    udhcpc -i "$iface" -s /usr/share/udhcpc/default.script -b -p /run/udhcpc.pid -x hostname:korraos >/dev/null 2>&1 || true
+    echo "$iface" > /run/korra-sta-iface
 }
 
 cmd_status() {
     ifaces="$(ip -br addr 2>/dev/null | awk '$1 != "lo" {printf "%s%s:%s:%s", (n++?",":""), $1, $2, $3}')"
     clients=0
-    [ -f /var/lib/misc/dnsmasq.leases ] && clients="$(wc -l < /var/lib/misc/dnsmasq.leases | tr -d ' ')"
-    cat <<EOF
-{"mode":"${MODE}","ap_ssid":"${AP_SSID}","ap_band":"${AP_BAND}","ap_ip":"${AP_IP}","sta_ssid":"${STA_SSID}","clients":${clients},"interfaces":"${ifaces}"}
-EOF
+    [ -f /run/dnsmasq.leases ] && clients="$(wc -l < /run/dnsmasq.leases | tr -d ' ')"
+    sta_if="$(cat /run/korra-sta-iface 2>/dev/null || true)"
+    [ -n "$sta_if" ] || sta_if="$(find_sta_iface "${STA_BAND:-5g}")"
+    sta_ip=""
+    sta_conn="false"
+    if [ -n "$STA_SSID" ] && [ -n "$sta_if" ]; then
+        sta_ip="$(get_iface_ip "$sta_if")"
+        [ -n "$sta_ip" ] && sta_conn="true"
+    fi
+    j_esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+    printf '{"ok":true,"mode":"%s","ap_ssid":"%s","ap_band":"%s","ap_ip":"%s","sta_ssid":"%s","sta_band":"%s","sta_iface":"%s","sta_ip":"%s","sta_connected":%s,"clients":%s,"interfaces":"%s"}\n' \
+        "$(j_esc "$MODE")" "$(j_esc "$AP_SSID")" "$(j_esc "$AP_BAND")" "$(j_esc "$AP_IP")" \
+        "$(j_esc "$STA_SSID")" "$(j_esc "${STA_BAND:-5g}")" "$(j_esc "$sta_if")" "$(j_esc "$sta_ip")" \
+        "$sta_conn" "$clients" "$(j_esc "$ifaces")"
+}
+
+scan_one() {
+    iface="$1"
+    [ -d "/sys/class/net/$iface" ] || return 0
+    ip link set "$iface" up 2>/dev/null || true
+    iw dev "$iface" scan 2>/dev/null | awk '
+        /^BSS / {
+            if (ssid != "" && ssid !~ /^\\x00/) {
+                band = (freq + 0 >= 4900) ? "5g" : "2g"
+                print ssid "\t" sig "\t" freq "\t" band
+            }
+            ssid=""; sig=""; freq=""
+        }
+        /freq:/ { freq=$2 }
+        /signal:/ { sig=$2 }
+        /SSID:/ { sub(/^[[:space:]]*SSID:[[:space:]]*/, ""); ssid=$0 }
+        END {
+            if (ssid != "" && ssid !~ /^\\x00/) {
+                band = (freq + 0 >= 4900) ? "5g" : "2g"
+                print ssid "\t" sig "\t" freq "\t" band
+            }
+        }
+    '
 }
 
 cmd_scan() {
-    iface="$(find_iface_by_band 2g || find_iface_by_band 5g || true)"
-    if [ -z "$iface" ]; then
-        echo '{"ok":false,"networks":[]}'
-        return 0
-    fi
-    ip link set "$iface" up 2>/dev/null || true
-    printf '{"ok":true,"iface":"%s","networks":[' "$iface"
-    iw dev "$iface" scan 2>/dev/null | awk '
-        /^BSS / { if (ssid != "") printf "%s{\"ssid\":\"%s\",\"signal\":\"%s\",\"freq\":\"%s\"}", (c++?",":""), ssid, sig, freq; ssid=""; sig=""; freq="" }
-        /freq:/ { freq=$2 }
-        /signal:/ { sig=$2 }
-        /SSID:/ { sub(/^[[:space:]]*SSID:[[:space:]]*/, ""); gsub(/"/, "\\\""); ssid=$0 }
-        END { if (ssid != "") printf "%s{\"ssid\":\"%s\",\"signal\":\"%s\",\"freq\":\"%s\"}", (c++?",":""), ssid, sig, freq }
-    '
+    IF5="$(find_iface_by_band 5g || true)"
+    IF2="$(find_iface_by_band 2g || true)"
+    tmp="/tmp/korra-scan.$$"
+    : > "$tmp"
+    [ -n "$IF5" ] && scan_one "$IF5" >> "$tmp" || true
+    [ -n "$IF2" ] && scan_one "$IF2" >> "$tmp" || true
+    printf '{"ok":true,"networks":['
+    awk -F'\t' '
+        {
+            key = $1 "|" $4
+            if (!(key in seen)) {
+                seen[key] = 1
+                s = $1; gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s)
+                printf "%s{\"ssid\":\"%s\",\"signal\":\"%s\",\"freq\":\"%s\",\"band\":\"%s\"}", (c++?",":""), s, $2, $3, $4
+            }
+        }
+    ' "$tmp"
     printf ']}\n'
+    rm -f "$tmp"
+}
+
+cmd_connect() {
+    IFS= read -r new_ssid || true
+    IFS= read -r new_pass || true
+    IFS= read -r new_band || true
+    new_ssid="$(printf '%s' "$new_ssid" | tr -d '\r\n')"
+    new_pass="$(printf '%s' "$new_pass" | tr -d '\r\n')"
+    new_band="$(printf '%s' "$new_band" | tr -d '\r\n')"
+    [ -n "$new_ssid" ] || { echo '{"ok":false,"error":"empty_ssid"}'; exit 1; }
+    case "$new_band" in
+        5g|2g) ;;
+        *) new_band="5g" ;;
+    esac
+    if [ -n "$new_pass" ] && { [ "${#new_pass}" -lt 8 ] || [ "${#new_pass}" -gt 63 ]; }; then
+        echo '{"ok":false,"error":"passphrase_length_8_to_63"}'; exit 1
+    fi
+    MODE="ap+sta"
+    STA_SSID="$new_ssid"
+    STA_PASS="$new_pass"
+    STA_BAND="$new_band"
+    write_cfg
+    start_sta_only
+    sta_if="$(cat /run/korra-sta-iface 2>/dev/null || true)"
+    i=0
+    while [ $i -lt 15 ]; do
+        [ -n "$(get_iface_ip "$sta_if")" ] && break
+        sleep 1
+        i=$((i + 1))
+    done
+    cmd_status
+}
+
+cmd_disconnect() {
+    stop_sta
+    rm -f /run/korra-sta-iface
+    MODE="ap"
+    STA_SSID=""
+    STA_PASS=""
+    write_cfg
+    /etc/init.d/S40korra-network restart >/dev/null 2>&1 || true
+    cmd_status
 }
 
 cmd_reset() {
-    mkdir -p "$CFG_DIR"
-    cat > "$CFG_FILE" <<EOF
-MODE="ap"
-AP_SSID="KorraOS-AP"
-AP_PASS="korraos1234"
-AP_BAND="5g"
-AP_IP="192.168.60.1"
-STA_SSID=""
-STA_PASS=""
-EOF
-    sync
-    /etc/init.d/S40korra-network stop 2>/dev/null || true
-    /etc/init.d/S40korra-network start 2>/dev/null || true
+    stop_sta
+    rm -f /run/korra-sta-iface
+    MODE="ap"
+    AP_SSID="KorraOS"
+    AP_PASS="korraos1234"
+    AP_BAND="5g"
+    AP_IP="192.168.60.1"
+    STA_SSID=""
+    STA_PASS=""
+    STA_BAND="5g"
+    write_cfg
+    /etc/init.d/S40korra-network restart >/dev/null 2>&1 || true
     echo '{"ok":true,"reset":true}'
 }
 
-cmd_apply() {
-    /etc/init.d/S40korra-network stop 2>/dev/null || true
-    if [ "$MODE" = "sta" ] && [ -n "$STA_SSID" ]; then
-        iface="$(find_iface_by_band "$AP_BAND" || true)"
-        if [ -n "$iface" ]; then
-            ip link set "$iface" up || true
-            wpa_passphrase "$STA_SSID" "$STA_PASS" > /run/wpa_supplicant.conf 2>/dev/null || true
-            wpa_supplicant -B -i "$iface" -D nl80211 -c /run/wpa_supplicant.conf -P /run/wpa.pid 2>/dev/null || true
-            udhcpc -i "$iface" -b -p /run/udhcpc.pid 2>/dev/null || true
-            echo '{"ok":true,"mode":"sta"}'
-            return 0
-        fi
-    fi
-    /etc/init.d/S40korra-network start 2>/dev/null || true
-    echo '{"ok":true,"mode":"ap"}'
-}
-
 case "${1:-status}" in
-  status) cmd_status ;;
-  scan)   cmd_scan ;;
-  apply)  cmd_apply ;;
-  reset)  cmd_reset ;;
-  *) echo "Usage: $0 {status|scan|apply|reset}" >&2; exit 1 ;;
+  status)     cmd_status ;;
+  scan)       cmd_scan ;;
+  connect)    cmd_connect ;;
+  disconnect) cmd_disconnect ;;
+  start-sta)  start_sta_only ;;
+  apply)      start_sta_only; cmd_status ;;
+  reset)      cmd_reset ;;
+  *) echo "Usage: $0 {status|scan|connect|disconnect|start-sta|apply|reset}" >&2; exit 1 ;;
 esac

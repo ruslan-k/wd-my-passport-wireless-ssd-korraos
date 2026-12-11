@@ -1,6 +1,7 @@
 #!/bin/sh
 # KorraOS Network bring-up: dual-band AP bridge br0 (5 GHz 8811au + 2.4 GHz 8189es)
-# or STA client mode with automatic fallback to AP mode.
+# plus optional concurrent STA uplink (AP+STA mode: one band connects to home Wi-Fi,
+# the other band stays up as local fallback AP on 192.168.60.1).
 # Config: /config/korraos/network/wifi.conf
 
 CFG_FILE="/config/korraos/network/wifi.conf"
@@ -10,6 +11,7 @@ AP_SSID="KorraOS"
 AP_PASS="korraos1234"
 STA_SSID=""
 STA_PASS=""
+STA_BAND="5g"
 
 [ -f "$CFG_FILE" ] && . "$CFG_FILE"
 
@@ -18,7 +20,6 @@ find_band_iface() {
     for d in /sys/class/net/wlan*; do
         [ -d "$d" ] || continue
         iface="$(basename "$d")"
-        # Skip secondary virtual/P2P interfaces (wlan1/wlan3) if primary exists
         phy="$(iw dev "$iface" info 2>/dev/null | awk '/wiphy/{print "phy"$2}')"
         [ -n "$phy" ] || continue
         has5=0
@@ -64,13 +65,14 @@ start_ap() {
         return 0
     fi
 
-    # Create bridge br0 with AP_IP
+    # Create bridge br0 with AP_IP (always keep fallback AP reachable!)
     brctl addbr br0 2>/dev/null || true
     ip link set br0 up || true
     ip addr flush dev br0 || true
     ip addr add "${AP_IP}/24" dev br0 || true
 
-    if [ -n "$IF5" ]; then
+    # Start 5 GHz AP unless 5 GHz radio is dedicated to STA uplink
+    if [ -n "$IF5" ] && ! { [ -n "$STA_SSID" ] && [ "${STA_BAND:-5g}" = "5g" ]; }; then
         echo "[korra] Starting 5 GHz AP on ${IF5} (SSID=${AP_SSID}-5G, ch=40)"
         ip link set "$IF5" up || true
         write_hostapd_conf /run/hostapd-5g.conf "$IF5" "${AP_SSID}-5G" "a" "40"
@@ -79,7 +81,8 @@ start_ap() {
         (sleep 4; [ -w "/proc/net/rtl8821au/${IF5}/chbw_info" ] && echo "40 1 2" > "/proc/net/rtl8821au/${IF5}/chbw_info") &
     fi
 
-    if [ -n "$IF2" ]; then
+    # Start 2.4 GHz AP unless 2.4 GHz radio is dedicated to STA uplink
+    if [ -n "$IF2" ] && ! { [ -n "$STA_SSID" ] && [ "${STA_BAND:-5g}" = "2g" ]; }; then
         echo "[korra] Starting 2.4 GHz AP on ${IF2} (SSID=${AP_SSID}-2G, ch=6)"
         ip link set "$IF2" up || true
         write_hostapd_conf /run/hostapd-2g.conf "$IF2" "${AP_SSID}-2G" "g" "6"
@@ -95,6 +98,11 @@ dhcp-option=6,${AP_IP}
 dhcp-leasefile=/run/dnsmasq.leases
 EOF
     dnsmasq -C /run/dnsmasq.conf -x /run/dnsmasq.pid || echo "[korra] WARN: dnsmasq failed"
+
+    if [ -n "$STA_SSID" ] && [ -x /usr/sbin/korra-net ]; then
+        echo "[korra] Connecting STA (${STA_BAND:-5g}) to ${STA_SSID}..."
+        /usr/sbin/korra-net start-sta || echo "[korra] WARN: STA connect failed"
+    fi
 }
 
 case "$1" in
@@ -114,6 +122,7 @@ case "$1" in
         [ -f "$pf" ] && kill "$(cat "$pf")" 2>/dev/null || true
         rm -f "$pf"
     done
+    rm -f /run/wpa_supplicant.conf /run/korra-sta-iface
     ip link set br0 down 2>/dev/null || true
     brctl delbr br0 2>/dev/null || true
     ;;

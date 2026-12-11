@@ -14,6 +14,10 @@
       pw_cur: 'Current Password', pw_new: 'New Password (min 6)', btn_save: 'Save Password',
       network_title: 'Wi-Fi & Interfaces',
       network_hint: 'Dual-band 5 GHz (8811au) + 2.4 GHz (8189es). Persistent profiles live in /config/korraos/network/.',
+      wifi_join_title: 'Connect to Wi-Fi (Client Uplink)',
+      wifi_join_hint: 'Connects one radio to your router while keeping the other band active as fallback AP (192.168.60.1).',
+      wifi_ssid: 'Network Name (SSID)', wifi_pass: 'Wi-Fi Password', wifi_band: 'Radio Band',
+      btn_connect: 'Connect', btn_disconnect: 'Disconnect',
       import_title: 'SD / USB Card Import', import_hint: 'Hardware SD Copy button or manual import into /mnt/data/Imports.',
       zram_title: 'ZRAM & Swap Configuration', zram_enable: 'Enable ZRAM', zram_size: 'ZRAM Size (MiB)',
       dswap_enable: 'Enable SSD Swap File', dswap_size: 'SSD Swap Size (MiB)', btn_apply: 'Apply',
@@ -38,6 +42,10 @@
       pw_cur: 'Текущий пароль', pw_new: 'Новый пароль (мин. 6)', btn_save: 'Сохранить пароль',
       network_title: 'Wi-Fi и интерфейсы',
       network_hint: 'Двухдиапазонный Wi-Fi 5 ГГц (8811au) + 2.4 ГГц (8189es). Конфигурация в /config/korraos/network/.',
+      wifi_join_title: 'Подключение к Wi-Fi сети',
+      wifi_join_hint: 'Подключает один диапазон к роутеру, оставляя второй как резервную точку доступа (192.168.60.1).',
+      wifi_ssid: 'Имя сети (SSID)', wifi_pass: 'Пароль Wi-Fi', wifi_band: 'Диапазон',
+      btn_connect: 'Подключиться', btn_disconnect: 'Отключиться',
       import_title: 'Импорт с SD / USB', import_hint: 'Кнопка SD Copy или ручной импорт в /mnt/data/Imports.',
       zram_title: 'Настройки ZRAM и Swap', zram_enable: 'Включить ZRAM', zram_size: 'Размер ZRAM (МиБ)',
       dswap_enable: 'Включить swap-файл на SSD', dswap_size: 'Размер swap-файла (МиБ)', btn_apply: 'Применить',
@@ -197,7 +205,15 @@
     try { $('smart-detail').textContent = JSON.stringify(await api('/api/storage/info'), null, 2); } catch (_) {}
   }
   async function refreshNetwork() {
-    try { $('net-detail').textContent = JSON.stringify(await api('/api/network/status'), null, 2); } catch (_) {}
+    try {
+      const d = await api('/api/network/status');
+      $('net-status-detail').textContent = JSON.stringify(d, null, 2);
+      if (d.sta_ssid && !$('sta-ssid').value) $('sta-ssid').value = d.sta_ssid;
+      if (d.sta_band) $('sta-band').value = d.sta_band;
+      if (d.sta_connected && d.sta_ip) {
+        $('wifi-msg').textContent = `Connected to ${d.sta_ssid} — http://${d.sta_ip}/`;
+      }
+    } catch (_) {}
   }
   async function refreshImport() {
     try { $('import-detail').textContent = JSON.stringify(await api('/api/import/status'), null, 2); } catch (_) {}
@@ -234,8 +250,51 @@
 
   $('btn-storage-refresh').onclick = refreshStorage;
   $('btn-net-scan').onclick = async () => {
-    $('net-scan-out').textContent = 'Scanning...';
-    try { $('net-scan-out').textContent = JSON.stringify(await api('/api/network/scan'), null, 2); } catch (_) {}
+    const box = $('net-scan-list');
+    box.textContent = 'Scanning 5 GHz & 2.4 GHz...';
+    try {
+      const res = await api('/api/network/scan');
+      box.textContent = '';
+      const nets = res.networks || [];
+      if (!nets.length) { box.textContent = 'No networks found.'; return; }
+      nets.forEach((n) => {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;padding:3px 0';
+        const lbl = document.createElement('span');
+        lbl.textContent = `${n.ssid} (${(n.band || '').toUpperCase()}, ${n.signal || '?'} dBm)`;
+        const sel = document.createElement('button');
+        sel.type = 'button'; sel.className = 'btn sm'; sel.textContent = 'Select';
+        sel.onclick = () => {
+          $('sta-ssid').value = n.ssid;
+          if (n.band === '5g' || n.band === '2g') $('sta-band').value = n.band;
+          $('sta-pass').focus();
+        };
+        row.append(lbl, sel);
+        box.appendChild(row);
+      });
+    } catch (_) { box.textContent = 'Scan failed.'; }
+  };
+  $('wifi-connect-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    $('wifi-msg').textContent = 'Connecting (up to 15s)...';
+    const res = await api('/api/network/connect', {
+      method: 'POST',
+      body: JSON.stringify({ ssid: $('sta-ssid').value.trim(), password: $('sta-pass').value, band: $('sta-band').value })
+    });
+    if (res.ok && res.sta_connected && res.sta_ip) {
+      $('wifi-msg').textContent = `Connected to ${res.sta_ssid} — http://${res.sta_ip}/`;
+    } else if (res.ok) {
+      $('wifi-msg').textContent = `Saved ${res.sta_ssid}. Waiting for DHCP...`;
+    } else {
+      $('wifi-msg').textContent = `Error: ${res.error || 'connect_failed'}`;
+    }
+    $('net-status-detail').textContent = JSON.stringify(res, null, 2);
+  };
+  $('btn-net-disconnect').onclick = async () => {
+    $('wifi-msg').textContent = 'Disconnecting...';
+    const res = await api('/api/network/disconnect', { method: 'POST' });
+    $('wifi-msg').textContent = res.ok ? 'Disconnected (dual-band AP active).' : 'Failed';
+    refreshNetwork();
   };
   $('btn-import-start').onclick = async () => {
     await api('/api/import/start', { method: 'POST' });

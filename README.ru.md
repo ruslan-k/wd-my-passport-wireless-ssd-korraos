@@ -14,6 +14,10 @@
 |---|---|
 | ![Dashboard RU](docs/screenshots/09-dashboard-ru.png) | ![Files](docs/screenshots/03-files.png) |
 
+| Сеть (AP + подключение к Wi-Fi) | Система, ZRAM и доступ по SSH/SFTP |
+|---|---|
+| ![Network](docs/screenshots/05-network.png) | ![System](docs/screenshots/07-system.png) |
+
 ## Измеренное сравнение: сток WD 1.04.17 vs живая KorraOS (8 ТБ SSD)
 
 | Показатель | Сток WD 1.04.17 | Живая KorraOS (Slot B `/dev/sdd2`) |

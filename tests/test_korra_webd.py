@@ -121,7 +121,13 @@ def main():
             raise AssertionError("Expected 400 for invalid SSH key")
         except urllib.error.HTTPError as e:
             assert e.code == 400
-        print("7. Services/SSH/Storage/Network/Import JSON & SSH key validation: PASS")
+        # Verify short Wi-Fi passphrase is rejected with 400
+        try:
+            op.open(urllib.request.Request(f"{base}/api/network/connect", data=b'{"ssid":"TestNet","password":"short","band":"5g"}', method="POST"))
+            raise AssertionError("Expected 400 for short Wi-Fi password")
+        except urllib.error.HTTPError as e:
+            assert e.code == 400
+        print("7. Services/SSH/Storage/Network/Import JSON & input validation: PASS")
 
         # 8. Change password & verify login with new password
         cp = json.loads(op.open(urllib.request.Request(

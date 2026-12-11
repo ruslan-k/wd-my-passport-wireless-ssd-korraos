@@ -14,6 +14,10 @@
 |---|---|
 | ![Dashboard RU](docs/screenshots/09-dashboard-ru.png) | ![Files](docs/screenshots/03-files.png) |
 
+| Network (Dual-Band AP + Wi-Fi Client Uplink) | System, ZRAM & SSH/SFTP Settings |
+|---|---|
+| ![Network](docs/screenshots/05-network.png) | ![System](docs/screenshots/07-system.png) |
+
 ## Measured Comparison: Stock WD 1.04.17 vs Live KorraOS (8 TB SSD)
 
 | Metric | Stock WD 1.04.17 | Live KorraOS (Slot B `/dev/sdd2`) |

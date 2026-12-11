@@ -124,14 +124,33 @@
     </section>
 
     <section id="tab-network" class="tab">
-      <div class="card">
-        <div class="card-h" data-i18n="network_title">Wi-Fi &amp; Interfaces</div>
-        <p class="muted" data-i18n="network_hint">Dual-band 5 GHz (8811au) + 2.4 GHz (8189es). Persistent profiles live in /config/korraos/network/.</p>
-        <pre id="net-detail" class="mono">Loading...</pre>
-        <div class="actions">
-          <button id="btn-net-scan" class="btn primary sm" data-i18n="btn_scan">Scan Wi-Fi</button>
+      <div class="grid">
+        <div class="card">
+          <div class="card-h" data-i18n="network_title">Wi-Fi &amp; Interfaces</div>
+          <p class="muted" data-i18n="network_hint">Dual-band 5 GHz (8811au) + 2.4 GHz (8189es). Persistent profiles live in /config/korraos/network/.</p>
+          <pre id="net-status-detail" class="mono">Loading...</pre>
+          <div class="actions">
+            <button id="btn-net-scan" class="btn primary sm" data-i18n="btn_scan">Scan Wi-Fi</button>
+          </div>
+          <div id="net-scan-list" class="mono" style="margin-top:8px"></div>
         </div>
-        <pre id="net-scan-out" class="mono muted"></pre>
+        <form id="wifi-connect-form" class="card">
+          <div class="card-h" data-i18n="wifi_join_title">Connect to Wi-Fi (Client Uplink)</div>
+          <p class="muted" data-i18n="wifi_join_hint">Connects one radio to your router while keeping the other band active as fallback AP (192.168.60.1).</p>
+          <label class="field"><span data-i18n="wifi_ssid">Network Name (SSID)</span><input id="sta-ssid" type="text" placeholder="Home_5G" required></label>
+          <label class="field"><span data-i18n="wifi_pass">Wi-Fi Password</span><input id="sta-pass" type="password" placeholder="WPA2 passphrase"></label>
+          <label class="field"><span data-i18n="wifi_band">Radio Band</span>
+            <select id="sta-band">
+              <option value="5g">5 GHz (8811au)</option>
+              <option value="2g">2.4 GHz (8189es)</option>
+            </select>
+          </label>
+          <div class="actions">
+            <button type="submit" class="btn primary sm" data-i18n="btn_connect">Connect</button>
+            <button type="button" id="btn-net-disconnect" class="btn sm danger" data-i18n="btn_disconnect">Disconnect</button>
+          </div>
+          <div id="wifi-msg" class="muted" style="margin-top:6px"></div>
+        </form>
       </div>
     </section>
 

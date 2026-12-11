@@ -494,6 +494,70 @@ static void handle_ssh_add_key(int fd, const char *body) {
     }
 }
 
+static void handle_network_connect(int fd, const char *body) {
+    char ssid[128] = "", pass[128] = "", band[16] = "5g";
+    if (!json_get_str(body, "ssid", ssid, sizeof(ssid)) || ssid[0] == '\0' || strlen(ssid) > 32) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_ssid\"}");
+        return;
+    }
+    (void)json_get_str(body, "password", pass, sizeof(pass));
+    (void)json_get_str(body, "band", band, sizeof(band));
+    if (strcmp(band, "5g") != 0 && strcmp(band, "2g") != 0) strcpy(band, "5g");
+    size_t plen = strlen(pass);
+    if (plen > 0 && (plen < 8 || plen > 63)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"passphrase_length_8_to_63\"}");
+        return;
+    }
+    for (size_t i = 0; ssid[i]; i++) {
+        if ((unsigned char)ssid[i] < 0x20 || ssid[i] == 0x7f) {
+            send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_ssid_chars\"}");
+            return;
+        }
+    }
+    for (size_t i = 0; pass[i]; i++) {
+        if ((unsigned char)pass[i] < 0x20 || pass[i] == 0x7f) {
+            send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_pass_chars\"}");
+            return;
+        }
+    }
+    if (access("/usr/sbin/korra-net", X_OK) != 0) {
+        send_json(fd, 200, "OK", "{\"ok\":true,\"mode\":\"ap+sta\",\"sta_connected\":false}");
+        return;
+    }
+    int in_p[2], out_p[2];
+    if (pipe(in_p) != 0 || pipe(out_p) != 0) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"pipe_failed\"}");
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(in_p[0], STDIN_FILENO);
+        dup2(out_p[1], STDOUT_FILENO);
+        close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+        execl("/usr/sbin/korra-net", "korra-net", "connect", (char *)NULL);
+        _exit(127);
+    }
+    close(in_p[0]); close(out_p[1]);
+    dprintf(in_p[1], "%s\n%s\n%s\n", ssid, pass, band);
+    close(in_p[1]);
+    char out[16384];
+    size_t got = 0;
+    while (got + 1 < sizeof(out)) {
+        ssize_t n = read(out_p[0], out + got, sizeof(out) - 1 - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    out[got] = '\0';
+    close(out_p[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && out[0] == '{') {
+        send_json(fd, 200, "OK", out);
+    } else {
+        send_json(fd, 400, "Bad Request", out[0] == '{' ? out : "{\"ok\":false,\"error\":\"connect_failed\"}");
+    }
+}
+
 static void handle_ssh_del_key(int fd, const char *body) {
     long idx = 0;
     if (!json_get_int(body, "index", &idx) || idx < 1 || idx > 1000) {
@@ -1005,6 +1069,11 @@ static void handle_client(int cfd) {
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/network/scan") == 0) {
         char *argv[] = { "/usr/sbin/korra-net", "scan", NULL };
         handle_exec_json(cfd, argv, "{\"ok\":false,\"networks\":[]}");
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/network/connect") == 0) {
+        handle_network_connect(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/network/disconnect") == 0) {
+        char *argv[] = { "/usr/sbin/korra-net", "disconnect", NULL };
+        handle_exec_json(cfd, argv, "{\"ok\":true,\"mode\":\"ap\",\"sta_connected\":false}");
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/import/status") == 0) {
         char *argv[] = { "/usr/sbin/korra-import", "status", NULL };
         handle_exec_json(cfd, argv, "{\"state\":\"idle\",\"copied\":0,\"skipped\":0,\"failed\":0,\"percent\":0}");
