@@ -1410,10 +1410,14 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         return;
     }
     if (content_len > 0) {
-        size_t copied = body_init_len > (size_t)content_len ? (size_t)content_len : body_init_len;
+        size_t need = (size_t)content_len;
+        if (need >= sizeof(body)) need = sizeof(body) - 1;
+        size_t copied = body_init_len > need ? need : body_init_len;
         memcpy(body, body_init, copied);
-        while (copied < (size_t)content_len) {
-            ssize_t n = read(cfd, body + copied, (size_t)content_len - copied);
+        while (copied < need) {
+            size_t rem = need - copied;
+            if (rem > sizeof(body) - 1 - copied) break;
+            ssize_t n = read(cfd, body + copied, rem);
             if (n <= 0) break;
             copied += (size_t)n;
         }
