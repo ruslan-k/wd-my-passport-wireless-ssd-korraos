@@ -284,7 +284,7 @@ static bool send_hwd_cmd(const char *cmd, char *resp, size_t rsz) {
 static void gen_token(char out[65]) {
     uint8_t rnd[32];
     int fd = open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) { (void)read(fd, rnd, sizeof(rnd)); close(fd); }
+    if (fd >= 0) { ssize_t r = read(fd, rnd, sizeof(rnd)); (void)r; close(fd); }
     else { for (size_t i = 0; i < sizeof(rnd); i++) rnd[i] = (uint8_t)rand(); }
     static const char hex[] = "0123456789abcdef";
     for (int i = 0; i < 32; i++) {
@@ -389,8 +389,8 @@ static void handle_overview(int fd) {
 
     /* Uptime & loadavg */
     double uptime_s = 0.0, l1 = 0.0, l5 = 0.0, l15 = 0.0;
-    if ((f = fopen("/proc/uptime", "r"))) { (void)fscanf(f, "%lf", &uptime_s); fclose(f); }
-    if ((f = fopen("/proc/loadavg", "r"))) { (void)fscanf(f, "%lf %lf %lf", &l1, &l5, &l15); fclose(f); }
+    if ((f = fopen("/proc/uptime", "r"))) { if (fscanf(f, "%lf", &uptime_s) != 1) uptime_s = 0; fclose(f); }
+    if ((f = fopen("/proc/loadavg", "r"))) { if (fscanf(f, "%lf %lf %lf", &l1, &l5, &l15) != 3) l1 = l5 = l15 = 0; fclose(f); }
 
     /* CPU freq */
     char freq_str[32];
@@ -412,9 +412,8 @@ static void handle_overview(int fd) {
     uint64_t net_rx = 0, net_tx = 0;
     if ((f = fopen("/proc/net/dev", "r"))) {
         char line[256];
-        (void)fgets(line, sizeof(line), f);
-        (void)fgets(line, sizeof(line), f);
-        while (fgets(line, sizeof(line), f)) {
+        if (!fgets(line, sizeof(line), f) || !fgets(line, sizeof(line), f)) { fclose(f); f = NULL; }
+        while (f && fgets(line, sizeof(line), f)) {
             char iface[32];
             unsigned long long rx = 0, tx = 0, d;
             if (sscanf(line, " %31[^:]: %llu %llu %llu %llu %llu %llu %llu %llu %llu",

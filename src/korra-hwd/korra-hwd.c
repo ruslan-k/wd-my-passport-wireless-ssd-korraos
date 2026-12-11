@@ -279,6 +279,11 @@ static int uart_send_bytes(void *ctx, const uint8_t *buf, size_t len) {
     return (n == (ssize_t)len) ? 0 : -EIO;
 }
 
+static void safe_write_str(int fd, const char *s, size_t len) {
+    ssize_t r = write(fd, s, len);
+    (void)r;
+}
+
 static void write_state_file(const char *path, const korra_hw_state_t *st) {
     char tmp[256];
     char json[512];
@@ -287,7 +292,7 @@ static void write_state_file(const char *path, const korra_hw_state_t *st) {
     if (n <= 0) return;
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return;
-    (void)write(fd, json, (size_t)n);
+    safe_write_str(fd, json, (size_t)n);
     close(fd);
     rename(tmp, path);
 }
@@ -295,13 +300,13 @@ static void write_state_file(const char *path, const korra_hw_state_t *st) {
 static void set_system_led(const char *color, const char *blink) {
     int fd = open("/sys/class/leds/system_led/color", O_WRONLY);
     if (fd >= 0) {
-        (void)write(fd, color, strlen(color));
+        safe_write_str(fd, color, strlen(color));
         close(fd);
     }
     if (blink) {
         fd = open("/sys/class/leds/system_led/blink", O_WRONLY);
         if (fd >= 0) {
-            (void)write(fd, blink, strlen(blink));
+            safe_write_str(fd, blink, strlen(blink));
             close(fd);
         }
     }
@@ -383,33 +388,33 @@ static void handle_client_cmd(int cfd, korra_hw_state_t *st, const korra_hw_ops_
     char resp[512];
     if (strcmp(req, "status") == 0) {
         int r = korra_hw_state_to_json(st, resp, sizeof(resp));
-        (void)write(cfd, resp, (size_t)r);
+        if (r > 0) safe_write_str(cfd, resp, (size_t)r);
     } else if (strncmp(req, "net_led ", 8) == 0) {
         int v = atoi(req + 8);
         int rc = korra_mcu_send_cmd(ops, MCU_CMD_NET_LED, (uint8_t)v);
         snprintf(resp, sizeof(resp), "{\"ok\":%s}\n", rc == 0 ? "true" : "false");
-        (void)write(cfd, resp, strlen(resp));
+        safe_write_str(cfd, resp, strlen(resp));
     } else if (strncmp(req, "sync_progress ", 14) == 0) {
         int v = atoi(req + 14);
         int rc = korra_mcu_send_cmd(ops, MCU_CMD_SYNC_PROGRESS, (uint8_t)v);
         snprintf(resp, sizeof(resp), "{\"ok\":%s}\n", rc == 0 ? "true" : "false");
-        (void)write(cfd, resp, strlen(resp));
+        safe_write_str(cfd, resp, strlen(resp));
     } else if (strncmp(req, "sys_led ", 8) == 0) {
         char col[16] = "blue", blk[16] = "on";
         sscanf(req + 8, "%15s %15s", col, blk);
         set_system_led(col, blk);
-        (void)write(cfd, "{\"ok\":true}\n", 12);
+        safe_write_str(cfd, "{\"ok\":true}\n", 12);
     } else if (strcmp(req, "poweroff") == 0) {
         (void)korra_mcu_send_cmd(ops, MCU_CMD_SW_POWEROFF, 0);
-        (void)write(cfd, "{\"ok\":true}\n", 12);
+        safe_write_str(cfd, "{\"ok\":true}\n", 12);
     } else if (strcmp(req, "reboot") == 0) {
         (void)korra_mcu_send_cmd(ops, MCU_CMD_SOC_RESET, 0);
-        (void)write(cfd, "{\"ok\":true}\n", 12);
+        safe_write_str(cfd, "{\"ok\":true}\n", 12);
     } else if (strcmp(req, "poll_mcu") == 0) {
         (void)korra_mcu_send_cmd(ops, MCU_CMD_GET_BATTERY, 0);
-        (void)write(cfd, "{\"ok\":true}\n", 12);
+        safe_write_str(cfd, "{\"ok\":true}\n", 12);
     } else {
-        (void)write(cfd, "{\"ok\":false,\"error\":\"unknown_cmd\"}\n", 35);
+        safe_write_str(cfd, "{\"ok\":false,\"error\":\"unknown_cmd\"}\n", 35);
     }
 }
 
