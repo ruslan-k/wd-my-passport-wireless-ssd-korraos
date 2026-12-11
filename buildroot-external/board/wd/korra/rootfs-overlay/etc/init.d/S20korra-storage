@@ -1,0 +1,51 @@
+#!/bin/sh
+# Safe, non-destructive mount of user data volume (/dev/sda2 or /dev/sda1).
+# NEVER auto-formats unknown disks.
+
+DATA_MNT="/mnt/data"
+
+detect_data_dev() {
+    if [ -b /dev/sda2 ]; then
+        echo "/dev/sda2"
+    elif [ -b /dev/sda1 ]; then
+        echo "/dev/sda1"
+    fi
+}
+
+case "$1" in
+  start)
+    mkdir -p "$DATA_MNT"
+    DEV="$(detect_data_dev)"
+    if [ -z "$DEV" ]; then
+        echo "[korra] WARN: no data partition found on /dev/sda"
+        exit 0
+    fi
+    FSTYPE="$(blkid -s TYPE -o value "$DEV" 2>/dev/null || true)"
+    echo "[korra] Data partition ${DEV} detected (fstype=${FSTYPE:-unknown})"
+    case "$FSTYPE" in
+      ext4)
+        mount -t ext4 -o noatime,nodiratime,discard "$DEV" "$DATA_MNT" || \
+            echo "[korra] WARN: ext4 mount failed on ${DEV}"
+        ;;
+      exfat)
+        # Fallback read-write only if vendor ufsd is present; otherwise leave unmounted safely
+        if grep -qw ufsd /proc/filesystems; then
+            mount -t ufsd -o nls=utf8,fmask=0,dmask=0,discard "$DEV" "$DATA_MNT" || true
+        else
+            echo "[korra] INFO: ${DEV} is exfat (not auto-formatting); mount skipped until EXT4 conversion or ufsd"
+        fi
+        ;;
+      *)
+        echo "[korra] WARN: unsupported/unknown filesystem '${FSTYPE}' on ${DEV}; refusing to auto-format"
+        ;;
+    esac
+    ;;
+  stop)
+    sync
+    mountpoint -q "$DATA_MNT" && umount "$DATA_MNT" 2>/dev/null || true
+    ;;
+  *)
+    echo "Usage: $0 {start|stop}"
+    exit 1
+    ;;
+esac

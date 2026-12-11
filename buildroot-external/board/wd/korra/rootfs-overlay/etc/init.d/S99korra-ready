@@ -1,0 +1,25 @@
+#!/bin/sh
+# Final boot hook: mark boot healthy for A/B rollback guard and log concise UART summary
+
+case "$1" in
+  start)
+    # Mark KorraOS boot as healthy so fail-safe selector keeps KorraOS on next reboot
+    if mountpoint -q /config; then
+        mkdir -p /config/korraos
+        date -u +"%Y-%m-%dT%H:%M:%SZ" > /config/korraos/boot-ok
+        rm -f /config/korraos/boot-pending
+        sync
+    fi
+    echo "=========================================="
+    cat /etc/korraos-release 2>/dev/null || true
+    echo "Kernel: $(uname -a)"
+    free -m
+    echo "Block devices:"
+    lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINT 2>/dev/null || cat /proc/partitions
+    echo "Network:"
+    ip -br addr 2>/dev/null || ifconfig
+    echo "=========================================="
+    ;;
+  stop)
+    ;;
+esac

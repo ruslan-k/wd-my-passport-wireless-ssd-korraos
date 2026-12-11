@@ -1,0 +1,5 @@
+NAME="KorraOS"
+VERSION="0.1.0-p1"
+ID=korraos
+BOARD="WD My Passport Wireless SSD (KORRA / RTD1195PN)"
+KERNEL_TARGET="3.10.24-rtk-nas"

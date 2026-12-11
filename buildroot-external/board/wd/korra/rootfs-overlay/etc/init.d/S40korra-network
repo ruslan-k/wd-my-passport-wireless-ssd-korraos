@@ -1,0 +1,92 @@
+#!/bin/sh
+# KorraOS P1 Network bring-up: AP mode on 5 GHz (8811au) + 2.4 GHz (8189es) or STA mode via /config/korraos/network/wifi.conf
+
+CFG_FILE="/config/korraos/network/wifi.conf"
+AP_IP="192.168.60.1"
+AP_SSID="KorraOS-AP"
+AP_PASS="korraos1234"
+AP_IFACE=""
+
+[ -f "$CFG_FILE" ] && . "$CFG_FILE"
+
+pick_ap_iface() {
+    # Prefer 5 GHz (8811au USB) if present, else fall back to first wlan interface
+    for d in /sys/class/net/wlan*; do
+        [ -d "$d" ] || continue
+        iface="$(basename "$d")"
+        if iw dev "$iface" info >/dev/null 2>&1; then
+            if iw phy "$(iw dev "$iface" info | awk '/wiphy/{print "phy"$2}')" info 2>/dev/null | grep -q "5180 MHz\|5200 MHz"; then
+                echo "$iface"
+                return 0
+            fi
+        fi
+    done
+    for d in /sys/class/net/wlan*; do
+        [ -d "$d" ] && basename "$d" && return 0
+    done
+}
+
+start_ap() {
+    [ -z "$AP_IFACE" ] && AP_IFACE="$(pick_ap_iface)"
+    if [ -z "$AP_IFACE" ]; then
+        echo "[korra] WARN: no Wi-Fi interface found yet"
+        return 0
+    fi
+    echo "[korra] Starting AP on ${AP_IFACE} (SSID=${AP_SSID}, IP=${AP_IP})"
+    ip link set "$AP_IFACE" up || true
+    ip addr flush dev "$AP_IFACE" || true
+    ip addr add "${AP_IP}/24" dev "$AP_IFACE" || true
+
+    HWMODE="g"
+    CHAN="6"
+    if iw phy "$(iw dev "$AP_IFACE" info | awk '/wiphy/{print "phy"$2}')" info 2>/dev/null | grep -q "5180 MHz\|5200 MHz"; then
+        HWMODE="a"
+        CHAN="36"
+    fi
+
+    cat > /run/hostapd.conf <<EOF
+interface=${AP_IFACE}
+driver=nl80211
+ssid=${AP_SSID}
+hw_mode=${HWMODE}
+channel=${CHAN}
+ieee80211n=1
+wmm_enabled=1
+auth_algs=1
+wpa=2
+wpa_passphrase=${AP_PASS}
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+EOF
+
+    hostapd -B -P /run/hostapd.pid /run/hostapd.conf || echo "[korra] WARN: hostapd failed on ${AP_IFACE}"
+
+    cat > /run/dnsmasq.conf <<EOF
+interface=${AP_IFACE}
+bind-interfaces
+dhcp-range=192.168.60.50,192.168.60.150,255.255.255.0,12h
+dhcp-option=3,${AP_IP}
+dhcp-option=6,${AP_IP}
+EOF
+    dnsmasq -C /run/dnsmasq.conf -x /run/dnsmasq.pid || echo "[korra] WARN: dnsmasq failed"
+}
+
+case "$1" in
+  start)
+    ip link set lo up || true
+    # Wait briefly for SDIO/USB Wi-Fi probes to finish
+    for i in 1 2 3 4 5; do
+        [ -d /sys/class/net/wlan0 ] || [ -d /sys/class/net/wlan2 ] && break
+        sleep 1
+    done
+    start_ap
+    ;;
+  stop)
+    [ -f /run/dnsmasq.pid ] && kill "$(cat /run/dnsmasq.pid)" 2>/dev/null || true
+    [ -f /run/hostapd.pid ] && kill "$(cat /run/hostapd.pid)" 2>/dev/null || true
+    ;;
+  *)
+    echo "Usage: $0 {start|stop}"
+    exit 1
+    ;;
+esac

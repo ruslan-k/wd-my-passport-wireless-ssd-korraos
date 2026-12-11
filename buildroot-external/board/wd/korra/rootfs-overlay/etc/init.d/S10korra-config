@@ -1,0 +1,41 @@
+#!/bin/sh
+# Mount persistent config storage on HiddenV1 (/dev/sdb1) without disturbing stock WD files
+
+CFG_DEV="/dev/sdb1"
+CFG_MNT="/config"
+CFG_DIR="/config/korraos"
+
+case "$1" in
+  start)
+    mkdir -p "$CFG_MNT"
+    if [ -b "$CFG_DEV" ]; then
+        mount -t ext4 -o noatime,nodiratime "$CFG_DEV" "$CFG_MNT" 2>/dev/null || \
+            echo "[korra] WARN: failed to mount ${CFG_DEV} on ${CFG_MNT}"
+    fi
+    if mountpoint -q "$CFG_MNT"; then
+        mkdir -p "${CFG_DIR}/dropbear" "${CFG_DIR}/ssh" "${CFG_DIR}/network"
+        # Persist Dropbear host keys
+        rm -rf /etc/dropbear
+        ln -s "${CFG_DIR}/dropbear" /etc/dropbear
+        # Install persistent authorized_keys if present
+        if [ -f "${CFG_DIR}/ssh/authorized_keys" ]; then
+            mkdir -p /root/.ssh
+            chmod 700 /root/.ssh
+            cp "${CFG_DIR}/ssh/authorized_keys" /root/.ssh/authorized_keys
+            chmod 600 /root/.ssh/authorized_keys
+        fi
+    else
+        mkdir -p /tmp/dropbear
+        rm -rf /etc/dropbear
+        ln -s /tmp/dropbear /etc/dropbear
+    fi
+    ;;
+  stop)
+    sync
+    mountpoint -q "$CFG_MNT" && umount "$CFG_MNT" 2>/dev/null || true
+    ;;
+  *)
+    echo "Usage: $0 {start|stop}"
+    exit 1
+    ;;
+esac

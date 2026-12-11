@@ -1,0 +1,43 @@
+#!/bin/sh
+# Load vendor kernel modules and optional KorraOS out-of-tree modules (zsmalloc/zram)
+
+KVER="$(uname -r)"
+MODDIR="/lib/modules/${KVER}"
+
+load_mod() {
+    mod="$1"
+    shift
+    for p in \
+        "${MODDIR}/korra/${mod}.ko" \
+        "${MODDIR}/extra/${mod}.ko" \
+        "${MODDIR}/kernel/${mod}.ko" \
+        "${MODDIR}/${mod}.ko"; do
+        if [ -f "$p" ]; then
+            insmod "$p" "$@" 2>/dev/null && return 0
+        fi
+    done
+    modprobe "$mod" "$@" 2>/dev/null || true
+}
+
+case "$1" in
+  start)
+    echo "[korra] Loading kernel modules for ${KVER}..."
+    load_mod nls_utf8
+    load_mod ehci-hcd
+    load_mod ohci-hcd
+    load_mod rtk-ehci-hcd
+    load_mod rtk-ohci-hcd
+    load_mod rtksd_mod
+    load_mod 8189es
+    load_mod 8811au
+    # Optional out-of-tree ZRAM for Linux 3.10.24
+    load_mod zsmalloc
+    load_mod zram num_devices=1
+    ;;
+  stop)
+    ;;
+  *)
+    echo "Usage: $0 {start|stop}"
+    exit 1
+    ;;
+esac
