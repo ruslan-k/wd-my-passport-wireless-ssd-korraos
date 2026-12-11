@@ -131,13 +131,28 @@ def main():
             assert e.code == 400
         print("7. Services/SSH/Storage/Network/Import JSON & input validation: PASS")
 
-        # 8. Change password & verify login with new password
+        # 8. Change password, verify other sessions invalidated & re-login with new password
+        cj_other = http.cookiejar.CookieJar()
+        op_other = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj_other))
+        assert json.loads(op_other.open(urllib.request.Request(
+            f"{base}/api/auth/login",
+            data=b'{"username":"admin","password":"korra"}',
+            method="POST",
+        )).read())["ok"] is True
+
         cp = json.loads(op.open(urllib.request.Request(
             f"{base}/api/auth/password",
             data=b'{"current_password":"korra","new_password":"newpass123"}',
             method="POST",
         )).read())
         assert cp["ok"] is True
+        # Other session must be invalidated immediately
+        try:
+            op_other.open(f"{base}/api/system/overview")
+            raise AssertionError("Expected 401 for invalidated other session")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401, e.code
+
         cj2 = http.cookiejar.CookieJar()
         op2 = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj2))
         l2 = json.loads(op2.open(urllib.request.Request(
@@ -146,8 +161,129 @@ def main():
             method="POST",
         )).read())
         assert l2["ok"] is True
-        print("8. Password change (SHA-512 crypt) + re-login: PASS")
-        print("ALL 8 KORRA-WEBD INTEGRATION TESTS PASSED!")
+        print("8. Password change (SHA-512 crypt) + session invalidation + re-login: PASS")
+
+        # 9. Security headers (CSP, X-Frame-Options: DENY, nosniff, Referrer-Policy)
+        r_idx = op2.open(f"{base}/")
+        assert r_idx.headers.get("X-Frame-Options") == "DENY"
+        assert r_idx.headers.get("X-Content-Type-Options") == "nosniff"
+        assert r_idx.headers.get("Referrer-Policy") == "no-referrer"
+        assert "default-src 'self'" in (r_idx.headers.get("Content-Security-Policy") or "")
+        print("9. Security headers (CSP/DENY/nosniff/Referrer-Policy): PASS")
+
+        # 10. Symlink escape (dangling + existing) & root-delete blocked
+        outside_target = os.path.join(tmpd, "pwned.txt")
+        dangling_link = os.path.join(tmpd, "data", "evil_dangling")
+        os.symlink(outside_target, dangling_link)
+        try:
+            op2.open(urllib.request.Request(f"{base}/api/files/upload?path=/evil_dangling", data=b"PWN", method="POST"))
+            raise AssertionError("Expected 403 on dangling symlink upload")
+        except urllib.error.HTTPError as e:
+            assert e.code == 403, e.code
+        assert not os.path.exists(outside_target), "Dangling symlink created file outside jail!"
+
+        with open(outside_target, "wb") as f:
+            f.write(b"SECRET")
+        try:
+            op2.open(f"{base}/api/files/download?path=/evil_dangling")
+            raise AssertionError("Expected 403 on symlink download")
+        except urllib.error.HTTPError as e:
+            assert e.code == 403, e.code
+        os.unlink(dangling_link)
+        os.unlink(outside_target)
+
+        for root_bad in (b'{"path":"/"}', b'{"path":"///"}', b'{"path":""}'):
+            try:
+                op2.open(urllib.request.Request(f"{base}/api/files/delete", data=root_bad, method="POST"))
+                raise AssertionError(f"Expected 400/403 deleting root {root_bad}")
+            except urllib.error.HTTPError as e:
+                assert e.code in (400, 403), e.code
+        print("10. Symlink escape & root-delete blocked: PASS")
+
+        # 11. Content-Disposition sanitization (no quote/semicolon header injection)
+        weird_name = 'evil";x=1.txt'
+        with open(os.path.join(tmpd, "data", weird_name), "wb") as f:
+            f.write(b"hello")
+        r_dl = op2.open(f"{base}/api/files/download?path=%2Fevil%22%3Bx%3D1.txt")
+        cd = r_dl.headers.get("Content-Disposition") or ""
+        assert cd == 'attachment; filename="evilx=1.txt"', cd
+        assert r_dl.headers.get("X-Content-Type-Options") == "nosniff"
+        os.unlink(os.path.join(tmpd, "data", weird_name))
+        print("11. Content-Disposition header sanitization: PASS")
+
+        # 12. Cross-origin CSRF Origin check on POST
+        try:
+            req_csrf = urllib.request.Request(
+                f"{base}/api/files/mkdir",
+                data=b'{"path":"/csrf_dir"}',
+                method="POST",
+                headers={"Origin": "http://evil.example"},
+            )
+            op2.open(req_csrf)
+            raise AssertionError("Expected 403 on cross-origin POST")
+        except urllib.error.HTTPError as e:
+            assert e.code == 403, e.code
+        print("12. Cross-origin CSRF POST rejected 403: PASS")
+
+        # 13. Config backup excludes private keys & password hashes
+        os.makedirs(os.path.join(tmpd, "cfg", "dropbear"), exist_ok=True)
+        os.makedirs(os.path.join(tmpd, "cfg", "samba"), exist_ok=True)
+        with open(os.path.join(tmpd, "cfg", "dropbear", "dropbear_ed25519_host_key"), "wb") as f:
+            f.write(b"PRIVATE_KEY_MATERIAL")
+        with open(os.path.join(tmpd, "cfg", "samba", "passdb.tdb"), "wb") as f:
+            f.write(b"SAMBA_HASH_DB")
+        import io, tarfile
+        bak2 = op2.open(f"{base}/api/system/backup").read()
+        with tarfile.open(fileobj=io.BytesIO(bak2), mode="r:gz") as tf:
+            names = tf.getnames()
+            for secret in ("auth.hash", "dropbear_ed25519_host_key", "passdb.tdb"):
+                assert not any(secret in n for n in names), (secret, names)
+        print("13. Config backup excludes auth.hash/dropbear/samba secrets: PASS")
+
+        # 14. Oversized JSON (413), NUL-byte URL (400/403), and Logout
+        try:
+            op2.open(urllib.request.Request(f"{base}/api/files/mkdir", data=b"A" * 9000, method="POST"))
+            raise AssertionError("Expected 413 on oversized JSON")
+        except urllib.error.HTTPError as e:
+            assert e.code == 413, e.code
+        try:
+            op2.open(f"{base}/api/files/download?path=/a%00b")
+            raise AssertionError("Expected 400/403 on NUL byte path")
+        except urllib.error.HTTPError as e:
+            assert e.code in (400, 403), e.code
+        lo = json.loads(op2.open(urllib.request.Request(f"{base}/api/auth/logout", data=b"", method="POST")).read())
+        assert lo["ok"] is True
+        try:
+            op2.open(f"{base}/api/system/overview")
+            raise AssertionError("Expected 401 after logout")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401, e.code
+        print("14. Oversized JSON 413, NUL-byte URL block & logout: PASS")
+
+        # 15. Login brute-force rate limiting (5 fails -> 429)
+        cj_bf = http.cookiejar.CookieJar()
+        op_bf = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj_bf))
+        for attempt in range(5):
+            try:
+                op_bf.open(urllib.request.Request(
+                    f"{base}/api/auth/login",
+                    data=b'{"username":"admin","password":"wrongpw"}',
+                    method="POST",
+                ))
+                raise AssertionError("Expected 401")
+            except urllib.error.HTTPError as e:
+                assert e.code == 401, (attempt, e.code)
+        try:
+            op_bf.open(urllib.request.Request(
+                f"{base}/api/auth/login",
+                data=b'{"username":"admin","password":"newpass123"}',
+                method="POST",
+            ))
+            raise AssertionError("Expected 429 rate-limit lockout")
+        except urllib.error.HTTPError as e:
+            assert e.code == 429, e.code
+        print("15. Login brute-force rate limiting (429): PASS")
+        print("ALL 15 KORRA-WEBD INTEGRATION & SECURITY TESTS PASSED!")
     finally:
         proc.terminate()
         proc.wait(timeout=3)

@@ -165,7 +165,7 @@
     $('fm-crumb').textContent = curPath;
     const d = await api(`/api/files/list?path=${encodeURIComponent(curPath)}&offset=0&limit=200`);
     const tb = $('fm-body');
-    tb.innerHTML = '';
+    tb.textContent = '';
     (d.entries || []).sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === 'dir' ? -1 : 1)).forEach((e) => {
       const tr = document.createElement('tr');
       const full = curPath === '/' ? `/${e.name}` : `${curPath}/${e.name}`;
@@ -537,7 +537,12 @@
     });
     const d = await r.json();
     if (d.ok) { $('login-err').classList.add('hidden'); showApp(); }
-    else { $('login-err').textContent = 'Invalid credentials'; $('login-err').classList.remove('hidden'); }
+    else {
+      $('login-err').textContent = r.status === 429
+        ? tr('Too many failed attempts. Wait 60 seconds.', 'Слишком много попыток. Подождите 60 секунд.')
+        : tr('Invalid credentials', 'Неверные учётные данные');
+      $('login-err').classList.remove('hidden');
+    }
   };
 
   applyI18n();

@@ -40,11 +40,22 @@
 #define IO_BUF_SZ     65536
 #define MAX_SESSIONS  16
 #define SESSION_TTL_S 86400
+#define MAX_LOGIN_TRACK 32
+#define LOGIN_MAX_FAILS 5
+#define LOGIN_WINDOW_S  60
+#define LOGIN_LOCKOUT_S 60
 
 typedef struct {
     char   token[65];
     time_t expires;
 } session_t;
+
+typedef struct {
+    uint32_t ip;
+    int      fails;
+    time_t   window_start;
+    time_t   locked_until;
+} login_rate_t;
 
 static volatile sig_atomic_t g_running = 1;
 static char g_web_root[512]   = "/usr/share/korraos/webui";
@@ -54,8 +65,44 @@ static char g_hwd_state[512]  = "/run/korra-hwd.json";
 static char g_hwd_sock[104]   = "/run/korra-hwd.sock";
 static bool g_no_auth              = false;
 static session_t g_sessions[MAX_SESSIONS];
+static login_rate_t g_login_rates[MAX_LOGIN_TRACK];
 
 static void on_sig(int s) { (void)s; g_running = 0; }
+
+static void secure_zero(void *p, size_t n) {
+    volatile unsigned char *v = (volatile unsigned char *)p;
+    while (n--) *v++ = 0;
+}
+
+static bool ct_streq(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    size_t max = la > lb ? la : lb;
+    unsigned char diff = (unsigned char)(la != lb);
+    for (size_t i = 0; i < max; i++) {
+        unsigned char ca = i < la ? (unsigned char)a[i] : 0;
+        unsigned char cb = i < lb ? (unsigned char)b[i] : 0;
+        diff |= (unsigned char)(ca ^ cb);
+    }
+    return diff == 0;
+}
+
+static bool read_urandom(uint8_t *buf, size_t len) {
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return false;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t r = read(fd, buf + got, len - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+        }
+        if (r == 0) { close(fd); return false; }
+        got += (size_t)r;
+    }
+    close(fd);
+    return true;
+}
 
 /* ---- Safe helpers ---- */
 
@@ -75,18 +122,20 @@ static ssize_t write_all(int fd, const void *buf, size_t len) {
 
 static void send_http(int fd, int code, const char *status, const char *ctype,
                       const char *extra_hdr, const void *body, size_t blen) {
-    char hdr[1024];
+    char hdr[1536];
     int n = snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %zu\r\n"
         "X-Content-Type-Options: nosniff\r\n"
-        "X-Frame-Options: SAMEORIGIN\r\n"
+        "X-Frame-Options: DENY\r\n"
+        "Referrer-Policy: no-referrer\r\n"
+        "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'\r\n"
         "Cache-Control: no-store\r\n"
         "Connection: close\r\n"
         "%s\r\n",
         code, status, ctype, blen, extra_hdr ? extra_hdr : "");
-    if (n > 0) (void)write_all(fd, hdr, (size_t)n);
+    if (n > 0 && (size_t)n < sizeof(hdr)) (void)write_all(fd, hdr, (size_t)n);
     if (body && blen > 0) (void)write_all(fd, body, blen);
 }
 
@@ -108,12 +157,15 @@ static void json_escape(const char *src, char *dst, size_t dsz) {
     dst[j] = '\0';
 }
 
-static void url_decode(const char *src, char *dst, size_t dsz) {
+static bool url_decode(const char *src, char *dst, size_t dsz) {
     size_t j = 0;
     for (size_t i = 0; src[i] && j + 1 < dsz; i++) {
-        if (src[i] == '%' && isxdigit((unsigned char)src[i+1]) && isxdigit((unsigned char)src[i+2])) {
+        if (src[i] == '%') {
+            if (!isxdigit((unsigned char)src[i+1]) || !isxdigit((unsigned char)src[i+2])) return false;
             char hex[3] = { src[i+1], src[i+2], 0 };
-            dst[j++] = (char)strtol(hex, NULL, 16);
+            long v = strtol(hex, NULL, 16);
+            if (v <= 0) return false; /* Reject NUL (%00) injection */
+            dst[j++] = (char)v;
             i += 2;
         } else if (src[i] == '+') {
             dst[j++] = ' ';
@@ -122,6 +174,7 @@ static void url_decode(const char *src, char *dst, size_t dsz) {
         }
     }
     dst[j] = '\0';
+    return true;
 }
 
 static bool query_param(const char *qs, const char *key, char *out, size_t osz) {
@@ -137,8 +190,7 @@ static bool query_param(const char *qs, const char *key, char *out, size_t osz) 
             if (vlen >= sizeof(raw)) vlen = sizeof(raw) - 1;
             memcpy(raw, p + klen + 1, vlen);
             raw[vlen] = '\0';
-            url_decode(raw, out, osz);
-            return true;
+            return url_decode(raw, out, osz);
         }
         if (!amp) break;
         p = amp + 1;
@@ -177,15 +229,19 @@ static bool json_get_int(const char *json, const char *key, long *out) {
     return true;
 }
 
-/* Safe canonical path resolution inside a root directory (prevents ../ escape) */
+/* Safe canonical path resolution inside a root directory (prevents ../ and symlink escape) */
 static bool resolve_jailed_path(const char *root, const char *rel, char *out, size_t osz, bool allow_missing_leaf) {
     char root_real[PATH_MAX];
     if (!realpath(root, root_real)) return false;
     size_t rlen = strlen(root_real);
 
-    /* Reject null bytes or explicit .. segments */
+    /* Reject null bytes, control chars, or explicit .. segments */
     if (!rel) rel = "/";
     if (strstr(rel, "..") != NULL) return false;
+    for (size_t i = 0; rel[i]; i++) {
+        unsigned char c = (unsigned char)rel[i];
+        if (c < 0x20 || c == 0x7f) return false;
+    }
 
     char combined[PATH_MAX];
     while (*rel == '/') rel++;
@@ -202,6 +258,8 @@ static bool resolve_jailed_path(const char *root, const char *rel, char *out, si
     if (realpath(combined, resolved)) {
         if (strncmp(resolved, root_real, rlen) != 0) return false;
         if (resolved[rlen] != '\0' && resolved[rlen] != '/') return false;
+        struct stat lst;
+        if (lstat(combined, &lst) == 0 && S_ISLNK(lst.st_mode)) return false;
         if (strlen(resolved) >= osz) return false;
         strcpy(out, resolved);
         return true;
@@ -209,7 +267,7 @@ static bool resolve_jailed_path(const char *root, const char *rel, char *out, si
 
     if (!allow_missing_leaf) return false;
 
-    /* Check parent exists inside jail and leaf has no slashes */
+    /* Check parent exists inside jail and leaf has no slashes and is not a dangling symlink */
     char parent[PATH_MAX], leaf[NAME_MAX + 1];
     const char *slash = strrchr(combined, '/');
     if (!slash || slash == combined) return false;
@@ -228,6 +286,8 @@ static bool resolve_jailed_path(const char *root, const char *rel, char *out, si
     memcpy(out, resolved, res_len);
     out[res_len] = '/';
     memcpy(out + res_len + 1, leaf, leaf_len + 1);
+    struct stat lst;
+    if (lstat(out, &lst) == 0 && S_ISLNK(lst.st_mode)) return false;
     return true;
 }
 
@@ -279,19 +339,19 @@ static bool send_hwd_cmd(const char *cmd, char *resp, size_t rsz) {
     return true;
 }
 
-/* ---- Authentication ---- */
+/* ---- Authentication & Rate Limiting ---- */
 
-static void gen_token(char out[65]) {
+static bool gen_token(char out[65]) {
     uint8_t rnd[32];
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd >= 0) { ssize_t r = read(fd, rnd, sizeof(rnd)); (void)r; close(fd); }
-    else { for (size_t i = 0; i < sizeof(rnd); i++) rnd[i] = (uint8_t)rand(); }
+    if (!read_urandom(rnd, sizeof(rnd))) return false;
     static const char hex[] = "0123456789abcdef";
     for (int i = 0; i < 32; i++) {
         out[i*2]     = hex[rnd[i] >> 4];
         out[i*2 + 1] = hex[rnd[i] & 0xF];
     }
     out[64] = '\0';
+    secure_zero(rnd, sizeof(rnd));
+    return true;
 }
 
 static bool verify_password(const char *pw) {
@@ -300,97 +360,238 @@ static bool verify_password(const char *pw) {
     FILE *f = fopen(path, "r");
     if (!f) {
         /* First-boot default password: "korra" until user sets one */
-        return strcmp(pw, "korra") == 0;
+        return ct_streq(pw, "korra");
     }
     char stored[256] = {0};
     if (!fgets(stored, sizeof(stored), f)) { fclose(f); return false; }
     fclose(f);
     stored[strcspn(stored, "\r\n")] = '\0';
     char *hashed = crypt(pw, stored);
-    return hashed && strcmp(hashed, stored) == 0;
+    bool ok = hashed && ct_streq(hashed, stored);
+    secure_zero(stored, sizeof(stored));
+    return ok;
 }
 
-static bool is_authenticated(const char *hdrs) {
-    if (g_no_auth) return true;
-    const char *c = strcasestr(hdrs, "\r\nCookie:");
-    if (!c) return false;
-    const char *tok = strstr(c, "korra_sid=");
-    if (!tok) return false;
-    tok += 10;
-    char sid[65];
-    size_t i = 0;
-    while (i < 64 && isxdigit((unsigned char)tok[i])) { sid[i] = tok[i]; i++; }
-    sid[i] = '\0';
-    if (i != 64) return false;
-    time_t now = time(NULL);
-    for (int s = 0; s < MAX_SESSIONS; s++) {
-        if (g_sessions[s].expires > now && strcmp(g_sessions[s].token, sid) == 0) {
-            return true;
+static bool extract_cookie_sid(const char *hdrs, char sid_out[65]) {
+    const char *p = hdrs;
+    while ((p = strcasestr(p, "\r\nCookie:")) != NULL) {
+        p += 9;
+        const char *eol = strstr(p, "\r\n");
+        size_t line_len = eol ? (size_t)(eol - p) : strlen(p);
+        const char *q = p;
+        const char *end = p + line_len;
+        while (q + 10 < end) {
+            const char *tok = strstr(q, "korra_sid=");
+            if (!tok || tok >= end) break;
+            if (tok == p || tok[-1] == ' ' || tok[-1] == ';' || tok[-1] == '\t') {
+                tok += 10;
+                size_t i = 0;
+                while (i < 64 && tok + i < end && isxdigit((unsigned char)tok[i])) {
+                    sid_out[i] = tok[i];
+                    i++;
+                }
+                if (i == 64 && (tok + i == end || tok[i] == ';' || tok[i] == ' ' || tok[i] == '\t')) {
+                    sid_out[64] = '\0';
+                    return true;
+                }
+            }
+            q = tok + 1;
         }
     }
     return false;
 }
 
-static void handle_login(int fd, const char *body) {
+static bool is_authenticated(const char *hdrs) {
+    if (g_no_auth) return true;
+    char sid[65];
+    if (!extract_cookie_sid(hdrs, sid)) return false;
+    time_t now = time(NULL);
+    bool found = false;
+    for (int s = 0; s < MAX_SESSIONS; s++) {
+        if (g_sessions[s].expires > now && ct_streq(g_sessions[s].token, sid)) {
+            found = true;
+        }
+    }
+    secure_zero(sid, sizeof(sid));
+    return found;
+}
+
+/* Defense-in-depth CSRF check: if browser sends Origin on POST, require exact Host match */
+static bool check_csrf_origin(const char *hdrs) {
+    const char *orig = strcasestr(hdrs, "\r\nOrigin:");
+    if (!orig) return true;
+    orig += 9;
+    while (*orig == ' ' || *orig == '\t') orig++;
+    const char *oeol = strstr(orig, "\r\n");
+    size_t olen = oeol ? (size_t)(oeol - orig) : strlen(orig);
+    if (olen == 0 || olen >= 256) return false;
+    char obuf[256];
+    memcpy(obuf, orig, olen);
+    obuf[olen] = '\0';
+    const char *ohost = NULL;
+    if (strncasecmp(obuf, "http://", 7) == 0) ohost = obuf + 7;
+    else if (strncasecmp(obuf, "https://", 8) == 0) ohost = obuf + 8;
+    else return false;
+    char *slash = strchr((char *)ohost, '/');
+    if (slash) *slash = '\0';
+
+    const char *host = strcasestr(hdrs, "\r\nHost:");
+    if (!host) return false;
+    host += 7;
+    while (*host == ' ' || *host == '\t') host++;
+    const char *heol = strstr(host, "\r\n");
+    size_t hlen = heol ? (size_t)(heol - host) : strlen(host);
+    if (hlen == 0 || hlen >= 256) return false;
+    char hbuf[256];
+    memcpy(hbuf, host, hlen);
+    hbuf[hlen] = '\0';
+    while (hlen > 0 && (hbuf[hlen - 1] == ' ' || hbuf[hlen - 1] == '\t')) hbuf[--hlen] = '\0';
+    return strcasecmp(ohost, hbuf) == 0;
+}
+
+static login_rate_t *get_login_slot(uint32_t ip) {
+    int free_idx = -1, oldest_idx = 0;
+    time_t oldest = g_login_rates[0].window_start;
+    for (int i = 0; i < MAX_LOGIN_TRACK; i++) {
+        if (g_login_rates[i].ip == ip && g_login_rates[i].window_start > 0) return &g_login_rates[i];
+        if (g_login_rates[i].window_start == 0 && free_idx < 0) free_idx = i;
+        if (g_login_rates[i].window_start < oldest) { oldest = g_login_rates[i].window_start; oldest_idx = i; }
+    }
+    int idx = (free_idx >= 0) ? free_idx : oldest_idx;
+    memset(&g_login_rates[idx], 0, sizeof(g_login_rates[idx]));
+    g_login_rates[idx].ip = ip;
+    return &g_login_rates[idx];
+}
+
+static void handle_login(int fd, const char *body, uint32_t peer_ip) {
+    time_t now = time(NULL);
+    login_rate_t *lr = get_login_slot(peer_ip);
+    if (lr->locked_until > now) {
+        send_json(fd, 429, "Too Many Requests", "{\"ok\":false,\"error\":\"too_many_attempts\"}");
+        return;
+    }
+
     char user[64] = "admin", pw[128] = "";
     (void)json_get_str(body, "username", user, sizeof(user));
     if (!json_get_str(body, "password", pw, sizeof(pw))) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_password\"}");
         return;
     }
-    if (strcmp(user, "admin") != 0 || !verify_password(pw)) {
+    bool ok = (strcmp(user, "admin") == 0 && verify_password(pw));
+    secure_zero(pw, sizeof(pw));
+    if (!ok) {
+        if (now - lr->window_start > LOGIN_WINDOW_S) {
+            lr->window_start = now;
+            lr->fails = 0;
+        }
+        lr->fails++;
+        if (lr->fails >= LOGIN_MAX_FAILS) {
+            lr->locked_until = now + LOGIN_LOCKOUT_S;
+            lr->fails = 0;
+        }
         send_json(fd, 401, "Unauthorized", "{\"ok\":false,\"error\":\"invalid_credentials\"}");
         return;
     }
+    lr->fails = 0;
+    lr->locked_until = 0;
+    lr->window_start = 0;
+
     int slot = 0;
     time_t oldest = g_sessions[0].expires;
     for (int i = 1; i < MAX_SESSIONS; i++) {
         if (g_sessions[i].expires < oldest) { oldest = g_sessions[i].expires; slot = i; }
     }
-    gen_token(g_sessions[slot].token);
-    g_sessions[slot].expires = time(NULL) + SESSION_TTL_S;
+    if (!gen_token(g_sessions[slot].token)) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"rng_failed\"}");
+        return;
+    }
+    g_sessions[slot].expires = now + SESSION_TTL_S;
 
     char extra[256];
     snprintf(extra, sizeof(extra),
              "Set-Cookie: korra_sid=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d\r\n",
              g_sessions[slot].token, SESSION_TTL_S);
-    const char *ok = "{\"ok\":true,\"user\":\"admin\"}";
-    send_http(fd, 200, "OK", "application/json; charset=utf-8", extra, ok, strlen(ok));
+    const char *resp = "{\"ok\":true,\"user\":\"admin\"}";
+    send_http(fd, 200, "OK", "application/json; charset=utf-8", extra, resp, strlen(resp));
 }
 
-static void handle_change_password(int fd, const char *body) {
+static void handle_logout(int fd, const char *hdrs) {
+    char sid[65];
+    if (extract_cookie_sid(hdrs, sid)) {
+        for (int s = 0; s < MAX_SESSIONS; s++) {
+            if (ct_streq(g_sessions[s].token, sid)) {
+                secure_zero(&g_sessions[s], sizeof(g_sessions[s]));
+            }
+        }
+        secure_zero(sid, sizeof(sid));
+    }
+    const char *extra = "Set-Cookie: korra_sid=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0\r\n";
+    const char *resp = "{\"ok\":true}";
+    send_http(fd, 200, "OK", "application/json; charset=utf-8", extra, resp, strlen(resp));
+}
+
+static void handle_change_password(int fd, const char *hdrs, const char *body) {
     char cur_pw[128] = "", new_pw[128] = "";
     if (!json_get_str(body, "current_password", cur_pw, sizeof(cur_pw)) ||
         !json_get_str(body, "new_password", new_pw, sizeof(new_pw))) {
+        secure_zero(cur_pw, sizeof(cur_pw));
+        secure_zero(new_pw, sizeof(new_pw));
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_fields\"}");
         return;
     }
-    if (!verify_password(cur_pw)) {
+    bool cur_ok = verify_password(cur_pw);
+    secure_zero(cur_pw, sizeof(cur_pw));
+    if (!cur_ok) {
+        secure_zero(new_pw, sizeof(new_pw));
         send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"wrong_current_password\"}");
         return;
     }
     if (strlen(new_pw) < 6) {
+        secure_zero(new_pw, sizeof(new_pw));
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"password_too_short\"}");
         return;
     }
     static const char b64[] = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     uint8_t rnd[16];
-    int rfd = open("/dev/urandom", O_RDONLY);
-    if (rfd >= 0) { ssize_t r = read(rfd, rnd, sizeof(rnd)); (void)r; close(rfd); }
+    if (!read_urandom(rnd, sizeof(rnd))) {
+        secure_zero(new_pw, sizeof(new_pw));
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"rng_failed\"}");
+        return;
+    }
     char salt[24] = "$6$";
     for (int i = 0; i < 16; i++) salt[3 + i] = b64[rnd[i] & 63];
     salt[19] = '$'; salt[20] = '\0';
+    secure_zero(rnd, sizeof(rnd));
 
     char *h = crypt(new_pw, salt);
+    secure_zero(new_pw, sizeof(new_pw));
     if (!h) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"crypt_failed\"}"); return; }
 
-    char path[PATH_MAX];
+    char path[PATH_MAX], tmp_path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/auth.hash", g_cfg_dir);
-    FILE *f = fopen(path, "w");
-    if (!f) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}"); return; }
-    fprintf(f, "%s\n", h);
-    fclose(f);
+    snprintf(tmp_path, sizeof(tmp_path), "%s/.auth.hash.tmp", g_cfg_dir);
+    int afd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (afd < 0) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}"); return; }
+    size_t hlen = strlen(h);
+    bool w_ok = (write_all(afd, h, hlen) == (ssize_t)hlen && write_all(afd, "\n", 1) == 1);
+    (void)fsync(afd);
+    close(afd);
+    if (!w_ok || rename(tmp_path, path) != 0) {
+        unlink(tmp_path);
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
+        return;
+    }
     chmod(path, 0600);
+
+    /* Invalidate all other active sessions on password change */
+    char cur_sid[65] = "";
+    bool has_cur = extract_cookie_sid(hdrs, cur_sid);
+    for (int s = 0; s < MAX_SESSIONS; s++) {
+        if (!has_cur || !ct_streq(g_sessions[s].token, cur_sid)) {
+            secure_zero(&g_sessions[s], sizeof(g_sessions[s]));
+        }
+    }
+    secure_zero(cur_sid, sizeof(cur_sid));
     send_json(fd, 200, "OK", "{\"ok\":true}");
 }
 
@@ -640,9 +841,14 @@ static void handle_overview(int fd) {
     char hw_json[512];
     read_file_str(g_hwd_state, hw_json, sizeof(hw_json), "{\"mcu_version\":\"n/a\",\"battery_percent\":-1,\"charging\":false,\"battery_mv\":0,\"temp_c\":[0,0,0,0]}");
     hw_json[strcspn(hw_json, "\r\n")] = '\0';
+    if (hw_json[0] != '{') {
+        snprintf(hw_json, sizeof(hw_json), "{\"mcu_version\":\"n/a\",\"battery_percent\":-1,\"charging\":false,\"battery_mv\":0,\"temp_c\":[0,0,0,0]}");
+    }
 
-    char host[64] = "korraos";
+    char host[64] = "korraos", esc_host[128] = "korraos";
     gethostname(host, sizeof(host) - 1);
+    host[sizeof(host) - 1] = '\0';
+    json_escape(host, esc_host, sizeof(esc_host));
 
     char out[2048];
     snprintf(out, sizeof(out),
@@ -652,7 +858,7 @@ static void handle_overview(int fd) {
         "\"storage\":{\"mounted\":%s,\"total_bytes\":%llu,\"used_bytes\":%llu,\"free_bytes\":%llu},"
         "\"network\":{\"rx_bytes\":%llu,\"tx_bytes\":%llu},"
         "\"hardware\":%s}",
-        host, uptime_s, l1, l5, l15, cpu_khz,
+        esc_host, uptime_s, l1, l5, l15, cpu_khz,
         mem_total, mem_used, mem_free, mem_cached + mem_buf,
         swap_total, swap_total - swap_free,
         disk_mounted ? "true" : "false",
@@ -737,27 +943,38 @@ static void handle_files_download(int fd, const char *qs) {
         send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
         return;
     }
-    struct stat st;
-    if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) {
-        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_a_file\"}");
-        return;
-    }
-    int ffd = open(full, O_RDONLY);
+    int ffd = open(full, O_RDONLY | O_NOFOLLOW);
     if (ffd < 0) {
         send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"open_failed\"}");
         return;
     }
+    struct stat st;
+    if (fstat(ffd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(ffd);
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_a_file\"}");
+        return;
+    }
     const char *base = strrchr(full, '/');
     base = base ? base + 1 : full;
-    char hdr[512];
+    char safe_name[256];
+    size_t sj = 0;
+    for (size_t i = 0; base[i] && sj + 1 < sizeof(safe_name); i++) {
+        unsigned char c = (unsigned char)base[i];
+        if (c < 0x20 || c == 0x7f || c == '"' || c == '\\' || c == ';') continue;
+        safe_name[sj++] = (char)c;
+    }
+    if (sj == 0) { strcpy(safe_name, "download.bin"); } else { safe_name[sj] = '\0'; }
+    char hdr[768];
     int hn = snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: application/octet-stream\r\n"
         "Content-Disposition: attachment; filename=\"%s\"\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "Cache-Control: no-store\r\n"
         "Content-Length: %lld\r\n"
         "Connection: close\r\n\r\n",
-        base, (long long)st.st_size);
-    (void)write_all(fd, hdr, (size_t)hn);
+        safe_name, (long long)st.st_size);
+    if (hn > 0 && (size_t)hn < sizeof(hdr)) (void)write_all(fd, hdr, (size_t)hn);
 
     uint8_t *io = malloc(IO_BUF_SZ);
     if (io) {
@@ -781,7 +998,7 @@ static void handle_files_upload(int fd, const char *qs, const uint8_t *initial, 
         send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
         return;
     }
-    int ffd = open(full, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int ffd = open(full, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
     if (ffd < 0) {
         send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"create_failed\"}");
         return;
@@ -836,8 +1053,10 @@ static void handle_files_delete(int fd, const char *body) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_path\"}");
         return;
     }
-    char full[PATH_MAX];
-    if (!resolve_jailed_path(g_data_root, rel, full, sizeof(full), false)) {
+    char full[PATH_MAX], root_real[PATH_MAX];
+    if (!realpath(g_data_root, root_real) ||
+        !resolve_jailed_path(g_data_root, rel, full, sizeof(full), false) ||
+        strcmp(full, root_real) == 0) {
         send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
         return;
     }
@@ -853,9 +1072,11 @@ static void handle_files_move(int fd, const char *body) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_from_or_to\"}");
         return;
     }
-    char src_full[PATH_MAX], dst_full[PATH_MAX];
-    if (!resolve_jailed_path(g_data_root, src_rel, src_full, sizeof(src_full), false) ||
-        !resolve_jailed_path(g_data_root, dst_rel, dst_full, sizeof(dst_full), true)) {
+    char src_full[PATH_MAX], dst_full[PATH_MAX], root_real[PATH_MAX];
+    if (!realpath(g_data_root, root_real) ||
+        !resolve_jailed_path(g_data_root, src_rel, src_full, sizeof(src_full), false) ||
+        !resolve_jailed_path(g_data_root, dst_rel, dst_full, sizeof(dst_full), true) ||
+        strcmp(src_full, root_real) == 0 || strcmp(dst_full, root_real) == 0) {
         send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
         return;
     }
@@ -888,16 +1109,27 @@ static void handle_memory_apply(int fd, const char *body) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"param_out_of_range\"}");
         return;
     }
-    char path[PATH_MAX];
+    char path[PATH_MAX], tmp_path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/memory.conf", g_cfg_dir);
-    FILE *f = fopen(path, "w");
-    if (!f) {
+    snprintf(tmp_path, sizeof(tmp_path), "%s/.memory.conf.tmp", g_cfg_dir);
+    int mfd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (mfd < 0) {
         send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
         return;
     }
-    fprintf(f, "ZRAM_ENABLED=%ld\nZRAM_SIZE_MB=%ld\nSWAPPINESS=%ld\nDISK_SWAP_ENABLED=%ld\nDISK_SWAP_SIZE_MB=%ld\n",
-            z_en ? 1L : 0L, z_mb, swap_p, d_en ? 1L : 0L, d_mb);
-    fclose(f);
+    char mcfg[256];
+    int mlen = snprintf(mcfg, sizeof(mcfg),
+        "ZRAM_ENABLED=%ld\nZRAM_SIZE_MB=%ld\nSWAPPINESS=%ld\nDISK_SWAP_ENABLED=%ld\nDISK_SWAP_SIZE_MB=%ld\n",
+        z_en ? 1L : 0L, z_mb, swap_p, d_en ? 1L : 0L, d_mb);
+    bool w_ok = (mlen > 0 && write_all(mfd, mcfg, (size_t)mlen) == mlen);
+    (void)fsync(mfd);
+    close(mfd);
+    if (!w_ok || rename(tmp_path, path) != 0) {
+        unlink(tmp_path);
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
+        return;
+    }
+    chmod(path, 0600);
 
     char out[256];
     char *argv[] = { "/usr/sbin/korra-zram", "apply", NULL };
@@ -907,35 +1139,51 @@ static void handle_memory_apply(int fd, const char *body) {
 }
 
 static void handle_system_backup(int fd) {
-    char tmp[128];
-    snprintf(tmp, sizeof(tmp), "/tmp/korra-cfg-backup-%d.tar.gz", (int)getpid());
+    char ota_dir[544], tmp[600];
+    snprintf(ota_dir, sizeof(ota_dir), "%s/ota", g_cfg_dir);
+    mkdir(ota_dir, 0700);
+    chmod(ota_dir, 0700);
+    if (access(ota_dir, W_OK) == 0)
+        snprintf(tmp, sizeof(tmp), "%s/.cfg-backup-XXXXXX", ota_dir);
+    else
+        snprintf(tmp, sizeof(tmp), "/tmp/korra-cfg-backup-XXXXXX");
+    int tfd = mkstemp(tmp);
+    if (tfd < 0) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"backup_tmp_failed\"}");
+        return;
+    }
+    fchmod(tfd, 0600);
+    close(tfd);
+
+    /* Exclude private host keys, password hashes, Samba secret DB, and OTA staging */
     char *argv[] = {
         "/bin/sh", "-c",
-        "tar -cf - -C \"$1\" --exclude=ota --exclude=msg.sock . 2>/dev/null | gzip -c > \"$2\"",
+        "umask 077; tar -cf - -C \"$1\" --exclude=ota --exclude=dropbear --exclude=samba --exclude=auth.hash --exclude=.auth.hash.tmp --exclude=msg.sock . 2>/dev/null | gzip -c > \"$2\"",
         "_", g_cfg_dir, tmp, NULL
     };
     char dummy[64];
     int rc = run_exec_capture(argv, dummy, sizeof(dummy));
+    int bfd = open(tmp, O_RDONLY | O_NOFOLLOW);
     struct stat st;
-    if (rc != 0 || stat(tmp, &st) != 0 || st.st_size < 20) {
+    if (rc != 0 || bfd < 0 || fstat(bfd, &st) != 0 || st.st_size < 20) {
+        if (bfd >= 0) close(bfd);
         unlink(tmp);
         send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"backup_failed\"}");
         return;
     }
-    FILE *f = fopen(tmp, "rb");
-    if (!f) { unlink(tmp); send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"backup_open_failed\"}"); return; }
     char hdr[512];
     int n = snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\n"
         "Content-Disposition: attachment; filename=\"korraos-config-backup.tar.gz\"\r\n"
+        "X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n"
         "Content-Length: %lld\r\nConnection: close\r\n\r\n", (long long)st.st_size);
-    write_all(fd, hdr, (size_t)n);
+    if (n > 0 && (size_t)n < sizeof(hdr)) (void)write_all(fd, hdr, (size_t)n);
     uint8_t buf[16384];
-    size_t r;
-    while ((r = fread(buf, 1, sizeof(buf), f)) > 0) {
-        if (write_all(fd, buf, r) < 0) break;
+    ssize_t r;
+    while ((r = read(bfd, buf, sizeof(buf))) > 0) {
+        if (write_all(fd, buf, (size_t)r) < 0) break;
     }
-    fclose(f);
+    close(bfd);
     unlink(tmp);
 }
 
@@ -945,19 +1193,16 @@ static void handle_system_ota(int fd, const char *qs, const uint8_t *init, size_
         return;
     }
     char sha[80] = "";
-    const char *sp = strstr(qs, "sha256=");
-    if (sp) {
-        sp += 7;
+    if (query_param(qs, "sha256", sha, sizeof(sha))) {
         size_t i = 0;
-        while (sp[i] && sp[i] != '&' && i + 1 < sizeof(sha)) {
-            char c = sp[i];
+        for (; sha[i]; i++) {
+            char c = sha[i];
             if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
                 send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"bad_sha256_format\"}");
                 return;
             }
-            sha[i++] = (c >= 'A' && c <= 'F') ? (char)(c - 'A' + 'a') : c;
+            if (c >= 'A' && c <= 'F') sha[i] = (char)(c - 'A' + 'a');
         }
-        sha[i] = '\0';
         if (i != 0 && i != 64) {
             send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"bad_sha256_length\"}");
             return;
@@ -966,24 +1211,29 @@ static void handle_system_ota(int fd, const char *qs, const uint8_t *init, size_
     char ota_dir[544], tmp[600];
     snprintf(ota_dir, sizeof(ota_dir), "%s/ota", g_cfg_dir);
     mkdir(ota_dir, 0700);
+    chmod(ota_dir, 0700);
     if (access(ota_dir, W_OK) == 0)
-        snprintf(tmp, sizeof(tmp), "%s/.upload-%d.tar.gz", ota_dir, (int)getpid());
+        snprintf(tmp, sizeof(tmp), "%s/.upload-XXXXXX", ota_dir);
     else
-        snprintf(tmp, sizeof(tmp), "/tmp/korra-ota-%d.tar.gz", (int)getpid());
-    FILE *f = fopen(tmp, "wb");
-    if (!f) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"ota_tmp_failed\"}"); return; }
+        snprintf(tmp, sizeof(tmp), "/tmp/korra-ota-XXXXXX");
+    int tfd = mkstemp(tmp);
+    if (tfd < 0) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"ota_tmp_failed\"}"); return; }
+    fchmod(tfd, 0600);
     int64_t written = 0;
     size_t take = init_len > (size_t)content_len ? (size_t)content_len : init_len;
-    if (take > 0) { fwrite(init, 1, take, f); written += (int64_t)take; }
+    if (take > 0) {
+        if (write_all(tfd, init, take) < 0) { close(tfd); unlink(tmp); send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"ota_write_failed\"}"); return; }
+        written += (int64_t)take;
+    }
     uint8_t buf[32768];
     while (written < content_len) {
         size_t want = (content_len - written) < (int64_t)sizeof(buf) ? (size_t)(content_len - written) : sizeof(buf);
         ssize_t n = read(fd, buf, want);
         if (n <= 0) break;
-        fwrite(buf, 1, (size_t)n, f);
+        if (write_all(tfd, buf, (size_t)n) < 0) { written = -1; break; }
         written += n;
     }
-    fclose(f);
+    close(tfd);
     if (written != content_len) {
         unlink(tmp);
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"incomplete_upload\"}");
@@ -1030,7 +1280,8 @@ static void handle_power(int fd, const char *body) {
         sync();
         if (fork() == 0) { sleep(1); execl("/sbin/reboot", "reboot", (char *)NULL); _exit(0); }
     } else if (strcmp(action, "poweroff") == 0) {
-        (void)send_hwd_cmd("poweroff\n", resp, sizeof(resp));
+        int mfd = open("/run/korra-poweroff", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+        if (mfd >= 0) close(mfd);
         send_json(fd, 200, "OK", "{\"ok\":true,\"action\":\"poweroff\"}");
         sync();
         if (fork() == 0) { sleep(1); execl("/sbin/poweroff", "poweroff", (char *)NULL); _exit(0); }
@@ -1058,24 +1309,30 @@ static void serve_static(int fd, const char *url_path) {
         send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
         return;
     }
+    int ffd = open(full, O_RDONLY | O_NOFOLLOW);
+    if (ffd < 0) { send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10); return; }
     struct stat st;
-    if (stat(full, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 4 * 1024 * 1024) {
+    if (fstat(ffd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 4 * 1024 * 1024) {
+        close(ffd);
         send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
         return;
     }
-    int ffd = open(full, O_RDONLY);
-    if (ffd < 0) { send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10); return; }
+    if (st.st_size == 0) {
+        close(ffd);
+        send_http(fd, 200, "OK", mime_for(full), NULL, "", 0);
+        return;
+    }
     char *data = malloc((size_t)st.st_size);
     if (!data) { close(ffd); send_http(fd, 500, "Error", "text/plain", NULL, "OOM\n", 4); return; }
     ssize_t n = read(ffd, data, (size_t)st.st_size);
     close(ffd);
-    if (n > 0) send_http(fd, 200, "OK", mime_for(full), NULL, data, (size_t)n);
+    if (n >= 0) send_http(fd, 200, "OK", mime_for(full), NULL, data, (size_t)n);
     free(data);
 }
 
 /* ---- HTTP Connection Handler ---- */
 
-static void handle_client(int cfd) {
+static void handle_client(int cfd, uint32_t peer_ip) {
     struct timeval tv = { .tv_sec = 15, .tv_usec = 0 };
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -1105,7 +1362,30 @@ static void handle_client(int cfd) {
 
     int64_t content_len = 0;
     const char *cl = strcasestr(hdrs, "\r\nContent-Length:");
-    if (cl) content_len = strtoll(cl + 17, NULL, 10);
+    if (cl) {
+        if (strcasestr(cl + 17, "\r\nContent-Length:") != NULL) {
+            send_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"duplicate_content_length\"}");
+            return;
+        }
+        const char *v = cl + 17;
+        while (*v == ' ' || *v == '\t') v++;
+        if (!isdigit((unsigned char)*v)) {
+            send_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"bad_content_length\"}");
+            return;
+        }
+        char *endp = NULL;
+        errno = 0;
+        content_len = strtoll(v, &endp, 10);
+        if (errno != 0 || content_len < 0 || (*endp != '\0' && *endp != '\r' && *endp != ' ' && *endp != '\t')) {
+            send_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"bad_content_length\"}");
+            return;
+        }
+    }
+
+    if (strcmp(method, "POST") == 0 && !check_csrf_origin(hdrs)) {
+        send_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"csrf_origin_mismatch\"}");
+        return;
+    }
 
     const uint8_t *body_init = buf + hdr_len;
     size_t body_init_len = got - hdr_len;
@@ -1125,7 +1405,11 @@ static void handle_client(int cfd) {
 
     /* Small JSON request body */
     char body[8192] = {0};
-    if (content_len > 0 && content_len < (int64_t)sizeof(body)) {
+    if (content_len >= (int64_t)sizeof(body)) {
+        send_json(cfd, 413, "Payload Too Large", "{\"ok\":false,\"error\":\"payload_too_large\"}");
+        return;
+    }
+    if (content_len > 0) {
         size_t copied = body_init_len > (size_t)content_len ? (size_t)content_len : body_init_len;
         memcpy(body, body_init, copied);
         while (copied < (size_t)content_len) {
@@ -1138,7 +1422,11 @@ static void handle_client(int cfd) {
 
     /* Public endpoints */
     if (strcmp(method, "POST") == 0 && strcmp(target, "/api/auth/login") == 0) {
-        handle_login(cfd, body);
+        handle_login(cfd, body, peer_ip);
+        return;
+    }
+    if (strcmp(method, "POST") == 0 && strcmp(target, "/api/auth/logout") == 0) {
+        handle_logout(cfd, hdrs);
         return;
     }
     if (strcmp(method, "GET") == 0 && strcmp(target, "/api/auth/status") == 0) {
@@ -1175,7 +1463,7 @@ static void handle_client(int cfd) {
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/ssh/keys/delete") == 0) {
         handle_ssh_del_key(cfd, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/auth/password") == 0) {
-        handle_change_password(cfd, body);
+        handle_change_password(cfd, hdrs, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/storage/info") == 0) {
         char *argv[] = { "/usr/sbin/korra-storage", "info", NULL };
         handle_exec_json(cfd, argv, "{\"disks\":[],\"smart\":{\"health\":\"unknown\"},\"trim_supported\":false}");
@@ -1261,12 +1549,15 @@ int main(int argc, char **argv) {
 
     while (g_running) {
         while (waitpid(-1, NULL, WNOHANG) > 0) {}
-        int cfd = accept(sfd, NULL, NULL);
+        struct sockaddr_in peer;
+        socklen_t plen = sizeof(peer);
+        memset(&peer, 0, sizeof(peer));
+        int cfd = accept(sfd, (struct sockaddr *)&peer, &plen);
         if (cfd < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        handle_client(cfd);
+        handle_client(cfd, peer.sin_addr.s_addr);
         close(cfd);
     }
     close(sfd);

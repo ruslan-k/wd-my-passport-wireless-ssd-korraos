@@ -98,8 +98,17 @@ case "${1:-status}" in
         pw="${3:-0}"
         case "$en" in 0|1) ;; *) echo '{"ok":false,"error":"bad_enabled"}'; exit 1 ;; esac
         case "$pw" in 0|1) ;; *) echo '{"ok":false,"error":"bad_password_auth"}'; exit 1 ;; esac
+        if [ "$pw" = "1" ]; then
+            rh="$(awk -F: '$1=="root"{print $2}' /etc/shadow 2>/dev/null || true)"
+            case "$rh" in
+                ""|"!"*|"*"*) echo '{"ok":false,"error":"root_password_not_set"}'; exit 1 ;;
+            esac
+        fi
+        umask 077
         mkdir -p "$CFG_DIR"
+        chmod 0700 "$CFG_DIR"
         printf 'SSH_ENABLED=%s\nSSH_PASSWORD_AUTH=%s\n' "$en" "$pw" > "$CFG_FILE"
+        chmod 0600 "$CFG_FILE"
         sync
         apply_cfg
         print_status
@@ -111,9 +120,11 @@ case "${1:-status}" in
             "ssh-ed25519 "*|"ssh-rsa "*|"ecdsa-sha2-nistp256 "*|"ecdsa-sha2-nistp384 "*|"ecdsa-sha2-nistp521 "*) ;;
             *) echo '{"ok":false,"error":"invalid_ssh_key_format"}'; exit 1 ;;
         esac
-        # Reject suspicious characters
+        # Reject suspicious characters and validate base64 key blob (field 2)
         clean="$(printf '%s' "$key" | tr -cd 'A-Za-z0-9+/=._@ -')"
-        if [ "$clean" != "$key" ] || [ "${#key}" -lt 32 ] || [ "${#key}" -gt 2048 ]; then
+        b64="$(printf '%s' "$key" | awk '{print $2}')"
+        b64_clean="$(printf '%s' "$b64" | tr -cd 'A-Za-z0-9+/=')"
+        if [ "$clean" != "$key" ] || [ "${#key}" -lt 32 ] || [ "${#key}" -gt 2048 ] || [ "$b64_clean" != "$b64" ] || [ "${#b64}" -lt 20 ]; then
             echo '{"ok":false,"error":"invalid_ssh_key_chars"}'; exit 1
         fi
         sync_keys

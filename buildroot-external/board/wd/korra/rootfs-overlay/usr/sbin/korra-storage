@@ -9,7 +9,7 @@ cmd_info() {
         [ -d "$d" ] || continue
         name="$(basename "$d")"
         sz="$(cat "$d/size" 2>/dev/null || echo 0)"
-        model="$(tr -d '\r\n"' < "$d/device/model" 2>/dev/null | sed 's/[[:space:]]*$//' || echo "unknown")"
+        model="$(tr -d '\r\n"\\' < "$d/device/model" 2>/dev/null | sed 's/[[:space:]]*$//' || echo "unknown")"
         [ "$first" = "1" ] && first=0 || printf ','
         printf '{"name":"%s","sectors":%s,"bytes":%s,"model":"%s"}' "$name" "$sz" "$((sz * 512))" "$model"
     done

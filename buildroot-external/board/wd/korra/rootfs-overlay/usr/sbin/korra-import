@@ -104,7 +104,7 @@ do_import() {
     DEST="${DATA_ROOT}/Imports/${DAY}/${LABEL}"
     mkdir -p "$DEST" "$CFG_DIR"
 
-    FLIST="/tmp/korra-import-files.$$"
+    FLIST="/run/korra-import-files.$$"
     find "$MNT" -type f > "$FLIST"
     TOTAL="$(wc -l < "$FLIST" | tr -d ' ')"
     COPIED=0; SKIPPED=0; FAILED=0; DONE=0

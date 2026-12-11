@@ -204,7 +204,8 @@ if [ -b /dev/sdb1 ] && mount -t ext4 /dev/sdb1 /mnt/korra_cfg 2>/dev/null; then
                 umount /mnt/korra_newroot 2>/dev/null || true
             fi
             if mke2fs -F -t ext4 -L korraos /dev/sdd2 >/dev/null 2>&1 && mount -t ext4 /dev/sdd2 /mnt/korra_newroot 2>/dev/null; then
-                if gzip -dc "$OTA_TAR" 2>/dev/null | tar -xf - -C /mnt/korra_newroot 2>/dev/null; then
+                if ! gzip -dc "$OTA_TAR" 2>/dev/null | tar -tf - 2>/dev/null | grep -qE '^/|(^|/)\.\.(/|$)' && \
+                   gzip -dc "$OTA_TAR" 2>/dev/null | tar -xf - -C /mnt/korra_newroot 2>/dev/null; then
                     mkdir -p /mnt/korra_newroot/lib/modules/3.10.24-rtk-nas/extra /mnt/korra_newroot/oldroot
                     for ko in /tmp/vmods/*.ko; do
                         [ -f "$ko" ] || continue

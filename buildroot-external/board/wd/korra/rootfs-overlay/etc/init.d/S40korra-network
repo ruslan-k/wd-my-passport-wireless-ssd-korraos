@@ -38,6 +38,7 @@ find_band_iface() {
 
 write_hostapd_conf() {
     conf="$1"; iface="$2"; ssid="$3"; hwmode="$4"; chan="$5"
+    umask 077
     cat > "$conf" <<EOF
 interface=${iface}
 bridge=br0
@@ -55,6 +56,7 @@ wpa_passphrase=${AP_PASS}
 wpa_key_mgmt=WPA-PSK
 rsn_pairwise=CCMP
 EOF
+    chmod 0600 "$conf"
 }
 
 start_ap() {

@@ -2,6 +2,14 @@
 
 All notable changes to KorraOS are documented here.
 
+## [1.0.1] — 2026-12-12 (Security Hardening)
+
+### Security Fixes & Hardening (see `docs/SECURITY_AUDIT.md`)
+- **`korra-webd`:** Fixed dangling-symlink file-write bypass (`O_NOFOLLOW` + `lstat()` check), `Content-Disposition` filename header injection, config backup secret exposure (excluded `dropbear`, `samba`, `auth.hash`, moved temp archive to `0600` private dir), added per-IP login brute-force rate limiting (`429`), constant-time hash/token compare, fail-closed `/dev/urandom`, strict single-line `Cookie:` parser, `POST /api/auth/logout`, session invalidation on password change, `Origin` vs `Host` CSRF protection, strict `Content-Security-Policy` + `X-Frame-Options: DENY` + `Referrer-Policy`, duplicate/negative `Content-Length` & `413` oversized JSON guards, `%00` URL NUL-byte rejection, and `/run/korra-poweroff` handoff.
+- **`korra-ota` & `korra-install.sh`:** Added tarball path-traversal (`..`) and absolute-path (`/`) rejection in both `korra-ota` and Slot A `init.korra-selector`, plus strict `0700`/`0600` OTA staging permissions.
+- **Samba (`smb.conf`):** Disabled legacy NetBIOS port `139` (`smb ports = 445`, `disable netbios = yes`), disabled NTLMv1/LanMan (`ntlm auth = no`, `lanman auth = no`), enabled `smb encrypt = desired` & `server signing = auto`, and disabled symlinks/wide links (`follow symlinks = no`, `wide links = no`, `unix extensions = no`).
+- **System & Daemons:** Tightened `/run/korra-hwd.sock` and `/run/hostapd-*.conf` to `0600`, `/config/korraos/*` dirs to `0700`, `umask 077` in `S50korra-webd`, strict SSH key base64 validation & empty-root-password guard in `korra-ssh`, moved script temp files to `/run/`, added Linux 3.10 network hardening sysctls, and expanded `tests/test_korra_webd.py` to 15 integration & security tests.
+
 ## [1.0.0] — 2026-12-12
 
 ### Added & Verified on Physical Hardware

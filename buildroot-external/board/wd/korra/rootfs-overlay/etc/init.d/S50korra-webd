@@ -6,6 +6,7 @@ PIDFILE="/run/korra-webd.pid"
 case "$1" in
   start)
     echo "[korra] Starting korra-webd on port 80..."
+    umask 077
     start-stop-daemon -S -b -m -p "$PIDFILE" -x /usr/sbin/korra-webd -- --port 80
     ;;
   stop)

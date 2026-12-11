@@ -21,11 +21,22 @@ if [ "$GOT_SHA" != "$WANT_SHA" ]; then
     exit 1
 fi
 
-# 2. Verify tarball integrity and mandatory /sbin/init (BusyBox-portable via gzip -dc)
-if ! gzip -dc "$IMG" 2>/dev/null | tar -tf - 2>/dev/null | grep -q "^\./sbin/init$"; then
+# 2. Verify tarball integrity, reject path traversal / absolute paths, and require ./sbin/init
+TAR_LIST="/run/korra-ota-list.$$"
+trap 'rm -f "$TAR_LIST"' EXIT
+if ! gzip -dc "$IMG" 2>/dev/null | tar -tf - > "$TAR_LIST" 2>/dev/null; then
+    echo "ERROR: corrupt or invalid gzip tarball" >&2
+    exit 1
+fi
+if grep -qE '^/|(^|/)\.\.(/|$)' "$TAR_LIST"; then
+    echo "ERROR: unsafe path traversal or absolute path in tarball" >&2
+    exit 1
+fi
+if ! grep -q "^\./sbin/init$" "$TAR_LIST"; then
     echo "ERROR: invalid KorraOS image (missing ./sbin/init)" >&2
     exit 1
 fi
+rm -f "$TAR_LIST"
 
 # 3. Verify free space on /config (need image size + 20 MiB headroom)
 mountpoint -q /config 2>/dev/null || { echo "ERROR: /config is not mounted" >&2; exit 1; }
@@ -37,12 +48,17 @@ if [ "$FREE_KB" -lt "$NEED_KB" ]; then
     exit 1
 fi
 
-# 4. Stage atomically (tmp -> mv)
+# 4. Stage atomically (tmp -> mv) with strict permissions
+umask 077
 mkdir -p "$OTA_DIR"
+chmod 0700 "$OTA_DIR"
 cp "$IMG" "${OTA_DIR}/rootfs.tar.gz.tmp"
+chmod 0600 "${OTA_DIR}/rootfs.tar.gz.tmp"
 echo "${WANT_SHA}  ${OTA_DIR}/rootfs.tar.gz" > "${OTA_DIR}/rootfs.tar.gz.sha256.tmp"
+chmod 0600 "${OTA_DIR}/rootfs.tar.gz.sha256.tmp"
 mv "${OTA_DIR}/rootfs.tar.gz.tmp" "${OTA_DIR}/rootfs.tar.gz"
 mv "${OTA_DIR}/rootfs.tar.gz.sha256.tmp" "${OTA_DIR}/rootfs.tar.gz.sha256"
 touch /config/korraos/ota-pending
+chmod 0600 /config/korraos/ota-pending
 sync
 echo "[korra-ota] Staged ${WANT_SHA} (${IMG_KB} KiB). Reboot to apply transactionally."

@@ -170,7 +170,7 @@ size_t korra_mcu_parse_rx(korra_hw_state_t *st, const korra_hw_ops_t *ops,
                 st->charging = (p[0] & 0x80) != 0;
                 st->battery_percent = p[0] & 0x7F;
                 snprintf(st->last_event, sizeof(st->last_event), "battery_update");
-                if (!st->charging && st->battery_percent > 0 && st->battery_percent <= BAT_CRIT_PERCENT) {
+                if (!st->charging && st->battery_percent >= 0 && st->battery_percent <= BAT_CRIT_PERCENT) {
                     st->shutdown_requested = true;
                     snprintf(st->last_event, sizeof(st->last_event), "battery_critical");
                     if (ops->on_event) ops->on_event(ops->ctx, "battery_critical", st);
@@ -340,7 +340,7 @@ static void write_state_file(const char *path, const korra_hw_state_t *st) {
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     int n = korra_hw_state_to_json(st, json, sizeof(json));
     if (n <= 0) return;
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
     if (fd < 0) return;
     safe_write_str(fd, json, (size_t)n);
     close(fd);
@@ -373,7 +373,7 @@ static void dispatch_hw_event(void *ctx, const char *event, const korra_hw_state
         strcmp(event, "overheat_critical") == 0 ||
         strcmp(event, "battery_overheat") == 0 ||
         strcmp(event, "switch_to_das") == 0) {
-        int mfd = open("/run/korra-poweroff", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        int mfd = open("/run/korra-poweroff", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
         if (mfd >= 0) close(mfd);
         set_system_led("off", "off");
         sync();
@@ -426,7 +426,7 @@ static int open_control_socket(const char *sock_path) {
         close(fd);
         return -1;
     }
-    chmod(sock_path, 0660);
+    chmod(sock_path, 0600);
     return fd;
 }
 

@@ -136,7 +136,7 @@ cmd_status() {
         sta_ip="$(get_iface_ip "$sta_if")"
         [ -n "$sta_ip" ] && sta_conn="true"
     fi
-    j_esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+    j_esc() { printf '%s' "$1" | tr -d '\000-\037\177' | sed 's/\\/\\\\/g; s/"/\\"/g'; }
     printf '{"ok":true,"mode":"%s","ap_ssid":"%s","ap_band":"%s","ap_ip":"%s","sta_ssid":"%s","sta_band":"%s","sta_iface":"%s","sta_ip":"%s","sta_connected":%s,"clients":%s,"interfaces":"%s"}\n' \
         "$(j_esc "$MODE")" "$(j_esc "$AP_SSID")" "$(j_esc "$AP_BAND")" "$(j_esc "$AP_IP")" \
         "$(j_esc "$STA_SSID")" "$(j_esc "${STA_BAND:-5g}")" "$(j_esc "$sta_if")" "$(j_esc "$sta_ip")" \
@@ -168,9 +168,10 @@ scan_one() {
 }
 
 cmd_scan() {
+    umask 077
     IF5="$(find_iface_by_band 5g || true)"
     IF2="$(find_iface_by_band 2g || true)"
-    tmp="/tmp/korra-scan.$$"
+    tmp="/run/korra-scan.$$"
     : > "$tmp"
     [ -n "$IF5" ] && scan_one "$IF5" >> "$tmp" || true
     [ -n "$IF2" ] && scan_one "$IF2" >> "$tmp" || true
@@ -193,10 +194,10 @@ cmd_connect() {
     IFS= read -r new_ssid || true
     IFS= read -r new_pass || true
     IFS= read -r new_band || true
-    new_ssid="$(printf '%s' "$new_ssid" | tr -d '\r\n')"
-    new_pass="$(printf '%s' "$new_pass" | tr -d '\r\n')"
-    new_band="$(printf '%s' "$new_band" | tr -d '\r\n')"
-    [ -n "$new_ssid" ] || { echo '{"ok":false,"error":"empty_ssid"}'; exit 1; }
+    new_ssid="$(printf '%s' "$new_ssid" | tr -d '\000-\037\177')"
+    new_pass="$(printf '%s' "$new_pass" | tr -d '\000-\037\177')"
+    new_band="$(printf '%s' "$new_band" | tr -d '\000-\037\177')"
+    [ -n "$new_ssid" ] && [ "${#new_ssid}" -le 32 ] || { echo '{"ok":false,"error":"invalid_ssid"}'; exit 1; }
     case "$new_band" in
         5g|2g) ;;
         *) new_band="5g" ;;
