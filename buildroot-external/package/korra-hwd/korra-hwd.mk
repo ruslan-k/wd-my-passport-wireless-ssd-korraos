@@ -4,7 +4,7 @@ KORRA_HWD_SITE_METHOD = local
 KORRA_HWD_LICENSE = MIT
 
 define KORRA_HWD_BUILD_CMDS
-	$(TARGET_MAKE_ENV) $(MAKE) -C $(@D) CC="$(TARGET_CC)" CFLAGS="$(TARGET_CFLAGS) -O2 -Wall -Wextra -std=gnu11"
+	$(TARGET_MAKE_ENV) $(MAKE) -C $(@D) clean all CC="$(TARGET_CC)" CFLAGS="$(TARGET_CFLAGS) -O2 -Wall -Wextra -std=gnu11"
 endef
 
 define KORRA_HWD_INSTALL_TARGET_CMDS
