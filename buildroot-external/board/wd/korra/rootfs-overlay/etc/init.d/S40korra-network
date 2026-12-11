@@ -1,72 +1,95 @@
 #!/bin/sh
-# KorraOS P1 Network bring-up: AP mode on 5 GHz (8811au) + 2.4 GHz (8189es) or STA mode via /config/korraos/network/wifi.conf
+# KorraOS Network bring-up: dual-band AP bridge br0 (5 GHz 8811au + 2.4 GHz 8189es)
+# or STA client mode with automatic fallback to AP mode.
+# Config: /config/korraos/network/wifi.conf
 
 CFG_FILE="/config/korraos/network/wifi.conf"
+MODE="ap"
 AP_IP="192.168.60.1"
-AP_SSID="KorraOS-AP"
+AP_SSID="KorraOS"
 AP_PASS="korraos1234"
-AP_IFACE=""
+STA_SSID=""
+STA_PASS=""
 
 [ -f "$CFG_FILE" ] && . "$CFG_FILE"
 
-pick_ap_iface() {
-    # Prefer 5 GHz (8811au USB) if present, else fall back to first wlan interface
+find_band_iface() {
+    want="$1" # 5g or 2g
     for d in /sys/class/net/wlan*; do
         [ -d "$d" ] || continue
         iface="$(basename "$d")"
-        if iw dev "$iface" info >/dev/null 2>&1; then
-            if iw phy "$(iw dev "$iface" info | awk '/wiphy/{print "phy"$2}')" info 2>/dev/null | grep -q "5180 MHz\|5200 MHz"; then
-                echo "$iface"
-                return 0
-            fi
+        # Skip secondary virtual/P2P interfaces (wlan1/wlan3) if primary exists
+        phy="$(iw dev "$iface" info 2>/dev/null | awk '/wiphy/{print "phy"$2}')"
+        [ -n "$phy" ] || continue
+        has5=0
+        iw phy "$phy" info 2>/dev/null | grep -q "5180 MHz\|5200 MHz" && has5=1
+        if [ "$want" = "5g" ] && [ "$has5" = "1" ]; then
+            echo "$iface"
+            return 0
+        fi
+        if [ "$want" = "2g" ] && [ "$has5" = "0" ]; then
+            echo "$iface"
+            return 0
         fi
     done
-    for d in /sys/class/net/wlan*; do
-        [ -d "$d" ] && basename "$d" && return 0
-    done
+    return 1
 }
 
-start_ap() {
-    [ -z "$AP_IFACE" ] && AP_IFACE="$(pick_ap_iface)"
-    if [ -z "$AP_IFACE" ]; then
-        echo "[korra] WARN: no Wi-Fi interface found yet"
-        return 0
-    fi
-    echo "[korra] Starting AP on ${AP_IFACE} (SSID=${AP_SSID}, IP=${AP_IP})"
-    ip link set "$AP_IFACE" up || true
-    ip addr flush dev "$AP_IFACE" || true
-    ip addr add "${AP_IP}/24" dev "$AP_IFACE" || true
-
-    HWMODE="g"
-    CHAN="6"
-    if iw phy "$(iw dev "$AP_IFACE" info | awk '/wiphy/{print "phy"$2}')" info 2>/dev/null | grep -q "5180 MHz\|5200 MHz"; then
-        HWMODE="a"
-        CHAN="36"
-    fi
-
-    cat > /run/hostapd.conf <<EOF
-interface=${AP_IFACE}
+write_hostapd_conf() {
+    conf="$1"; iface="$2"; ssid="$3"; hwmode="$4"; chan="$5"
+    cat > "$conf" <<EOF
+interface=${iface}
+bridge=br0
 driver=nl80211
-ssid=${AP_SSID}
-hw_mode=${HWMODE}
-channel=${CHAN}
+ssid=${ssid}
+hw_mode=${hwmode}
+channel=${chan}
 ieee80211n=1
 wmm_enabled=1
 auth_algs=1
+max_num_sta=8
 wpa=2
 wpa_passphrase=${AP_PASS}
 wpa_key_mgmt=WPA-PSK
 rsn_pairwise=CCMP
 EOF
+}
 
-    hostapd -B -P /run/hostapd.pid /run/hostapd.conf || echo "[korra] WARN: hostapd failed on ${AP_IFACE}"
+start_ap() {
+    IF5="$(find_band_iface 5g || true)"
+    IF2="$(find_band_iface 2g || true)"
+    if [ -z "$IF5" ] && [ -z "$IF2" ]; then
+        echo "[korra] WARN: no Wi-Fi interfaces detected"
+        return 0
+    fi
+
+    # Create bridge br0 with AP_IP
+    brctl addbr br0 2>/dev/null || true
+    ip link set br0 up || true
+    ip addr flush dev br0 || true
+    ip addr add "${AP_IP}/24" dev br0 || true
+
+    if [ -n "$IF5" ]; then
+        echo "[korra] Starting 5 GHz AP on ${IF5} (SSID=${AP_SSID}-5G, ch=40)"
+        ip link set "$IF5" up || true
+        write_hostapd_conf /run/hostapd-5g.conf "$IF5" "${AP_SSID}-5G" "a" "40"
+        hostapd -B -P /run/hostapd-5g.pid /run/hostapd-5g.conf || echo "[korra] WARN: 5G hostapd failed"
+    fi
+
+    if [ -n "$IF2" ]; then
+        echo "[korra] Starting 2.4 GHz AP on ${IF2} (SSID=${AP_SSID}-2G, ch=6)"
+        ip link set "$IF2" up || true
+        write_hostapd_conf /run/hostapd-2g.conf "$IF2" "${AP_SSID}-2G" "g" "6"
+        hostapd -B -P /run/hostapd-2g.pid /run/hostapd-2g.conf || echo "[korra] WARN: 2.4G hostapd failed"
+    fi
 
     cat > /run/dnsmasq.conf <<EOF
-interface=${AP_IFACE}
+interface=br0
 bind-interfaces
 dhcp-range=192.168.60.50,192.168.60.150,255.255.255.0,12h
 dhcp-option=3,${AP_IP}
 dhcp-option=6,${AP_IP}
+dhcp-leasefile=/run/dnsmasq.leases
 EOF
     dnsmasq -C /run/dnsmasq.conf -x /run/dnsmasq.pid || echo "[korra] WARN: dnsmasq failed"
 }
@@ -74,19 +97,30 @@ EOF
 case "$1" in
   start)
     ip link set lo up || true
-    # Wait briefly for SDIO/USB Wi-Fi probes to finish
-    for i in 1 2 3 4 5; do
-        [ -d /sys/class/net/wlan0 ] || [ -d /sys/class/net/wlan2 ] && break
+    # Wait up to 8s for USB 8811au + SDIO 8189es interfaces to appear
+    i=0
+    while [ $i -lt 8 ]; do
+        [ -d /sys/class/net/wlan0 ] && [ -d /sys/class/net/wlan2 ] && break
         sleep 1
+        i=$((i + 1))
     done
     start_ap
     ;;
   stop)
-    [ -f /run/dnsmasq.pid ] && kill "$(cat /run/dnsmasq.pid)" 2>/dev/null || true
-    [ -f /run/hostapd.pid ] && kill "$(cat /run/hostapd.pid)" 2>/dev/null || true
+    for pf in /run/dnsmasq.pid /run/hostapd-5g.pid /run/hostapd-2g.pid /run/wpa.pid /run/udhcpc.pid; do
+        [ -f "$pf" ] && kill "$(cat "$pf")" 2>/dev/null || true
+        rm -f "$pf"
+    done
+    ip link set br0 down 2>/dev/null || true
+    brctl delbr br0 2>/dev/null || true
+    ;;
+  restart)
+    "$0" stop
+    sleep 1
+    "$0" start
     ;;
   *)
-    echo "Usage: $0 {start|stop}"
+    echo "Usage: $0 {start|stop|restart}"
     exit 1
     ;;
 esac

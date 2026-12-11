@@ -1,0 +1,16 @@
+#!/bin/sh
+# Apply persistent ZRAM + optional SSD swap profile from /config/korraos/zram.conf
+
+case "$1" in
+  start)
+    echo "[korra] Applying ZRAM/swap profile..."
+    /usr/sbin/korra-zram apply 2>&1 || echo "[korra] WARN: korra-zram apply failed"
+    ;;
+  stop)
+    swapoff -a 2>/dev/null || true
+    ;;
+  *)
+    echo "Usage: $0 {start|stop}"
+    exit 1
+    ;;
+esac

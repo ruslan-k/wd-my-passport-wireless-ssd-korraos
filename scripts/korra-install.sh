@@ -107,7 +107,7 @@ install_slot_b() {
     if [ -n "$VENDOR_MODS" ] && [ -d "$VENDOR_MODS" ]; then
         cp -a "${VENDOR_MODS}"/*.ko "$MOD_DST/" 2>/dev/null || true
     else
-        for ko in 8189es.ko 8811au.ko rtksd_mod.ko ehci-hcd.ko ohci-hcd.ko sha1_generic.ko ufsd.ko jnl.ko; do
+        for ko in 8189es.ko 8811au.ko rtksd_mod.ko ehci-hcd.ko ehci-rtk.ko ehci-platform.ko ohci-hcd.ko sha1_generic.ko ufsd.ko jnl.ko; do
             src="$(find /lib/modules/3.10.24-rtk-nas -name "$ko" 2>/dev/null | head -1)"
             [ -n "$src" ] && cp -a "$src" "${MOD_DST}/${ko}"
         done
@@ -161,19 +161,30 @@ enable_korra_selector() {
     fi
     rmdir "$CFG_MNT" 2>/dev/null || true
 
+    # Pre-create mountpoints on Slot A while rootfs is writable
+    mkdir -p /mnt/korra_cfg /mnt/korra_newroot
+
     # Write minimal fail-safe PID 1 chain-boot selector (zero SPI writes!)
     cat > /sbin/init.korra-selector <<'EOF'
 #!/bin/sh
 # KorraOS fail-safe PID 1 slot selector (no SPI NOR changes).
 # If KorraOS on /dev/sdd2 fails to confirm /config/korraos/boot-ok,
 # the next boot automatically falls back to stock /sbin/init.korra-stock-backup!
+export PATH="/sbin:/usr/sbin:/bin:/usr/bin"
 mount -t proc proc /proc 2>/dev/null || true
 mount -t sysfs sysfs /sys 2>/dev/null || true
-mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+[ -e /dev/null ] || mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 
-mkdir -p /mnt/korra_cfg /mnt/korra_newroot
+# Wait up to 8s for USB-SATA LUNs (/dev/sdb1, /dev/sdd2) to enumerate
+i=0
+while [ $i -lt 8 ]; do
+    [ -b /dev/sdb1 ] && [ -b /dev/sdd2 ] && break
+    sleep 1
+    i=$((i + 1))
+done
+
 BOOT_KORRA=0
-if mount -t ext4 /dev/sdb1 /mnt/korra_cfg 2>/dev/null; then
+if [ -b /dev/sdb1 ] && mount -t ext4 /dev/sdb1 /mnt/korra_cfg 2>/dev/null; then
     MODE="$(cat /mnt/korra_cfg/korraos/boot-mode 2>/dev/null || echo stock)"
     if [ "$MODE" = "korra" ] || [ "$MODE" = "try" ]; then
         if [ "$MODE" = "try" ]; then
@@ -193,24 +204,23 @@ if mount -t ext4 /dev/sdb1 /mnt/korra_cfg 2>/dev/null; then
     umount /mnt/korra_cfg 2>/dev/null || true
 fi
 
-if [ "$BOOT_KORRA" = "1" ] && mount -t ext4 -o ro /dev/sdd2 /mnt/korra_newroot 2>/dev/null; then
+if [ "$BOOT_KORRA" = "1" ] && [ -b /dev/sdd2 ] && mount -t ext4 /dev/sdd2 /mnt/korra_newroot 2>/dev/null; then
     if [ -x /mnt/korra_newroot/sbin/init ]; then
         echo "[korra-boot] Switching root to KorraOS (/dev/sdd2)..."
-        mkdir -p /mnt/korra_newroot/proc /mnt/korra_newroot/sys /mnt/korra_newroot/dev
         mount --move /proc /mnt/korra_newroot/proc 2>/dev/null || umount /proc 2>/dev/null || true
         mount --move /sys /mnt/korra_newroot/sys 2>/dev/null || umount /sys 2>/dev/null || true
-        mount --move /dev /mnt/korra_newroot/dev 2>/dev/null || umount /dev 2>/dev/null || true
+        mount --move /dev /mnt/korra_newroot/dev 2>/dev/null || true
         cd /mnt/korra_newroot
-        mkdir -p oldroot
-        if pivot_root . oldroot 2>/dev/null; then
-            exec chroot . /sbin/init </dev/console >/dev/console 2>&1
+        if /sbin/pivot_root . oldroot 2>/dev/null; then
+            exec /usr/sbin/chroot . /sbin/init </dev/console >/dev/console 2>&1
         fi
-        exec /sbin/switch_root /mnt/korra_newroot /sbin/init
     fi
     umount /mnt/korra_newroot 2>/dev/null || true
 fi
 
 echo "[korra-boot] Booting stock WD OS (/sbin/init.korra-stock-backup)..."
+umount /sys 2>/dev/null || true
+umount /proc 2>/dev/null || true
 exec /sbin/init.korra-stock-backup "$@"
 EOF
     chmod 0755 /sbin/init.korra-selector
