@@ -18,7 +18,8 @@
 
 | Test | Target | Result | Evidence |
 |---|---|---|---|
-| Buildroot 2025.02.20 full ARMv7 build | `korraos_defconfig` (glibc + Linux 3.10.108 headers) | PASS | `rootfs.tar.gz` = `8.1 MiB` (<=64 MiB goal), unpacked `21 MiB` (<=128 MiB goal), ELF ARM EABI5 for GNU/Linux 3.10.0 |
+| Buildroot 2025.02.20 full ARMv7 build (with Samba 4.22.11) | `korraos_defconfig` (glibc + Linux 3.10.108 headers + `FICLONERANGE` patch) | PASS | `rootfs.tar.gz` = `23 MiB` (<=64 MiB goal), unpacked `61 MiB` (<=128 MiB goal), SHA-256 `5831e015...04a435`, ELF ARM EABI5 for GNU/Linux 3.10.0 |
+| Samba 4.22.11 live ARMv7 check on `3.10.24-rtk-nas` | `smbd -V`, `testparm -s /etc/samba/smb.conf` | PASS | `Version 4.22.11`, `Loaded services file OK`, `server min protocol = SMB2`, `[Storage]` share validated |
 | Out-of-tree kernel modules for `3.10.24-rtk-nas` | `zsmalloc.ko`, `zram.ko`, `squashfs.ko` | PASS | Exact `vermagic=3.10.24-rtk-nas SMP preempt mod_unload ARMv7`; live `insmod` PASS on stock WD |
 | Live ZRAM swap on stock `3.10.24-rtk-nas` | `/dev/zram0` (64 MiB, prio 100) | PASS | `mkswap` + `swapon -p 100 /dev/zram0` -> `/proc/swaps` 65532 KiB prio 100, clean `swapoff` + `rmmod` |
 | Live SquashFS registration | `/proc/filesystems` after `insmod squashfs.ko` | PASS | `squashfs` registered in running kernel `3.10.24-rtk-nas` |
