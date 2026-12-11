@@ -1,0 +1,23 @@
+# Build artifacts & caches
+/build/
+/output/
+/dl/
+*.img
+*.bin
+*.tar.gz
+*.tar.xz
+*.sqsh
+*.ext4
+*.swp
+*~
+__pycache__/
+*.pyc
+.DS_Store
+
+# Private device backups & secrets (never commit)
+/backups/
+/private/
+*.pem
+*.key
+*.log
+SHA256SUMS.private
