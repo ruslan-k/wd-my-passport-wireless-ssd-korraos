@@ -152,12 +152,27 @@
           <div class="card-h" data-i18n="zram_title">ZRAM &amp; Swap Configuration</div>
           <label class="row"><input id="z-en" type="checkbox" checked> <span data-i18n="zram_enable">Enable ZRAM</span></label>
           <label class="field"><span data-i18n="zram_size">ZRAM Size (MiB)</span><input id="z-mb" type="number" min="0" max="512" value="256"></label>
-          <label class="field"><span>Swappiness (0–100)</span><input id="z-swap" type="number" min="0" max="100" value="60"></label>
+          <label class="field"><span>Swappiness (0–100)</span><input id="z-swap" type="number" min="0" max="100" value="20"></label>
           <label class="row"><input id="d-en" type="checkbox"> <span data-i18n="dswap_enable">Enable SSD Swap File</span></label>
           <label class="field"><span data-i18n="dswap_size">SSD Swap Size (MiB)</span><input id="d-mb" type="number" min="0" max="4096" value="0"></label>
           <button type="submit" class="btn primary" data-i18n="btn_apply">Apply</button>
           <div id="zram-msg" class="muted"></div>
         </form>
+        <div class="card">
+          <div class="card-h" data-i18n="ssh_title">SSH &amp; SFTP Access</div>
+          <p class="muted" data-i18n="ssh_hint">Connect: ssh root@192.168.60.1 (port 22). Keys are saved persistently on /config.</p>
+          <form id="ssh-form">
+            <label class="row"><input id="ssh-en" type="checkbox" checked> <span data-i18n="ssh_enable">Enable SSH &amp; SFTP (port 22)</span></label>
+            <label class="row"><input id="ssh-pw" type="checkbox"> <span data-i18n="ssh_pw_auth">Allow password authentication</span></label>
+            <button type="submit" class="btn primary sm" data-i18n="btn_ssh_save">Save SSH Settings</button>
+            <span id="ssh-msg" class="muted"></span>
+          </form>
+          <div id="ssh-keys-list" class="mono" style="margin:8px 0"></div>
+          <form id="ssh-key-form">
+            <label class="field"><span data-i18n="ssh_add_key">Add Public Key (ssh-ed25519 / ssh-rsa)</span><input id="ssh-key-in" type="text" placeholder="ssh-ed25519 AAAA... user@host" required></label>
+            <button type="submit" class="btn sm" data-i18n="btn_add_key">Add Key</button>
+          </form>
+        </div>
         <div class="card">
           <div class="card-h" data-i18n="services_title">System Services</div>
           <pre id="services-detail" class="mono">Loading...</pre>

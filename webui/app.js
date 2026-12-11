@@ -17,6 +17,10 @@
       import_title: 'SD / USB Card Import', import_hint: 'Hardware SD Copy button or manual import into /mnt/data/Imports.',
       zram_title: 'ZRAM & Swap Configuration', zram_enable: 'Enable ZRAM', zram_size: 'ZRAM Size (MiB)',
       dswap_enable: 'Enable SSD Swap File', dswap_size: 'SSD Swap Size (MiB)', btn_apply: 'Apply',
+      ssh_title: 'SSH & SFTP Access',
+      ssh_hint: 'Connect: ssh root@192.168.60.1 (port 22). Keys are saved persistently on /config.',
+      ssh_enable: 'Enable SSH & SFTP (port 22)', ssh_pw_auth: 'Allow password authentication',
+      btn_ssh_save: 'Save SSH Settings', ssh_add_key: 'Add Public Key (ssh-ed25519 / ssh-rsa)', btn_add_key: 'Add Key',
       power_title: 'Device Power Control', power_hint: 'Safe sync + MCU power rail control.',
       btn_reboot: 'Reboot', btn_poweroff: 'Power Off'
     },
@@ -37,6 +41,10 @@
       import_title: 'Импорт с SD / USB', import_hint: 'Кнопка SD Copy или ручной импорт в /mnt/data/Imports.',
       zram_title: 'Настройки ZRAM и Swap', zram_enable: 'Включить ZRAM', zram_size: 'Размер ZRAM (МиБ)',
       dswap_enable: 'Включить swap-файл на SSD', dswap_size: 'Размер swap-файла (МиБ)', btn_apply: 'Применить',
+      ssh_title: 'Доступ по SSH и SFTP',
+      ssh_hint: 'Подключение: ssh root@192.168.60.1 (порт 22). Ключи хранятся на /config.',
+      ssh_enable: 'Включить SSH и SFTP (порт 22)', ssh_pw_auth: 'Разрешить вход по паролю',
+      btn_ssh_save: 'Сохранить SSH', ssh_add_key: 'Добавить публичный ключ (ssh-ed25519 / ssh-rsa)', btn_add_key: 'Добавить ключ',
       power_title: 'Управление питанием', power_hint: 'Безопасная синхронизация и управление питанием MCU.',
       btn_reboot: 'Перезагрузить', btn_poweroff: 'Выключить'
     }
@@ -181,7 +189,7 @@
       if (tab === 'storage') refreshStorage();
       if (tab === 'network') refreshNetwork();
       if (tab === 'import') refreshImport();
-      if (tab === 'system') { refreshMemory(); refreshServices(); }
+      if (tab === 'system') { refreshMemory(); refreshServices(); refreshSsh(); }
     };
   });
 
@@ -196,6 +204,32 @@
   }
   async function refreshServices() {
     try { $('services-detail').textContent = JSON.stringify(await api('/api/system/services'), null, 2); } catch (_) {}
+  }
+  function renderSsh(d) {
+    if (!d) return;
+    $('ssh-en').checked = !!d.enabled;
+    $('ssh-pw').checked = !!d.password_auth;
+    const box = $('ssh-keys-list');
+    box.textContent = '';
+    const keys = d.keys || [];
+    if (!keys.length) { box.textContent = 'No authorized keys configured.'; return; }
+    keys.forEach((k) => {
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;padding:3px 0';
+      const lbl = document.createElement('span');
+      lbl.textContent = `#${k.index} ${k.type} ${k.preview} ${k.comment || ''}`;
+      const rm = document.createElement('button');
+      rm.type = 'button'; rm.className = 'btn sm danger'; rm.textContent = '×';
+      rm.onclick = async () => {
+        if (!confirm(`Remove SSH key #${k.index}?`)) return;
+        renderSsh(await api('/api/system/ssh/keys/delete', { method: 'POST', body: JSON.stringify({ index: k.index }) }));
+      };
+      row.append(lbl, rm);
+      box.appendChild(row);
+    });
+  }
+  async function refreshSsh() {
+    try { renderSsh(await api('/api/system/ssh')); } catch (_) {}
   }
 
   $('btn-storage-refresh').onclick = refreshStorage;
@@ -215,6 +249,25 @@
     });
     $('pw-msg').textContent = res.ok ? 'Password updated.' : `Error: ${res.error || 'failed'}`;
     if (res.ok) { $('pw-cur').value = ''; $('pw-new').value = ''; }
+  };
+  $('ssh-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const res = await api('/api/system/ssh', {
+      method: 'POST',
+      body: JSON.stringify({ enabled: $('ssh-en').checked ? 1 : 0, password_auth: $('ssh-pw').checked ? 1 : 0 })
+    });
+    $('ssh-msg').textContent = res.ok ? 'Saved.' : `Error: ${res.error || 'failed'}`;
+    renderSsh(res);
+    refreshServices();
+  };
+  $('ssh-key-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const res = await api('/api/system/ssh/keys', {
+      method: 'POST',
+      body: JSON.stringify({ key: $('ssh-key-in').value.trim() })
+    });
+    if (res.ok) { $('ssh-key-in').value = ''; $('ssh-msg').textContent = 'Key added.'; renderSsh(res); }
+    else $('ssh-msg').textContent = `Error: ${res.error || 'invalid_key'}`;
   };
 
   $('btn-theme').onclick = () => {

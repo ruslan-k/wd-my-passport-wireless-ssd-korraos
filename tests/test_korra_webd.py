@@ -111,11 +111,17 @@ def main():
         op.open(urllib.request.Request(f"{base}/api/files/delete", data=b'{"path":"/tdir"}', method="POST"))
         print(f"6. File Manager CRUD + 1 MiB SHA-256 ({h1[:12]}...): PASS")
 
-        # 7. Storage, network, import, services endpoints return valid JSON
-        for ep in ("/api/system/services", "/api/storage/info", "/api/network/status", "/api/import/status"):
+        # 7. Storage, network, import, services, SSH endpoints return valid JSON
+        for ep in ("/api/system/services", "/api/system/ssh", "/api/storage/info", "/api/network/status", "/api/import/status"):
             res = json.loads(op.open(f"{base}{ep}").read())
             assert isinstance(res, dict)
-        print("7. Services/Storage/Network/Import JSON endpoints: PASS")
+        # Verify invalid SSH key is rejected with 400 (no shell injection possible)
+        try:
+            op.open(urllib.request.Request(f"{base}/api/system/ssh/keys", data=b'{"key":"not-a-key; rm -rf /"}', method="POST"))
+            raise AssertionError("Expected 400 for invalid SSH key")
+        except urllib.error.HTTPError as e:
+            assert e.code == 400
+        print("7. Services/SSH/Storage/Network/Import JSON & SSH key validation: PASS")
 
         # 8. Change password & verify login with new password
         cp = json.loads(op.open(urllib.request.Request(

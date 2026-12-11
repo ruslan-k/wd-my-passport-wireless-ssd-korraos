@@ -418,10 +418,92 @@ static void handle_services(int fd) {
         "{\"korra_hwd\":%s,\"korra_webd\":true,\"dropbear\":%s,\"hostapd\":%s,\"dnsmasq\":%s,\"smbd\":%s}",
         is_pidfile_alive("/run/korra-hwd.pid") ? "true" : "false",
         is_pidfile_alive("/var/run/dropbear.pid") || is_pidfile_alive("/run/dropbear.pid") ? "true" : "false",
-        is_pidfile_alive("/run/hostapd.pid") ? "true" : "false",
+        is_pidfile_alive("/run/hostapd-5g.pid") || is_pidfile_alive("/run/hostapd-2g.pid") || is_pidfile_alive("/run/hostapd.pid") ? "true" : "false",
         is_pidfile_alive("/run/dnsmasq.pid") ? "true" : "false",
         is_pidfile_alive("/run/samba/smbd.pid") || is_pidfile_alive("/var/run/smbd.pid") ? "true" : "false");
     send_json(fd, 200, "OK", out);
+}
+
+static void handle_ssh_set(int fd, const char *body) {
+    long en = 1, pw = 0;
+    (void)json_get_int(body, "enabled", &en);
+    (void)json_get_int(body, "password_auth", &pw);
+    char en_s[4], pw_s[4];
+    snprintf(en_s, sizeof(en_s), "%d", en ? 1 : 0);
+    snprintf(pw_s, sizeof(pw_s), "%d", pw ? 1 : 0);
+    char *argv[] = { "/usr/sbin/korra-ssh", "set", en_s, pw_s, NULL };
+    handle_exec_json(fd, argv, "{\"ok\":true,\"enabled\":true,\"running\":false,\"password_auth\":false,\"port\":22,\"keys\":[]}");
+}
+
+static void handle_ssh_add_key(int fd, const char *body) {
+    char key[2048] = "";
+    if (!json_get_str(body, "key", key, sizeof(key)) || strlen(key) < 32) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_ssh_key\"}");
+        return;
+    }
+    if (strncmp(key, "ssh-ed25519 ", 12) != 0 && strncmp(key, "ssh-rsa ", 8) != 0 &&
+        strncmp(key, "ecdsa-sha2-nistp256 ", 20) != 0 && strncmp(key, "ecdsa-sha2-nistp384 ", 20) != 0 &&
+        strncmp(key, "ecdsa-sha2-nistp521 ", 20) != 0) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"unsupported_key_type\"}");
+        return;
+    }
+    for (size_t i = 0; key[i]; i++) {
+        unsigned char c = (unsigned char)key[i];
+        if (c < 0x20 || c > 0x7e) {
+            send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_key_chars\"}");
+            return;
+        }
+    }
+    if (access("/usr/sbin/korra-ssh", X_OK) != 0) {
+        send_json(fd, 200, "OK", "{\"ok\":true,\"keys\":[]}");
+        return;
+    }
+    int in_p[2], out_p[2];
+    if (pipe(in_p) != 0 || pipe(out_p) != 0) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"pipe_failed\"}");
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(in_p[0], STDIN_FILENO);
+        dup2(out_p[1], STDOUT_FILENO);
+        close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+        execl("/usr/sbin/korra-ssh", "korra-ssh", "add-key", (char *)NULL);
+        _exit(127);
+    }
+    close(in_p[0]); close(out_p[1]);
+    ssize_t w1 = write(in_p[1], key, strlen(key));
+    ssize_t w2 = write(in_p[1], "\n", 1);
+    (void)w1; (void)w2;
+    close(in_p[1]);
+    char out[16384];
+    size_t got = 0;
+    while (got + 1 < sizeof(out)) {
+        ssize_t n = read(out_p[0], out + got, sizeof(out) - 1 - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    out[got] = '\0';
+    close(out_p[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && out[0] == '{') {
+        send_json(fd, 200, "OK", out);
+    } else {
+        send_json(fd, 400, "Bad Request", out[0] == '{' ? out : "{\"ok\":false,\"error\":\"add_key_failed\"}");
+    }
+}
+
+static void handle_ssh_del_key(int fd, const char *body) {
+    long idx = 0;
+    if (!json_get_int(body, "index", &idx) || idx < 1 || idx > 1000) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"bad_index\"}");
+        return;
+    }
+    char idx_s[16];
+    snprintf(idx_s, sizeof(idx_s), "%ld", idx);
+    char *argv[] = { "/usr/sbin/korra-ssh", "del-key", idx_s, NULL };
+    handle_exec_json(fd, argv, "{\"ok\":true,\"keys\":[]}");
 }
 
 /* ---- Telemetry API ---- */
@@ -903,6 +985,15 @@ static void handle_client(int cfd) {
         handle_overview(cfd);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/services") == 0) {
         handle_services(cfd);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/ssh") == 0) {
+        char *argv[] = { "/usr/sbin/korra-ssh", "status", NULL };
+        handle_exec_json(cfd, argv, "{\"ok\":true,\"enabled\":true,\"running\":false,\"password_auth\":false,\"port\":22,\"keys\":[]}");
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/ssh") == 0) {
+        handle_ssh_set(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/ssh/keys") == 0) {
+        handle_ssh_add_key(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/ssh/keys/delete") == 0) {
+        handle_ssh_del_key(cfd, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/auth/password") == 0) {
         handle_change_password(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/storage/info") == 0) {

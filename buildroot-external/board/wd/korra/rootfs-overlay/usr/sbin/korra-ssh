@@ -1,0 +1,155 @@
+#!/bin/sh
+# korra-ssh — Manage Dropbear SSH/SFTP service and persistent authorized_keys
+set -eu
+
+CFG_DIR="/config/korraos/ssh"
+CFG_FILE="${CFG_DIR}/ssh.conf"
+CFG_KEYS="${CFG_DIR}/authorized_keys"
+ROOT_KEYS="/root/.ssh/authorized_keys"
+PIDFILE="/var/run/dropbear.pid"
+
+SSH_ENABLED=1
+SSH_PASSWORD_AUTH=0
+
+load_cfg() {
+    [ -f "$CFG_FILE" ] && . "$CFG_FILE"
+    [ "$SSH_ENABLED" = "0" ] || SSH_ENABLED=1
+    [ "$SSH_PASSWORD_AUTH" = "1" ] || SSH_PASSWORD_AUTH=0
+}
+
+sync_keys() {
+    mkdir -p "$CFG_DIR" /root/.ssh
+    chmod 0700 "$CFG_DIR" /root/.ssh
+    # Bootstrap persistent keys from existing /root/.ssh/authorized_keys on first run
+    if [ ! -f "$CFG_KEYS" ] && [ -s "$ROOT_KEYS" ]; then
+        cp "$ROOT_KEYS" "$CFG_KEYS"
+        chmod 0600 "$CFG_KEYS"
+    fi
+    if [ -f "$CFG_KEYS" ]; then
+        cp "$CFG_KEYS" "$ROOT_KEYS"
+        chmod 0600 "$ROOT_KEYS"
+    fi
+}
+
+is_running() {
+    if [ -f "$PIDFILE" ]; then
+        p="$(cat "$PIDFILE" 2>/dev/null || echo 0)"
+        [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null && kill -0 "$p" 2>/dev/null && return 0
+    fi
+    pidof dropbear >/dev/null 2>&1
+}
+
+apply_cfg() {
+    load_cfg
+    sync_keys
+    # Stop existing dropbear listener cleanly (do not kill active SSH sessions)
+    if [ -f "$PIDFILE" ]; then
+        p="$(cat "$PIDFILE" 2>/dev/null || true)"
+        [ -n "$p" ] && kill "$p" 2>/dev/null || true
+        rm -f "$PIDFILE"
+    fi
+    if [ "$SSH_ENABLED" = "1" ]; then
+        mkdir -p /etc/dropbear /var/run
+        if [ "$SSH_PASSWORD_AUTH" = "1" ]; then
+            dropbear -R -P "$PIDFILE"
+        else
+            dropbear -R -s -P "$PIDFILE"
+        fi
+    fi
+}
+
+print_status() {
+    load_cfg
+    sync_keys
+    running="false"
+    is_running && running="true"
+    en_b="false"; [ "$SSH_ENABLED" = "1" ] && en_b="true"
+    pw_b="false"; [ "$SSH_PASSWORD_AUTH" = "1" ] && pw_b="true"
+    printf '{"ok":true,"enabled":%s,"running":%s,"password_auth":%s,"port":22,"keys":[' "$en_b" "$running" "$pw_b"
+    first=1
+    if [ -f "$CFG_KEYS" ]; then
+        idx=0
+        while IFS= read -r line; do
+            case "$line" in
+                ""|\#*) continue ;;
+            esac
+            idx=$((idx + 1))
+            algo="$(printf '%s' "$line" | awk '{print $1}')"
+            body="$(printf '%s' "$line" | awk '{print $2}')"
+            comment="$(printf '%s' "$line" | awk '{$1=""; $2=""; sub(/^  */, ""); print}' | tr -cd 'A-Za-z0-9._@ -')"
+            short="$(printf '%s' "$body" | cut -c1-18)"
+            [ "$first" = "0" ] && printf ','
+            first=0
+            printf '{"index":%d,"type":"%s","preview":"%s...","comment":"%s"}' "$idx" "$algo" "$short" "$comment"
+        done < "$CFG_KEYS"
+    fi
+    printf ']}\n'
+}
+
+case "${1:-status}" in
+    status)
+        print_status
+        ;;
+    apply)
+        apply_cfg
+        ;;
+    set)
+        en="${2:-1}"
+        pw="${3:-0}"
+        case "$en" in 0|1) ;; *) echo '{"ok":false,"error":"bad_enabled"}'; exit 1 ;; esac
+        case "$pw" in 0|1) ;; *) echo '{"ok":false,"error":"bad_password_auth"}'; exit 1 ;; esac
+        mkdir -p "$CFG_DIR"
+        printf 'SSH_ENABLED=%s\nSSH_PASSWORD_AUTH=%s\n' "$en" "$pw" > "$CFG_FILE"
+        sync
+        apply_cfg
+        print_status
+        ;;
+    add-key)
+        IFS= read -r key || true
+        key="$(printf '%s' "$key" | tr -d '\r\n')"
+        case "$key" in
+            "ssh-ed25519 "*|"ssh-rsa "*|"ecdsa-sha2-nistp256 "*|"ecdsa-sha2-nistp384 "*|"ecdsa-sha2-nistp521 "*) ;;
+            *) echo '{"ok":false,"error":"invalid_ssh_key_format"}'; exit 1 ;;
+        esac
+        # Reject suspicious characters
+        clean="$(printf '%s' "$key" | tr -cd 'A-Za-z0-9+/=._@ -')"
+        if [ "$clean" != "$key" ] || [ "${#key}" -lt 32 ] || [ "${#key}" -gt 2048 ]; then
+            echo '{"ok":false,"error":"invalid_ssh_key_chars"}'; exit 1
+        fi
+        sync_keys
+        touch "$CFG_KEYS"
+        chmod 0600 "$CFG_KEYS"
+        if ! grep -Fqx "$key" "$CFG_KEYS" 2>/dev/null; then
+            printf '%s\n' "$key" >> "$CFG_KEYS"
+        fi
+        sync_keys
+        sync
+        print_status
+        ;;
+    del-key)
+        want="${2:-0}"
+        case "$want" in ''|*[!0-9]*) echo '{"ok":false,"error":"bad_index"}'; exit 1 ;; esac
+        sync_keys
+        if [ -f "$CFG_KEYS" ]; then
+            tmp="${CFG_KEYS}.tmp"
+            : > "$tmp"
+            idx=0
+            while IFS= read -r line; do
+                case "$line" in
+                    ""|\#*) continue ;;
+                esac
+                idx=$((idx + 1))
+                [ "$idx" -eq "$want" ] || printf '%s\n' "$line" >> "$tmp"
+            done < "$CFG_KEYS"
+            mv "$tmp" "$CFG_KEYS"
+            chmod 0600 "$CFG_KEYS"
+            sync_keys
+            sync
+        fi
+        print_status
+        ;;
+    *)
+        echo "Usage: $0 {status|apply|set <0|1> <0|1>|add-key|del-key <idx>}" >&2
+        exit 2
+        ;;
+esac

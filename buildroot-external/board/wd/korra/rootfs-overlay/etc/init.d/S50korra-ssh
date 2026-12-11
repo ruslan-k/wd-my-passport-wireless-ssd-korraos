@@ -1,0 +1,17 @@
+#!/bin/sh
+# S50korra-ssh — Start Dropbear SSH/SFTP respecting /config/korraos/ssh/ssh.conf
+case "${1:-}" in
+  start|restart)
+    /usr/sbin/korra-ssh apply
+    ;;
+  stop)
+    if [ -f /var/run/dropbear.pid ]; then
+      kill "$(cat /var/run/dropbear.pid)" 2>/dev/null || true
+      rm -f /var/run/dropbear.pid
+    fi
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|restart}"
+    exit 1
+    ;;
+esac
