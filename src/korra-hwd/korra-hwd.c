@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -262,11 +263,60 @@ int korra_hw_state_to_json(const korra_hw_state_t *st, char *out, size_t out_sz)
 
 #ifndef KORRA_HWD_UNIT_TEST
 
+#define KORRA_GPIO_DEV      "/dev/gpio"
+#define KORRA_GPIO_PWR_BTN  77
+#define KORRA_GPIO_SD_BTN   78
+
+typedef struct {
+    int gpio;
+    int unused;
+    int sig;
+    int pid;
+} rtk_gpio_req_t;
+
 static volatile sig_atomic_t g_running = 1;
+static volatile sig_atomic_t g_sd_btn_irq = 0;
+static volatile sig_atomic_t g_pwr_btn_irq = 0;
 
 static void handle_signal(int sig) {
-    (void)sig;
-    g_running = 0;
+    if (sig == SIGUSR2) {
+        g_sd_btn_irq = 1;
+    } else if (sig == SIGUSR1) {
+        g_pwr_btn_irq = 1;
+    } else {
+        g_running = 0;
+    }
+}
+
+static void gpio_btn_register(int gpio, int sig, bool enable) {
+    int fd = open(KORRA_GPIO_DEV, O_RDWR);
+    if (fd < 0) return;
+    rtk_gpio_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.gpio = gpio;
+    req.sig = sig;
+    req.pid = (int)getpid();
+    (void)ioctl(fd, enable ? 1UL : 0UL, &req);
+    close(fd);
+}
+
+/* Returns 1 if pressed (lo), 0 if released (hi), -1 if debugfs unavailable */
+static int gpio_is_pressed(int gpio) {
+    FILE *f = fopen("/sys/kernel/debug/gpio", "r");
+    if (!f) return -1;
+    char needle[32];
+    snprintf(needle, sizeof(needle), "gpio-%d ", gpio);
+    char line[256];
+    int state = -1;
+    while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, needle) != NULL) {
+            if (strstr(line, " lo") != NULL) state = 1;
+            else if (strstr(line, " hi") != NULL) state = 0;
+            break;
+        }
+    }
+    fclose(f);
+    return state;
 }
 
 static int g_uart_fd = -1;
@@ -323,6 +373,8 @@ static void dispatch_hw_event(void *ctx, const char *event, const korra_hw_state
         strcmp(event, "overheat_critical") == 0 ||
         strcmp(event, "battery_overheat") == 0 ||
         strcmp(event, "switch_to_das") == 0) {
+        int mfd = open("/run/korra-poweroff", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (mfd >= 0) close(mfd);
         set_system_led("off", "off");
         sync();
         if (fork() == 0) {
@@ -438,6 +490,8 @@ int main(int argc, char **argv) {
     sa.sa_handler = handle_signal;
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGUSR1, &sa, NULL);
+    sigaction(SIGUSR2, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGCHLD, SIG_IGN);
 
@@ -473,11 +527,36 @@ int main(int argc, char **argv) {
     }
     write_state_file(state_path, &st);
 
+    if (!g_dry_run) {
+        gpio_btn_register(KORRA_GPIO_SD_BTN, SIGUSR2, true);
+        gpio_btn_register(KORRA_GPIO_PWR_BTN, SIGUSR1, true);
+    }
+
     uint8_t rxbuf[256];
     size_t rxlen = 0;
-    int init_probe_step = 0; /* 0: get_version, 1: get_battery, 2: get_cycles, 3+: normal 60s poll */
+    int init_probe_step = 0; /* 0: version, 1: battery, 2: cycles, 3: chem_id, 4+: 60s poll */
+    time_t last_sd_btn = 0;
 
     while (g_running) {
+        if (g_sd_btn_irq) {
+            g_sd_btn_irq = 0;
+            time_t now = time(NULL);
+            int pressed = gpio_is_pressed(KORRA_GPIO_SD_BTN);
+            if (pressed != 0 && (now - last_sd_btn >= 2)) {
+                last_sd_btn = now;
+                st.updated_at = now;
+                snprintf(st.last_event, sizeof(st.last_event), "sd_copy_button");
+                write_state_file(state_path, &st);
+                dispatch_hw_event(&g_uart_fd, "sd_copy_button", &st);
+            }
+        }
+        if (g_pwr_btn_irq) {
+            g_pwr_btn_irq = 0;
+            st.updated_at = time(NULL);
+            snprintf(st.last_event, sizeof(st.last_event), "power_button_gpio");
+            write_state_file(state_path, &st);
+        }
+
         struct pollfd pfds[2];
         int nfds = 0;
         pfds[nfds].fd = sock_fd;
@@ -491,7 +570,7 @@ int main(int argc, char **argv) {
             nfds++;
         }
 
-        int timeout_ms = (init_probe_step < 3) ? 1500 : 60000;
+        int timeout_ms = (init_probe_step < 4) ? 1500 : 60000;
         int rc = poll(pfds, (nfds_t)nfds, timeout_ms);
         if (rc < 0) {
             if (errno == EINTR) continue;
@@ -508,12 +587,15 @@ int main(int argc, char **argv) {
                 } else if (init_probe_step == 2) {
                     korra_mcu_send_cmd(&ops, MCU_CMD_GET_CYCLES, 0);
                     init_probe_step = 3;
+                } else if (init_probe_step == 3) {
+                    korra_mcu_send_cmd(&ops, MCU_CMD_GET_CHEM_ID, 0);
+                    init_probe_step = 4;
                 } else {
                     /* Low-frequency 60s refresh only */
                     korra_mcu_send_cmd(&ops, MCU_CMD_GET_BATTERY, 0);
                 }
             } else {
-                init_probe_step = 3;
+                init_probe_step = 4;
             }
             continue;
         }
@@ -539,6 +621,10 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (!g_dry_run) {
+        gpio_btn_register(KORRA_GPIO_SD_BTN, SIGUSR2, false);
+        gpio_btn_register(KORRA_GPIO_PWR_BTN, SIGUSR1, false);
+    }
     unlink(sock_path);
     if (g_uart_fd >= 0) close(g_uart_fd);
     close(sock_fd);

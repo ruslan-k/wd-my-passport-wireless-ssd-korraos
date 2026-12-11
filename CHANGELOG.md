@@ -2,7 +2,17 @@
 
 All notable changes to KorraOS are documented here.
 
-## [Unreleased] — Active Development
+## [1.0.0] — 2026-12-12 (Release Candidate / Hardware-Verified)
+
+### Added & Verified on Physical Hardware
+- Native `/dev/gpio` physical button interrupt handling in `korra-hwd` (`gpio-78` SD Copy -> `SIGUSR2` -> `korra-import --button`, `gpio-77` Power -> `SIGUSR1`), automatic startup `chemical_id` (`0x28`) query, and coordinated `MCU_CMD_SW_POWEROFF` (`0x19`) in `S15korra-hwd` after clean `/mnt/data` unmount.
+- exFAT / NTFS / HFS+ read-only fallback via `ufsd.ko` (`mount -t ufsd -o ro,nls=utf8`), live deduplication skip progress reporting, and clean `SIGTERM`/`SIGINT` lock/unmount cleanup in `korra-import`.
+- Web UI config backup (`GET /api/system/backup`), HTTP OTA upload (`POST /api/system/ota` with `/config/korraos/ota/` staging and automatic SHA-256 calculation), SSH/SFTP management, AP+STA Wi-Fi client uplink, and full EN/RU human-readable cards/tables across all 6 tabs.
+- Full physical acceptance verification on WD My Passport Wireless SSD with Samsung 870 QVO 8 TB:
+  - 10/10 consecutive warm reboots + **10/10 physical cold power-off/power-on cycles** on battery (`20..21 MiB` RAM, `256 MiB` ZRAM, `7.2 TiB` EXT4 with 0 journal recovery, `MCU 5.19`, `chemical_id 0014`, HTTP `200`).
+  - Live mounted EXT4 R/W + `drop_caches` SHA-256 verified up to **6.53 TiB** physical LBA (`14` files >2 TiB, `8` >4 TiB) and `2.5 TiB` 64-bit file offset.
+  - Physical SD Copy button on 128 GB exFAT SDXC (42.8 MiB RAW SHA-256 match), 8 GB USB-A FAT32 flash import + deduplication (`copied: 2` / `skipped: 2`), and USB 3.0 Micro-B DAS hot-switch (`1058:2601` 7.3T EXT4 on host PC, SHA-256 match).
+  - Live fail-safe auto-rollback drill (`boot-mode=try` + `boot-tried` without `boot-ok` -> auto `stock` -> KorraOS) and Web UI HTTP transactional OTA update.
 
 ### P0 — Hardware Baseline (Complete)
 - Verified autonomous boot on WD My Passport Wireless SSD with unlocked Samsung 870 QVO 8 TB and patched ASM1151W bridge (`1007`).

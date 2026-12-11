@@ -28,7 +28,7 @@ Internal USB 3.0–SATA bridge (`1058:2601`, ASMedia ASM1151W) splits the single
 - **Wi-Fi 5 GHz**: Realtek `8811au` (USB `0bda:a811`), module `8811au.ko`, `nl80211` AP + managed (VHT/HT).
 - **SD Card Reader**: Realtek SD controller, module `rtksd_mod.ko` (`/dev/mmcblk0*`).
 - **USB Host Port**: USB 2.0/3.0 external storage import (`ehci-hcd`, `ohci-hcd`, `xhci`).
-- **GPIO / LEDs**: SoC GPIOs (`39, 40, 42, 43, 47`), I2C GPIO expander (`i2c-0/0-0030/gpiochip81`), system LED sysfs (`/sys/class/leds/system_led/{color,blink}`), plus MCU-driven battery/status LEDs via `/dev/ttyS1`.
+- **GPIO / LEDs**: SoC GPIOs (`rtk_iso_gpio`: `gpio-78` = SD Copy physical button, `gpio-77` = Power button via `/dev/gpio` ioctl interrupt delivery; `gpio-41` = `crsd_power`), I2C GPIO expander (`i2c-0/0-0030/gpiochip81`), plus MCU-driven battery/status/sync-progress LEDs via `/dev/ttyS1`.
 
 ## Vendor Kernel 3.10.24-rtk-nas Capabilities
 
@@ -40,18 +40,18 @@ Internal USB 3.0–SATA bridge (`1058:2601`, ASMedia ASM1151W) splits the single
 
 | Feature | Stock Mechanism | KorraOS Status | Evidence / Notes |
 |---|---|---|---|
-| Power button (on/off, short/long) | STM32F0 MCU (`/dev/ttyS1`) -> `mcu_daemon` | PENDING (P2) | Stock strings verified (`Receive MCU Power OFF notice`, `halt MCUPowerOff`) |
-| SD Copy button | STM32F0 MCU -> `ButtonStorageTransfer.sh SD` | PENDING (P2) | Stock mechanism verified |
-| Factory reset combo | STM32F0 MCU -> `Button_factoryRestore.sh` | PENDING (P2) | Stock mechanism verified |
-| Battery level / mV / charging / cycle count | STM32F0 MCU (`/tmp/battery`, `/tmp/batterymV`, `/tmp/batteryCount`) | PENDING (P2) | Live stock readout verified (`charging 29`, `off 3945 mV`) |
-| Critical battery shutdown (<=5%) | STM32F0 MCU -> `halt MCU5Percent` | PENDING (P2) | Stock mechanism verified |
-| Thermal sensors (4 channels) & overheat protection | STM32F0 MCU (`/tmp/mcuTemperature`) + `MCU_Temp_Trigger.sh` | PENDING (P2) | Live stock readout verified (`39 43 27 27`) |
-| System & Battery LEDs | `/sys/class/leds/system_led/` + MCU UART commands | PENDING (P2) | Stock `ledConfig.sh` + MCU cmd table under RE |
-| Wi-Fi 2.4 GHz AP/STA (`8189es`) | `8189es.ko` (`nl80211`) | PENDING (P1/P3) | `iw phy` verified AP+managed on live device |
-| Wi-Fi 5 GHz AP/STA (`8811au`) | `8811au.ko` (`nl80211`) | PENDING (P1/P3) | `iw phy` verified AP+managed; 3.25 MB/s HTTP verified |
-| Internal 8 TB SSD (Samsung 870 QVO) | Patched ASM1151W bridge (`1007`) + `sda` | VERIFIED (stock) | Full 7.27 TiB capacity, R/W MD5, SMART (`-d sat`), TRIM verified |
-| SD Card reader (`rtksd_mod.ko`) | `/dev/mmcblk0*` | PENDING (P2/P3) | Module present in `/lib/modules/3.10.24-rtk-nas/` |
-| External USB storage import | `ehci/ohci/xhci` + `ButtonStorageTransfer.sh` | PENDING (P3) | Modules present |
-| USB Mass Storage (DAS) mode | MCU DAS/NAS switch + ASM1151W USB upstream | VERIFIED (stock) | Confirmed 8 TB USB3 DAS read/write on host PC |
-| CPU frequency scaling | `cpufreq` (`ondemand`/`performance`, 500–1100 MHz) | VERIFIED (stock) | Live sysfs verified (`1099985` kHz) |
-| UART debug console | `/dev/ttyS0` 115200 8N1 | VERIFIED (stock) | Used in hardware bring-up |
+| Power button (on/off, short/long) | STM32F0 MCU (`/dev/ttyS1`) + `/dev/gpio` (`gpio-77`) | **LIVE VERIFIED (PASS)** | Short press battery LED; long press triggers `power_button_off` + `MCU_CMD_SW_POWEROFF (0x19)` clean rail cut with 0 EXT4 recovery across 10/10 cold cycles |
+| SD Copy button | `/dev/gpio` (`gpio-78`, `SIGUSR2`) + MCU `0x15` | **LIVE VERIFIED (PASS)** | Physical press launches `korra-import --button` via `korra-hwd` (`SIGUSR2`), verified on 128 GB exFAT SDXC |
+| Factory reset combo | STM32F0 MCU `0x07` -> `korra-net-reset` | IMPLEMENTED | MCU RX `0x07` parsed & dispatched in `korra-hwd` |
+| Battery level / mV / charging / cycle count / chem ID | STM32F0 MCU (`/dev/ttyS1`) -> `/run/korra-hwd.json` | **LIVE VERIFIED (PASS)** | Live MCU `5.19`: %, charging true/false transition, mV (`3978–4198 mV`), cycles (`0`), Chemical ID (`0014`) |
+| Critical battery shutdown (<=5%) | STM32F0 MCU `0x05` -> `korra-hwd` | UNIT TESTED | `korra-hwd` unit test #4 verified (`!charging && percent <= 5` -> `battery_critical` -> `poweroff` + `0x19`) |
+| Thermal sensors (4 channels) & overheat protection | STM32F0 MCU `0x0F` / `0x12` -> `korra-hwd` | **LIVE VERIFIED (PASS)** | 4 live channels (`[33..37, 34..36, 25..26, 26..36] °C`), warn/crit thresholds active |
+| System & Battery LEDs | MCU UART commands (`0x18`, `0x2A`) + MCU charging/DAS LEDs | **LIVE VERIFIED (PASS)** | Charging/battery LEDs, Wi-Fi/power white DAS transition, `sync_progress` (`0x2A`) wired in `korra-import` |
+| Wi-Fi 2.4 GHz AP/STA (`8189es`) | `8189es.ko` (`nl80211`) | **LIVE VERIFIED (PASS)** | `KorraOS-2G` (ch 6) on `hostapd 2.12` |
+| Wi-Fi 5 GHz AP/STA (`8811au`) | `8811au.ko` (`nl80211`) | **LIVE VERIFIED (PASS)** | `KorraOS-5G` (ch 40 HT40) AP + concurrent STA uplink (`wpa_supplicant`) |
+| Internal 8 TB SSD (Samsung 870 QVO) | Patched ASM1151W bridge (`1007`) + `sda` | **LIVE VERIFIED (PASS)** | 7.2 TiB EXT4 (`noatime,nodiratime,commit=60`), SMART (`-d sat`), full TRIM, R/W + `drop_caches` SHA-256 verified up to **6.53 TiB** physical LBA |
+| SD Card reader (`rtksd_mod.ko`) | `/dev/mmcblk0*` + `ufsd.ko` (exFAT/NTFS) / `vfat` | **LIVE VERIFIED (PASS)** | 128 GB UHS-I SDR104 exFAT SDXC mounted read-only via `ufsd`, 42.8 MB RAW SHA-256 match |
+| External USB storage import | `ehci/ohci` + `korra-import` | **LIVE VERIFIED (PASS)** | 8 GB Transcend JetFlash FAT32 (`/dev/sde1`, 222.7 MiB): Pass 1 `copied: 2` SHA-256 PASS, Pass 2 `skipped: 2` dedup PASS |
+| USB Mass Storage (DAS) mode | MCU `0x0A` (`switch_to_das`) + ASM1151W USB 3.0 Micro-B | **LIVE VERIFIED (PASS)** | Hot-plugging USB 3.0 Micro-B cleanly shuts down KorraOS & exposes `1058:2601` 7.3T EXT4 on host PC with 100% SHA-256 match; clean return to KorraOS on unplug |
+| CPU frequency scaling | `cpufreq` (`ondemand`/`performance`, 500–1100 MHz) | VERIFIED | Live sysfs verified (`1099985` kHz) |
+| UART debug console | `/dev/ttyS0` 115200 8N1 | VERIFIED | `getty` on `ttyS0` active |

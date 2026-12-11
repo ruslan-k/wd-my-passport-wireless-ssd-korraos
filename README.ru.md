@@ -2,7 +2,7 @@
 
 **KorraOS** — самостоятельная сверхлёгкая Linux-прошивка на базе Buildroot для **WD My Passport Wireless SSD** (плата `KORRA`, Realtek RTD1195PN, 2 ядра ARMv7 Cortex-A7, 512 МБ RAM).
 
-> **Статус проекта**: работает живьём на физическом WD My Passport Wireless SSD с разблокированным **Samsung 870 QVO 8 ТБ** (EXT4, `21 МиБ` RAM в простое, двухдиапазонный Wi-Fi AP, Samba 4.22.11 SMB3, SFTP, живая телеметрия STM32F0 MCU, проверенный откат в сток и обратно). До стабильного тега v1.0 остались финальные проверки P6 (физические кнопки/SD/USB-DAS, серия 10x загрузок, 24h soak). Подробности в [`STATUS.md`](STATUS.md) и [`TEST_RESULTS.md`](TEST_RESULTS.md).
+> **Статус проекта**: **v1.0.0 проверена на живом железе** — физическом WD My Passport Wireless SSD с разблокированным **Samsung 870 QVO 8 ТБ** (EXT4 проверена до 6.53 ТБ физического LBA, `21 МиБ` RAM в простое, двухдиапазонный Wi-Fi AP+STA, Samba 4.22.11 SMB3, SFTP, живая телеметрия STM32F0 MCU и физические кнопки `/dev/gpio`, импорт с exFAT SDXC и USB-A, горячее переключение в USB 3.0 DAS, проверенный авто-откат и 10/10 тёплых + 10/10 физических холодных циклов питания). Подробности в [`STATUS.md`](STATUS.md) и [`TEST_RESULTS.md`](TEST_RESULTS.md).
 
 ## Скриншоты реально работающего веб-интерфейса (с физического WD)
 

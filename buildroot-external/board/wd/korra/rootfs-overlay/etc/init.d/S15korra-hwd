@@ -6,9 +6,15 @@ PIDFILE="/run/korra-hwd.pid"
 case "$1" in
   start)
     echo "[korra] Starting korra-hwd..."
+    mountpoint -q /sys/kernel/debug 2>/dev/null || mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
     start-stop-daemon -S -b -m -p "$PIDFILE" -x /usr/sbin/korra-hwd
     ;;
   stop)
+    if [ -f /run/korra-poweroff ] && [ -S /run/korra-hwd.sock ] && command -v nc >/dev/null 2>&1; then
+        sync
+        printf "poweroff\n" | nc -U /run/korra-hwd.sock >/dev/null 2>&1 || true
+        sleep 1
+    fi
     if [ -f "$PIDFILE" ]; then
         start-stop-daemon -K -p "$PIDFILE" 2>/dev/null || true
         rm -f "$PIDFILE"

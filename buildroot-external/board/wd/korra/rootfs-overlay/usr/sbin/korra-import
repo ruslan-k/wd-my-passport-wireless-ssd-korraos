@@ -27,11 +27,24 @@ EOF
 
 find_import_source() {
     # Check SD card partitions first, then external USB storage (excluding sda..sdd internal bridge LUNs)
-    for dev in /dev/mmcblk0p1 /dev/mmcblk0p2 /dev/mmcblk0 /dev/sde1 /dev/sdf1; do
+    for dev in /dev/mmcblk0p1 /dev/mmcblk0p2 /dev/mmcblk0 /dev/sde1 /dev/sde2 /dev/sde /dev/sdf1 /dev/sdf; do
         [ -b "$dev" ] || continue
         echo "$dev"
         return 0
     done
+    return 1
+}
+
+mount_ro_source() {
+    dev="$1"
+    mnt="$2"
+    if mount -o ro "$dev" "$mnt" 2>/dev/null; then
+        return 0
+    fi
+    # Linux 3.10.24-rtk-nas uses vendor ufsd.ko for exFAT / NTFS / HFS+
+    if grep -qw ufsd /proc/filesystems 2>/dev/null; then
+        mount -t ufsd -o ro,nls=utf8 "$dev" "$mnt" 2>/dev/null && return 0
+    fi
     return 1
 }
 
@@ -41,7 +54,19 @@ do_import() {
         exit 0
     fi
     echo $$ > "$LOCK_FILE"
-    trap 'rm -f "$LOCK_FILE"' EXIT
+    MNT=""
+    DID_MOUNT=0
+    FLIST=""
+    CUR_TMP=""
+    cleanup() {
+        [ -n "$CUR_TMP" ] && rm -f "$CUR_TMP" 2>/dev/null || true
+        [ -n "$FLIST" ] && rm -f "$FLIST" 2>/dev/null || true
+        if [ "$DID_MOUNT" = "1" ] && [ -n "$MNT" ]; then
+            umount "$MNT" 2>/dev/null || true
+        fi
+        rm -f "$LOCK_FILE"
+    }
+    trap cleanup EXIT INT TERM
 
     if ! mountpoint -q "$DATA_ROOT" 2>/dev/null; then
         write_status "error_no_data_volume" "" "" 0 0 0 0
@@ -64,9 +89,8 @@ do_import() {
     MNT="/mnt/sd"
     case "$SRC_DEV" in /dev/sd*) MNT="/mnt/usb" ;; esac
     mkdir -p "$MNT"
-    DID_MOUNT=0
     if ! mountpoint -q "$MNT" 2>/dev/null; then
-        if ! mount -o ro "$SRC_DEV" "$MNT" 2>/dev/null; then
+        if ! mount_ro_source "$SRC_DEV" "$MNT"; then
             write_status "error_mount" "$SRC_DEV" "" 0 0 0 0
             send_led_progress 124
             exit 1
@@ -102,6 +126,9 @@ do_import() {
                 if [ "$h1" = "$h2" ]; then
                     SKIPPED=$((SKIPPED + 1))
                     DONE=$((DONE + 1))
+                    PCT=100
+                    [ "$TOTAL" -gt 0 ] && PCT=$((DONE * 100 / TOTAL))
+                    write_status "running" "$SRC_DEV" "$DEST" "$COPIED" "$SKIPPED" "$FAILED" "$PCT"
                     continue
                 fi
                 # Name collision with different content: never overwrite!
@@ -109,18 +136,22 @@ do_import() {
             fi
         fi
         tmp="${out}.korra_tmp"
+        CUR_TMP="$tmp"
         if cp -p "$f" "$tmp" && sync; then
             h1="$(sha256sum "$f" | awk '{print $1}')"
             h2="$(sha256sum "$tmp" | awk '{print $1}')"
             if [ "$h1" = "$h2" ]; then
                 mv "$tmp" "$out"
+                CUR_TMP=""
                 COPIED=$((COPIED + 1))
             else
                 rm -f "$tmp"
+                CUR_TMP=""
                 FAILED=$((FAILED + 1))
             fi
         else
             rm -f "$tmp"
+            CUR_TMP=""
             FAILED=$((FAILED + 1))
         fi
         DONE=$((DONE + 1))

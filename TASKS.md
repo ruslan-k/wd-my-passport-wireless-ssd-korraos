@@ -17,11 +17,11 @@
 - [x] Implement safe non-SPI-destructive Slot B (`/dev/sdd2`) fail-safe selector with automatic fallback to stock `/dev/sdd1`
 - [x] Boot KorraOS on physical WD device, verify SSH/8 TB block device/idle RAM (`21 MiB`) and CPU (`load 0.03`)
 
-## P2 — Hardware Compatibility (LIVE MCU + DUAL-BAND WIFI VERIFIED; HANDS-ON PHYSICAL REMAINING)
+## P2 — Hardware Compatibility (DONE — LIVE VERIFIED)
 - [x] Complete STM32F0 MCU UART1 (`/dev/ttyS1`) protocol specification from `mcu_daemon` binary analysis (`docs/MCU_PROTOCOL.md`)
-- [x] Implement native C event-driven hardware daemon (`korra-hwd`, 6/6 host tests + 484 KiB ARMv7 RSS verified)
-- [x] Verify live STM32F0 MCU telemetry on physical device (`mcu_version: "5.19 "`, battery %, charging, mV, 4-channel temps) & dual-band Wi-Fi AP (`KorraOS-5G` ch 40 HT40 + `KorraOS-2G` ch 6)
-- [ ] Physical hands-on checks: Power button short/long press, SD Copy physical button press, physical SD card & USB flash insertion, LED visual inspection, USB-C DAS cable mode, battery-only & low-battery test
+- [x] Implement native C event-driven hardware daemon (`korra-hwd`, 6/6 host tests + 488 KiB ARMv7 RSS verified, `/dev/gpio` physical buttons + `MCU_CMD_SW_POWEROFF` + `chemical_id`)
+- [x] Verify live STM32F0 MCU telemetry on physical device (`mcu_version: "5.19 "`, `chemical_id: "0014"`, battery %, charging, mV, 4-channel temps) & dual-band Wi-Fi AP (`KorraOS-5G` ch 40 HT40 + `KorraOS-2G` ch 6)
+- [x] Physical hands-on checks: Power button short/long press (`MCU_CMD_SW_POWEROFF 0x19` rail cut), SD Copy physical button press (`gpio-78` -> `SIGUSR2`), physical 128 GB exFAT SDXC & 8 GB USB-A flash import/dedup (SHA-256 PASS), LED visual inspection, USB 3.0 Micro-B DAS hot-switch (`1058:2601` 7.3T EXT4 on host PC), battery-only operation (`korra-hwd` `<=5%` shutdown unit-tested)
 
 ## P3 — NAS Functionality (DONE — LIVE VERIFIED ON 8 TB EXT4)
 - [x] Linux 3.10.24-compatible EXT4 on 8 TB `/dev/sda2` (`7.2 TiB`, `noatime,nodiratime,commit=60`, full TRIM, backup superblocks at 2.40 TiB & 7.21 TiB, 64 MiB & >4 GiB SHA-256 PASS)
@@ -39,10 +39,10 @@
 - [x] Implement reproducible build, Slot B installer (`scripts/korra-install.sh`), transactional OTA (`korra-ota` + Slot A selector), and stock revert
 - [x] Verify Slot B install, Stock WD 1.04.17 manual revert round-trip (Boot #4), live **fail-safe auto-rollback drill** (`boot-mode=try` + `boot-tried` without `boot-ok` -> auto `stock` -> KorraOS), negative OTA checks, and full CLI + Web UI HTTP transactional OTA update with config/SSH/Samba/AP+STA/vendor-`.ko` preservation
 
-## P6 — Optimization, Testing & Release (AWAITING PHYSICAL HANDS-ON & 24H SOAK)
+## P6 — Optimization, Testing & Release (AWAITING 24H SOAK & TAG)
 - [x] Host unit/integration tests + GitHub Actions CI
 - [x] 10/10 consecutive warm reboots verified on physical device (`21 MiB` RAM, `MCU 5.19`, `7.2T` EXT4, `256 MiB` ZRAM, HTTP 200 every cycle)
 - [x] 8 TB >2 TiB / >4 TiB / **6.53 TiB** live mounted EXT4 R/W + `drop_caches` SHA-256 verification (`14` files >2 TiB, `8` >4 TiB, `2.5 TiB` 64-bit file offset, backup superblocks at `2.40 TiB` & `7.21 TiB`)
 - [x] English (`README.md`) & Russian (`README.ru.md`) docs, UART/recovery/8 TB/install/build guides, `THIRD_PARTY_LICENSES.md`, live UI screenshots, Stock vs KorraOS benchmarks, `CHANGELOG.md`, `LICENSE`
-- [ ] 10x physical cold power-off/power-on cycles + hands-on P2 button/SD/USB-DAS checks (requires physical user interaction)
-- [ ] 24-hour continuous stability soak test + final stable GitHub Release (`v1.0.0`) with `rootfs.tar.gz` and `SHA256SUMS`
+- [x] 10/10 physical cold power-off/power-on cycles + hands-on P2 button/SD/USB-DAS checks verified live on hardware (`0` EXT4 recovery/errors across all 10 cycles)
+- [ ] 24-hour continuous stability soak test on final `v1.0.0` image + final stable GitHub Release (`v1.0.0`) with `rootfs.tar.gz` and `SHA256SUMS`

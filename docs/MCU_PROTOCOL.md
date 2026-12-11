@@ -65,3 +65,9 @@ KorraOS uses **only** verified commands documented below — never blind command
 | `0x2C` | `0x00` | Query button status from suspend |
 
 Commands `0x1B`/`0x1C` (MCU flash update) and `0x22`–`0x24` (factory test mode) are intentionally **excluded** from `korra-hwd` for safety.
+
+## Physical GPIO Buttons (`/dev/gpio`)
+
+During normal awake operation (outside suspend), physical button interrupts are delivered by the Realtek `/dev/gpio` character device rather than MCU UART:
+- **`gpio-78`** (`rtk_iso_gpio`, active-low `lo`): **SD Copy (`WD_BTN`)** physical button — `korra-hwd` registers `SIGUSR2` via `ioctl(fd, 1, &req)` and launches `korra-import --button` on press.
+- **`gpio-77`** (`rtk_iso_gpio`, active-low `lo`): **Power** physical button — `korra-hwd` registers `SIGUSR1` for button telemetry; long-press power-off is coordinated by the STM32F0 MCU via RX `0x01`/`0x10` and `MCU_CMD_SW_POWEROFF` (`0x19`) on halt.

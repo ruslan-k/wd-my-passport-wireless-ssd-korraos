@@ -4,7 +4,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BR_VERSION="${BR_VERSION:-2025.02.20}"
-BUILD_BASE="${KORRA_BUILD_DIR:-${HOME}/.hermes/cache/scratch/korraos-build}"
+BUILD_BASE="${KORRA_BUILD_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/korraos-build}"
 BR_SRC="${BUILD_BASE}/buildroot-${BR_VERSION}"
 BR_OUT="${BUILD_BASE}/output"
 BR_DL="${BUILD_BASE}/dl"
