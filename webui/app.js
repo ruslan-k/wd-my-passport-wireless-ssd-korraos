@@ -8,7 +8,8 @@
       card_storage: 'SSD Storage', card_power: 'Battery & Thermal', card_zram: 'ZRAM & Swap',
       card_net: 'Network I/O', btn_up: 'Up', btn_mkdir: 'New Folder', btn_upload: 'Upload',
       col_name: 'Name', col_size: 'Size', col_actions: 'Actions',
-      storage_title: 'Internal SSD & Filesystem', smart_title: 'SMART & Disk Inventory',
+      storage_title: 'Internal SSD & Filesystem', smart_title: 'SMART Health & Endurance',
+      disks_title: 'Block Devices & Multi-LUN Layout', col_dev: 'Device', col_role: 'Role', col_model: 'Model', col_sectors: 'Sectors',
       btn_refresh: 'Refresh', btn_scan: 'Scan Wi-Fi', btn_import_now: 'Start Import Now',
       services_title: 'System Services', pw_title: 'Admin Password',
       pw_cur: 'Current Password', pw_new: 'New Password (min 6)', btn_save: 'Save Password',
@@ -36,7 +37,8 @@
       card_storage: 'SSD Накопитель', card_power: 'Батарея и температура', card_zram: 'ZRAM и Swap',
       card_net: 'Сетевой трафик', btn_up: 'Наверх', btn_mkdir: 'Новая папка', btn_upload: 'Загрузить',
       col_name: 'Имя', col_size: 'Размер', col_actions: 'Действия',
-      storage_title: 'Внутренний SSD и файловая система', smart_title: 'SMART и диски',
+      storage_title: 'Внутренний SSD и ФС', smart_title: 'Здоровье SMART и ресурс SSD',
+      disks_title: 'Блочные устройства и Multi-LUN', col_dev: 'Устройство', col_role: 'Назначение', col_model: 'Модель', col_sectors: 'Секторы',
       btn_refresh: 'Обновить', btn_scan: 'Сканировать Wi-Fi', btn_import_now: 'Запустить импорт',
       services_title: 'Системные службы', pw_title: 'Пароль администратора',
       pw_cur: 'Текущий пароль', pw_new: 'Новый пароль (мин. 6)', btn_save: 'Сохранить пароль',
@@ -119,7 +121,7 @@
       $('val-ssd').textContent = d.storage.mounted ? `${fmtBytes(d.storage.free_bytes)} free` : 'Unmounted';
       $('bar-ssd').style.width = `${ssdPct}%`;
       $('sub-ssd').textContent = `${fmtBytes(d.storage.used_bytes)} / ${fmtBytes(d.storage.total_bytes)}`;
-      $('storage-detail').textContent = JSON.stringify(d.storage, null, 2);
+      renderStorageVol(d.storage);
 
       const hw = d.hardware || {};
       const bat = hw.battery_percent >= 0 ? `${hw.battery_percent}%` : 'n/a';
@@ -201,13 +203,81 @@
     };
   });
 
+  let lastStorageVol = null;
+  let lastStorageInfo = null;
+  function fillKv(el, rows) {
+    el.textContent = '';
+    rows.forEach(([k, v, cls]) => {
+      const r = document.createElement('div'); r.className = 'kv-row';
+      const dk = document.createElement('span'); dk.className = 'kv-k'; dk.textContent = k;
+      const dv = document.createElement('span'); dv.className = 'kv-v' + (cls ? ' ' + cls : ''); dv.textContent = v;
+      r.append(dk, dv); el.appendChild(r);
+    });
+  }
+  function renderStorageVol(st) {
+    if (!st) return;
+    lastStorageVol = st;
+    const pct = st.total_bytes ? ((st.used_bytes / st.total_bytes) * 100) : 0;
+    const info = lastStorageInfo || {};
+    $('st-vol-head').textContent = st.mounted ? `${fmtBytes(st.free_bytes)} free of ${fmtBytes(st.total_bytes)}` : 'Not mounted';
+    $('st-vol-bar').style.width = `${Math.min(100, Math.round(pct))}%`;
+    fillKv($('storage-detail'), [
+      ['Status', st.mounted ? 'Mounted (/mnt/data)' : 'Unmounted', st.mounted ? 'ok-txt' : 'err-txt'],
+      ['Filesystem', (info.data_fstype || 'ext4').toUpperCase(), ''],
+      ['Used / Total', `${fmtBytes(st.used_bytes)} / ${fmtBytes(st.total_bytes)} (${pct.toFixed(1)}%)`, ''],
+      ['Available', fmtBytes(st.free_bytes), ''],
+      ['TRIM / Discard', info.trim_supported ? 'Supported' : (info.trim_supported === false ? 'Not supported' : 'Checking...'), info.trim_supported ? 'ok-txt' : ''],
+    ]);
+  }
   async function refreshStorage() {
-    try { $('smart-detail').textContent = JSON.stringify(await api('/api/storage/info'), null, 2); } catch (_) {}
+    try {
+      const info = await api('/api/storage/info');
+      lastStorageInfo = info;
+      if (lastStorageVol) renderStorageVol(lastStorageVol);
+      const sm = info.smart || {};
+      const badge = $('st-smart-badge');
+      badge.textContent = sm.health === 'PASSED' ? 'HEALTHY (PASSED)' : (sm.health || 'UNKNOWN');
+      badge.className = 'big ' + (sm.health === 'PASSED' ? 'ok-txt' : (sm.health === 'FAILED' ? 'err-txt' : ''));
+      const poh = sm.power_on_hours != null ? `${sm.power_on_hours} h (${Math.floor(sm.power_on_hours / 24)} d)` : 'n/a';
+      fillKv($('smart-detail'), [
+        ['Overall Health', sm.health || 'unknown', sm.health === 'PASSED' ? 'ok-txt' : 'err-txt'],
+        ['SSD Temperature', sm.temp_c != null ? `${sm.temp_c} °C` : 'n/a', ''],
+        ['SSD Health Remaining', sm.wear_level_pct != null ? `${sm.wear_level_pct}%` : 'n/a', ''],
+        ['Power-On Time', poh, ''],
+        ['Reallocated Sectors', sm.reallocated_sectors != null ? String(sm.reallocated_sectors) : 'n/a', sm.reallocated_sectors === 0 ? 'ok-txt' : ''],
+      ]);
+      const roles = { sda: 'User Data (UserV)', sdb: 'Config (HiddenV1)', sdc: 'Boot (HiddenV2)', sdd: 'Firmware A/B (HiddenV3)' };
+      const tb = $('st-disks-body');
+      tb.textContent = '';
+      (info.disks || []).forEach((d) => {
+        const tr = document.createElement('tr');
+        [ `/dev/${d.name}`, roles[d.name] || 'External / Media', d.model || '—', fmtBytes(d.bytes || 0), Number(d.sectors || 0).toLocaleString() ].forEach((val) => {
+          const td = document.createElement('td'); td.textContent = val; tr.appendChild(td);
+        });
+        tb.appendChild(tr);
+      });
+    } catch (_) {}
+  }
+  function renderNetwork(d) {
+    if (!d) return;
+    const modeLabel = d.mode === 'ap+sta' ? 'AP + Client Uplink' : 'Dual-Band AP';
+    const staVal = d.sta_ssid
+      ? `${d.sta_ssid} (${(d.sta_band || '5g').toUpperCase()})`
+      : 'Not configured';
+    const staIp = d.sta_connected && d.sta_ip ? `${d.sta_ip} (${d.sta_iface || 'wlan0'})` : 'Disconnected';
+    const apBand = (d.mode === 'ap+sta' && d.sta_band === '5g') ? `${d.ap_ssid || 'KorraOS'}-2G (2.4 GHz)` : `${d.ap_ssid || 'KorraOS'}-5G / -2G`;
+    fillKv($('net-status-detail'), [
+      ['Mode', modeLabel, ''],
+      ['Home Wi-Fi Uplink', staVal, d.sta_connected ? 'ok-txt' : ''],
+      ['Home Network IP', staIp, d.sta_connected ? 'ok-txt' : ''],
+      ['Local Fallback AP', `${apBand} · ${d.ap_ip || '192.168.60.1'}`, ''],
+      ['AP DHCP Clients', String(d.clients ?? 0), ''],
+    ]);
   }
   async function refreshNetwork() {
     try {
       const d = await api('/api/network/status');
-      $('net-status-detail').textContent = JSON.stringify(d, null, 2);
+      renderNetwork(d);
       if (d.sta_ssid && !$('sta-ssid').value) $('sta-ssid').value = d.sta_ssid;
       if (d.sta_band) $('sta-band').value = d.sta_band;
       if (d.sta_connected && d.sta_ip) {
@@ -216,10 +286,32 @@
     } catch (_) {}
   }
   async function refreshImport() {
-    try { $('import-detail').textContent = JSON.stringify(await api('/api/import/status'), null, 2); } catch (_) {}
+    try {
+      const d = await api('/api/import/status');
+      const st = (d.state || 'idle').toUpperCase();
+      fillKv($('import-detail'), [
+        ['Status', st, st === 'DONE' || st === 'IDLE' ? 'ok-txt' : ''],
+        ['Destination', '/mnt/data/Imports', ''],
+        ['Copied Files', String(d.copied ?? 0), ''],
+        ['Skipped (SHA-256 Duplicates)', String(d.skipped ?? 0), ''],
+        ['Failed', String(d.failed ?? 0), (d.failed || 0) > 0 ? 'err-txt' : 'ok-txt'],
+        ['Progress', `${d.percent ?? 0}%`, ''],
+      ]);
+    } catch (_) {}
   }
   async function refreshServices() {
-    try { $('services-detail').textContent = JSON.stringify(await api('/api/system/services'), null, 2); } catch (_) {}
+    try {
+      const d = await api('/api/system/services');
+      const names = [
+        ['Hardware Daemon (korra-hwd)', d.korra_hwd],
+        ['Web UI Server (korra-webd)', d.korra_webd],
+        ['SSH & SFTP (dropbear)', d.dropbear],
+        ['Wi-Fi Access Point (hostapd)', d.hostapd],
+        ['DHCP Server (dnsmasq)', d.dnsmasq],
+        ['SMB3 File Server (smbd)', d.smbd],
+      ];
+      fillKv($('services-detail'), names.map(([label, ok]) => [label, ok ? 'Running' : 'Stopped', ok ? 'ok-txt' : 'err-txt']));
+    } catch (_) {}
   }
   function renderSsh(d) {
     if (!d) return;
@@ -288,7 +380,7 @@
     } else {
       $('wifi-msg').textContent = `Error: ${res.error || 'connect_failed'}`;
     }
-    $('net-status-detail').textContent = JSON.stringify(res, null, 2);
+    if (res.ok) renderNetwork(res);
   };
   $('btn-net-disconnect').onclick = async () => {
     $('wifi-msg').textContent = 'Disconnecting...';

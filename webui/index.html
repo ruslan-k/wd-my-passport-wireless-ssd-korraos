@@ -113,13 +113,33 @@
       <div class="grid">
         <div class="card">
           <div class="card-h" data-i18n="storage_title">Internal SSD &amp; Filesystem</div>
-          <pre id="storage-detail" class="mono">Loading...</pre>
+          <div id="st-vol-head" class="big">—</div>
+          <div class="bar"><div id="st-vol-bar" class="fill accent"></div></div>
+          <div id="storage-detail" class="kv">Loading...</div>
         </div>
         <div class="card">
-          <div class="card-h" data-i18n="smart_title">SMART &amp; Disk Inventory</div>
-          <pre id="smart-detail" class="mono">Loading...</pre>
-          <button id="btn-storage-refresh" class="btn sm" data-i18n="btn_refresh">Refresh</button>
+          <div class="card-h" data-i18n="smart_title">SMART Health &amp; Endurance</div>
+          <div id="st-smart-badge" class="big">—</div>
+          <div id="smart-detail" class="kv">Loading...</div>
+          <div class="actions" style="margin-top:8px">
+            <button id="btn-storage-refresh" class="btn sm" data-i18n="btn_refresh">Refresh</button>
+          </div>
         </div>
+      </div>
+      <div class="card table-wrap" style="margin-top:16px">
+        <div class="card-h" style="padding:14px 14px 4px" data-i18n="disks_title">Block Devices &amp; Multi-LUN Layout</div>
+        <table class="tbl">
+          <thead>
+            <tr>
+              <th data-i18n="col_dev">Device</th>
+              <th data-i18n="col_role">Role</th>
+              <th data-i18n="col_model">Model</th>
+              <th data-i18n="col_size">Size</th>
+              <th data-i18n="col_sectors">Sectors</th>
+            </tr>
+          </thead>
+          <tbody id="st-disks-body"><tr><td colspan="5" class="muted">Loading...</td></tr></tbody>
+        </table>
       </div>
     </section>
 
@@ -128,11 +148,11 @@
         <div class="card">
           <div class="card-h" data-i18n="network_title">Wi-Fi &amp; Interfaces</div>
           <p class="muted" data-i18n="network_hint">Dual-band 5 GHz (8811au) + 2.4 GHz (8189es). Persistent profiles live in /config/korraos/network/.</p>
-          <pre id="net-status-detail" class="mono">Loading...</pre>
-          <div class="actions">
+          <div id="net-status-detail" class="kv">Loading...</div>
+          <div class="actions" style="margin-top:8px">
             <button id="btn-net-scan" class="btn primary sm" data-i18n="btn_scan">Scan Wi-Fi</button>
           </div>
-          <div id="net-scan-list" class="mono" style="margin-top:8px"></div>
+          <div id="net-scan-list" class="kv" style="margin-top:8px"></div>
         </div>
         <form id="wifi-connect-form" class="card">
           <div class="card-h" data-i18n="wifi_join_title">Connect to Wi-Fi (Client Uplink)</div>
@@ -158,8 +178,8 @@
       <div class="card">
         <div class="card-h" data-i18n="import_title">SD / USB Card Import</div>
         <p class="muted" data-i18n="import_hint">Hardware SD Copy button or manual import with SHA-256 deduplication into /mnt/data/Imports.</p>
-        <pre id="import-detail" class="mono">Idle</pre>
-        <div class="actions">
+        <div id="import-detail" class="kv">Idle</div>
+        <div class="actions" style="margin-top:8px">
           <button id="btn-import-start" class="btn primary sm" data-i18n="btn_import_now">Start Import Now</button>
         </div>
       </div>
@@ -194,8 +214,8 @@
         </div>
         <div class="card">
           <div class="card-h" data-i18n="services_title">System Services</div>
-          <pre id="services-detail" class="mono">Loading...</pre>
-          <div class="card-h" data-i18n="power_title">Device Power Control</div>
+          <div id="services-detail" class="kv">Loading...</div>
+          <div class="card-h" style="margin-top:12px" data-i18n="power_title">Device Power Control</div>
           <p class="muted" data-i18n="power_hint">Safe sync + MCU power rail control.</p>
           <div class="actions">
             <button id="btn-reboot" class="btn" data-i18n="btn_reboot">Reboot</button>

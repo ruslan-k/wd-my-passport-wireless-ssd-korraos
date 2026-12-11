@@ -48,6 +48,13 @@ body { margin: 0; font: 14px/1.45 system-ui, -apple-system, sans-serif; backgrou
 .tbl tr:last-child td { border-bottom: 0; }
 .tbl a { color: var(--accent); text-decoration: none; cursor: pointer; }
 .mono { font-family: ui-monospace, monospace; font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; overflow-x: auto; margin: 0; }
+.kv { display: flex; flex-direction: column; gap: 6px; font-size: 13px; margin-top: 6px; }
+.kv-row { display: flex; justify-content: space-between; gap: 12px; padding: 4px 0; border-bottom: 1px solid var(--border); }
+.kv-row:last-child { border-bottom: 0; }
+.kv-k { color: var(--muted); }
+.kv-v { font-weight: 600; text-align: right; }
+.ok-txt { color: #22c55e; }
+.err-txt { color: #ef4444; }
 .field { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; }
 .field input, .field select, .login-card input { background: var(--panel-2); border: 1px solid var(--border); color: var(--text); padding: 8px 10px; border-radius: 9px; font: inherit; }
 .row { display: flex; align-items: center; gap: 8px; }
