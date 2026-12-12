@@ -9,6 +9,9 @@ case "$1" in
   start)
     [ "$ENABLE_SMB" = "1" ] || exit 0
     command -v smbd >/dev/null 2>&1 || exit 0
+    if [ -f /run/samba/smbd.pid ] && kill -0 "$(cat /run/samba/smbd.pid 2>/dev/null)" 2>/dev/null; then
+        exit 0
+    fi
     mkdir -p /var/log/samba /var/lib/samba/private /run/samba
     # Symlink Samba password db into persistent /config/korraos/samba
     if mountpoint -q /config; then
@@ -20,7 +23,20 @@ case "$1" in
     smbd -D -s /etc/samba/smb.conf
     ;;
   stop)
-    [ -f /run/samba/smbd.pid ] && kill "$(cat /run/samba/smbd.pid)" 2>/dev/null || true
+    if [ -f /run/samba/smbd.pid ]; then
+        kill "$(cat /run/samba/smbd.pid 2>/dev/null)" 2>/dev/null || true
+    fi
+    i=0
+    while [ "$i" -lt 20 ]; do
+        pidof smbd >/dev/null 2>&1 || break
+        sleep 0.1 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+    if pidof smbd >/dev/null 2>&1; then
+        killall smbd 2>/dev/null || true
+        sleep 1
+    fi
+    rm -f /run/samba/smbd.pid
     ;;
   restart)
     "$0" stop

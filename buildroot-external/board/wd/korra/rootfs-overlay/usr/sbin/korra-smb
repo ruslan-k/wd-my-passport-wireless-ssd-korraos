@@ -1,0 +1,90 @@
+#!/bin/sh
+# korra-smb — Manage SMB2/SMB3 (smbd) service and persistent /config/korraos/services.conf
+set -eu
+
+CFG_DIR="/config/korraos"
+CFG_FILE="${CFG_DIR}/services.conf"
+INIT_SCRIPT="/etc/init.d/S60korra-samba"
+PIDFILE="/run/samba/smbd.pid"
+
+ENABLE_SMB=1
+
+load_cfg() {
+    ENABLE_SMB=1
+    [ -f "$CFG_FILE" ] && . "$CFG_FILE"
+    [ "$ENABLE_SMB" = "0" ] || ENABLE_SMB=1
+}
+
+is_installed() {
+    command -v smbd >/dev/null 2>&1
+}
+
+is_running() {
+    if [ -f "$PIDFILE" ]; then
+        p="$(cat "$PIDFILE" 2>/dev/null || echo 0)"
+        [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null && kill -0 "$p" 2>/dev/null && return 0
+    fi
+    pidof smbd >/dev/null 2>&1
+}
+
+save_cfg() {
+    val="$1"
+    umask 077
+    mkdir -p "$CFG_DIR"
+    chmod 0700 "$CFG_DIR"
+    tmp="${CFG_DIR}/.services.conf.tmp"
+    if [ -f "$CFG_FILE" ]; then
+        grep -v '^ENABLE_SMB=' "$CFG_FILE" > "$tmp" 2>/dev/null || true
+    else
+        : > "$tmp"
+    fi
+    printf 'ENABLE_SMB=%s\n' "$val" >> "$tmp"
+    chmod 0600 "$tmp"
+    mv "$tmp" "$CFG_FILE"
+    chmod 0600 "$CFG_FILE"
+    sync
+}
+
+apply_cfg() {
+    load_cfg
+    if [ "$ENABLE_SMB" = "1" ]; then
+        if ! is_running && [ -x "$INIT_SCRIPT" ]; then
+            "$INIT_SCRIPT" start >/dev/null 2>&1 || true
+        fi
+    else
+        if [ -x "$INIT_SCRIPT" ]; then
+            "$INIT_SCRIPT" stop >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
+print_status() {
+    load_cfg
+    en_b="false"; [ "$ENABLE_SMB" = "1" ] && en_b="true"
+    inst_b="false"; is_installed && inst_b="true"
+    run_b="false"; is_running && run_b="true"
+    printf '{"ok":true,"enabled":%s,"running":%s,"installed":%s,"port":445}\n' "$en_b" "$run_b" "$inst_b"
+}
+
+case "${1:-status}" in
+    status)
+        print_status
+        ;;
+    apply)
+        apply_cfg
+        ;;
+    set)
+        en="${2:-}"
+        case "$en" in
+            0|1) ;;
+            *) echo '{"ok":false,"error":"bad_enabled"}'; exit 1 ;;
+        esac
+        save_cfg "$en"
+        apply_cfg
+        print_status
+        ;;
+    *)
+        echo "Usage: $0 {status|apply|set <0|1>}" >&2
+        exit 1
+        ;;
+esac

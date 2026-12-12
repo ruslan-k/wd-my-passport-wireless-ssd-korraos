@@ -299,7 +299,29 @@ def main():
         else:
             print("14a. TLS API status check: PASS (host built without GnuTLS)")
 
-        # 14b. Oversized JSON (413), NUL-byte URL (400/403), and Logout
+        # 14b. SMB3 service enable/disable persistence (GET/POST /api/system/smb)
+        smb0 = json.loads(op2.open(f"{base}/api/system/smb").read())
+        assert smb0["ok"] is True and smb0["enabled"] is True and smb0["port"] == 445, smb0
+        smb_off = json.loads(op2.open(urllib.request.Request(
+            f"{base}/api/system/smb", data=b'{"enabled":0}', method="POST"
+        )).read())
+        assert smb_off["ok"] is True and smb_off["enabled"] is False, smb_off
+        svc_conf = os.path.join(tmpd, "cfg", "services.conf")
+        assert (os.stat(svc_conf).st_mode & 0o777) == 0o600
+        assert "ENABLE_SMB=0" in open(svc_conf).read()
+        smb_on = json.loads(op2.open(urllib.request.Request(
+            f"{base}/api/system/smb", data=b'{"enabled":1}', method="POST"
+        )).read())
+        assert smb_on["ok"] is True and smb_on["enabled"] is True, smb_on
+        assert "ENABLE_SMB=1" in open(svc_conf).read()
+        try:
+            op2.open(urllib.request.Request(f"{base}/api/system/smb", data=b'{}', method="POST"))
+            raise AssertionError("Expected 400 on missing enabled")
+        except urllib.error.HTTPError as e:
+            assert e.code == 400, e.code
+        print("14b. SMB3 enable/disable API & services.conf 0600 persistence: PASS")
+
+        # 14c. Oversized JSON (413), NUL-byte URL (400/403), and Logout
         try:
             op2.open(urllib.request.Request(f"{base}/api/files/mkdir", data=b"A" * 9000, method="POST"))
             raise AssertionError("Expected 413 on oversized JSON")

@@ -2,6 +2,14 @@
 
 All notable changes to KorraOS are documented here.
 
+## [1.0.3] — 2026-12-12 (SMB3 Enable/Disable Toggle)
+
+### Added
+- **SMB3 Service Control (`/usr/sbin/korra-smb`, `GET/POST /api/system/smb`):** Added persistent enable/disable control for Samba SMB2/SMB3 (`smbd`, port `445`) via `/config/korraos/services.conf` (`ENABLE_SMB=0|1`, `0600` permissions) — takes effect immediately and persists across reboots.
+- **Web UI Card:** Added **SMB3 File Server (Samba)** card in **System & ZRAM** tab (EN/RU) with live running/boot status and toggle synced with the **System Services** card.
+- **Hardened `S60korra-samba`:** Made `start` idempotent and ensured `stop` cleanly terminates all `smbd` workers and removes stale `/run/samba/smbd.pid`.
+- **Automated Tests:** Added `GET/POST /api/system/smb` persistence, `0600` mode, and input-validation assertions in `tests/test_korra_webd.py`.
+
 ## [1.0.2] — 2026-12-12 (Native HTTPS / TLS 1.2 & 1.3)
 
 ### Added

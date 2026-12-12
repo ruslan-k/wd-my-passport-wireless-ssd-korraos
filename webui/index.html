@@ -223,6 +223,16 @@
           </form>
         </div>
         <div class="card">
+          <div class="card-h" data-i18n="smb_title">SMB3 File Server (Samba)</div>
+          <p class="muted" data-i18n="smb_hint">SMB2/SMB3 only on port 445 (SMB1 and guest disabled). Disable when using SFTP/Web UI only.</p>
+          <div id="smb-detail" class="kv">Loading...</div>
+          <form id="smb-form" style="margin-top:8px">
+            <label class="row"><input id="smb-en" type="checkbox"> <span data-i18n="smb_enable_lbl">Enable SMB3 File Sharing (port 445)</span></label>
+            <button type="submit" class="btn primary sm" data-i18n="btn_smb_save">Save SMB Settings</button>
+            <span id="smb-msg" class="muted"></span>
+          </form>
+        </div>
+        <div class="card">
           <div class="card-h" data-i18n="services_title">System Services</div>
           <div id="services-detail" class="kv">Loading...</div>
           <div class="card-h" style="margin-top:12px" data-i18n="power_title">Device Power Control</div>

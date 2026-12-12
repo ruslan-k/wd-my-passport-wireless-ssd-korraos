@@ -689,6 +689,80 @@ static void handle_services(int fd) {
     send_json(fd, 200, "OK", out);
 }
 
+static bool smb_load_enabled(void) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/services.conf", g_cfg_dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return true;
+    bool en = true;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "ENABLE_SMB=0", 12) == 0) en = false;
+        else if (strncmp(line, "ENABLE_SMB=1", 12) == 0) en = true;
+    }
+    fclose(f);
+    return en;
+}
+
+static bool smb_save_enabled(bool enabled) {
+    char path[PATH_MAX], tmp[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/services.conf", g_cfg_dir);
+    snprintf(tmp, sizeof(tmp), "%s/.services.conf.tmp", g_cfg_dir);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    FILE *orig = fopen(path, "r");
+    bool ok = true;
+    if (orig) {
+        char line[256];
+        while (fgets(line, sizeof(line), orig)) {
+            if (strncmp(line, "ENABLE_SMB=", 11) == 0) continue;
+            size_t len = strlen(line);
+            if (len > 0 && write_all(fd, line, len) != (ssize_t)len) { ok = false; break; }
+        }
+        fclose(orig);
+    }
+    const char *s = enabled ? "ENABLE_SMB=1\n" : "ENABLE_SMB=0\n";
+    if (ok && write_all(fd, s, strlen(s)) != (ssize_t)strlen(s)) ok = false;
+    (void)fsync(fd);
+    close(fd);
+    if (!ok || rename(tmp, path) != 0) { unlink(tmp); return false; }
+    chmod(path, 0600);
+    return true;
+}
+
+static void handle_smb_status(int fd) {
+    if (access("/usr/sbin/korra-smb", X_OK) == 0) {
+        char *argv[] = { "/usr/sbin/korra-smb", "status", NULL };
+        handle_exec_json(fd, argv, "{\"ok\":true,\"enabled\":true,\"running\":false,\"installed\":false,\"port\":445}");
+        return;
+    }
+    char out[256];
+    snprintf(out, sizeof(out),
+        "{\"ok\":true,\"enabled\":%s,\"running\":false,\"installed\":false,\"port\":445}",
+        smb_load_enabled() ? "true" : "false");
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_smb_set(int fd, const char *body) {
+    long en = 1;
+    if (!json_get_int(body, "enabled", &en)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_enabled\"}");
+        return;
+    }
+    if (access("/usr/sbin/korra-smb", X_OK) == 0) {
+        char en_s[4];
+        snprintf(en_s, sizeof(en_s), "%d", en ? 1 : 0);
+        char *argv[] = { "/usr/sbin/korra-smb", "set", en_s, NULL };
+        handle_exec_json(fd, argv, "{\"ok\":true,\"enabled\":true,\"running\":false,\"installed\":false,\"port\":445}");
+        return;
+    }
+    if (!smb_save_enabled(en != 0)) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
+        return;
+    }
+    handle_smb_status(fd);
+}
+
 static void handle_ssh_set(int fd, const char *body) {
     long en = 1, pw = 0;
     (void)json_get_int(body, "enabled", &en);
@@ -1780,6 +1854,10 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_tls_status(cfd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/tls") == 0) {
         handle_tls_set(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/smb") == 0) {
+        handle_smb_status(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/smb") == 0) {
+        handle_smb_set(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/backup") == 0) {
         handle_system_backup(cfd);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/ssh") == 0) {

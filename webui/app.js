@@ -29,6 +29,9 @@
       tls_title: 'HTTPS / TLS Encryption',
       tls_hint: 'Native GnuTLS TLS 1.2/1.3 on port 443. Custom cert/key supported in /config/korraos/tls/.',
       tls_force_lbl: 'Redirect HTTP (80) → HTTPS (443)', btn_tls_save: 'Save TLS Settings',
+      smb_title: 'SMB3 File Server (Samba)',
+      smb_hint: 'SMB2/SMB3 only on port 445 (SMB1 and guest disabled). Disable when using SFTP/Web UI only.',
+      smb_enable_lbl: 'Enable SMB3 File Sharing (port 445)', btn_smb_save: 'Save SMB Settings',
       ota_title: 'Backup & Firmware Update (OTA)',
       ota_hint: 'Download /config/korraos backup or stage a verified rootfs.tar.gz for transactional Slot-B update.',
       btn_backup: 'Download Config Backup (.tar.gz)', ota_file: 'Firmware Image (rootfs.tar.gz)',
@@ -65,6 +68,9 @@
       tls_title: 'Шифрование HTTPS / TLS',
       tls_hint: 'Нативный GnuTLS TLS 1.2/1.3 на порту 443. Поддержка своего сертификата в /config/korraos/tls/.',
       tls_force_lbl: 'Перенаправлять HTTP (80) → HTTPS (443)', btn_tls_save: 'Сохранить TLS',
+      smb_title: 'Файловый сервер SMB3 (Samba)',
+      smb_hint: 'Только SMB2/SMB3 на порту 445 (SMB1 и гостевой вход отключены). Можно отключить при работе через SFTP/Web UI.',
+      smb_enable_lbl: 'Включить файловый сервер SMB3 (порт 445)', btn_smb_save: 'Сохранить SMB',
       ota_title: 'Бэкап и обновление прошивки (OTA)',
       ota_hint: 'Скачайте бэкап /config/korraos или загрузите rootfs.tar.gz для транзакционного обновления слота B.',
       btn_backup: 'Скачать бэкап конфига (.tar.gz)', ota_file: 'Образ прошивки (rootfs.tar.gz)',
@@ -213,7 +219,7 @@
       if (tab === 'storage') refreshStorage();
       if (tab === 'network') refreshNetwork();
       if (tab === 'import') refreshImport();
-      if (tab === 'system') { refreshMemory(); refreshServices(); refreshSsh(); refreshTls(); }
+      if (tab === 'system') { refreshMemory(); refreshServices(); refreshSsh(); refreshTls(); refreshSmb(); }
     };
   });
 
@@ -374,6 +380,17 @@
   async function refreshTls() {
     try { renderTls(await api('/api/system/tls')); } catch (_) {}
   }
+  function renderSmb(d) {
+    if (!d) return;
+    $('smb-en').checked = !!d.enabled;
+    fillKv($('smb-detail'), [
+      [tr('SMB3 Service', 'Служба SMB3'), d.running ? `${tr('Running', 'Работает')} (:${d.port || 445})` : tr('Stopped', 'Остановлена'), d.running ? 'ok-txt' : ''],
+      [tr('Start at Boot', 'Автозапуск'), d.enabled ? tr('Enabled', 'Включён') : tr('Disabled', 'Отключён'), d.enabled ? 'ok-txt' : ''],
+    ]);
+  }
+  async function refreshSmb() {
+    try { renderSmb(await api('/api/system/smb')); } catch (_) {}
+  }
 
   $('btn-storage-refresh').onclick = refreshStorage;
   $('btn-net-scan').onclick = async () => {
@@ -464,6 +481,15 @@
     $('tls-msg').textContent = res.ok ? tr('Saved.', 'Сохранено.') : `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
     if (res.ok) renderTls(res);
   };
+  $('smb-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const res = await api('/api/system/smb', {
+      method: 'POST',
+      body: JSON.stringify({ enabled: $('smb-en').checked ? 1 : 0 })
+    });
+    $('smb-msg').textContent = res.ok ? tr('Saved.', 'Сохранено.') : `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
+    if (res.ok) { renderSmb(res); refreshServices(); }
+  };
 
   $('ota-form').onsubmit = (ev) => {
     ev.preventDefault();
@@ -504,7 +530,7 @@
     localStorage.setItem('korra_lang', lang);
     applyI18n();
     if (!$('app').classList.contains('hidden')) {
-      refreshStorage(); refreshNetwork(); refreshImport(); refreshServices(); refreshTls();
+      refreshStorage(); refreshNetwork(); refreshImport(); refreshServices(); refreshTls(); refreshSmb();
     }
   };
 
