@@ -2,6 +2,21 @@
 
 All notable changes to KorraOS are documented here.
 
+## [1.0.8] — 2026-12-12 (Hardware STM32F0 Battery Protection via TI BQ2419x NVDC Power Path)
+
+### Added
+- **Hardware Battery Protection (`korra-hwd` + `korra-webd` + Web UI + STM32F051x8 Patcher):**
+  - Reproducible Cortex-M0 Thumb-1 MCU patch builder & 11-scenario ARMv6-M emulator ([scripts/build-mcu-battery-protect.py](scripts/build-mcu-battery-protect.py)) for stock `MCU_STM32F0_Korra_D5_v5.19_20171116.bin` (416 bytes in free Flash `0x0800CB00`, only 3 surgical 4-byte hooks, preserving all stock thermal safety cutoffs and low-battery charging floors `< 20%`).
+  - Controls TI **BQ2419x `REG01[4]` (`CHG_CONFIG`)** directly so Li-Ion charging stops cleanly at the target percentage while **USB NVDC Power Path stays active** (the device runs off USB wall power with zero trickle wear).
+  - Supports **4 Samsung One UI 6.1-style modes**:
+    - **Off (`0`)** — Charge to 100% (stock behavior)
+    - **Basic (`1`)** — Stop at 100%, resume at 95%
+    - **Maximum (`2`)** — Stop at 80%, resume at 75%
+    - **Custom (`50..99`)** — Stop at `N%`, resume at `(N−5)%` (e.g., **60%** / **55%** optimal storage voltage for 24/7 plugged-in server operation)
+  - Extended MCU UART protocol (`0x2E <mode>`, `0x2F 0x00`, RX `0x21 <mode, paused>`) documented in `docs/MCU_PROTOCOL.md`, with persistent `0600` `/config/korraos/power.conf` auto-applied by `korra-hwd` on boot and automatic MCU capability detection (`bat_protect_supported`).
+  - New **POST `/api/system/battery-protect`** endpoint and **Battery Protection** card in **System** tab (EN/RU) plus live `Protected · USB` status on the **Overview** battery card.
+  - Expanded `tests/test_korra_hwd.c` to **7/7** unit test groups covering RX `0x21`, TX `0x2E`/`0x2F`, and JSON telemetry.
+
 ## [1.0.7] — 2026-12-12 (Native Lightweight Music Player, Tag Editor, 6-Source Metadata Lookup & Tag-Based Renamer)
 
 ### Added
