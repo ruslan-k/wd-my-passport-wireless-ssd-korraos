@@ -1,0 +1,348 @@
+#!/bin/sh
+# korra-fsck — Automatic unclean-shutdown & manual EXT4 filesystem checker for KorraOS
+# Safe for 8 TB+ SSDs on 512 MiB RAM (uses /etc/e2fsck.conf broken_system_clock + scratch_files).
+set -u
+
+CFG_DIR="/config/korraos"
+CONF_FILE="${CFG_DIR}/fsck.conf"
+UNCLEAN_FILE="${CFG_DIR}/unclean-shutdown"
+BOOT_FLAG="${CFG_DIR}/fsck-on-boot"
+LAST_LOG="${CFG_DIR}/fsck-last.log"
+LAST_META="${CFG_DIR}/fsck-last.env"
+RUN_DIR="/run/korra-fsck"
+RUN_STATE="${RUN_DIR}/state.env"
+RUN_LOG="${RUN_DIR}/current.log"
+RUN_LOCK="${RUN_DIR}/running.pid"
+UNCLEAN_BOOT_MARKER="/run/korra-unclean-boot"
+DATA_MNT="/mnt/data"
+
+mkdir -p "$RUN_DIR" 2>/dev/null || true
+
+detect_data_dev() {
+    if [ -b /dev/sda2 ]; then echo "/dev/sda2"
+    elif [ -b /dev/sda1 ]; then echo "/dev/sda1"
+    else echo ""; fi
+}
+
+detect_root_dev() {
+    awk '$2 == "/" && $1 ~ "^/dev/" {print $1; exit}' /proc/mounts 2>/dev/null || true
+}
+
+load_auto_enabled() {
+    if [ -f "$CONF_FILE" ]; then
+        v="$(sed -n 's/^AUTO_FSCK_UNCLEAN=//p' "$CONF_FILE" 2>/dev/null | head -n1)"
+        if [ "$v" = "0" ]; then echo "0"; return; fi
+    fi
+    echo "1"
+}
+
+json_esc() {
+    printf '%s' "$1" | tr '\r' ' ' | sed 's/\\/\\\\/g; s/"/\\"/g; s/\t/ /g' | awk '{printf "%s%s", (NR>1?"\\n":""), $0}'
+}
+
+is_running() {
+    if [ -f "$RUN_LOCK" ]; then
+        pid="$(cat "$RUN_LOCK" 2>/dev/null || true)"
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            return 0
+        fi
+        rm -f "$RUN_LOCK"
+    fi
+    return 1
+}
+
+save_meta() {
+    # $1=file $2=status $3=trigger $4=mode $5=dev $6=rc $7=ts $8=msg
+    {
+        printf 'FSCK_STATUS=%s\n' "$2"
+        printf 'FSCK_TRIGGER=%s\n' "$3"
+        printf 'FSCK_MODE=%s\n' "$4"
+        printf 'FSCK_DEV=%s\n' "$5"
+        printf 'FSCK_RC=%s\n' "$6"
+        printf 'FSCK_TS=%s\n' "$7"
+        printf 'FSCK_MSG=%s\n' "$8"
+    } > "${1}.tmp" 2>/dev/null && mv -f "${1}.tmp" "$1" 2>/dev/null || true
+}
+
+is_ext4_dirty() {
+    dev="$1"
+    [ -b "$dev" ] || return 1
+    out="$(dumpe2fs -h "$dev" 2>/dev/null || true)"
+    [ -n "$out" ] || return 1
+    st="$(printf '%s\n' "$out" | sed -n 's/^Filesystem state:[[:space:]]*//p' | head -n1)"
+    feat="$(printf '%s\n' "$out" | sed -n 's/^Filesystem features:[[:space:]]*//p' | head -n1)"
+    errcnt="$(printf '%s\n' "$out" | sed -n 's/^FS Error count:[[:space:]]*//p' | head -n1)"
+    case "$st" in
+        *not\ clean*|*error*) return 0 ;;
+    esac
+    case "$feat" in
+        *needs_recovery*) return 0 ;;
+    esac
+    if [ -n "$errcnt" ] && [ "$errcnt" -gt 0 ] 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+part_info_json() {
+    dev="$1"
+    mnt="$2"
+    if [ -z "$dev" ] || [ ! -b "$dev" ]; then
+        printf '{"dev":"%s","mount":"%s","present":false,"state":"missing","errors":0,"mount_count":0,"last_checked":""}' "$dev" "$mnt"
+        return
+    fi
+    out="$(dumpe2fs -h "$dev" 2>/dev/null || true)"
+    st="$(printf '%s\n' "$out" | sed -n 's/^Filesystem state:[[:space:]]*//p' | head -n1)"
+    [ -n "$st" ] || st="unknown"
+    mc="$(printf '%s\n' "$out" | sed -n 's/^Mount count:[[:space:]]*//p' | head -n1)"
+    [ -n "$mc" ] || mc="0"
+    ec="$(printf '%s\n' "$out" | sed -n 's/^FS Error count:[[:space:]]*//p' | head -n1)"
+    [ -n "$ec" ] || ec="0"
+    lc="$(printf '%s\n' "$out" | sed -n 's/^Last checked:[[:space:]]*//p' | head -n1)"
+    mounted="false"
+    mountpoint -q "$mnt" 2>/dev/null && mounted="true"
+    printf '{"dev":"%s","mount":"%s","present":true,"mounted":%s,"state":"%s","errors":%s,"mount_count":%s,"last_checked":"%s"}' \
+        "$dev" "$mnt" "$mounted" "$(json_esc "$st")" "$ec" "$mc" "$(json_esc "$lc")"
+}
+
+run_e2fsck_unmounted() {
+    # $1=dev $2=mode(quick|full) $3=trigger(boot_unclean|boot_dirty|boot_scheduled|manual) $4=log_file
+    dev="$1"
+    mode="$2"
+    trigger="$3"
+    logf="$4"
+    mkdir -p "${CFG_DIR}/fsck-scratch" 2>/dev/null || true
+    now="$(date +%s 2>/dev/null || echo 0)"
+    save_meta "$RUN_STATE" "running" "$trigger" "$mode" "$dev" "0" "$now" "Running e2fsck (${mode}) on ${dev}..."
+
+    {
+        printf '[korra-fsck] %s start dev=%s mode=%s trigger=%s\n' "$(date -u +"%Y-%m-%dT%H:%M:%SZ" 2>/dev/null || echo now)" "$dev" "$mode" "$trigger"
+    } > "$logf"
+
+    if [ "$mode" = "full" ]; then
+        e2fsck -f -p -v "$dev" >> "$logf" 2>&1
+        rc=$?
+    else
+        e2fsck -p -v "$dev" >> "$logf" 2>&1
+        rc=$?
+    fi
+
+    # Exit code 4+ means preen (-p) encountered errors needing non-interactive -y repair
+    if [ "$rc" -ge 4 ]; then
+        printf '[korra-fsck] preen returned rc=%d; retrying with e2fsck -y...\n' "$rc" >> "$logf"
+        if [ "$mode" = "full" ]; then
+            e2fsck -f -y "$dev" >> "$logf" 2>&1
+            rc=$?
+        else
+            e2fsck -y "$dev" >> "$logf" 2>&1
+            rc=$?
+        fi
+    fi
+
+    rm -rf "${CFG_DIR}/fsck-scratch"/* 2>/dev/null || true
+    now2="$(date +%s 2>/dev/null || echo 0)"
+    case "$rc" in
+        0) status="clean"; msg="Filesystem clean (no errors)" ;;
+        1|2) status="repaired"; msg="Filesystem errors automatically repaired (rc=${rc})" ;;
+        *) status="error"; msg="e2fsck exited with code ${rc}" ;;
+    esac
+    printf '[korra-fsck] finished status=%s rc=%d (%s)\n' "$status" "$rc" "$msg" >> "$logf"
+
+    save_meta "$RUN_STATE" "$status" "$trigger" "$mode" "$dev" "$rc" "$now2" "$msg"
+    if mountpoint -q /config 2>/dev/null; then
+        save_meta "$LAST_META" "$status" "$trigger" "$mode" "$dev" "$rc" "$now2" "$msg"
+        tail -n 80 "$logf" > "$LAST_LOG" 2>/dev/null || true
+    fi
+    return "$rc"
+}
+
+cmd_boot_check_config() {
+    dev="${1:-/dev/sdb1}"
+    [ -b "$dev" ] || exit 0
+    if is_ext4_dirty "$dev"; then
+        echo "[korra-fsck] ${dev} (/config) is dirty — running e2fsck -p..."
+        e2fsck -p "$dev" >/tmp/korra-fsck-config.log 2>&1 || e2fsck -y "$dev" >>/tmp/korra-fsck-config.log 2>&1 || true
+    fi
+}
+
+cmd_boot_check_data() {
+    dev="${1:-$(detect_data_dev)}"
+    [ -n "$dev" ] && [ -b "$dev" ] || exit 0
+    mountpoint -q "$DATA_MNT" 2>/dev/null && exit 0
+
+    auto_en="$(load_auto_enabled)"
+    dirty=0
+    unclean=0
+    sched=0
+    is_ext4_dirty "$dev" && dirty=1
+    [ -f "$UNCLEAN_BOOT_MARKER" ] && unclean=1
+    [ -f "$BOOT_FLAG" ] && sched=1
+
+    if [ "$sched" = "1" ]; then
+        echo "[korra-fsck] Scheduled full check requested for ${dev}..."
+        rm -f "$BOOT_FLAG"
+        run_e2fsck_unmounted "$dev" "full" "boot_scheduled" "$RUN_LOG" || true
+    elif [ "$dirty" = "1" ]; then
+        echo "[korra-fsck] Dirty EXT4 superblock/journal on ${dev} — repairing before mount..."
+        run_e2fsck_unmounted "$dev" "quick" "boot_dirty" "$RUN_LOG" || true
+    elif [ "$unclean" = "1" ] && [ "$auto_en" = "1" ]; then
+        echo "[korra-fsck] Previous shutdown was not graceful — running automatic check on ${dev}..."
+        run_e2fsck_unmounted "$dev" "quick" "boot_unclean" "$RUN_LOG" || true
+    fi
+}
+
+cmd_run_data() {
+    mode="${1:-quick}"
+    [ "$mode" = "full" ] || mode="quick"
+    dev="$(detect_data_dev)"
+    if [ -z "$dev" ] || [ ! -b "$dev" ]; then
+        echo '{"ok":false,"error":"no_data_dev"}'
+        exit 1
+    fi
+    if is_running; then
+        echo '{"ok":false,"error":"already_running"}'
+        exit 1
+    fi
+
+    # Detach background worker so Web UI stays responsive and streams progress via status polling
+    (
+        trap 'rm -f "$RUN_LOCK"' EXIT
+        now="$(date +%s 2>/dev/null || echo 0)"
+        save_meta "$RUN_STATE" "running" "manual" "$mode" "$dev" "0" "$now" "Stopping data services & unmounting /mnt/data..."
+        printf '[korra-fsck] Stopping services using /mnt/data...\n' > "$RUN_LOG"
+
+        stopped_debrid=0; stopped_slsk=0; stopped_smb=0
+        if [ -f /run/korra-debridd.pid ] && kill -0 "$(cat /run/korra-debridd.pid 2>/dev/null)" 2>/dev/null; then
+            /etc/init.d/S66korra-debridd stop >> "$RUN_LOG" 2>&1 || true
+            stopped_debrid=1
+        fi
+        if [ -f /run/korra-slskd.pid ] && kill -0 "$(cat /run/korra-slskd.pid 2>/dev/null)" 2>/dev/null; then
+            /etc/init.d/S65korra-slskd stop >> "$RUN_LOG" 2>&1 || true
+            stopped_slsk=1
+        fi
+        if pidof smbd >/dev/null 2>&1; then
+            /etc/init.d/S60korra-samba stop >> "$RUN_LOG" 2>&1 || true
+            stopped_smb=1
+        fi
+
+        sync
+        sleep 1
+        umount_ok=0
+        if ! mountpoint -q "$DATA_MNT" 2>/dev/null; then
+            umount_ok=1
+        else
+            for i in 1 2 3; do
+                if umount "$DATA_MNT" >> "$RUN_LOG" 2>&1; then
+                    umount_ok=1
+                    break
+                fi
+                sleep 1
+            done
+        fi
+
+        if [ "$umount_ok" = "1" ]; then
+            run_e2fsck_unmounted "$dev" "$mode" "manual" "$RUN_LOG" || true
+            printf '[korra-fsck] Remounting /mnt/data...\n' >> "$RUN_LOG"
+            /etc/init.d/S20korra-storage start >> "$RUN_LOG" 2>&1 || true
+        else
+            now2="$(date +%s 2>/dev/null || echo 0)"
+            msg="Could not unmount /mnt/data (busy — schedule check on next reboot instead)"
+            printf '[korra-fsck] ERROR: %s\n' "$msg" >> "$RUN_LOG"
+            save_meta "$RUN_STATE" "busy" "manual" "$mode" "$dev" "16" "$now2" "$msg"
+            if mountpoint -q /config 2>/dev/null; then
+                save_meta "$LAST_META" "busy" "manual" "$mode" "$dev" "16" "$now2" "$msg"
+                tail -n 80 "$RUN_LOG" > "$LAST_LOG" 2>/dev/null || true
+            fi
+        fi
+
+        [ "$stopped_smb" = "1" ] && /etc/init.d/S60korra-samba start >> "$RUN_LOG" 2>&1 || true
+        [ "$stopped_slsk" = "1" ] && /etc/init.d/S65korra-slskd start >> "$RUN_LOG" 2>&1 || true
+        [ "$stopped_debrid" = "1" ] && /etc/init.d/S66korra-debridd start >> "$RUN_LOG" 2>&1 || true
+    ) </dev/null >/dev/null 2>&1 &
+    echo "$!" > "$RUN_LOCK"
+
+    echo '{"ok":true,"started":true}'
+}
+
+cmd_config() {
+    val="${1:-1}"
+    [ "$val" = "0" ] || val="1"
+    mkdir -p "$CFG_DIR" 2>/dev/null || true
+    printf 'AUTO_FSCK_UNCLEAN=%s\n' "$val" > "${CONF_FILE}.tmp"
+    chmod 0600 "${CONF_FILE}.tmp"
+    mv -f "${CONF_FILE}.tmp" "$CONF_FILE"
+    cmd_status
+}
+
+cmd_schedule() {
+    val="${1:-1}"
+    mkdir -p "$CFG_DIR" 2>/dev/null || true
+    if [ "$val" = "1" ]; then
+        date -u +"%Y-%m-%dT%H:%M:%SZ" > "$BOOT_FLAG"
+        sync
+    else
+        rm -f "$BOOT_FLAG"
+        sync
+    fi
+    cmd_status
+}
+
+cmd_status() {
+    running="false"
+    is_running && running="true"
+    auto_en="$(load_auto_enabled)"
+    auto_b="true"; [ "$auto_en" = "0" ] && auto_b="false"
+    unclean_b="false"; [ -f "$UNCLEAN_BOOT_MARKER" ] && unclean_b="true"
+    sched_b="false"; [ -f "$BOOT_FLAG" ] && sched_b="true"
+
+    FSCK_STATUS="idle"; FSCK_TRIGGER=""; FSCK_MODE=""; FSCK_DEV=""; FSCK_RC="0"; FSCK_TS="0"; FSCK_MSG=""
+    meta_src=""
+    if [ -f "$RUN_STATE" ]; then meta_src="$RUN_STATE"
+    elif [ -f "$LAST_META" ]; then meta_src="$LAST_META"
+    fi
+    if [ -n "$meta_src" ]; then
+        FSCK_STATUS="$(sed -n 's/^FSCK_STATUS=//p' "$meta_src" 2>/dev/null | head -n1)"
+        FSCK_TRIGGER="$(sed -n 's/^FSCK_TRIGGER=//p' "$meta_src" 2>/dev/null | head -n1)"
+        FSCK_MODE="$(sed -n 's/^FSCK_MODE=//p' "$meta_src" 2>/dev/null | head -n1)"
+        FSCK_DEV="$(sed -n 's/^FSCK_DEV=//p' "$meta_src" 2>/dev/null | head -n1)"
+        FSCK_RC="$(sed -n 's/^FSCK_RC=//p' "$meta_src" 2>/dev/null | head -n1)"
+        FSCK_TS="$(sed -n 's/^FSCK_TS=//p' "$meta_src" 2>/dev/null | head -n1)"
+        FSCK_MSG="$(sed -n 's/^FSCK_MSG=//p' "$meta_src" 2>/dev/null | head -n1)"
+        [ -n "$FSCK_STATUS" ] || FSCK_STATUS="idle"
+        [ -n "$FSCK_RC" ] || FSCK_RC="0"
+        [ -n "$FSCK_TS" ] || FSCK_TS="0"
+    fi
+
+    log_txt=""
+    if [ -f "$RUN_LOG" ]; then
+        log_txt="$(tail -n 30 "$RUN_LOG" 2>/dev/null || true)"
+    elif [ -f "$LAST_LOG" ]; then
+        log_txt="$(tail -n 30 "$LAST_LOG" 2>/dev/null || true)"
+    fi
+
+    rdev="$(detect_root_dev)"
+    ddev="$(detect_data_dev)"
+
+    printf '{"ok":true,"running":%s,"auto_enabled":%s,"unclean_last_boot":%s,"scheduled_on_boot":%s,' \
+        "$running" "$auto_b" "$unclean_b" "$sched_b"
+    printf '"last":{"status":"%s","trigger":"%s","mode":"%s","dev":"%s","rc":%s,"ts":%s,"msg":"%s"},' \
+        "$(json_esc "$FSCK_STATUS")" "$(json_esc "$FSCK_TRIGGER")" "$(json_esc "$FSCK_MODE")" \
+        "$(json_esc "$FSCK_DEV")" "${FSCK_RC:-0}" "${FSCK_TS:-0}" "$(json_esc "$FSCK_MSG")"
+    printf '"partitions":['
+    part_info_json "$ddev" "$DATA_MNT"
+    printf ','
+    part_info_json "/dev/sdb1" "/config"
+    printf ','
+    part_info_json "$rdev" "/"
+    printf '],"log":"%s"}\n' "$(json_esc "$log_txt")"
+}
+
+case "${1:-status}" in
+    status)            cmd_status ;;
+    boot-check-config) cmd_boot_check_config "${2:-/dev/sdb1}" ;;
+    boot-check-data)   cmd_boot_check_data "${2:-}" ;;
+    run-data)          cmd_run_data "${2:-quick}" ;;
+    config)            cmd_config "${2:-1}" ;;
+    schedule)          cmd_schedule "${2:-1}" ;;
+    *) echo "Usage: $0 {status|boot-check-config|boot-check-data|run-data [quick|full]|config <0|1>|schedule <0|1>}" >&2; exit 1 ;;
+esac

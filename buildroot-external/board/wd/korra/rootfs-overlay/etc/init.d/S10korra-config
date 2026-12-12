@@ -9,12 +9,22 @@ case "$1" in
   start)
     mkdir -p "$CFG_MNT"
     if [ -b "$CFG_DEV" ]; then
+        if [ -x /usr/sbin/korra-fsck ]; then
+            /usr/sbin/korra-fsck boot-check-config "$CFG_DEV" || true
+        fi
         mount -t ext4 -o noatime,nodiratime "$CFG_DEV" "$CFG_MNT" 2>/dev/null || \
             echo "[korra] WARN: failed to mount ${CFG_DEV} on ${CFG_MNT}"
     fi
     if mountpoint -q "$CFG_MNT"; then
         mkdir -p "${CFG_DIR}/dropbear" "${CFG_DIR}/ssh" "${CFG_DIR}/network" "${CFG_DIR}/samba" "${CFG_DIR}/ota" "${CFG_DIR}/tls" "${CFG_DIR}/slsk"
         chmod 0700 "${CFG_DIR}" "${CFG_DIR}/dropbear" "${CFG_DIR}/ssh" "${CFG_DIR}/network" "${CFG_DIR}/samba" "${CFG_DIR}/ota" "${CFG_DIR}/tls" "${CFG_DIR}/slsk"
+        # Detect non-graceful previous shutdown (marker removed only on graceful stop)
+        if [ -f "${CFG_DIR}/unclean-shutdown" ]; then
+            echo "[korra] WARN: previous shutdown was NOT graceful; flagging automatic filesystem check"
+            date -u +"%Y-%m-%dT%H:%M:%SZ" > /run/korra-unclean-boot
+        fi
+        date -u +"%Y-%m-%dT%H:%M:%SZ" > "${CFG_DIR}/unclean-shutdown"
+        sync
         # Persist Dropbear host keys
         rm -rf /etc/dropbear
         ln -s "${CFG_DIR}/dropbear" /etc/dropbear
@@ -32,6 +42,9 @@ case "$1" in
     fi
     ;;
   stop)
+    if mountpoint -q "$CFG_MNT"; then
+        rm -f "${CFG_DIR}/unclean-shutdown"
+    fi
     sync
     mountpoint -q "$CFG_MNT" && umount "$CFG_MNT" 2>/dev/null || true
     ;;

@@ -10,6 +10,12 @@
       col_name: 'Name', col_size: 'Size', col_actions: 'Actions',
       storage_title: 'Internal SSD & Filesystem', smart_title: 'SMART Health & Endurance',
       disks_title: 'Block Devices & Multi-LUN Layout', col_dev: 'Device', col_role: 'Role', col_model: 'Model', col_sectors: 'Sectors',
+      fsck_title: 'Filesystem Check & Unclean Shutdown Recovery (EXT4)',
+      fsck_hint: 'Automatically checks and repairs EXT4 volumes before mount after a sudden power loss or hard reset. Manual check temporarily pauses Samba, Soulseek & Debrid while checking /mnt/data.',
+      fsck_auto_lbl: 'Auto-check /mnt/data & /config on boot after non-graceful shutdown',
+      btn_fsck_quick: 'Quick Check Now',
+      btn_fsck_full: 'Full Deep Check',
+      btn_fsck_sched: 'Schedule Check on Next Reboot',
       btn_refresh: 'Refresh', btn_scan: 'Scan Wi-Fi', btn_import_now: 'Start Import Now',
       services_title: 'System Services', pw_title: 'Admin Password',
       pw_cur: 'Current Password', pw_new: 'New Password (min 6)', btn_save: 'Save Password',
@@ -109,6 +115,12 @@
       col_name: 'Имя', col_size: 'Размер', col_actions: 'Действия',
       storage_title: 'Внутренний SSD и ФС', smart_title: 'Здоровье SMART и ресурс SSD',
       disks_title: 'Блочные устройства и Multi-LUN', col_dev: 'Устройство', col_role: 'Назначение', col_model: 'Модель', col_sectors: 'Секторы',
+      fsck_title: 'Проверка файловой системы и восстановление (EXT4)',
+      fsck_hint: 'Автоматически проверяет и восстанавливает EXT4 перед монтированием после нештатного выключения. Ручная проверка на время останавливает Samba, Soulseek и Debrid для безопасного отмонтирования /mnt/data.',
+      fsck_auto_lbl: 'Автопроверка /mnt/data и /config при загрузке после нештатного выключения',
+      btn_fsck_quick: 'Быстрая проверка сейчас',
+      btn_fsck_full: 'Полная глубокая проверка',
+      btn_fsck_sched: 'Проверить при следующей перезагрузке',
       btn_refresh: 'Обновить', btn_scan: 'Сканировать Wi-Fi', btn_import_now: 'Запустить импорт',
       services_title: 'Системные службы', pw_title: 'Пароль администратора',
       pw_cur: 'Текущий пароль', pw_new: 'Новый пароль (мин. 6)', btn_save: 'Сохранить пароль',
@@ -364,7 +376,7 @@
       $(`tab-${tab}`).classList.add('active');
       $('page-title').textContent = btn.textContent;
       if (tab === 'files') loadFiles(curPath);
-      if (tab === 'storage') refreshStorage();
+      if (tab === 'storage') { refreshStorage(); refreshFsck(); }
       if (tab === 'network') refreshNetwork();
       if (tab === 'import') refreshImport();
       if (tab === 'slsk') {
@@ -1076,7 +1088,94 @@
     } catch (_) {}
   }
 
-  $('btn-storage-refresh').onclick = refreshStorage;
+  $('btn-storage-refresh').onclick = () => { refreshStorage(); refreshFsck(); };
+
+  let fsckTimer = null;
+  let lastFsckScheduled = false;
+  function renderFsck(d) {
+    if (!d || !d.ok) return;
+    lastFsckScheduled = !!d.scheduled_on_boot;
+    $('fsck-auto-en').checked = d.auto_enabled !== false;
+    $('btn-fsck-quick').disabled = !!d.running;
+    $('btn-fsck-full').disabled = !!d.running;
+    $('btn-fsck-sched').textContent = lastFsckScheduled
+      ? tr('Cancel Scheduled Boot Check', 'Отменить проверку при перезагрузке')
+      : tr('Schedule Check on Next Reboot', 'Проверить при следующей перезагрузке');
+    const ban = $('fsck-banner');
+    if (d.running) {
+      ban.textContent = tr('⏳ Filesystem check is running on /mnt/data (data services paused)...', '⏳ Идёт проверка /mnt/data (сервисы данных на паузе)...');
+      ban.className = 'warn-txt';
+    } else if (d.unclean_last_boot) {
+      ban.textContent = tr('⚠ Previous shutdown was NOT graceful (auto-check ran on boot).', '⚠ Предыдущее выключение было нештатным (при загрузке выполнена автопроверка).');
+      ban.className = 'warn-txt';
+    } else if (lastFsckScheduled) {
+      ban.textContent = tr('📅 Full EXT4 check is scheduled for the next reboot.', '📅 Запланирована полная проверка EXT4 при следующей перезагрузке.');
+      ban.className = 'ok-txt';
+    } else {
+      ban.textContent = tr('✓ Last shutdown was clean.', '✓ Последнее выключение было штатным.');
+      ban.className = 'ok-txt';
+    }
+    const rows = [];
+    (d.partitions || []).forEach((p) => {
+      if (!p.present) return;
+      const stCls = (p.state === 'clean' && (!p.errors || p.errors === 0)) ? 'ok-txt' : 'err-txt';
+      const detail = `${p.state}${p.errors > 0 ? ` (${p.errors} err)` : ''} · ${tr('mounts', 'монтир.')} ${p.mount_count}${p.last_checked ? ` · ${p.last_checked}` : ''}`;
+      rows.push([`${p.mount} (${p.dev})`, detail, stCls]);
+    });
+    const last = d.last || {};
+    if (last.status && last.status !== 'idle') {
+      const lcls = (last.status === 'clean' || last.status === 'repaired') ? 'ok-txt' : (last.status === 'running' ? 'warn-txt' : 'err-txt');
+      rows.push([tr('Last Check Result', 'Последняя проверка'), `${last.status.toUpperCase()} (${last.mode || 'quick'}, ${last.trigger || 'manual'}) — ${last.msg || ''}`, lcls]);
+    }
+    fillKv($('fsck-detail'), rows);
+    const logEl = $('fsck-log');
+    if (d.log && d.log.trim()) {
+      logEl.style.display = '';
+      logEl.textContent = d.log;
+      logEl.scrollTop = logEl.scrollHeight;
+    } else {
+      logEl.style.display = 'none';
+    }
+    if (d.running && !fsckTimer) {
+      fsckTimer = setInterval(refreshFsck, 2000);
+    } else if (!d.running && fsckTimer) {
+      clearInterval(fsckTimer);
+      fsckTimer = null;
+      refreshStorage();
+    }
+  }
+  async function refreshFsck() {
+    try {
+      const d = await api('/api/storage/fsck');
+      if (d) renderFsck(d);
+    } catch (_) {}
+  }
+  $('fsck-auto-en').onchange = async () => {
+    const res = await api('/api/storage/fsck', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'config', auto_enabled: $('fsck-auto-en').checked ? 1 : 0 })
+    });
+    if (res && res.ok) { renderFsck(res); $('fsck-msg').textContent = tr('Saved.', 'Сохранено.'); }
+  };
+  $('btn-fsck-quick').onclick = async () => {
+    if (!confirm(tr('Temporarily pause Samba/Soulseek/Debrid to unmount and run quick e2fsck on /mnt/data?', 'Временно остановить Samba/Soulseek/Debrid для отмонтирования и быстрой проверки /mnt/data?'))) return;
+    $('fsck-msg').textContent = tr('Starting quick check...', 'Запуск быстрой проверки...');
+    const res = await api('/api/storage/fsck', { method: 'POST', body: JSON.stringify({ action: 'run_quick' }) });
+    $('fsck-msg').textContent = (res && res.ok) ? tr('Check started.', 'Проверка запущена.') : `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
+    setTimeout(refreshFsck, 400);
+  };
+  $('btn-fsck-full').onclick = async () => {
+    if (!confirm(tr('Full deep check of 8 TB /mnt/data can take 1–2 minutes while Samba/Soulseek/Debrid are paused. Continue?', 'Полная проверка 8 ТБ /mnt/data может занять 1–2 минуты (Samba/Soulseek/Debrid будут на паузе). Продолжить?'))) return;
+    $('fsck-msg').textContent = tr('Starting full deep check...', 'Запуск полной проверки...');
+    const res = await api('/api/storage/fsck', { method: 'POST', body: JSON.stringify({ action: 'run_full' }) });
+    $('fsck-msg').textContent = (res && res.ok) ? tr('Full check started.', 'Полная проверка запущена.') : `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
+    setTimeout(refreshFsck, 400);
+  };
+  $('btn-fsck-sched').onclick = async () => {
+    const act = lastFsckScheduled ? 'unschedule' : 'schedule';
+    const res = await api('/api/storage/fsck', { method: 'POST', body: JSON.stringify({ action: act }) });
+    if (res && res.ok) { renderFsck(res); $('fsck-msg').textContent = lastFsckScheduled ? tr('Scheduled for next reboot.', 'Запланировано на перезагрузку.') : tr('Cancelled.', 'Отменено.'); }
+  };
   $('btn-net-scan').onclick = async () => {
     const box = $('net-scan-list');
     box.textContent = 'Scanning 5 GHz & 2.4 GHz...';

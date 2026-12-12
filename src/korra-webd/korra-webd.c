@@ -1496,6 +1496,34 @@ static void handle_system_ota(int fd, const char *qs, const uint8_t *init, size_
     }
 }
 
+static void handle_storage_fsck(int fd, const char *body) {
+    char action[32] = "";
+    if (!json_get_str(body, "action", action, sizeof(action))) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_action\"}");
+        return;
+    }
+    if (strcmp(action, "run_quick") == 0) {
+        char *argv[] = { "/usr/sbin/korra-fsck", "run-data", "quick", NULL };
+        handle_exec_json(fd, argv, "{\"ok\":false,\"error\":\"fsck_failed\"}");
+    } else if (strcmp(action, "run_full") == 0) {
+        char *argv[] = { "/usr/sbin/korra-fsck", "run-data", "full", NULL };
+        handle_exec_json(fd, argv, "{\"ok\":false,\"error\":\"fsck_failed\"}");
+    } else if (strcmp(action, "schedule") == 0) {
+        char *argv[] = { "/usr/sbin/korra-fsck", "schedule", "1", NULL };
+        handle_exec_json(fd, argv, "{\"ok\":false,\"error\":\"fsck_failed\"}");
+    } else if (strcmp(action, "unschedule") == 0) {
+        char *argv[] = { "/usr/sbin/korra-fsck", "schedule", "0", NULL };
+        handle_exec_json(fd, argv, "{\"ok\":false,\"error\":\"fsck_failed\"}");
+    } else if (strcmp(action, "config") == 0) {
+        long en = 1;
+        (void)json_get_int(body, "auto_enabled", &en);
+        char *argv[] = { "/usr/sbin/korra-fsck", "config", en ? "1" : "0", NULL };
+        handle_exec_json(fd, argv, "{\"ok\":false,\"error\":\"fsck_failed\"}");
+    } else {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_action\"}");
+    }
+}
+
 static void handle_battery_protect(int fd, const char *body) {
     long mode = -1;
     if (!json_get_int(body, "mode", &mode) ||
@@ -4535,6 +4563,11 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/storage/info") == 0) {
         char *argv[] = { "/usr/sbin/korra-storage", "info", NULL };
         handle_exec_json(cfd, argv, "{\"disks\":[],\"smart\":{\"health\":\"unknown\"},\"trim_supported\":false}");
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/storage/fsck") == 0) {
+        char *argv[] = { "/usr/sbin/korra-fsck", "status", NULL };
+        handle_exec_json(cfd, argv, "{\"ok\":true,\"running\":false,\"auto_enabled\":true,\"unclean_last_boot\":false,\"scheduled_on_boot\":false,\"last\":{\"status\":\"idle\"},\"partitions\":[],\"log\":\"\"}");
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/storage/fsck") == 0) {
+        handle_storage_fsck(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/network/status") == 0) {
         char *argv[] = { "/usr/sbin/korra-net", "status", NULL };
         handle_exec_json(cfd, argv, "{\"mode\":\"ap\",\"interfaces\":\"\"}");

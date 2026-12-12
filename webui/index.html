@@ -135,6 +135,23 @@
           </div>
         </div>
       </div>
+      <div class="card" style="margin-top:16px">
+        <div class="card-h" data-i18n="fsck_title">Filesystem Check &amp; Unclean Shutdown Recovery (EXT4)</div>
+        <p class="muted" data-i18n="fsck_hint">Automatically checks and repairs EXT4 volumes before mount after a sudden power loss or hard reset. Manual check temporarily pauses Samba, Soulseek &amp; Debrid while checking /mnt/data.</p>
+        <div id="fsck-banner" class="muted" style="margin:6px 0;font-weight:600"></div>
+        <div id="fsck-detail" class="kv">Loading...</div>
+        <label class="row" style="margin:10px 0 8px">
+          <input id="fsck-auto-en" type="checkbox" checked>
+          <span data-i18n="fsck_auto_lbl">Auto-check /mnt/data &amp; /config on boot after non-graceful shutdown</span>
+        </label>
+        <div class="actions" style="flex-wrap:wrap">
+          <button id="btn-fsck-quick" class="btn primary sm" data-i18n="btn_fsck_quick">Quick Check Now</button>
+          <button id="btn-fsck-full" class="btn sm" data-i18n="btn_fsck_full">Full Deep Check</button>
+          <button id="btn-fsck-sched" class="btn sm" data-i18n="btn_fsck_sched">Schedule Check on Next Reboot</button>
+          <span id="fsck-msg" class="muted"></span>
+        </div>
+        <pre id="fsck-log" class="mono" style="display:none;margin-top:10px;max-height:180px;overflow:auto;background:var(--panel-2);padding:10px;border-radius:8px;white-space:pre-wrap;font-size:12px"></pre>
+      </div>
       <div class="card table-wrap" style="margin-top:16px">
         <div class="card-h" style="padding:14px 14px 4px" data-i18n="disks_title">Block Devices &amp; Multi-LUN Layout</div>
         <table class="tbl">
