@@ -76,6 +76,7 @@
       debrid_logs_title: 'Debrid Daemon Logs (korra-debridd)',
       btn_books_upload: 'Upload Book', btn_books_rescan: 'Rescan', btn_books_settings: 'OPDS & Settings',
       btn_music_shuf_t: 'Shuffle Tracks', btn_music_shuf_f: 'Shuffle Folders',
+      music_shuf_opt_track: 'Random Track', music_shuf_opt_folder: 'Random Folder',
       music_nothing: 'Select a track or shuffle your library', btn_music_edit_tags: 'Edit Tags',
       music_tab_folders: 'Albums & Folders', music_tab_tracks: 'All Tracks', music_tab_tags: 'Tag Editor & Rename',
       btn_back: '← Back', btn_play_folder: '▶ Play Folder', btn_tag_album: '✎ Tag / Rename Album',
@@ -181,6 +182,7 @@
       debrid_logs_title: 'Логи демона (korra-debridd)',
       btn_books_upload: 'Загрузить книгу', btn_books_rescan: 'Пересканировать', btn_books_settings: 'OPDS и настройки',
       btn_music_shuf_t: 'Шафл по трекам', btn_music_shuf_f: 'Шафл по папкам',
+      music_shuf_opt_track: 'Рандомный трек', music_shuf_opt_folder: 'Рандомная папка',
       music_nothing: 'Выберите трек или включите шафл по библиотеке', btn_music_edit_tags: 'Теги',
       music_tab_folders: 'Папки и альбомы', music_tab_tracks: 'Все треки', music_tab_tags: 'Теги и переименование',
       btn_back: '← Назад', btn_play_folder: '▶ Играть папку', btn_tag_album: '✎ Теги / Переименовать альбом',
@@ -2046,6 +2048,7 @@
   // ---- Music Player, Tag Editor & Renamer ----
   let musicTab = 'folders';
   let musicQueue = [];
+  let musicSavedQueue = [];
   let musicIdx = -1;
   let musicShuffleMode = 'off'; // off | tracks | folders
   let musicRepeat = 'all';      // off | all | one
@@ -2087,6 +2090,13 @@
   function updateShuffleButtons() {
     $('btn-music-shuf-tracks').classList.toggle('active-toggle', musicShuffleMode === 'tracks');
     $('btn-music-shuf-folders').classList.toggle('active-toggle', musicShuffleMode === 'folders');
+    const shufBtn = $('btn-music-shuffle');
+    shufBtn.classList.toggle('active-toggle', musicShuffleMode !== 'off');
+    shufBtn.title = musicShuffleMode === 'tracks'
+      ? tr('Shuffle: Random Track (click to turn off)', 'Шафл: рандомный трек (нажмите для отключения)')
+      : (musicShuffleMode === 'folders'
+        ? tr('Shuffle: Random Folder (click to turn off)', 'Шафл: рандомная папка (нажмите для отключения)')
+        : tr('Shuffle', 'Шафл'));
     const qPill = $('music-pill-q');
     if (musicQueue.length > 0 && musicIdx >= 0) {
       qPill.classList.remove('hidden');
@@ -2189,18 +2199,81 @@
   };
   $('btn-music-repeat').classList.add('active-toggle');
 
+  function closeMusicShuffleMenu() {
+    $('music-shuf-menu').classList.add('hidden');
+    $('btn-music-shuffle').setAttribute('aria-expanded', 'false');
+  }
+  async function stopMusicShuffle() {
+    closeMusicShuffleMenu();
+    const cur = musicQueue[musicIdx];
+    musicShuffleMode = 'off';
+    if (cur && musicSavedQueue.length) {
+      const idx = musicSavedQueue.findIndex((x) => x.id === cur.id);
+      if (idx >= 0) {
+        musicQueue = musicSavedQueue.slice();
+        musicIdx = idx;
+        musicSavedQueue = [];
+        updateShuffleButtons();
+        return;
+      }
+    }
+    musicSavedQueue = [];
+    updateShuffleButtons();
+    if (cur && cur.folder_id) {
+      try {
+        const r = await api(`/api/music/tracks?folder=${encodeURIComponent(cur.folder_id)}&limit=200`);
+        if (musicShuffleMode === 'off' && r && r.tracks && r.tracks.length && musicQueue[musicIdx] && musicQueue[musicIdx].id === cur.id) {
+          const idx = r.tracks.findIndex((x) => x.id === cur.id);
+          if (idx >= 0) {
+            musicQueue = r.tracks;
+            musicIdx = idx;
+            updateShuffleButtons();
+          }
+        }
+      } catch (_) {}
+    }
+  }
+
   async function startMusicShuffle(mode) {
     const rootSel = musicTab === 'tracks' ? $('music-trk-root').value : $('music-fld-root').value;
     const url = `/api/music/shuffle?mode=${encodeURIComponent(mode)}&root=${encodeURIComponent(rootSel)}&limit=200`;
     const r = await api(url);
     if (r && r.ok && r.tracks && r.tracks.length) {
+      if (musicShuffleMode === 'off' && musicQueue.length) musicSavedQueue = musicQueue.slice();
       musicShuffleMode = mode;
       musicQueue = r.tracks;
       playMusicAt(0);
     }
   }
-  $('btn-music-shuf-tracks').onclick = () => startMusicShuffle('tracks');
-  $('btn-music-shuf-folders').onclick = () => startMusicShuffle('folders');
+  $('btn-music-shuffle').onclick = (ev) => {
+    ev.stopPropagation();
+    if (musicShuffleMode !== 'off') {
+      stopMusicShuffle();
+      return;
+    }
+    const menu = $('music-shuf-menu');
+    const willOpen = menu.classList.contains('hidden');
+    menu.classList.toggle('hidden', !willOpen);
+    $('btn-music-shuffle').setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+  };
+  document.querySelectorAll('#music-shuf-menu .music-shuf-opt').forEach((btn) => {
+    btn.onclick = (ev) => {
+      ev.stopPropagation();
+      const mode = btn.dataset.shufMode;
+      closeMusicShuffleMenu();
+      startMusicShuffle(mode);
+    };
+  });
+  document.addEventListener('click', (ev) => {
+    const wrap = $('music-shuf-wrap');
+    if (wrap && !wrap.contains(ev.target)) closeMusicShuffleMenu();
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') closeMusicShuffleMenu();
+  });
+  $('btn-music-shuf-tracks').onclick = () => { closeMusicShuffleMenu(); startMusicShuffle('tracks'); };
+  $('btn-music-shuf-folders').onclick = () => { closeMusicShuffleMenu(); startMusicShuffle('folders'); };
+  updateShuffleButtons();
 
   function updateFmtExample() {
     const df = ($('mc-dir-fmt').value || '').trim();
@@ -2263,7 +2336,7 @@
     const a = document.createElement('a');
     a.style.fontWeight = '600';
     a.textContent = t.title || t.rel_path;
-    a.onclick = () => { musicShuffleMode = 'off'; musicQueue = list.slice(); playMusicAt(idx); };
+    a.onclick = () => { musicShuffleMode = 'off'; musicSavedQueue = []; musicQueue = list.slice(); playMusicAt(idx); };
     const sub = document.createElement('div');
     sub.className = 't-sub';
     sub.textContent = t.artist || tr('Unknown Artist', 'Неизвестный');
@@ -2284,7 +2357,7 @@
     acts.className = 'actions';
     const bPlay = document.createElement('button');
     bPlay.type = 'button'; bPlay.className = 'btn ghost sm'; bPlay.textContent = '▶';
-    bPlay.onclick = () => { musicShuffleMode = 'off'; musicQueue = list.slice(); playMusicAt(idx); };
+    bPlay.onclick = () => { musicShuffleMode = 'off'; musicSavedQueue = []; musicQueue = list.slice(); playMusicAt(idx); };
     const bTag = document.createElement('button');
     bTag.type = 'button'; bTag.className = 'btn ghost sm'; bTag.textContent = '✎';
     bTag.title = tr('Edit tags & rename', 'Теги и переименование');
@@ -2319,6 +2392,7 @@
     $('btn-music-fld-play').onclick = () => {
       if (!tracks.length) return;
       musicShuffleMode = 'off';
+      musicSavedQueue = [];
       musicQueue = tracks.slice();
       playMusicAt(0);
     };
@@ -2372,6 +2446,7 @@
         const trs = await api(`/api/music/tracks?folder=${encodeURIComponent(f.folder_id)}&limit=200`);
         if (trs && trs.tracks && trs.tracks.length) {
           musicShuffleMode = 'off';
+          musicSavedQueue = [];
           musicQueue = trs.tracks;
           playMusicAt(0);
         }

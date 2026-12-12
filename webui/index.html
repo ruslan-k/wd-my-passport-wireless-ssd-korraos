@@ -548,6 +548,21 @@
               <button id="btn-music-play" type="button" class="btn primary music-play-btn" title="Play / Pause">▶</button>
               <button id="btn-music-next" type="button" class="btn sm ghost" title="Next">⏭</button>
               <button id="btn-music-repeat" type="button" class="btn sm ghost" title="Repeat">↻</button>
+              <div id="music-shuf-wrap" class="music-shuf-wrap">
+                <button id="btn-music-shuffle" type="button" class="btn sm ghost music-shuf-btn" title="Shuffle" aria-haspopup="menu" aria-expanded="false">
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="16 3 21 3 21 8"></polyline>
+                    <line x1="4" y1="20" x2="21" y2="3"></line>
+                    <polyline points="21 16 21 21 16 21"></polyline>
+                    <line x1="15" y1="15" x2="21" y2="21"></line>
+                    <line x1="4" y1="4" x2="9" y2="9"></line>
+                  </svg>
+                </button>
+                <div id="music-shuf-menu" class="music-shuf-menu hidden" role="menu">
+                  <button type="button" class="music-shuf-opt" data-shuf-mode="tracks" role="menuitem"><span>🎵</span><span data-i18n="music_shuf_opt_track">Random Track</span></button>
+                  <button type="button" class="music-shuf-opt" data-shuf-mode="folders" role="menuitem"><span>📁</span><span data-i18n="music_shuf_opt_folder">Random Folder</span></button>
+                </div>
+              </div>
             </div>
             <div class="music-vol-wrap">
               <span class="muted">🔊</span>
