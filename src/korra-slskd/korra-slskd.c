@@ -183,9 +183,13 @@ typedef struct {
     time_t       speed_tick;
     uint32_t     speed_bps;
     time_t       last_piq_at;
+    int          retries;
+    time_t       next_retry_at;
     bool         queue_sent;
     bool         req_sent;
 } transfer_t;
+
+#define SLSK_MAX_RETRIES 3
 
 /* Global daemon state */
 static volatile sig_atomic_t g_stop = 0;
@@ -808,6 +812,32 @@ static void cleanup_empty_inc_parent(const char *part_path) {
     }
 }
 
+static void schedule_download_retry(transfer_t *x, const char *reason) {
+    if (!x || x->direction != 0) return;
+    if (x->retries < SLSK_MAX_RETRIES) {
+        x->retries++;
+        int delay = 15 * x->retries;
+        x->state = XFER_QUEUED;
+        x->queue_sent = false;
+        x->token = 0;
+        x->place = 0;
+        x->speed_bps = 0;
+        x->next_retry_at = time(NULL) + delay;
+        snprintf(x->error, sizeof(x->error), "%s", reason ? reason : "failed");
+        x->updated_at = time(NULL);
+        slsk_log("Download %s from %s (%s) — auto-retry %d/%d in %ds",
+                 x->error, x->username, x->vpath, x->retries, SLSK_MAX_RETRIES, delay);
+    } else {
+        x->state = XFER_FAILED;
+        x->next_retry_at = 0;
+        x->speed_bps = 0;
+        snprintf(x->error, sizeof(x->error), "%s", reason ? reason : "failed");
+        x->updated_at = time(NULL);
+        slsk_log("Download failed (%s, %d/%d retries) from %s: %s",
+                 x->error, x->retries, SLSK_MAX_RETRIES, x->username, x->vpath);
+    }
+}
+
 static void peer_close(peer_conn_t *p) {
     if (!p->used) return;
     if (p->role == ROLE_D) g_have_dparent = false;
@@ -825,26 +855,30 @@ static void peer_close(peer_conn_t *p) {
                     cleanup_empty_inc_parent(x->part_path);
                     x->state = XFER_COMPLETED;
                     x->error[0] = '\0';
+                    x->next_retry_at = 0;
                     slsk_log("Download completed: %s (%llu B) -> %s", x->username, (unsigned long long)x->done, x->local_path);
                 } else {
                     x->state = XFER_FAILED;
                     snprintf(x->error, sizeof(x->error), "rename_failed");
                     slsk_log("Download move failed: %s -> %s (errno=%d)", x->part_path, x->local_path, errno);
                 }
+                x->updated_at = time(NULL);
             } else {
-                x->state = XFER_FAILED;
-                snprintf(x->error, sizeof(x->error), "connection_closed");
+                if (p->stream_fd >= 0) { (void)fsync(p->stream_fd); close(p->stream_fd); p->stream_fd = -1; }
+                schedule_download_retry(x, "connection_closed");
             }
-            x->updated_at = time(NULL);
         }
     } else if (p->role == ROLE_F_UL && p->transfer_id > 0) {
         transfer_t *x = xfer_find_by_id(p->transfer_id);
         if (x && (x->state == XFER_ACTIVE || x->state == XFER_CONNECTING)) {
             if (x->done >= x->size && x->size > 0) {
                 x->state = XFER_COMPLETED;
+                x->error[0] = '\0';
+                slsk_log("Upload completed: %s (%llu B) <- %s", x->username, (unsigned long long)x->done, x->vpath);
             } else {
                 x->state = XFER_FAILED;
                 snprintf(x->error, sizeof(x->error), "peer_disconnected");
+                slsk_log("Upload failed (peer_disconnected) to %s: %s", x->username, x->vpath);
             }
             x->updated_at = time(NULL);
         }
@@ -1011,7 +1045,7 @@ static void flush_queued_transfers_for_peer(peer_conn_t *p) {
     for (int i = 0; i < MAX_TRANSFERS; i++) {
         transfer_t *x = &g_xfers[i];
         if (!x->used || strcmp(x->username, p->username) != 0) continue;
-        if (x->direction == 0 && x->state == XFER_QUEUED && !x->queue_sent) {
+        if (x->direction == 0 && x->state == XFER_QUEUED && !x->queue_sent && x->next_retry_at == 0) {
             peer_send_queue_upload(p, x->vpath);
             x->queue_sent = true;
             x->updated_at = time(NULL);
@@ -1114,13 +1148,48 @@ static void pump_download_queue(time_t now) {
     if (!g_logged_in) return;
     for (int i = 0; i < MAX_TRANSFERS; i++) {
         transfer_t *x = &g_xfers[i];
-        if (!x->used || x->direction != 0 || x->state != XFER_QUEUED || !x->queue_sent) continue;
-        time_t interval = (x->place == 0) ? 5 : 30;
-        if (now - x->last_piq_at < interval) continue;
-        peer_conn_t *p = peer_find_p(x->username);
-        if (p) {
-            peer_send_place_in_queue_req(p, x->vpath);
-            x->last_piq_at = now;
+        if (!x->used || x->direction != 0) continue;
+
+        /* 1. Fire scheduled auto-retries when backoff expires */
+        if (x->state == XFER_QUEUED && !x->queue_sent && x->next_retry_at > 0) {
+            if (now >= x->next_retry_at) {
+                x->next_retry_at = 0;
+                x->updated_at = now;
+                slsk_log("Retrying download (%d/%d) from %s: %s",
+                         x->retries, SLSK_MAX_RETRIES, x->username, x->vpath);
+                peer_conn_t *p = peer_find_p(x->username);
+                if (p) {
+                    peer_send_queue_upload(p, x->vpath);
+                    x->queue_sent = true;
+                } else {
+                    pending_request(x->username, 'P', x->id, NULL, 0);
+                }
+            }
+            continue;
+        }
+
+        /* 2. Timeout stuck XFER_CONNECTING (>45s without F-socket arriving) */
+        if (x->state == XFER_CONNECTING && now - x->updated_at > 45) {
+            schedule_download_retry(x, "connect_timeout");
+            continue;
+        }
+
+        /* 3. Timeout stuck initial peer connect (>45s waiting for P-socket) */
+        if (x->state == XFER_QUEUED && !x->queue_sent && x->next_retry_at == 0 && now - x->updated_at > 45) {
+            schedule_download_retry(x, "peer_unreachable");
+            continue;
+        }
+
+        /* 4. Periodically poll remote queue position for queued downloads */
+        if (x->state == XFER_QUEUED && x->queue_sent) {
+            time_t interval = (x->place == 0) ? 5 : 30;
+            if (now - x->last_piq_at >= interval) {
+                peer_conn_t *p = peer_find_p(x->username);
+                if (p) {
+                    peer_send_place_in_queue_req(p, x->vpath);
+                    x->last_piq_at = now;
+                }
+            }
         }
     }
 }
@@ -1553,6 +1622,8 @@ static void handle_peer_p_msg(peer_conn_t *p, uint32_t code, const uint8_t *payl
             if (fsz > 0) x->size = fsz;
             x->token = token;
             x->state = XFER_CONNECTING;
+            x->next_retry_at = 0;
+            x->error[0] = '\0';
             x->updated_at = time(NULL);
             peer_send_transfer_resp(p, token, true, NULL);
         }
@@ -1569,6 +1640,7 @@ static void handle_peer_p_msg(peer_conn_t *p, uint32_t code, const uint8_t *payl
             x->state = XFER_DENIED;
             snprintf(x->error, sizeof(x->error), "%s", reason[0] ? reason : "denied");
             x->updated_at = time(NULL);
+            slsk_log("Upload denied by %s (%s): %s", x->username, x->error, x->vpath);
             pump_upload_queue();
             return;
         }
@@ -1581,9 +1653,18 @@ static void handle_peer_p_msg(peer_conn_t *p, uint32_t code, const uint8_t *payl
         if (!r.err) {
             transfer_t *x = xfer_find_match(p->username, vpath, 0);
             if (x) {
-                x->state = (code == SLSK_PEER_UPLOAD_DENIED) ? XFER_DENIED : XFER_FAILED;
-                snprintf(x->error, sizeof(x->error), "%s", reason);
-                x->updated_at = time(NULL);
+                if (code == SLSK_PEER_UPLOAD_FAILED) {
+                    schedule_download_retry(x, "upload_failed");
+                } else {
+                    x->state = XFER_DENIED;
+                    x->next_retry_at = 0;
+                    snprintf(x->error, sizeof(x->error), "%s", reason[0] ? reason : "denied");
+                    x->updated_at = time(NULL);
+                    slsk_log("Download denied by %s (%s): %s", p->username, x->error, x->vpath);
+                }
+            } else {
+                slsk_log("Peer %s reported %s for unmatched file: %s",
+                         p->username, (code == SLSK_PEER_UPLOAD_FAILED) ? "upload_failed" : reason, vpath);
             }
         }
     }
@@ -1760,6 +1841,7 @@ static bool peer_process_read(peer_conn_t *p) {
                 if (fd >= 0) close(fd);
                 x->state = XFER_FAILED;
                 snprintf(x->error, sizeof(x->error), "file_open_failed");
+                slsk_log("Upload failed (file_open_failed) to %s: %s", x->username, x->local_path);
                 return false;
             }
             if (off > (uint64_t)st.st_size) off = (uint64_t)st.st_size;
@@ -2274,10 +2356,13 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
                 json_append_esc(&out, x->username);
                 json_append_fmt(&out, ",\"path\":");
                 json_append_esc(&out, x->vpath);
+                time_t now_t = time(NULL);
+                long retry_in = (x->next_retry_at > now_t) ? (long)(x->next_retry_at - now_t) : 0;
                 snprintf(buf, sizeof(buf),
-                         ",\"size\":%llu,\"done\":%llu,\"speed\":%u,\"place\":%u,\"queue_sent\":%s,\"state\":\"%s\",\"error\":",
+                         ",\"size\":%llu,\"done\":%llu,\"speed\":%u,\"place\":%u,\"queue_sent\":%s,\"retries\":%d,\"max_retries\":%d,\"retry_in\":%ld,\"state\":\"%s\",\"error\":",
                          (unsigned long long)x->size, (unsigned long long)x->done,
-                         x->speed_bps, x->place, x->queue_sent ? "true" : "false", xfer_state_str(x->state));
+                         x->speed_bps, x->place, x->queue_sent ? "true" : "false",
+                         x->retries, SLSK_MAX_RETRIES, retry_in, xfer_state_str(x->state));
                 json_append_fmt(&out, buf);
                 json_append_esc(&out, x->error);
                 slsk_wbuf_put_u8(&out, '}');
@@ -2293,6 +2378,7 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
                 x->used = false;
             } else {
                 x->state = XFER_CANCELLED;
+                x->next_retry_at = 0;
                 for (int i = 0; i < MAX_PEERS; i++) {
                     if (g_peers[i].used && g_peers[i].transfer_id == id &&
                         (g_peers[i].role == ROLE_F_DL || g_peers[i].role == ROLE_F_UL)) {
@@ -2873,7 +2959,11 @@ int main(int argc, char **argv) {
                             p->stream_fd = -1;
                             if (p->role == ROLE_F_UL && p->transfer_id > 0) {
                                 transfer_t *x = xfer_find_by_id(p->transfer_id);
-                                if (x && x->done >= x->size) x->state = XFER_COMPLETED;
+                                if (x && x->done >= x->size) {
+                                    x->state = XFER_COMPLETED;
+                                    x->error[0] = '\0';
+                                    slsk_log("Upload completed: %s (%llu B) <- %s", x->username, (unsigned long long)x->done, x->vpath);
+                                }
                                 pump_upload_queue();
                             }
                         }

@@ -146,6 +146,9 @@ class MockSlskPeer:
                         elif vpath.endswith("01 Wildlife Analysis.flac"):
                             tok = 7778
                             c.sendall(pack_peer(40, struct.pack("<II", 1, tok) + pack_str(vpath) + struct.pack("<Q", 12345)))
+                        elif vpath.endswith("Flaky Track.mp3"):
+                            # Simulate UploadFailed (Peer Code 46)
+                            c.sendall(pack_peer(46, pack_str(vpath)))
                     elif code == 41:  # TransferResponse from daemon
                         tok, allowed = struct.unpack_from("<IB", pl, 0)
                         if allowed == 1 and tok in (7777, 7778):
@@ -569,6 +572,24 @@ def run_tests():
             assert ipc_cmd(sock_path, f"cancel {q1['id']}")["ok"]
             assert ipc_cmd(sock_path, "clear dl_failed")["ok"]
             print("5d2. Scoped Clear Finished (completed-only vs clear dl_failed): PASS")
+
+            # 5d3. UploadFailed (46) must be logged, NOT deleted, and schedule auto-retry (1/3)
+            fl = ipc_cmd(sock_path, "download remote_peer\t54321\t@@remote\\Album\\Flaky Track.mp3")
+            assert fl["ok"] is True, fl
+            fl_row = None
+            for _ in range(30):
+                dls = ipc_cmd(sock_path, "transfers")["downloads"]
+                fl_row = next((x for x in dls if x["id"] == fl["id"]), None)
+                if fl_row and fl_row.get("retries", 0) >= 1:
+                    break
+                time.sleep(0.1)
+            assert fl_row is not None, "UploadFailed entry was unexpectedly deleted!"
+            assert fl_row["state"] == "queued" and fl_row["error"] == "upload_failed" and fl_row["retries"] == 1 and fl_row["retry_in"] > 0, fl_row
+            lg_uf = ipc_cmd(sock_path, "logs")["lines"]
+            assert any("upload_failed" in x["msg"] and "auto-retry 1/3" in x["msg"] for x in lg_uf), lg_uf
+            assert ipc_cmd(sock_path, f"cancel {fl['id']}")["ok"]
+            assert ipc_cmd(sock_path, "clear dl_failed")["ok"]
+            print("5d3. UploadFailed (46) logged + kept in Downloads + auto-retry scheduled: PASS")
 
             # 5e. Daemon ring-buffer logs & clear
             lg = ipc_cmd(sock_path, "logs")

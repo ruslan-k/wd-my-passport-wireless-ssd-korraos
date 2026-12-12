@@ -526,10 +526,19 @@
     }
     if (x.state === 'queued') {
       let qtxt;
-      if (x.place > 0) qtxt = `${tr('Queued', 'В очереди')} · #${x.place}`;
-      else if (isDownload && x.queue_sent === false) qtxt = tr('Connecting to peer...', 'Подключение к пиру...');
-      else qtxt = tr('Queued (waiting slot)', 'В очереди (ожидание слота)');
-      return { text: `${qtxt} · ${fmtBytes(x.size)}`, cls: 'muted', barPct: pct };
+      if (x.retry_in > 0) {
+        const why = x.error ? ` (${x.error})` : '';
+        qtxt = `${tr('Retry', 'Повтор')} ${x.retries || 1}/${x.max_retries || 3} ${tr('in', 'через')} ${x.retry_in}s${why}`;
+      } else if (x.place > 0) {
+        qtxt = `${tr('Queued', 'В очереди')} · #${x.place}`;
+      } else if (isDownload && x.queue_sent === false) {
+        qtxt = x.retries > 0
+          ? `${tr('Retrying', 'Повтор')} ${x.retries}/${x.max_retries || 3}...`
+          : tr('Connecting to peer...', 'Подключение к пиру...');
+      } else {
+        qtxt = tr('Queued (waiting slot)', 'В очереди (ожидание слота)');
+      }
+      return { text: `${qtxt} · ${fmtBytes(x.size)}`, cls: x.retry_in > 0 ? 'err-txt' : 'muted', barPct: pct };
     }
     if (x.state === 'completed') {
       return { text: `${isDownload ? tr('Completed', 'Скачано') : tr('Uploaded', 'Раздано')} · ${fmtBytes(x.size)}`, cls: 'ok-txt', barPct: 100 };
@@ -537,7 +546,8 @@
     const label = x.state === 'denied' ? tr('Denied', 'Отклонено')
                 : x.state === 'cancelled' ? tr('Cancelled', 'Отменено')
                 : tr('Failed', 'Ошибка');
-    return { text: `${label}${x.error ? ' (' + x.error + ')' : ''} · ${pct}%`, cls: 'err-txt', barPct: 0 };
+    const rinfo = (isDownload && x.retries > 0 && x.state === 'failed') ? ` · ${x.retries}/${x.max_retries || 3}` : '';
+    return { text: `${label}${x.error ? ' (' + x.error + rinfo + ')' : ''} · ${pct}%`, cls: 'err-txt', barPct: 0 };
   }
   function updateTransferSummary(el, rows, isDownload) {
     if (!el) return;
