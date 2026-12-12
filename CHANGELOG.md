@@ -14,7 +14,7 @@ All notable changes to KorraOS are documented here.
   - Added `GET /api/storage/fsck` and `POST /api/storage/fsck` (`run_quick`, `run_full`, `schedule`, `unschedule`, `config`) to `korra-webd`.
   - Added **Filesystem Check & Unclean Shutdown Recovery (EXT4)** card in the **Storage** tab (EN/RU) with unclean-shutdown alert banner, 3-partition health table, auto-check toggle, **Quick Check Now**, **Full Deep Check**, **Schedule Check on Next Reboot**, and live 2-second auto-refreshing log viewer.
 - **File Manager Cut & Paste (`Files` Tab + Overwrite Protection):**
-  - Added **Cut (`✂`)** and **Paste (`📋`)** buttons next to Delete in the file list plus a toolbar **Paste here** button with cancel (`×`) for pasting into the current directory (including empty folders).
+  - Added **Cut (`✂`)** button next to Delete (`×`) in each row of the file list and a top-toolbar **Paste** button with cancel (`×`) for pasting into the current directory (including empty folders).
   - Hardened `POST /api/files/move` in `korra-webd` with `lstat()` overwrite protection (`409 Conflict` / `target_exists`) and self-folder recursion guard in UI.
 
 ### Changed

@@ -417,20 +417,6 @@
       };
       acts.appendChild(cutBtn);
 
-      if (e.type === 'dir') {
-        const pasteBtn = document.createElement('button');
-        pasteBtn.type = 'button';
-        const canPaste = fmCanPasteInto(full);
-        pasteBtn.className = 'btn ghost sm' + (canPaste ? ' active-toggle' : '');
-        pasteBtn.textContent = '📋';
-        pasteBtn.disabled = !canPaste;
-        pasteBtn.title = canPaste
-          ? `${tr('Paste into', 'Вставить в')} ${e.name}: ${fmCutItem.name}`
-          : tr('Paste (cut a file or folder first)', 'Вставить (сначала вырежьте файл или папку)');
-        pasteBtn.onclick = () => pasteFmInto(full);
-        acts.appendChild(pasteBtn);
-      }
-
       const del = document.createElement('button');
       del.type = 'button';
       del.className = 'btn ghost sm';
