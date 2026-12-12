@@ -953,6 +953,16 @@ static void handle_network_connect(int fd, const char *body) {
     }
 }
 
+static void handle_network_ap(int fd, const char *body) {
+    long auto_off = -1;
+    if (!json_get_int(body, "ap_auto_off", &auto_off) || (auto_off != 0 && auto_off != 1)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_ap_auto_off\"}");
+        return;
+    }
+    char *argv[] = { "/usr/sbin/korra-net", "set-ap", auto_off ? "1" : "0", NULL };
+    handle_exec_json(fd, argv, "{\"ok\":false,\"error\":\"korra_net_missing\"}");
+}
+
 static void handle_ssh_del_key(int fd, const char *body) {
     long idx = 0;
     if (!json_get_int(body, "index", &idx) || idx < 1 || idx > 1000) {
@@ -4583,6 +4593,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/network/disconnect") == 0) {
         char *argv[] = { "/usr/sbin/korra-net", "disconnect", NULL };
         handle_exec_json(cfd, argv, "{\"ok\":true,\"mode\":\"ap\",\"sta_connected\":false}");
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/network/ap") == 0) {
+        handle_network_ap(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/import/status") == 0) {
         char *argv[] = { "/usr/sbin/korra-import", "status", NULL };
         handle_exec_json(cfd, argv, "{\"state\":\"idle\",\"copied\":0,\"skipped\":0,\"failed\":0,\"percent\":0}");

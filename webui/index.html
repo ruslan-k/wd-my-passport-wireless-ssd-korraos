@@ -177,6 +177,14 @@
           <div class="card-h" data-i18n="network_title">Wi-Fi &amp; Interfaces</div>
           <p class="muted" data-i18n="network_hint">Dual-band 5 GHz (8811au) + 2.4 GHz (8189es). Persistent profiles live in /config/korraos/network/.</p>
           <div id="net-status-detail" class="kv">Loading...</div>
+          <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
+            <label class="row" style="cursor:pointer">
+              <input id="net-ap-auto-off" type="checkbox">
+              <span data-i18n="net_ap_auto_off">Disable local Access Point when connected to home Wi-Fi</span>
+            </label>
+            <p class="muted" style="margin:4px 0 0;font-size:12px" data-i18n="net_ap_auto_off_hint">Automatically turns off KorraOS AP while home Wi-Fi is connected and re-enables fallback AP (192.168.60.1) if connection is lost.</p>
+            <div id="net-ap-msg" class="muted" style="margin-top:4px"></div>
+          </div>
           <div class="actions" style="margin-top:8px">
             <button id="btn-net-scan" class="btn primary sm" data-i18n="btn_scan">Scan Wi-Fi</button>
           </div>

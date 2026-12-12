@@ -11,6 +11,7 @@ AP_SSID="KorraOS"
 AP_PASS="korraos1234"
 AP_BAND="5g"
 AP_IP="192.168.60.1"
+AP_AUTO_OFF="0"
 STA_SSID=""
 STA_PASS=""
 STA_BAND="5g"
@@ -43,6 +44,26 @@ get_iface_ip() {
     ip -4 addr show dev "$iface" 2>/dev/null | awk '/inet /{sub(/\/.*/, "", $2); print $2; exit}'
 }
 
+is_pid_alive() {
+    pf="$1"
+    [ -f "$pf" ] || return 1
+    pid="$(cat "$pf" 2>/dev/null || true)"
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+is_ap_active() {
+    is_pid_alive /run/hostapd-5g.pid || is_pid_alive /run/hostapd-2g.pid
+}
+
+is_sta_connected() {
+    [ -n "$STA_SSID" ] || return 1
+    sta_if="$(cat /run/korra-sta-iface 2>/dev/null || true)"
+    [ -n "$sta_if" ] || sta_if="$(find_sta_iface "${STA_BAND:-5g}")"
+    [ -n "$sta_if" ] || return 1
+    [ -n "$(get_iface_ip "$sta_if")" ] || return 1
+    iw dev "$sta_if" link 2>/dev/null | grep -q "^Connected to "
+}
+
 write_cfg() {
     mkdir -p "$CFG_DIR"
     chmod 0700 "$CFG_DIR"
@@ -53,12 +74,135 @@ AP_SSID='$(s_esc "$AP_SSID")'
 AP_PASS='$(s_esc "$AP_PASS")'
 AP_BAND='$(s_esc "$AP_BAND")'
 AP_IP='$(s_esc "$AP_IP")'
+AP_AUTO_OFF='$(s_esc "${AP_AUTO_OFF:-0}")'
 STA_SSID='$(s_esc "$STA_SSID")'
 STA_PASS='$(s_esc "$STA_PASS")'
 STA_BAND='$(s_esc "$STA_BAND")'
 EOF
     chmod 0600 "$CFG_FILE"
     sync
+}
+
+write_hostapd_conf() {
+    conf="$1"; iface="$2"; ssid="$3"; hwmode="$4"; chan="$5"
+    umask 077
+    cat > "$conf" <<EOF
+interface=${iface}
+bridge=br0
+driver=nl80211
+ssid=${ssid}
+hw_mode=${hwmode}
+channel=${chan}
+ieee80211n=1
+$( [ "$hwmode" = "a" ] && echo "ht_capab=[HT40-][SHORT-GI-20][SHORT-GI-40]" )
+wmm_enabled=1
+auth_algs=1
+max_num_sta=8
+wpa=2
+wpa_passphrase=${AP_PASS}
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+EOF
+    chmod 0600 "$conf"
+}
+
+stop_ap_only() {
+    for pf in /run/dnsmasq.pid /run/hostapd-5g.pid /run/hostapd-2g.pid; do
+        if [ -f "$pf" ]; then
+            kill "$(cat "$pf")" 2>/dev/null || true
+            rm -f "$pf"
+        fi
+    done
+    rm -f /run/hostapd-5g.conf /run/hostapd-2g.conf /run/dnsmasq.conf /run/dnsmasq.leases
+    sta_if="$(cat /run/korra-sta-iface 2>/dev/null || true)"
+    for d in /sys/class/net/wlan*; do
+        [ -d "$d" ] || continue
+        iface="$(basename "$d")"
+        [ "$iface" = "$sta_if" ] && continue
+        brctl delif br0 "$iface" 2>/dev/null || true
+        ip addr flush dev "$iface" 2>/dev/null || true
+        ip link set "$iface" down 2>/dev/null || true
+    done
+    ip link set br0 down 2>/dev/null || true
+    brctl delbr br0 2>/dev/null || true
+}
+
+start_ap_only() {
+    IF5="$(find_iface_by_band 5g || true)"
+    IF2="$(find_iface_by_band 2g || true)"
+    [ -n "$IF5" ] || [ -n "$IF2" ] || return 0
+
+    brctl addbr br0 2>/dev/null || true
+    ip link set br0 up || true
+    ip addr flush dev br0 || true
+    ip addr add "${AP_IP}/24" dev br0 || true
+
+    if [ -n "$IF5" ] && ! { [ -n "$STA_SSID" ] && [ "${STA_BAND:-5g}" = "5g" ]; }; then
+        if ! is_pid_alive /run/hostapd-5g.pid; then
+            ip link set "$IF5" up || true
+            write_hostapd_conf /run/hostapd-5g.conf "$IF5" "${AP_SSID}-5G" "a" "40"
+            hostapd -B -P /run/hostapd-5g.pid /run/hostapd-5g.conf >/dev/null 2>&1 || true
+            (exec </dev/null >/dev/null 2>&1; sleep 4; [ -w "/proc/net/rtl8821au/${IF5}/chbw_info" ] && echo "40 1 2" > "/proc/net/rtl8821au/${IF5}/chbw_info") &
+        fi
+    fi
+
+    if [ -n "$IF2" ] && ! { [ -n "$STA_SSID" ] && [ "${STA_BAND:-5g}" = "2g" ]; }; then
+        if ! is_pid_alive /run/hostapd-2g.pid; then
+            ip link set "$IF2" up || true
+            write_hostapd_conf /run/hostapd-2g.conf "$IF2" "${AP_SSID}-2G" "g" "6"
+            hostapd -B -P /run/hostapd-2g.pid /run/hostapd-2g.conf >/dev/null 2>&1 || true
+        fi
+    fi
+
+    if ! is_pid_alive /run/dnsmasq.pid; then
+        cat > /run/dnsmasq.conf <<EOF
+interface=br0
+bind-interfaces
+dhcp-range=192.168.60.50,192.168.60.150,255.255.255.0,12h
+dhcp-option=3,${AP_IP}
+dhcp-option=6,${AP_IP}
+dhcp-leasefile=/run/dnsmasq.leases
+EOF
+        dnsmasq -C /run/dnsmasq.conf -x /run/dnsmasq.pid >/dev/null 2>&1 || true
+    fi
+}
+
+stop_watchdog() {
+    if [ -f /run/korra-net-watch.pid ]; then
+        kill "$(cat /run/korra-net-watch.pid)" 2>/dev/null || true
+        rm -f /run/korra-net-watch.pid
+    fi
+}
+
+start_watchdog() {
+    stop_watchdog
+    [ "${AP_AUTO_OFF:-0}" = "1" ] && [ -n "$STA_SSID" ] || return 0
+    (
+        exec </dev/null >/dev/null 2>&1
+        miss=0
+        while true; do
+            sleep 15
+            AP_AUTO_OFF="0"; STA_SSID=""; STA_BAND="5g"
+            AP_SSID="KorraOS"; AP_PASS="korraos1234"; AP_IP="192.168.60.1"
+            [ -f "$CFG_FILE" ] && . "$CFG_FILE"
+            if [ "${AP_AUTO_OFF:-0}" != "1" ] || [ -z "$STA_SSID" ]; then
+                rm -f /run/korra-net-watch.pid
+                exit 0
+            fi
+            if is_sta_connected; then
+                miss=0
+                if is_ap_active; then
+                    stop_ap_only
+                fi
+            else
+                miss=$((miss + 1))
+                if [ "$miss" -ge 2 ] && ! is_ap_active; then
+                    start_ap_only
+                fi
+            fi
+        done
+    ) &
+    echo "$!" > /run/korra-net-watch.pid
 }
 
 stop_sta() {
@@ -78,7 +222,7 @@ start_sta_only() {
     [ -n "$iface" ] || return 1
 
     # Free the chosen radio from hostapd so STA locks to the upstream AP's channel,
-    # while keeping the OTHER band's AP alive on br0 (192.168.60.1)!
+    # while keeping the OTHER band's AP alive on br0 (192.168.60.1) unless AP_AUTO_OFF=1!
     if [ "$band" = "5g" ] && [ -f /run/hostapd-5g.pid ]; then
         kill "$(cat /run/hostapd-5g.pid)" 2>/dev/null || true
         rm -f /run/hostapd-5g.pid
@@ -122,7 +266,7 @@ EOF
     wpa_supplicant -B -i "$iface" -D nl80211 -c /run/wpa_supplicant.conf -P /run/wpa.pid >/dev/null 2>&1 || true
     udhcpc -i "$iface" -s /usr/share/udhcpc/default.script -b -p /run/udhcpc.pid -x hostname:korraos >/dev/null 2>&1 || true
     echo "$iface" > /run/korra-sta-iface
-    [ -x /usr/sbin/korra-timesync ] && (/usr/sbin/korra-timesync --wait >/dev/null 2>&1 &)
+    [ -x /usr/sbin/korra-timesync ] && (exec </dev/null >/dev/null 2>&1; /usr/sbin/korra-timesync --wait) &
 }
 
 cmd_status() {
@@ -135,11 +279,26 @@ cmd_status() {
     sta_conn="false"
     if [ -n "$STA_SSID" ] && [ -n "$sta_if" ]; then
         sta_ip="$(get_iface_ip "$sta_if")"
-        [ -n "$sta_ip" ] && sta_conn="true"
+        if [ -n "$sta_ip" ] && iw dev "$sta_if" link 2>/dev/null | grep -q "^Connected to "; then
+            sta_conn="true"
+        fi
+    fi
+    ap_act="false"
+    is_ap_active && ap_act="true"
+    ap_auto="false"
+    [ "${AP_AUTO_OFF:-0}" = "1" ] && ap_auto="true"
+    eff_mode="$MODE"
+    if [ "$sta_conn" = "true" ] && [ "$ap_act" = "false" ]; then
+        eff_mode="sta"
+    elif [ -n "$STA_SSID" ] && [ "$ap_act" = "true" ]; then
+        eff_mode="ap+sta"
+    elif [ "$ap_act" = "true" ]; then
+        eff_mode="ap"
     fi
     j_esc() { printf '%s' "$1" | tr -d '\000-\037\177' | sed 's/\\/\\\\/g; s/"/\\"/g'; }
-    printf '{"ok":true,"mode":"%s","ap_ssid":"%s","ap_band":"%s","ap_ip":"%s","sta_ssid":"%s","sta_band":"%s","sta_iface":"%s","sta_ip":"%s","sta_connected":%s,"clients":%s,"interfaces":"%s"}\n' \
-        "$(j_esc "$MODE")" "$(j_esc "$AP_SSID")" "$(j_esc "$AP_BAND")" "$(j_esc "$AP_IP")" \
+    printf '{"ok":true,"mode":"%s","ap_ssid":"%s","ap_band":"%s","ap_ip":"%s","ap_active":%s,"ap_auto_off":%s,"sta_ssid":"%s","sta_band":"%s","sta_iface":"%s","sta_ip":"%s","sta_connected":%s,"clients":%s,"interfaces":"%s"}\n' \
+        "$(j_esc "$eff_mode")" "$(j_esc "$AP_SSID")" "$(j_esc "$AP_BAND")" "$(j_esc "$AP_IP")" \
+        "$ap_act" "$ap_auto" \
         "$(j_esc "$STA_SSID")" "$(j_esc "${STA_BAND:-5g}")" "$(j_esc "$sta_if")" "$(j_esc "$sta_ip")" \
         "$sta_conn" "$clients" "$(j_esc "$ifaces")"
 }
@@ -147,6 +306,8 @@ cmd_status() {
 scan_one() {
     iface="$1"
     [ -d "/sys/class/net/$iface" ] || return 0
+    was_down=0
+    [ "$(cat "/sys/class/net/$iface/operstate" 2>/dev/null || true)" = "down" ] && was_down=1
     ip link set "$iface" up 2>/dev/null || true
     iw dev "$iface" scan 2>/dev/null | awk '
         /^BSS / {
@@ -166,6 +327,10 @@ scan_one() {
             }
         }
     '
+    if [ "$was_down" = "1" ] && ! is_ap_active; then
+        sta_if="$(cat /run/korra-sta-iface 2>/dev/null || true)"
+        [ "$iface" != "$sta_if" ] && ip link set "$iface" down 2>/dev/null || true
+    fi
 }
 
 cmd_scan() {
@@ -219,10 +384,43 @@ cmd_connect() {
         sleep 1
         i=$((i + 1))
     done
+    if [ "${AP_AUTO_OFF:-0}" = "1" ]; then
+        if is_sta_connected; then
+            stop_ap_only
+        else
+            is_ap_active || start_ap_only
+        fi
+        start_watchdog
+    fi
+    cmd_status
+}
+
+cmd_set_ap() {
+    val="${1:-0}"
+    case "$val" in
+        1|true|on) AP_AUTO_OFF="1" ;;
+        0|false|off) AP_AUTO_OFF="0" ;;
+        *) echo '{"ok":false,"error":"invalid_value"}'; exit 1 ;;
+    esac
+    write_cfg
+    if [ "$AP_AUTO_OFF" = "1" ]; then
+        if is_sta_connected; then
+            stop_ap_only
+            start_watchdog
+        else
+            # Fail-safe: never disable AP when home Wi-Fi is not connected
+            is_ap_active || start_ap_only
+            if [ -n "$STA_SSID" ]; then start_watchdog; else stop_watchdog; fi
+        fi
+    else
+        stop_watchdog
+        start_ap_only
+    fi
     cmd_status
 }
 
 cmd_disconnect() {
+    stop_watchdog
     stop_sta
     rm -f /run/korra-sta-iface
     MODE="ap"
@@ -234,6 +432,7 @@ cmd_disconnect() {
 }
 
 cmd_reset() {
+    stop_watchdog
     stop_sta
     rm -f /run/korra-sta-iface
     MODE="ap"
@@ -241,6 +440,7 @@ cmd_reset() {
     AP_PASS="korraos1234"
     AP_BAND="5g"
     AP_IP="192.168.60.1"
+    AP_AUTO_OFF="0"
     STA_SSID=""
     STA_PASS=""
     STA_BAND="5g"
@@ -254,8 +454,12 @@ case "${1:-status}" in
   scan)       cmd_scan ;;
   connect)    cmd_connect ;;
   disconnect) cmd_disconnect ;;
+  set-ap)     cmd_set_ap "${2:-0}" ;;
+  start-ap)   start_ap_only ;;
+  stop-ap)    stop_ap_only ;;
+  watch)      start_watchdog ;;
   start-sta)  start_sta_only ;;
   apply)      start_sta_only; cmd_status ;;
   reset)      cmd_reset ;;
-  *) echo "Usage: $0 {status|scan|connect|disconnect|start-sta|apply|reset}" >&2; exit 1 ;;
+  *) echo "Usage: $0 {status|scan|connect|disconnect|set-ap|start-ap|stop-ap|watch|start-sta|apply|reset}" >&2; exit 1 ;;
 esac

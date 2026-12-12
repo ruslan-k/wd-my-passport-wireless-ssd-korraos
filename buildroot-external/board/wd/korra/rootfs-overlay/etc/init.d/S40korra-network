@@ -9,6 +9,7 @@ MODE="ap"
 AP_IP="192.168.60.1"
 AP_SSID="KorraOS"
 AP_PASS="korraos1234"
+AP_AUTO_OFF="0"
 STA_SSID=""
 STA_PASS=""
 STA_BAND="5g"
@@ -67,6 +68,29 @@ start_ap() {
         return 0
     fi
 
+    if [ -n "$STA_SSID" ] && [ "${AP_AUTO_OFF:-0}" = "1" ] && [ -x /usr/sbin/korra-net ]; then
+        echo "[korra] AP auto-off enabled; connecting STA (${STA_BAND:-5g}) to ${STA_SSID} first..."
+        /usr/sbin/korra-net start-sta || echo "[korra] WARN: STA connect failed"
+        sta_if="$(cat /run/korra-sta-iface 2>/dev/null || true)"
+        w=0
+        got_ip=""
+        while [ $w -lt 15 ]; do
+            if [ -n "$sta_if" ]; then
+                got_ip="$(ip -4 addr show dev "$sta_if" 2>/dev/null | awk '/inet /{sub(/\/.*/, "", $2); print $2; exit}')"
+                [ -n "$got_ip" ] && break
+            fi
+            sleep 1
+            w=$((w + 1))
+        done
+        if [ -n "$got_ip" ]; then
+            echo "[korra] STA connected (${got_ip}) — keeping local AP disabled (watchdog active)"
+            /usr/sbin/korra-net stop-ap || true
+            /usr/sbin/korra-net watch || true
+            return 0
+        fi
+        echo "[korra] WARN: STA did not obtain IP within 15s — starting fallback AP"
+    fi
+
     # Create bridge br0 with AP_IP (always keep fallback AP reachable!)
     brctl addbr br0 2>/dev/null || true
     ip link set br0 up || true
@@ -102,8 +126,12 @@ EOF
     dnsmasq -C /run/dnsmasq.conf -x /run/dnsmasq.pid || echo "[korra] WARN: dnsmasq failed"
 
     if [ -n "$STA_SSID" ] && [ -x /usr/sbin/korra-net ]; then
-        echo "[korra] Connecting STA (${STA_BAND:-5g}) to ${STA_SSID}..."
-        /usr/sbin/korra-net start-sta || echo "[korra] WARN: STA connect failed"
+        if [ "${AP_AUTO_OFF:-0}" = "1" ]; then
+            /usr/sbin/korra-net watch || true
+        else
+            echo "[korra] Connecting STA (${STA_BAND:-5g}) to ${STA_SSID}..."
+            /usr/sbin/korra-net start-sta || echo "[korra] WARN: STA connect failed"
+        fi
     fi
 }
 
@@ -120,7 +148,7 @@ case "$1" in
     start_ap
     ;;
   stop)
-    for pf in /run/dnsmasq.pid /run/hostapd-5g.pid /run/hostapd-2g.pid /run/wpa.pid /run/udhcpc.pid; do
+    for pf in /run/korra-net-watch.pid /run/dnsmasq.pid /run/hostapd-5g.pid /run/hostapd-2g.pid /run/wpa.pid /run/udhcpc.pid; do
         [ -f "$pf" ] && kill "$(cat "$pf")" 2>/dev/null || true
         rm -f "$pf"
     done

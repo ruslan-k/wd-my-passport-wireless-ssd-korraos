@@ -25,6 +25,8 @@
       wifi_join_hint: 'Connects one radio to your router while keeping the other band active as fallback AP (192.168.60.1).',
       wifi_ssid: 'Network Name (SSID)', wifi_pass: 'Wi-Fi Password', wifi_band: 'Radio Band',
       btn_connect: 'Connect', btn_disconnect: 'Disconnect',
+      net_ap_auto_off: 'Disable local Access Point when connected to home Wi-Fi',
+      net_ap_auto_off_hint: 'Automatically turns off KorraOS AP while home Wi-Fi is connected and re-enables fallback AP (192.168.60.1) if connection is lost.',
       import_title: 'SD / USB Card Import', import_hint: 'Hardware SD Copy button or manual import into /mnt/data/Imports.',
       zram_title: 'ZRAM & Swap Configuration', zram_enable: 'Enable ZRAM', zram_size: 'ZRAM Size (MiB)',
       dswap_enable: 'Enable SSD Swap File', dswap_size: 'SSD Swap Size (MiB)', btn_apply: 'Apply',
@@ -128,6 +130,8 @@
       wifi_join_hint: 'Подключает один диапазон к роутеру, оставляя второй как резервную точку доступа (192.168.60.1).',
       wifi_ssid: 'Имя сети (SSID)', wifi_pass: 'Пароль Wi-Fi', wifi_band: 'Диапазон',
       btn_connect: 'Подключиться', btn_disconnect: 'Отключиться',
+      net_ap_auto_off: 'Отключать точку доступа при подключении к домашней сети',
+      net_ap_auto_off_hint: 'Автоматически выключает собственную Wi-Fi точку доступа KorraOS, пока есть подключение к домашней сети, и снова включает резервную AP (192.168.60.1) при потере связи.',
       import_title: 'Импорт с SD / USB', import_hint: 'Кнопка SD Copy или ручной импорт в /mnt/data/Imports.',
       zram_title: 'Настройки ZRAM и Swap', zram_enable: 'Включить ZRAM', zram_size: 'Размер ZRAM (МиБ)',
       dswap_enable: 'Включить swap-файл на SSD', dswap_size: 'Размер swap-файла (МиБ)', btn_apply: 'Применить',
@@ -543,21 +547,30 @@
       });
     } catch (_) {}
   }
+  let lastNetStatus = null;
   function renderNetwork(d) {
     if (!d) return;
-    const modeLabel = d.mode === 'ap+sta' ? tr('AP + Client Uplink', 'Точка доступа + клиент Wi-Fi') : tr('Dual-Band AP', 'Двухдиапазонная AP');
+    lastNetStatus = d;
+    const apActive = d.ap_active !== false;
+    const modeLabel = d.mode === 'sta'
+      ? tr('Client Only (AP Off)', 'Только клиент (AP выкл)')
+      : (d.mode === 'ap+sta' ? tr('AP + Client Uplink', 'Точка доступа + клиент Wi-Fi') : tr('Dual-Band AP', 'Двухдиапазонная AP'));
     const staVal = d.sta_ssid
       ? `${d.sta_ssid} (${(d.sta_band || '5g').toUpperCase()})`
       : tr('Not configured', 'Не настроена');
     const staIp = d.sta_connected && d.sta_ip ? `${d.sta_ip} (${d.sta_iface || 'wlan0'})` : tr('Disconnected', 'Отключено');
-    const apBand = (d.mode === 'ap+sta' && d.sta_band === '5g') ? `${d.ap_ssid || 'KorraOS'}-2G (2.4 GHz)` : `${d.ap_ssid || 'KorraOS'}-5G / -2G`;
+    const apBand = (d.sta_ssid && d.sta_band === '5g') ? `${d.ap_ssid || 'KorraOS'}-2G (2.4 GHz)` : `${d.ap_ssid || 'KorraOS'}-5G / -2G`;
+    const apStatus = apActive
+      ? `${apBand} · ${d.ap_ip || '192.168.60.1'}`
+      : tr('Disabled (home Wi-Fi connected)', 'Отключена (подключено к домашней сети)');
     fillKv($('net-status-detail'), [
-      [tr('Mode', 'Режим'), modeLabel, ''],
+      [tr('Mode', 'Режим'), modeLabel, d.mode === 'sta' ? 'ok-txt' : ''],
       [tr('Home Wi-Fi Uplink', 'Домашняя сеть Wi-Fi'), staVal, d.sta_connected ? 'ok-txt' : ''],
       [tr('Home Network IP', 'IP в домашней сети'), staIp, d.sta_connected ? 'ok-txt' : ''],
-      [tr('Local Fallback AP', 'Резервная точка доступа'), `${apBand} · ${d.ap_ip || '192.168.60.1'}`, ''],
-      [tr('AP DHCP Clients', 'Клиенты AP (DHCP)'), String(d.clients ?? 0), ''],
+      [tr('Local Fallback AP', 'Резервная точка доступа'), apStatus, apActive ? '' : 'ok-txt'],
+      [tr('AP DHCP Clients', 'Клиенты AP (DHCP)'), apActive ? String(d.clients ?? 0) : '—', ''],
     ]);
+    if ($('net-ap-auto-off')) $('net-ap-auto-off').checked = !!d.ap_auto_off;
   }
   async function refreshNetwork() {
     try {
@@ -1302,6 +1315,45 @@
     $('wifi-msg').textContent = res.ok ? 'Disconnected (dual-band AP active).' : 'Failed';
     refreshNetwork();
   };
+  if ($('net-ap-auto-off')) {
+    $('net-ap-auto-off').onchange = async () => {
+      const wantOff = $('net-ap-auto-off').checked;
+      const msg = $('net-ap-msg');
+      if (wantOff && lastNetStatus && lastNetStatus.sta_connected && lastNetStatus.sta_ip &&
+          window.location.hostname === (lastNetStatus.ap_ip || '192.168.60.1')) {
+        const ok = confirm(tr(
+          `Local AP (${lastNetStatus.ap_ip || '192.168.60.1'}) will turn off now. Reconnect via https://${lastNetStatus.sta_ip}/ — continue?`,
+          `Локальная точка доступа (${lastNetStatus.ap_ip || '192.168.60.1'}) сейчас отключится. Подключайтесь по адресу https://${lastNetStatus.sta_ip}/ — продолжить?`
+        ));
+        if (!ok) { $('net-ap-auto-off').checked = false; return; }
+      }
+      msg.textContent = tr('Applying...', 'Применение...');
+      try {
+        const res = await api('/api/network/ap', {
+          method: 'POST',
+          body: JSON.stringify({ ap_auto_off: wantOff ? 1 : 0 }),
+        });
+        if (res && res.ok) {
+          renderNetwork(res);
+          if (wantOff && !res.sta_connected) {
+            msg.textContent = tr(
+              'Saved. AP stays active until connected to home Wi-Fi.',
+              'Сохранено. Точка доступа останется активной до подключения к домашней сети.'
+            );
+          } else {
+            msg.textContent = wantOff
+              ? tr('Local AP disabled (auto-fallback active if Wi-Fi drops).', 'Точка доступа отключена (автовосстановление активно при потере связи).')
+              : tr('Local AP enabled.', 'Точка доступа включена.');
+          }
+        } else {
+          $('net-ap-auto-off').checked = !wantOff;
+          msg.textContent = `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
+        }
+      } catch (_) {
+        msg.textContent = tr('Connection switched — reconnect via home IP.', 'Соединение переключено — откройте интерфейс по IP домашней сети.');
+      }
+    };
+  }
   $('btn-import-start').onclick = async () => {
     await api('/api/import/start', { method: 'POST' });
     setTimeout(refreshImport, 500);
