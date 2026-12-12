@@ -2,7 +2,7 @@
 
 All notable changes to KorraOS are documented here.
 
-## [1.0.9] — 2026-12-12 (Automatic Unclean-Shutdown & Manual EXT4 Filesystem Check + Player & Files UX)
+## [1.0.9] — 2026-12-12 (EXT4 Filesystem Check, Fail-Safe AP Auto-Off, Midnight Commander & Music/Files UX)
 
 ### Added
 - **Automatic Unclean-Shutdown Detection & Pre-Mount EXT4 Filesystem Check (`korra-fsck` + `e2fsck.conf` + Init Hooks):**
@@ -13,9 +13,16 @@ All notable changes to KorraOS are documented here.
 - **Storage Filesystem Check API & Web UI:**
   - Added `GET /api/storage/fsck` and `POST /api/storage/fsck` (`run_quick`, `run_full`, `schedule`, `unschedule`, `config`) to `korra-webd`.
   - Added **Filesystem Check & Unclean Shutdown Recovery (EXT4)** card in the **Storage** tab (EN/RU) with unclean-shutdown alert banner, 3-partition health table, auto-check toggle, **Quick Check Now**, **Full Deep Check**, **Schedule Check on Next Reboot**, and live 2-second auto-refreshing log viewer.
+- **Fail-Safe Auto-Disable Local AP When Connected to Home Wi-Fi (`korra-net` + `S40korra-network` + `POST /api/network/ap`):**
+  - Added **Disable local Access Point when connected to home Wi-Fi** toggle (`AP_AUTO_OFF` persisted `0600` in `/config/korraos/network/wifi.conf`) in the **Network** tab.
+  - Stops `hostapd` + `dnsmasq`, removes `br0`, and powers down the idle AP radio while home Wi-Fi STA is connected; automatically keeps/restores fallback AP (`192.168.60.1`) at boot or via background link watchdog (~30s) if home Wi-Fi drops so the device is never unreachable.
+- **GNU Midnight Commander `4.8.33` for SSH Sessions (`mc`, `mcedit`, `mcview`, `mcdiff`):**
+  - Enabled `BR2_PACKAGE_MC=y`, `BR2_PACKAGE_NCURSES=y`, `BR2_PACKAGE_NCURSES_WCHAR=y` (with `/usr/share/terminfo` including `xterm-256color`, `screen-256color`, `tmux-256color`) and `/etc/profile.d/korra-mc.sh` (`LANG=C.UTF-8` / `TERM` fallback) for crisp UTF-8 Cyrillic & mouse support over SSH with 64-bit `off_t`.
 - **File Manager Cut & Paste (`Files` Tab + Overwrite Protection):**
-  - Added **Cut (`✂`)** button next to Delete (`×`) in each row of the file list and a top-toolbar **Paste** button with cancel (`×`) for pasting into the current directory (including empty folders).
+  - Added **Cut (`✂`)** button next to Delete (`×`) in each row of the file list and a top-toolbar **Paste** button with confirmation dialog and cancel (`×`) for pasting into the current directory (including empty folders).
   - Hardened `POST /api/files/move` in `korra-webd` with `lstat()` overwrite protection (`409 Conflict` / `target_exists`) and self-folder recursion guard in UI.
+- **Music Player Pagination:**
+  - Added full numbered pagination (`« ← 1 … 4 5 [6] 7 8 … 15 → »`), page-jump input, range indicator, and persisted per-page selectors (`24/48/96` folders, `50/100/200` tracks) at both top and bottom of **Albums & Folders** and **All Tracks**.
 
 ### Changed
 - **Music Player Controls & Renamer Cleanup:**
