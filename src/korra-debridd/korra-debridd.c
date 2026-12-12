@@ -117,6 +117,10 @@ typedef struct {
     size_t       ready_nfiles;
 } debrid_task_t;
 
+static bool task_is_pending(task_state_t s) {
+    return (s == DT_QUEUED || s == DT_SUBMITTING || s == DT_CLOUD || s == DT_READY);
+}
+
 static void task_free_files(debrid_task_t *t) {
     if (t && t->ready_files) {
         free(t->ready_files);
@@ -1732,10 +1736,10 @@ static void handle_cmd(int cfd, char *cmd) {
             const debrid_task_t *t = &g_tasks[i];
             if (!t->used) continue;
             int qpos = 0;
-            if (t->state == DT_QUEUED || t->state == DT_READY) {
+            if (task_is_pending(t->state)) {
                 qpos = 1;
                 for (int j = 0; j < MAX_TASKS; j++) {
-                    if (g_tasks[j].used && g_tasks[j].state == t->state && g_tasks[j].priority < t->priority) qpos++;
+                    if (g_tasks[j].used && task_is_pending(g_tasks[j].state) && g_tasks[j].priority < t->priority) qpos++;
                 }
             }
             char en[520], ed[600], ec[128], ee[320], ef[520], row[2600];
@@ -1863,13 +1867,12 @@ static void handle_cmd(int cfd, char *cmd) {
             for (int i = 0; i < MAX_TASKS; i++) {
                 if (g_tasks[i].used && g_tasks[i].id == id) { idx = i; break; }
             }
-            if (idx >= 0 && (g_tasks[idx].state == DT_QUEUED || g_tasks[idx].state == DT_READY)) {
-                task_state_t st = g_tasks[idx].state;
+            if (idx >= 0 && task_is_pending(g_tasks[idx].state)) {
                 int cur_p = g_tasks[idx].priority;
                 if (strcmp(dir, "top") == 0) {
                     int min_p = cur_p;
                     for (int i = 0; i < MAX_TASKS; i++) {
-                        if (g_tasks[i].used && g_tasks[i].state == st && g_tasks[i].priority < min_p)
+                        if (g_tasks[i].used && task_is_pending(g_tasks[i].state) && g_tasks[i].priority < min_p)
                             min_p = g_tasks[i].priority;
                     }
                     if (min_p < cur_p) g_tasks[idx].priority = min_p - 1;
@@ -1877,7 +1880,7 @@ static void handle_cmd(int cfd, char *cmd) {
                 } else if (strcmp(dir, "up") == 0) {
                     int swap_idx = -1, best_p = -0x7fffffff;
                     for (int i = 0; i < MAX_TASKS; i++) {
-                        if (i != idx && g_tasks[i].used && g_tasks[i].state == st &&
+                        if (i != idx && g_tasks[i].used && task_is_pending(g_tasks[i].state) &&
                             g_tasks[i].priority < cur_p && g_tasks[i].priority > best_p) {
                             best_p = g_tasks[i].priority;
                             swap_idx = i;
@@ -1891,7 +1894,7 @@ static void handle_cmd(int cfd, char *cmd) {
                 } else if (strcmp(dir, "down") == 0) {
                     int swap_idx = -1, best_p = 0x7fffffff;
                     for (int i = 0; i < MAX_TASKS; i++) {
-                        if (i != idx && g_tasks[i].used && g_tasks[i].state == st &&
+                        if (i != idx && g_tasks[i].used && task_is_pending(g_tasks[i].state) &&
                             g_tasks[i].priority > cur_p && g_tasks[i].priority < best_p) {
                             best_p = g_tasks[i].priority;
                             swap_idx = i;

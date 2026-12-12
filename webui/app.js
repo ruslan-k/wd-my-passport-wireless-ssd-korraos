@@ -1545,11 +1545,12 @@
   function renderDebridTasks(tasks) {
     const tb = $('debrid-dl-body');
     tb.textContent = '';
-    const rank = { downloading: 0, ready: 1, cloud: 2, submitting: 3, queued: 4, failed: 5, cancelled: 6, completed: 7 };
+    const isPending = (s) => ['ready', 'cloud', 'submitting', 'queued'].includes(s);
+    const rank = { downloading: 0, ready: 1, cloud: 1, submitting: 1, queued: 1, failed: 2, cancelled: 3, completed: 4 };
     const list = (tasks || []).slice().sort((a, b) => {
       const ra = rank[a.state] ?? 9, rb = rank[b.state] ?? 9;
       if (ra !== rb) return ra - rb;
-      if (ra <= 4) {
+      if (ra === 1) {
         const pa = (a.priority !== undefined) ? a.priority : (a.id || 0);
         const pb = (b.priority !== undefined) ? b.priority : (b.id || 0);
         return pa - pb;
@@ -1648,8 +1649,8 @@
       const tdA = document.createElement('td');
       const acts = document.createElement('div');
       acts.className = 'actions';
-      if (t.state === 'queued' || t.state === 'ready') {
-        const peers = list.filter((x) => x.state === t.state);
+      if (isPending(t.state)) {
+        const peers = list.filter((x) => isPending(x.state));
         if (peers.length > 1) {
           const idxInPeers = peers.findIndex((x) => x.id === t.id);
           const btnUp = document.createElement('button');
