@@ -2322,6 +2322,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_slsk_config(cfd, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/slsk/rescan") == 0) {
         handle_slsk_proxy_simple(cfd, "rescan\n", "{\"ok\":false,\"error\":\"daemon_not_running\"}");
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/slsk/portcheck") == 0) {
+        handle_slsk_proxy_simple(cfd, "port_check\n", "{\"ok\":false,\"error\":\"daemon_not_running\"}");
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/slsk/search") == 0) {
         handle_slsk_search(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/slsk/results") == 0) {

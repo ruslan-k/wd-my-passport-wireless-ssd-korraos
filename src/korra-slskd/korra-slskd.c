@@ -214,6 +214,11 @@ static size_t        g_srv_wlen = 0, g_srv_wpos = 0, g_srv_wcap = 0;
 
 static int           g_listen_fd = -1;
 static int           g_ctrl_fd = -1;
+static uint64_t      g_inbound_peers = 0;
+static pid_t         g_pchk_pid = -1;
+static int           g_pchk_fd = -1;
+static char          g_port_status[16] = "unchecked";
+static time_t        g_port_checked_at = 0;
 
 typedef struct {
     bool         used;
@@ -1702,6 +1707,11 @@ static bool handle_peer_incoming_init(peer_conn_t *p, uint8_t code, const uint8_
         if (r.err || !user[0] || !ctype[0]) return false;
         snprintf(p->username, sizeof(p->username), "%s", user);
         p->init_done = true;
+        g_inbound_peers++;
+        if (g_inbound_peers == 1 && strcmp(g_port_status, "open") != 0) {
+            snprintf(g_port_status, sizeof(g_port_status), "open");
+            slsk_log("Inbound peer connection verified on port %u/tcp (%s)", g_cfg.listen_port, user);
+        }
         if (ctype[0] == 'P') {
             p->role = ROLE_P;
             flush_queued_transfers_for_peer(p);
@@ -1723,6 +1733,11 @@ static bool handle_peer_incoming_init(peer_conn_t *p, uint8_t code, const uint8_
             if (!pc->used || pc->token != tok) continue;
             snprintf(p->username, sizeof(p->username), "%s", pc->username);
             p->init_done = true;
+            g_inbound_peers++;
+            if (g_inbound_peers == 1 && strcmp(g_port_status, "open") != 0) {
+                snprintf(g_port_status, sizeof(g_port_status), "open");
+                slsk_log("Inbound peer connection verified on port %u/tcp (%s)", g_cfg.listen_port, pc->username);
+            }
             if (pc->conn_type == 'P') {
                 p->role = ROLE_P;
                 if (pc->queued_msg && pc->queued_len > 0) peer_queue(p, pc->queued_msg, pc->queued_len);
@@ -1920,6 +1935,11 @@ static void handle_srv_msg(uint32_t code, const uint8_t *payload, size_t len) {
             if (g_idx.file_count > 0) srv_send_have_no_parent(true);
             slsk_log("Logged in as %s (ip=%s, shares=%u files in %u dirs)",
                      g_cfg.username, g_own_ip, g_idx.file_count, g_idx.dir_count);
+            if (g_listen_fd >= 0 && g_cfg.listen_port > 0 &&
+                strcmp(g_cfg.server, "127.0.0.1") != 0 && strcmp(g_port_status, "unchecked") == 0) {
+                extern void trigger_port_check(void);
+                trigger_port_check();
+            }
         } else {
             char reason[96] = "login_rejected";
             slsk_rbuf_get_str(&r, reason, sizeof(reason));
@@ -2105,6 +2125,108 @@ static void open_listen_port(void) {
     }
 }
 
+/* ---- Non-Blocking External Port-Forwarding Self-Check ---- */
+
+void trigger_port_check(void) {
+    if (g_listen_fd < 0 || g_cfg.listen_port == 0) {
+        snprintf(g_port_status, sizeof(g_port_status), "closed");
+        g_port_checked_at = time(NULL);
+        return;
+    }
+    if (g_pchk_pid > 0) return;
+    int pfd[2];
+    if (pipe(pfd) != 0) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pfd[0]);
+        if (g_ctrl_fd >= 0) close(g_ctrl_fd);
+        if (g_listen_fd >= 0) close(g_listen_fd);
+        if (g_srv_fd >= 0) close(g_srv_fd);
+        for (int i = 0; i < MAX_PEERS; i++) {
+            if (g_peers[i].used && g_peers[i].fd >= 0) close(g_peers[i].fd);
+            if (g_peers[i].used && g_peers[i].stream_fd >= 0) close(g_peers[i].stream_fd);
+        }
+        const char *res_str = "error";
+        struct addrinfo hints, *res = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo("tools.slsknet.org", "80", &hints, &res) == 0 && res) {
+            int sfd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+            if (sfd >= 0) {
+                struct timeval tv = { 6, 0 };
+                setsockopt(sfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                setsockopt(sfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                if (connect(sfd, res->ai_addr, res->ai_addrlen) == 0) {
+                    char req[256];
+                    int rlen = snprintf(req, sizeof(req),
+                        "GET /porttest.php?port=%u HTTP/1.0\r\n"
+                        "Host: tools.slsknet.org\r\n"
+                        "User-Agent: korra-slskd/1.0\r\n"
+                        "Connection: close\r\n\r\n", g_cfg.listen_port);
+                    if (rlen > 0 && write(sfd, req, (size_t)rlen) == rlen) {
+                        char resp[8192];
+                        size_t tot = 0;
+                        while (tot + 1 < sizeof(resp)) {
+                            ssize_t n = read(sfd, resp + tot, sizeof(resp) - 1 - tot);
+                            if (n <= 0) break;
+                            tot += (size_t)n;
+                        }
+                        resp[tot] = '\0';
+                        if (ci_contains(resp, "/tcp open")) res_str = "open";
+                        else if (ci_contains(resp, "/tcp closed")) res_str = "closed";
+                    }
+                }
+                close(sfd);
+            }
+            freeaddrinfo(res);
+        }
+        if (write(pfd[1], res_str, strlen(res_str)) < 0) { /* ignore */ }
+        close(pfd[1]);
+        _exit(0);
+    } else if (pid > 0) {
+        close(pfd[1]);
+        set_nonblock(pfd[0]);
+        g_pchk_pid = pid;
+        g_pchk_fd = pfd[0];
+        snprintf(g_port_status, sizeof(g_port_status), "checking");
+    } else {
+        close(pfd[0]);
+        close(pfd[1]);
+    }
+}
+
+static void check_port_child(void) {
+    if (g_pchk_pid <= 0) return;
+    int st = 0;
+    pid_t r = waitpid(g_pchk_pid, &st, WNOHANG);
+    if (r == g_pchk_pid) {
+        char buf[32] = "error";
+        if (g_pchk_fd >= 0) {
+            ssize_t n = read(g_pchk_fd, buf, sizeof(buf) - 1);
+            if (n > 0) buf[n] = '\0';
+            close(g_pchk_fd);
+            g_pchk_fd = -1;
+        }
+        g_pchk_pid = -1;
+        g_port_checked_at = time(NULL);
+        if (strcmp(buf, "open") == 0) {
+            snprintf(g_port_status, sizeof(g_port_status), "open");
+            slsk_log("Port check %u/tcp: OPEN (port forwarding works)", g_cfg.listen_port);
+        } else if (strcmp(buf, "closed") == 0) {
+            if (g_inbound_peers > 0) {
+                snprintf(g_port_status, sizeof(g_port_status), "open");
+            } else {
+                snprintf(g_port_status, sizeof(g_port_status), "closed");
+                slsk_log("Port check %u/tcp: CLOSED (forward TCP %u on router for inbound peers)", g_cfg.listen_port, g_cfg.listen_port);
+            }
+        } else {
+            snprintf(g_port_status, sizeof(g_port_status), "error");
+            slsk_log("Port check %u/tcp: test server unreachable", g_cfg.listen_port);
+        }
+    }
+}
+
 /* ---- Background Library Scanner (Forked Worker) ---- */
 
 static void trigger_rescan(void) {
@@ -2205,7 +2327,9 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
         snprintf(buf, sizeof(buf), ",\"has_password\":%s", g_cfg.password[0] ? "true" : "false");
         json_append_fmt(&out, buf);
         json_append_fmt(&out, ",\"server\":"); json_append_esc(&out, g_cfg.server);
-        snprintf(buf, sizeof(buf), ",\"port\":%u,\"listen_port\":%u", g_cfg.port, g_cfg.listen_port);
+        snprintf(buf, sizeof(buf), ",\"port\":%u,\"listen_port\":%u,\"listen_open\":%s,\"port_status\":\"%s\",\"inbound_peers\":%llu",
+                 g_cfg.port, g_cfg.listen_port, (g_listen_fd >= 0) ? "true" : "false",
+                 g_port_status, (unsigned long long)g_inbound_peers);
         json_append_fmt(&out, buf);
         json_append_fmt(&out, ",\"own_ip\":"); json_append_esc(&out, g_own_ip);
         json_append_fmt(&out, ",\"share_dir\":"); json_append_esc(&out, g_cfg.share_dir);
@@ -2231,6 +2355,12 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
     } else if (strcmp(cmd, "rescan") == 0) {
         trigger_rescan();
         json_append_fmt(&out, "{\"ok\":true,\"scanning\":true}\n");
+    } else if (strcmp(cmd, "port_check") == 0) {
+        trigger_port_check();
+        char buf[96];
+        snprintf(buf, sizeof(buf), "{\"ok\":true,\"listen_open\":%s,\"port_status\":\"%s\"}\n",
+                 (g_listen_fd >= 0) ? "true" : "false", g_port_status);
+        json_append_fmt(&out, buf);
     } else if (strncmp(cmd, "search ", 7) == 0) {
         const char *q = cmd + 7;
         while (*q == ' ') q++;
@@ -2769,6 +2899,7 @@ int main(int argc, char **argv) {
     while (!g_stop) {
         time_t now = time(NULL);
         check_scan_child();
+        check_port_child();
         check_battery_state(now);
 
         if (g_reload) {
@@ -2778,7 +2909,12 @@ int main(int argc, char **argv) {
             char old_share[512];
             snprintf(old_share, sizeof(old_share), "%s", g_cfg.share_dir);
             cfg_load();
-            if (g_cfg.listen_port != old_lp) open_listen_port();
+            if (g_cfg.listen_port != old_lp) {
+                open_listen_port();
+                snprintf(g_port_status, sizeof(g_port_status), "unchecked");
+                if (g_logged_in && g_listen_fd >= 0 && strcmp(g_cfg.server, "127.0.0.1") != 0)
+                    trigger_port_check();
+            }
             if (strcmp(old_share, g_cfg.share_dir) != 0) trigger_rescan();
             if (!g_cfg.enabled && g_srv_fd >= 0) srv_disconnect("disabled");
             else if (g_cfg.enabled && (!was_en || g_srv_fd < 0)) { g_next_reconnect = 0; srv_try_connect(); }

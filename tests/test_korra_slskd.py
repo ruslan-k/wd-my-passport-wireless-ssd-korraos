@@ -609,7 +609,9 @@ def run_tests():
                 time.sleep(0.1)
             assert len(peer.downloaded_from_daemon) == flac_size, (len(peer.downloaded_from_daemon), flac_size)
             assert hashlib.sha256(bytes(peer.downloaded_from_daemon)).hexdigest() == flac_sha
-            print("6. P2P Upload from shared library + SHA-256 match: PASS")
+            st_inb = ipc_cmd(sock_path, "status")
+            assert st_inb["listen_open"] is True and st_inb["inbound_peers"] >= 1 and st_inb["port_status"] == "open", st_inb
+            print(f"6. P2P Upload + SHA-256 + listen_open/inbound_peers ({st_inb['inbound_peers']}) verified: PASS")
 
             # 7. Battery auto-pause upload guard
             with open(hwd_state, "w") as f:

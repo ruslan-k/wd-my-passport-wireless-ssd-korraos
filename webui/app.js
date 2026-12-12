@@ -34,7 +34,7 @@
       smb_enable_lbl: 'Enable SMB3 File Sharing (port 445)', btn_smb_save: 'Save SMB Settings',
       slsk_status_title: 'Soulseek Status & Shared Library',
       slsk_hint: 'Ultra-lightweight native C daemon (~2 MiB RAM) with on-disk index for 250–500 GB libraries.',
-      btn_slsk_rescan: 'Rescan Library', slsk_cfg_title: 'Soulseek Connection & Sharing',
+      btn_slsk_rescan: 'Rescan Library', btn_slsk_portchk: 'Check Port', slsk_cfg_title: 'Soulseek Connection & Sharing',
       slsk_enable: 'Enable Soulseek Daemon (korra-slskd)', slsk_user: 'Username', slsk_pass: 'Password',
       slsk_srv: 'Server', slsk_srv_port: 'Port',
       slsk_share: 'Shared Folder', slsk_dl: 'Download Folder', slsk_inc: 'Incomplete Folder', slsk_port: 'Listen Port (forward on router for sharing)',
@@ -90,7 +90,7 @@
       smb_enable_lbl: 'Включить файловый сервер SMB3 (порт 445)', btn_smb_save: 'Сохранить SMB',
       slsk_status_title: 'Статус Soulseek и шара',
       slsk_hint: 'Сверхлёгкий нативный C-демон (~2 МиБ RAM) с дисковым индексом для библиотек 250–500 ГБ.',
-      btn_slsk_rescan: 'Пересканировать', slsk_cfg_title: 'Подключение и настройки Soulseek',
+      btn_slsk_rescan: 'Пересканировать', btn_slsk_portchk: 'Проверить порт', slsk_cfg_title: 'Подключение и настройки Soulseek',
       slsk_enable: 'Включить демон Soulseek (korra-slskd)', slsk_user: 'Логин Soulseek', slsk_pass: 'Пароль',
       slsk_srv: 'Сервер', slsk_srv_port: 'Порт',
       slsk_share: 'Папка для раздачи (Share)', slsk_dl: 'Папка загрузок', slsk_inc: 'Папка незавершённых (.incomplete)', slsk_port: 'Порт прослушивания (пробросьте на роутере)',
@@ -488,6 +488,42 @@
       : `${d.shared_files || 0} ${tr('files', 'файлов')} / ${d.shared_dirs || 0} ${tr('dirs', 'папок')} (${fmtBytes(d.shared_bytes || 0)})`;
     $('slsk-pill-conn').textContent = d.logged_in ? `● ${d.username}` : (d.enabled ? `◌ ${d.last_error || tr('Connecting', 'Подключение')}` : `○ ${tr('Disabled', 'Выкл')}`);
     $('slsk-pill-conn').className = 'pill ' + (d.logged_in ? 'ok-txt' : (d.last_error ? 'err-txt' : ''));
+    const lp = d.listen_port || 0;
+    const pOpen = !!d.listen_open;
+    const pst = d.port_status || 'unchecked';
+    const inb = d.inbound_peers || 0;
+    const fwdOk = pOpen && (pst === 'open' || inb > 0);
+    const portPill = $('slsk-pill-port');
+    if (portPill) {
+      if (!pOpen) {
+        portPill.textContent = tr('Port off', 'Порт выкл');
+        portPill.className = 'pill err-txt';
+      } else if (fwdOk) {
+        portPill.textContent = `:${lp} ✓ ${tr('Open', 'Открыт')}`;
+        portPill.className = 'pill ok-txt';
+      } else if (pst === 'checking') {
+        portPill.textContent = `:${lp} …`;
+        portPill.className = 'pill';
+      } else if (pst === 'closed') {
+        portPill.textContent = `:${lp} ✕ ${tr('Closed', 'Закрыт')}`;
+        portPill.className = 'pill err-txt';
+      } else {
+        portPill.textContent = `:${lp} (${tr('Check', 'Проверить')})`;
+        portPill.className = 'pill';
+      }
+    }
+    const listenTxt = pOpen
+      ? `${tr('Listening on TCP', 'Слушает TCP')} :${lp}`
+      : tr('Not listening', 'Не слушает');
+    const fwdTxt = !pOpen
+      ? tr('Port not listening', 'Порт не открыт локально')
+      : fwdOk
+        ? `${tr('Open (port forwarding works)', 'Открыт (проброс работает)')}${inb ? ' · ' + inb + ' ' + tr('inbound', 'вход.') : ''}`
+        : pst === 'checking'
+          ? tr('Checking external reachability...', 'Проверка доступности извне...')
+          : pst === 'closed'
+            ? `${tr('Closed (forward TCP', 'Закрыт (пробросьте TCP')} ${lp} ${tr('on router)', 'на роутере)')}`
+            : tr('Not checked yet (click Check Port)', 'Не проверен (нажмите «Проверить порт»)');
     $('slsk-pill-shares').textContent = `${d.shared_files || 0} ${tr('files', 'файлов')}`;
     $('slsk-pill-ram').textContent = d.rss_kb ? `${(d.rss_kb / 1024).toFixed(1)} MiB` : '0 MiB';
     $('slsk-badge-wish').textContent = d.wishlist_count ? String(d.wishlist_count) : '';
@@ -495,6 +531,8 @@
     if (!slskSubtabPicked && !d.enabled) selectSlskTab('settings');
     fillKv($('slsk-status-detail'), [
       [tr('Connection', 'Подключение'), connTxt, d.logged_in ? 'ok-txt' : (d.last_error ? 'err-txt' : '')],
+      [tr('Listen Port', 'Порт прослушивания'), listenTxt, pOpen ? 'ok-txt' : 'err-txt'],
+      [tr('Port Forwarding', 'Проброс порта (NAT)'), fwdTxt, fwdOk ? 'ok-txt' : (pst === 'closed' || !pOpen ? 'err-txt' : '')],
       [tr('Shared Index', 'Индекс шары'), idxTxt, ''],
       [tr('Pre-compressed Shares', 'Сжатый список шар'), fmtBytes(d.shares_zlib_bytes || 0), ''],
       [tr('Daemon RAM', 'Память демона'), d.rss_kb ? `${(d.rss_kb / 1024).toFixed(1)} MiB` : '0 MiB', ''],
@@ -1036,6 +1074,14 @@
     $('slsk-cfg-msg').textContent = res.ok ? tr('Saved.', 'Сохранено.') : `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
     if (res.ok) { $('slsk-pass').value = ''; renderSlskStatus(res); refreshServices(); }
   };
+  const triggerSlskPortCheck = async () => {
+    await api('/api/slsk/portcheck', { method: 'POST', body: '{}' });
+    refreshSlsk();
+    setTimeout(refreshSlsk, 2500);
+    setTimeout(refreshSlsk, 6000);
+  };
+  $('btn-slsk-portchk').onclick = triggerSlskPortCheck;
+  $('slsk-pill-port').onclick = triggerSlskPortCheck;
   $('btn-slsk-rescan').onclick = async () => {
     await api('/api/slsk/rescan', { method: 'POST' });
     setTimeout(refreshSlsk, 500);
