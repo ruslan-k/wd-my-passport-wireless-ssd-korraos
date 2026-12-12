@@ -41,7 +41,7 @@
       slsk_slots: 'Upload Slots (0–8)', slsk_pause_bat: 'Pause uploads on battery', btn_slsk_save: 'Save & Apply',
       slsk_search_title: 'Search Soulseek Network', btn_slsk_search: 'Search',
       slsk_col_user: 'Peer', slsk_col_qual: 'Quality', slsk_xfer_title: 'Downloads & Uploads',
-      btn_slsk_clear: 'Clear Finished', slsk_col_dir: 'Dir', slsk_col_prog: 'Progress',
+      btn_slsk_clear: 'Clear Finished', btn_slsk_clear_fail: 'Clear Failed', slsk_col_dir: 'Dir', slsk_col_prog: 'Progress',
       slsk_tab_search: 'Search', slsk_tab_dl: 'Downloads', slsk_tab_ul: 'Uploads',
       slsk_tab_browse: 'Browse Shares', slsk_tab_wish: 'Wishlist', slsk_tab_pm: 'Messages', slsk_tab_logs: 'Logs', slsk_tab_cfg: 'Settings',
       slsk_logs_title: 'Daemon Logs', btn_slsk_logs_clr: 'Clear',
@@ -97,7 +97,7 @@
       slsk_slots: 'Слоты отдачи (0–8)', slsk_pause_bat: 'Паузить раздачу от батареи', btn_slsk_save: 'Сохранить и применить',
       slsk_search_title: 'Поиск в сети Soulseek', btn_slsk_search: 'Искать',
       slsk_col_user: 'Пир', slsk_col_qual: 'Качество', slsk_xfer_title: 'Загрузки и раздачи',
-      btn_slsk_clear: 'Очистить завершённые', slsk_col_dir: 'Тип', slsk_col_prog: 'Прогресс',
+      btn_slsk_clear: 'Очистить скачанные', btn_slsk_clear_fail: 'Очистить ошибки', slsk_col_dir: 'Тип', slsk_col_prog: 'Прогресс',
       slsk_tab_search: 'Поиск', slsk_tab_dl: 'Загрузки', slsk_tab_ul: 'Раздачи',
       slsk_tab_browse: 'Шары', slsk_tab_wish: 'Wishlist', slsk_tab_pm: 'Сообщения', slsk_tab_logs: 'Логи', slsk_tab_cfg: 'Настройки',
       slsk_logs_title: 'Логи демона (korra-slskd)', btn_slsk_logs_clr: 'Очистить',
@@ -491,7 +491,7 @@
       renderSlskResultRows($('slsk-res-body'), slskLastResults, $('slsk-search-filter').value);
     } catch (_) {}
   }
-  function renderTransferTable(tb, rows, emptyMsg) {
+  function renderTransferTable(tb, rows, emptyMsg, isDownload = false) {
     tb.textContent = '';
     if (!rows.length) {
       const trEl = document.createElement('tr');
@@ -508,15 +508,30 @@
         const td = document.createElement('td'); td.textContent = val; trEl.appendChild(td);
       });
       const tdA = document.createElement('td');
-      if (x.state === 'queued' || x.state === 'connecting' || x.state === 'active') {
-        const btn = document.createElement('button');
-        btn.className = 'btn ghost sm'; btn.textContent = '×';
-        btn.onclick = async () => {
+      const act = document.createElement('div');
+      act.className = 'actions';
+      if (isDownload && (x.state === 'failed' || x.state === 'denied' || x.state === 'cancelled')) {
+        const retryBtn = document.createElement('button');
+        retryBtn.className = 'btn ghost sm'; retryBtn.textContent = '↻';
+        retryBtn.title = tr('Retry download', 'Повторить загрузку');
+        retryBtn.onclick = async () => {
+          retryBtn.disabled = true;
           await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ id: x.id }) });
+          await api('/api/slsk/download', { method: 'POST', body: JSON.stringify({ user: x.user, size: x.size, path: x.path }) });
           refreshSlskTransfers();
         };
-        tdA.appendChild(btn);
+        act.appendChild(retryBtn);
       }
+      const btn = document.createElement('button');
+      btn.className = 'btn ghost sm'; btn.textContent = '×';
+      btn.title = (x.state === 'queued' || x.state === 'connecting' || x.state === 'active')
+        ? tr('Cancel', 'Отменить') : tr('Remove', 'Убрать');
+      btn.onclick = async () => {
+        await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ id: x.id }) });
+        refreshSlskTransfers();
+      };
+      act.appendChild(btn);
+      tdA.appendChild(act);
       trEl.appendChild(tdA); tb.appendChild(trEl);
     });
   }
@@ -527,8 +542,8 @@
       const uls = d.uploads || [];
       $('slsk-badge-dl').textContent = dls.length ? String(dls.length) : '';
       $('slsk-badge-ul').textContent = uls.length ? String(uls.length) : '';
-      renderTransferTable($('slsk-dl-body'), dls, tr('No downloads.', 'Нет загрузок.'));
-      renderTransferTable($('slsk-ul-body'), uls, tr('No uploads.', 'Нет раздач.'));
+      renderTransferTable($('slsk-dl-body'), dls, tr('No downloads.', 'Нет загрузок.'), true);
+      renderTransferTable($('slsk-ul-body'), uls, tr('No uploads.', 'Нет раздач.'), false);
     } catch (_) {}
   }
 
@@ -572,7 +587,15 @@
           dlDir.onclick = async () => {
             dlDir.disabled = true;
             const res = await api('/api/slsk/download/dir', { method: 'POST', body: JSON.stringify({ user: d.user, dir: f.dir }) });
-            dlDir.textContent = res.ok ? `${tr('Queued', 'В очереди')} (${res.queued})` : tr('Err', 'Ош.');
+            if (res.ok) {
+              const q = res.queued || 0, sk = res.skipped || 0;
+              dlDir.textContent = (!q && sk)
+                ? `${tr('Already exists', 'Уже скачано')} (${sk})`
+                : sk ? `${tr('Queued', 'В очереди')} (${q}), ${tr('skip', 'проп.')} (${sk})`
+                     : `${tr('Queued', 'В очереди')} (${q})`;
+            } else {
+              dlDir.textContent = tr('Err', 'Ош.');
+            }
             refreshSlskTransfers();
           };
           dact.appendChild(dlDir); dtr.append(dtd, dact); tb.appendChild(dtr);
@@ -588,7 +611,7 @@
         btn.onclick = async () => {
           btn.disabled = true;
           const res = await api('/api/slsk/download', { method: 'POST', body: JSON.stringify({ user: d.user, size: f.size, path: f.path }) });
-          btn.textContent = res.ok ? tr('Queued', 'В очереди') : tr('Err', 'Ош.');
+          btn.textContent = !res.ok ? tr('Err', 'Ош.') : res.skipped ? tr('Exists', 'Уже есть') : tr('Queued', 'В очереди');
           refreshSlskTransfers();
         };
         tdA.appendChild(btn); trEl.appendChild(tdA); tb.appendChild(trEl);
@@ -666,12 +689,16 @@
       dlAll.onclick = async (ev) => {
         ev.stopPropagation();
         dlAll.disabled = true;
-        let okCnt = 0;
+        let okCnt = 0, skipCnt = 0;
         for (const f of g.files) {
           const res = await api('/api/slsk/download', { method: 'POST', body: JSON.stringify({ user: f.user, size: f.size, path: f.path }) });
-          if (res.ok) okCnt++;
+          if (res.ok && res.skipped) skipCnt++;
+          else if (res.ok) okCnt++;
         }
-        dlAll.textContent = `${tr('Queued', 'В очереди')} (${okCnt})`;
+        dlAll.textContent = (!okCnt && skipCnt)
+          ? `${tr('Already exists', 'Уже скачано')} (${skipCnt})`
+          : skipCnt ? `${tr('Queued', 'В очереди')} (${okCnt}), ${tr('skip', 'проп.')} (${skipCnt})`
+                    : `${tr('Queued', 'В очереди')} (${okCnt})`;
         refreshSlskTransfers();
       };
       const brw = document.createElement('button');
@@ -710,7 +737,7 @@
         btn.onclick = async () => {
           btn.disabled = true;
           const res = await api('/api/slsk/download', { method: 'POST', body: JSON.stringify({ user: f.user, size: f.size, path: f.path }) });
-          btn.textContent = res.ok ? tr('Queued', 'В очереди') : tr('Err', 'Ош.');
+          btn.textContent = !res.ok ? tr('Err', 'Ош.') : res.skipped ? tr('Exists', 'Уже есть') : tr('Queued', 'В очереди');
           refreshSlskTransfers();
         };
         tdA.appendChild(btn); trEl.appendChild(tdA); tb.appendChild(trEl);
@@ -962,10 +989,21 @@
   };
   $('slsk-browse-filter').oninput = () => { refreshSlskBrowse(); };
   $('btn-slsk-clear').onclick = async () => {
-    await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ clear: 1 }) });
+    await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ clear: 1, scope: 'dl' }) });
     refreshSlskTransfers();
   };
-  $('btn-slsk-clear-ul').onclick = $('btn-slsk-clear').onclick;
+  $('btn-slsk-clear-fail').onclick = async () => {
+    await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ clear: 1, scope: 'dl_failed' }) });
+    refreshSlskTransfers();
+  };
+  $('btn-slsk-clear-ul').onclick = async () => {
+    await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ clear: 1, scope: 'ul' }) });
+    refreshSlskTransfers();
+  };
+  $('btn-slsk-clear-ul-fail').onclick = async () => {
+    await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ clear: 1, scope: 'ul_failed' }) });
+    refreshSlskTransfers();
+  };
   $('slsk-search-filter').oninput = () => {
     renderSlskResultRows($('slsk-res-body'), slskLastResults, $('slsk-search-filter').value);
   };

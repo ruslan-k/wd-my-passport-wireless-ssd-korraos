@@ -1014,7 +1014,7 @@ static void flush_queued_transfers_for_peer(peer_conn_t *p) {
 
 /* ---- Download Path Sanitization ---- */
 
-static void build_download_paths(const char *vpath, char *out_local, size_t lsz, char *out_part, size_t psz) {
+static void build_download_paths(const char *vpath, char *out_local, size_t lsz, char *out_part, size_t psz, bool create_dirs) {
     /* Extract last up to 2 components (Album/Track.ext) and sanitize strictly */
     char clean[512];
     size_t clen = 0;
@@ -1050,13 +1050,17 @@ static void build_download_paths(const char *vpath, char *out_local, size_t lsz,
     file_seg[fo] = '\0';
     if (!file_seg[0]) snprintf(file_seg, sizeof(file_seg), "download_%u.bin", alloc_token());
 
-    mkdir_p(g_cfg.download_dir, 0755);
-    mkdir_p(g_cfg.incomplete_dir, 0755);
+    if (create_dirs) {
+        mkdir_p(g_cfg.download_dir, 0755);
+        mkdir_p(g_cfg.incomplete_dir, 0755);
+    }
     char ltmp[768], ptmp[780];
     if (dir_seg[0] && strcmp(dir_seg, "..") != 0 && strcmp(dir_seg, ".") != 0 && strncmp(dir_seg, "@@", 2) != 0) {
-        char isub[680];
-        snprintf(isub, sizeof(isub), "%.530s/%.120s", g_cfg.incomplete_dir, dir_seg);
-        mkdir_p(isub, 0755);
+        if (create_dirs) {
+            char isub[680];
+            snprintf(isub, sizeof(isub), "%.530s/%.120s", g_cfg.incomplete_dir, dir_seg);
+            mkdir_p(isub, 0755);
+        }
         snprintf(ltmp, sizeof(ltmp), "%.400s/%.120s/%.180s", g_cfg.download_dir, dir_seg, file_seg);
         snprintf(ptmp, sizeof(ptmp), "%.420s/%.120s/%.180s.part", g_cfg.incomplete_dir, dir_seg, file_seg);
     } else {
@@ -1065,6 +1069,13 @@ static void build_download_paths(const char *vpath, char *out_local, size_t lsz,
     }
     snprintf(out_local, lsz, "%s", ltmp);
     snprintf(out_part, psz, "%s", ptmp);
+}
+
+static bool download_already_exists(const char *local_path, uint64_t expected_size) {
+    struct stat st;
+    if (stat(local_path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return false;
+    if (expected_size > 0 && (uint64_t)st.st_size != expected_size) return false;
+    return true;
 }
 
 /* ---- Upload Scheduler ---- */
@@ -1639,6 +1650,13 @@ static bool peer_process_read(peer_conn_t *p) {
             p->token = tok;
             p->transfer_id = x->id;
 
+            /* Ensure .incomplete parent dir exists (an earlier track in the same
+               album may have cleaned up the temporarily-empty folder on finish) */
+            char pdir[800];
+            snprintf(pdir, sizeof(pdir), "%s", x->part_path);
+            char *psl = strrchr(pdir, '/');
+            if (psl && psl > pdir) { *psl = '\0'; mkdir_p(pdir, 0755); }
+
             /* Resume check on .part file */
             struct stat st;
             uint64_t off = 0;
@@ -1650,6 +1668,7 @@ static bool peer_process_read(peer_conn_t *p) {
             if (fd < 0) {
                 x->state = XFER_FAILED;
                 snprintf(x->error, sizeof(x->error), "open_part_failed");
+                slsk_log("Download open_part_failed: %s (errno=%d)", x->part_path, errno);
                 return false;
             }
             p->stream_fd = fd;
@@ -2165,35 +2184,44 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
             const char *user = p1;
             uint64_t fsz = strtoull(t1 + 1, NULL, 10);
             const char *vpath = t2 + 1;
-            transfer_t *x = NULL;
-            for (int i = 0; i < MAX_TRANSFERS; i++) {
-                if (!g_xfers[i].used) { x = &g_xfers[i]; break; }
-            }
-            if (!x) {
-                json_append_fmt(&out, "{\"ok\":false,\"error\":\"queue_full\"}\n");
+            char chk_local[768], chk_part[780];
+            build_download_paths(vpath, chk_local, sizeof(chk_local), chk_part, sizeof(chk_part), false);
+            if (download_already_exists(chk_local, fsz)) {
+                slsk_log("Download skipped (already exists): %s", chk_local);
+                json_append_fmt(&out, "{\"ok\":true,\"skipped\":true,\"reason\":\"already_exists\"}\n");
+            } else if (xfer_find_match(user, vpath, 0)) {
+                json_append_fmt(&out, "{\"ok\":true,\"skipped\":true,\"reason\":\"already_queued\"}\n");
             } else {
-                memset(x, 0, sizeof(*x));
-                x->used = true;
-                x->id = g_next_xfer_id++;
-                x->direction = 0;
-                snprintf(x->username, sizeof(x->username), "%.63s", user);
-                snprintf(x->vpath, sizeof(x->vpath), "%.511s", vpath);
-                x->size = fsz;
-                x->state = XFER_QUEUED;
-                x->started_at = time(NULL);
-                x->updated_at = x->started_at;
-                build_download_paths(vpath, x->local_path, sizeof(x->local_path), x->part_path, sizeof(x->part_path));
-
-                peer_conn_t *p = peer_find_p(user);
-                if (p) {
-                    peer_send_queue_upload(p, vpath);
-                    x->queue_sent = true;
-                } else {
-                    pending_request(user, 'P', x->id, NULL, 0);
+                transfer_t *x = NULL;
+                for (int i = 0; i < MAX_TRANSFERS; i++) {
+                    if (!g_xfers[i].used) { x = &g_xfers[i]; break; }
                 }
-                char buf[96];
-                snprintf(buf, sizeof(buf), "{\"ok\":true,\"id\":%d}\n", x->id);
-                json_append_fmt(&out, buf);
+                if (!x) {
+                    json_append_fmt(&out, "{\"ok\":false,\"error\":\"queue_full\"}\n");
+                } else {
+                    memset(x, 0, sizeof(*x));
+                    x->used = true;
+                    x->id = g_next_xfer_id++;
+                    x->direction = 0;
+                    snprintf(x->username, sizeof(x->username), "%.63s", user);
+                    snprintf(x->vpath, sizeof(x->vpath), "%.511s", vpath);
+                    x->size = fsz;
+                    x->state = XFER_QUEUED;
+                    x->started_at = time(NULL);
+                    x->updated_at = x->started_at;
+                    build_download_paths(vpath, x->local_path, sizeof(x->local_path), x->part_path, sizeof(x->part_path), true);
+
+                    peer_conn_t *p = peer_find_p(user);
+                    if (p) {
+                        peer_send_queue_upload(p, vpath);
+                        x->queue_sent = true;
+                    } else {
+                        pending_request(user, 'P', x->id, NULL, 0);
+                    }
+                    char buf[96];
+                    snprintf(buf, sizeof(buf), "{\"ok\":true,\"id\":%d}\n", x->id);
+                    json_append_fmt(&out, buf);
+                }
             }
         }
     } else if (strcmp(cmd, "transfers") == 0) {
@@ -2226,23 +2254,37 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
         int id = atoi(cmd + 7);
         transfer_t *x = xfer_find_by_id(id);
         if (x) {
-            x->state = XFER_CANCELLED;
-            for (int i = 0; i < MAX_PEERS; i++) {
-                if (g_peers[i].used && g_peers[i].transfer_id == id &&
-                    (g_peers[i].role == ROLE_F_DL || g_peers[i].role == ROLE_F_UL)) {
-                    peer_close(&g_peers[i]);
+            if (x->state == XFER_COMPLETED || x->state == XFER_FAILED ||
+                x->state == XFER_DENIED || x->state == XFER_CANCELLED) {
+                x->used = false;
+            } else {
+                x->state = XFER_CANCELLED;
+                for (int i = 0; i < MAX_PEERS; i++) {
+                    if (g_peers[i].used && g_peers[i].transfer_id == id &&
+                        (g_peers[i].role == ROLE_F_DL || g_peers[i].role == ROLE_F_UL)) {
+                        peer_close(&g_peers[i]);
+                    }
                 }
             }
             json_append_fmt(&out, "{\"ok\":true}\n");
         } else {
             json_append_fmt(&out, "{\"ok\":false,\"error\":\"not_found\"}\n");
         }
-    } else if (strcmp(cmd, "clear") == 0) {
+    } else if (strcmp(cmd, "clear") == 0 || strncmp(cmd, "clear ", 6) == 0) {
+        const char *scope = (cmd[5] == ' ') ? (cmd + 6) : "";
+        int dir_filter = -1; /* -1 = both, 0 = dl, 1 = ul */
+        bool failed_only = false;
+        if (strcmp(scope, "dl") == 0) { dir_filter = 0; }
+        else if (strcmp(scope, "ul") == 0) { dir_filter = 1; }
+        else if (strcmp(scope, "dl_failed") == 0) { dir_filter = 0; failed_only = true; }
+        else if (strcmp(scope, "ul_failed") == 0) { dir_filter = 1; failed_only = true; }
         for (int i = 0; i < MAX_TRANSFERS; i++) {
-            if (g_xfers[i].used && (g_xfers[i].state == XFER_COMPLETED || g_xfers[i].state == XFER_FAILED ||
-                                    g_xfers[i].state == XFER_DENIED || g_xfers[i].state == XFER_CANCELLED)) {
-                g_xfers[i].used = false;
-            }
+            if (!g_xfers[i].used) continue;
+            if (dir_filter >= 0 && g_xfers[i].direction != dir_filter) continue;
+            bool match = failed_only
+                ? (g_xfers[i].state == XFER_FAILED || g_xfers[i].state == XFER_DENIED || g_xfers[i].state == XFER_CANCELLED)
+                : (g_xfers[i].state == XFER_COMPLETED);
+            if (match) g_xfers[i].used = false;
         }
         json_append_fmt(&out, "{\"ok\":true}\n");
     } else if (strcmp(cmd, "wish_list") == 0) {
@@ -2426,7 +2468,7 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
         } else {
             *tab = '\0';
             const char *user = p1, *target_dir = tab + 1;
-            int queued = 0;
+            int queued = 0, skipped = 0;
             if (strcmp(g_browse.user, user) == 0 && g_browse.ready) {
                 for (size_t i = 0; i < g_browse.file_cnt; i++) {
                     const browse_file_t *bf = &g_browse.files[i];
@@ -2434,7 +2476,10 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
                     if (strcmp(g_browse.dirs[bf->dir_idx], target_dir) != 0) continue;
                     char vpath[512];
                     snprintf(vpath, sizeof(vpath), "%.300s\\%.199s", g_browse.dirs[bf->dir_idx], bf->name);
-                    if (xfer_find_match(user, vpath, 0)) continue;
+                    if (xfer_find_match(user, vpath, 0)) { skipped++; continue; }
+                    char chk_local[768], chk_part[780];
+                    build_download_paths(vpath, chk_local, sizeof(chk_local), chk_part, sizeof(chk_part), false);
+                    if (download_already_exists(chk_local, bf->size)) { skipped++; continue; }
                     transfer_t *x = NULL;
                     for (int k = 0; k < MAX_TRANSFERS; k++) {
                         if (!g_xfers[k].used) { x = &g_xfers[k]; break; }
@@ -2450,17 +2495,17 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
                     x->state = XFER_QUEUED;
                     x->started_at = time(NULL);
                     x->updated_at = x->started_at;
-                    build_download_paths(vpath, x->local_path, sizeof(x->local_path), x->part_path, sizeof(x->part_path));
+                    build_download_paths(vpath, x->local_path, sizeof(x->local_path), x->part_path, sizeof(x->part_path), true);
                     peer_conn_t *p = peer_find_p(user);
                     if (p) { peer_send_queue_upload(p, vpath); x->queue_sent = true; }
                     else if (queued == 0) { pending_request(user, 'P', x->id, NULL, 0); }
                     queued++;
                 }
             }
-            char buf[96];
-            snprintf(buf, sizeof(buf), "{\"ok\":true,\"queued\":%d}\n", queued);
+            char buf[128];
+            snprintf(buf, sizeof(buf), "{\"ok\":true,\"queued\":%d,\"skipped\":%d}\n", queued, skipped);
             json_append_fmt(&out, buf);
-            if (queued > 0) slsk_log("Queued folder from %s (%d files): %s", user, queued, target_dir);
+            if (queued > 0 || skipped > 0) slsk_log("Queued folder from %s (%d queued, %d skipped): %s", user, queued, skipped, target_dir);
         }
     } else if (strcmp(cmd, "logs") == 0) {
         char buf[64];

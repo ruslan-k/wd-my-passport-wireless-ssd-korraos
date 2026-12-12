@@ -304,7 +304,14 @@ static void scan_dir_rec(builder_t *b, const char *root, const char *rel_dir) {
 
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
+        /* Exclude all hidden files/folders (dotfiles) and OS/NAS metadata dirs/files */
         if (de->d_name[0] == '.') continue;
+        if (strcmp(de->d_name, "lost+found") == 0 ||
+            strcmp(de->d_name, "@eaDir") == 0 ||
+            strcmp(de->d_name, "$RECYCLE.BIN") == 0 ||
+            strcmp(de->d_name, "System Volume Information") == 0 ||
+            strcasecmp(de->d_name, "Thumbs.db") == 0 ||
+            strcasecmp(de->d_name, "desktop.ini") == 0) continue;
         char full[1400];
         snprintf(full, sizeof(full), "%s/%s", full_dir, de->d_name);
         struct stat st;

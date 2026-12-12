@@ -1732,7 +1732,16 @@ static void handle_slsk_download(int fd, const char *body) {
 static void handle_slsk_cancel(int fd, const char *body) {
     long clr = 0, id = 0;
     if (json_get_int(body, "clear", &clr) && clr) {
-        handle_slsk_proxy_simple(fd, "clear\n", "{\"ok\":true}");
+        char scope[24] = "";
+        (void)json_get_str(body, "scope", scope, sizeof(scope));
+        if (strcmp(scope, "dl") == 0 || strcmp(scope, "ul") == 0 ||
+            strcmp(scope, "dl_failed") == 0 || strcmp(scope, "ul_failed") == 0) {
+            char cmd[40];
+            snprintf(cmd, sizeof(cmd), "clear %s\n", scope);
+            handle_slsk_proxy_simple(fd, cmd, "{\"ok\":true}");
+        } else {
+            handle_slsk_proxy_simple(fd, "clear\n", "{\"ok\":true}");
+        }
         return;
     }
     if (!json_get_int(body, "id", &id) || id <= 0) {

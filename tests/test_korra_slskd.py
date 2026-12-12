@@ -143,15 +143,19 @@ class MockSlskPeer:
                         if vpath == self.file_vpath:
                             tok = 7777
                             c.sendall(pack_peer(40, struct.pack("<II", 1, tok) + pack_str(vpath) + struct.pack("<Q", len(self.file_data))))
+                        elif vpath.endswith("01 Wildlife Analysis.flac"):
+                            tok = 7778
+                            c.sendall(pack_peer(40, struct.pack("<II", 1, tok) + pack_str(vpath) + struct.pack("<Q", 12345)))
                     elif code == 41:  # TransferResponse from daemon
                         tok, allowed = struct.unpack_from("<IB", pl, 0)
-                        if allowed == 1 and tok == 7777:
+                        if allowed == 1 and tok in (7777, 7778):
+                            payload = self.file_data if tok == 7777 else (b"W" * 12345)
                             # Open F connection to daemon and upload from requested offset!
                             fs = socket.create_connection(("127.0.0.1", self.daemon_listen_port), timeout=5.0)
                             fs.sendall(pack_pinit(1, pack_str(self.username) + pack_str("F") + struct.pack("<I", 0)))
                             fs.sendall(struct.pack("<I", tok))
                             off = struct.unpack("<Q", recv_exact(fs, 8))[0]
-                            fs.sendall(self.file_data[off:])
+                            fs.sendall(payload[off:])
                             # Wait for downloader to close
                             try:
                                 fs.recv(16)
@@ -375,8 +379,18 @@ def run_tests():
         with open(mp3_path, "wb") as f:
             f.write(b"\xFF\xFB\xE0\x00" + os.urandom(32768))
 
-        # Symlink inside share_dir MUST NOT be indexed (security)
+        # Symlink, hidden files/folders & OS metadata MUST NOT be indexed
         os.symlink("/etc/passwd", os.path.join(share_dir, "evil_link.flac"))
+        with open(os.path.join(share_dir, ".hidden_track.flac"), "wb") as f:
+            f.write(b"hidden")
+        os.makedirs(os.path.join(share_dir, ".incomplete", "HiddenAlbum"), exist_ok=True)
+        with open(os.path.join(share_dir, ".incomplete", "HiddenAlbum", "01.flac"), "wb") as f:
+            f.write(b"hidden-dir")
+        os.makedirs(os.path.join(share_dir, "@eaDir"), exist_ok=True)
+        with open(os.path.join(share_dir, "@eaDir", "meta.flac"), "wb") as f:
+            f.write(b"nas-meta")
+        with open(os.path.join(share_dir, "Thumbs.db"), "wb") as f:
+            f.write(b"thumbs")
 
         # Prepare mock peer & server
         remote_blob = os.urandom(256 * 1024 + 777)
@@ -524,8 +538,37 @@ def run_tests():
             br_flt = ipc_cmd(sock_path, "browse_get wildlife")
             assert len(br_flt["files"]) == 1 and br_flt["files"][0]["name"] == "01 Wildlife Analysis.flac", br_flt
             dl_dir_res = ipc_cmd(sock_path, "download_dir remote_peer\t@@remote\\Boards of Canada\\Music Has the Right")
-            assert dl_dir_res["ok"] is True and dl_dir_res["queued"] == 2, dl_dir_res
-            print("5d. Browse User Shares (SharesRequest/Response + filter + Download Folder): PASS")
+            # 02 Roygbiv.flac already exists on disk from test 5 -> skipped=1, only 01 Wildlife Analysis.flac queued!
+            assert dl_dir_res["ok"] is True and dl_dir_res["queued"] == 1 and dl_dir_res["skipped"] == 1, dl_dir_res
+            dup_dl = ipc_cmd(sock_path, f"download remote_peer\t{len(remote_blob)}\t{remote_vpath}")
+            assert dup_dl["ok"] is True and dup_dl.get("skipped") is True and dup_dl.get("reason") == "already_exists", dup_dl
+            # Regression: 2nd track in same album folder must succeed even though track 1 deleted empty .incomplete/<album>
+            f1 = os.path.join(dl_dir, "Music Has the Right", "01 Wildlife Analysis.flac")
+            for _ in range(50):
+                if os.path.exists(f1) and os.path.getsize(f1) == 12345:
+                    break
+                time.sleep(0.1)
+            assert os.path.exists(f1) and os.path.getsize(f1) == 12345, ipc_cmd(sock_path, "transfers")
+            print("5d. Browse User Shares + Skip already-downloaded + Multi-track same-album Download Folder: PASS")
+
+            # 5d2. Regression: 'clear dl' removes ONLY completed downloads, preserving cancelled/queued
+            q1 = ipc_cmd(sock_path, "download ghost_peer\t999\t@@ghost\\Album\\01 Stay Queued.mp3")
+            q2 = ipc_cmd(sock_path, "download ghost_peer\t999\t@@ghost\\Album\\02 Stay Cancelled.mp3")
+            assert q1["ok"] and q2["ok"]
+            assert ipc_cmd(sock_path, f"cancel {q2['id']}")["ok"]
+            assert ipc_cmd(sock_path, "clear dl")["ok"]
+            xf_after = ipc_cmd(sock_path, "transfers")["downloads"]
+            states_after = {x["id"]: x["state"] for x in xf_after}
+            assert "completed" not in states_after.values(), xf_after
+            assert states_after.get(q1["id"]) == "queued", xf_after
+            assert states_after.get(q2["id"]) == "cancelled", xf_after
+            assert ipc_cmd(sock_path, "clear dl_failed")["ok"]
+            xf_after2 = ipc_cmd(sock_path, "transfers")["downloads"]
+            states_after2 = {x["id"]: x["state"] for x in xf_after2}
+            assert q2["id"] not in states_after2 and states_after2.get(q1["id"]) == "queued", xf_after2
+            assert ipc_cmd(sock_path, f"cancel {q1['id']}")["ok"]
+            assert ipc_cmd(sock_path, "clear dl_failed")["ok"]
+            print("5d2. Scoped Clear Finished (completed-only vs clear dl_failed): PASS")
 
             # 5e. Daemon ring-buffer logs & clear
             lg = ipc_cmd(sock_path, "logs")
