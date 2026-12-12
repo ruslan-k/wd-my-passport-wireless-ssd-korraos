@@ -147,6 +147,12 @@ body { margin: 0; font: 14px/1.45 system-ui, -apple-system, sans-serif; backgrou
 .btn.active-toggle { border-color: var(--accent); color: var(--accent); background: rgba(59,130,246,0.14); }
 .btn:disabled { opacity: 0.35; cursor: not-allowed; }
 .fm-row-cut { opacity: 0.55; }
+.pager-bar { display: flex; align-items: center; justify-content: center; gap: 5px; flex-wrap: wrap; margin: 8px 0; }
+.pager-bar:empty { display: none; margin: 0; }
+.pager-bar .btn.sm { min-width: 32px; padding: 5px 9px; text-align: center; }
+.pager-dots { color: var(--muted); padding: 0 3px; user-select: none; }
+.pager-info { color: var(--muted); font-size: 12px; margin-left: 6px; font-variant-numeric: tabular-nums; }
+.pager-jump { width: 58px; padding: 4px 7px; font-size: 12.5px; text-align: center; background: var(--panel-2); border: 1px solid var(--border); color: var(--text); border-radius: 8px; }
 @media (max-width: 720px) {
   .app { flex-direction: column; }
   .sidebar { width: 100%; border-right: 0; border-bottom: 1px solid var(--border); }

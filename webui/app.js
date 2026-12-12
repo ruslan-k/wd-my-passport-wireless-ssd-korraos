@@ -2456,11 +2456,98 @@
     $('music-folder-detail').classList.add('hidden');
   };
 
+  const savedFldLim = parseInt(localStorage.getItem('korra_music_fld_lim') || '48', 10);
+  if ([24, 48, 96].includes(savedFldLim) && $('music-fld-limit')) $('music-fld-limit').value = String(savedFldLim);
+  const savedTrkLim = parseInt(localStorage.getItem('korra_music_trk_lim') || '100', 10);
+  if ([50, 100, 200].includes(savedTrkLim) && $('music-trk-limit')) $('music-trk-limit').value = String(savedTrkLim);
+
+  function renderMusicPager(ids, total, offset, limit, onPage, scrollElId) {
+    const totalPages = Math.max(1, Math.ceil((total || 0) / limit));
+    const curPage = Math.min(totalPages, Math.floor((offset || 0) / limit) + 1);
+    const goPage = (p, doScroll) => {
+      const target = Math.max(1, Math.min(totalPages, p));
+      if (target === curPage) return;
+      onPage((target - 1) * limit);
+      if (doScroll && scrollElId && $(scrollElId)) {
+        $(scrollElId).scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    };
+    const pages = [];
+    const addP = (p) => { if (p >= 1 && p <= totalPages && !pages.includes(p)) pages.push(p); };
+    addP(1);
+    for (let p = curPage - 2; p <= curPage + 2; p++) addP(p);
+    addP(totalPages);
+    pages.sort((a, b) => a - b);
+
+    ids.forEach((id, idxInIds) => {
+      const el = $(id);
+      if (!el) return;
+      el.textContent = '';
+      if (totalPages <= 1) return;
+      const isBottom = idxInIds > 0;
+
+      const mkBtn = (label, title, disabled, active, fn) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'btn sm' + (active ? ' primary' : ' ghost');
+        b.textContent = label;
+        if (title) b.title = title;
+        if (active) b.setAttribute('aria-current', 'page');
+        b.disabled = !!disabled;
+        b.onclick = fn;
+        return b;
+      };
+
+      el.appendChild(mkBtn('«', tr('First page', 'Первая страница'), curPage <= 1, false, () => goPage(1, isBottom)));
+      el.appendChild(mkBtn('←', tr('Previous page', 'Предыдущая'), curPage <= 1, false, () => goPage(curPage - 1, isBottom)));
+
+      let prev = 0;
+      pages.forEach((p) => {
+        if (prev && p - prev > 1) {
+          const dots = document.createElement('span');
+          dots.className = 'pager-dots';
+          dots.textContent = '…';
+          el.appendChild(dots);
+        }
+        el.appendChild(mkBtn(String(p), `${tr('Page', 'Стр.')} ${p}`, false, p === curPage, () => goPage(p, isBottom)));
+        prev = p;
+      });
+
+      el.appendChild(mkBtn('→', tr('Next page', 'Следующая'), curPage >= totalPages, false, () => goPage(curPage + 1, isBottom)));
+      el.appendChild(mkBtn('»', tr('Last page', 'Последняя страница'), curPage >= totalPages, false, () => goPage(totalPages, isBottom)));
+
+      if (totalPages > 7) {
+        const inp = document.createElement('input');
+        inp.type = 'number';
+        inp.min = '1';
+        inp.max = String(totalPages);
+        inp.className = 'pager-jump';
+        inp.placeholder = '#';
+        inp.title = tr('Go to page (Enter)', 'Перейти на страницу (Enter)');
+        inp.onkeydown = (ev) => {
+          if (ev.key === 'Enter') {
+            const v = parseInt(inp.value, 10);
+            if (!isNaN(v)) goPage(v, isBottom);
+          }
+        };
+        el.appendChild(inp);
+      }
+
+      const start = offset + 1;
+      const end = Math.min(total, offset + limit);
+      const info = document.createElement('span');
+      info.className = 'pager-info';
+      info.textContent = `${start}–${end} / ${total} · ${curPage}/${totalPages}`;
+      el.appendChild(info);
+    });
+  }
+
   async function loadMusicFolders(offset) {
     musicFldOffset = offset || 0;
     const root = $('music-fld-root').value;
     const q = $('music-fld-q').value.trim();
-    const r = await api(`/api/music/folders?root=${encodeURIComponent(root)}&q=${encodeURIComponent(q)}&offset=${musicFldOffset}&limit=48`);
+    const limit = parseInt(($('music-fld-limit') && $('music-fld-limit').value) || '48', 10) || 48;
+    const r = await api(`/api/music/folders?root=${encodeURIComponent(root)}&q=${encodeURIComponent(q)}&offset=${musicFldOffset}&limit=${limit}`);
     const grid = $('music-folders-grid');
     grid.textContent = '';
     if (!r || !r.ok) return;
@@ -2468,7 +2555,7 @@
     const folders = r.folders || [];
     if (!folders.length) {
       grid.innerHTML = `<div class="muted">${tr('No music folders indexed yet. Click Rescan.', 'Папок с музыкой пока нет. Нажмите Пересканировать.')}</div>`;
-      $('music-fld-pager').textContent = '';
+      renderMusicPager(['music-fld-pager-top', 'music-fld-pager'], 0, 0, limit, loadMusicFolders, 'music-fld-card');
       return;
     }
     folders.forEach((f) => {
@@ -2516,29 +2603,23 @@
       grid.appendChild(card);
     });
 
-    const pager = $('music-fld-pager');
-    pager.textContent = '';
-    if (musicFldOffset > 0) {
-      const b = document.createElement('button'); b.className = 'btn sm'; b.textContent = '← Prev';
-      b.onclick = () => loadMusicFolders(Math.max(0, musicFldOffset - 48));
-      pager.appendChild(b);
-    }
-    if (musicFldOffset + folders.length < (r.total || 0)) {
-      const b = document.createElement('button'); b.className = 'btn sm'; b.textContent = 'Next →';
-      b.onclick = () => loadMusicFolders(musicFldOffset + 48);
-      pager.appendChild(b);
-    }
+    renderMusicPager(['music-fld-pager-top', 'music-fld-pager'], r.total || 0, musicFldOffset, limit, loadMusicFolders, 'music-fld-card');
   }
 
   let musicSearchTimer = null;
   $('music-fld-root').onchange = () => loadMusicFolders(0);
   $('music-fld-q').oninput = () => { clearTimeout(musicSearchTimer); musicSearchTimer = setTimeout(() => loadMusicFolders(0), 220); };
+  if ($('music-fld-limit')) $('music-fld-limit').onchange = () => {
+    localStorage.setItem('korra_music_fld_lim', $('music-fld-limit').value);
+    loadMusicFolders(0);
+  };
 
   async function loadMusicTracks(offset) {
     musicTrkOffset = offset || 0;
     const root = $('music-trk-root').value;
     const q = $('music-trk-q').value.trim();
-    const r = await api(`/api/music/tracks?root=${encodeURIComponent(root)}&q=${encodeURIComponent(q)}&offset=${musicTrkOffset}&limit=100`);
+    const limit = parseInt(($('music-trk-limit') && $('music-trk-limit').value) || '100', 10) || 100;
+    const r = await api(`/api/music/tracks?root=${encodeURIComponent(root)}&q=${encodeURIComponent(q)}&offset=${musicTrkOffset}&limit=${limit}`);
     const tb = $('music-trk-body');
     tb.textContent = '';
     if (!r || !r.ok) return;
@@ -2546,27 +2627,21 @@
     const list = r.tracks || [];
     list.forEach((t, i) => {
       const row = makeTrackRow(t, i, list);
+      row.children[0].textContent = String(musicTrkOffset + i + 1);
       const tdAlb = document.createElement('td');
       tdAlb.className = 't-sub';
       tdAlb.textContent = `${t.album || t.folder || ''} (${t.root_name})`;
       row.insertBefore(tdAlb, row.children[2]);
       tb.appendChild(row);
     });
-    const pager = $('music-trk-pager');
-    pager.textContent = '';
-    if (musicTrkOffset > 0) {
-      const b = document.createElement('button'); b.className = 'btn sm'; b.textContent = '← Prev';
-      b.onclick = () => loadMusicTracks(Math.max(0, musicTrkOffset - 100));
-      pager.appendChild(b);
-    }
-    if (musicTrkOffset + list.length < (r.total || 0)) {
-      const b = document.createElement('button'); b.className = 'btn sm'; b.textContent = 'Next →';
-      b.onclick = () => loadMusicTracks(musicTrkOffset + 100);
-      pager.appendChild(b);
-    }
+    renderMusicPager(['music-trk-pager-top', 'music-trk-pager'], r.total || 0, musicTrkOffset, limit, loadMusicTracks, 'music-trk-card');
   }
   $('music-trk-root').onchange = () => loadMusicTracks(0);
   $('music-trk-q').oninput = () => { clearTimeout(musicSearchTimer); musicSearchTimer = setTimeout(() => loadMusicTracks(0), 220); };
+  if ($('music-trk-limit')) $('music-trk-limit').onchange = () => {
+    localStorage.setItem('korra_music_trk_lim', $('music-trk-limit').value);
+    loadMusicTracks(0);
+  };
 
   function openMusicTagEditor(target) {
     musicEditTarget = target;

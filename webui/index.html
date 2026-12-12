@@ -587,7 +587,7 @@
           </div>
         </div>
 
-        <div class="card">
+        <div id="music-fld-card" class="card">
           <div class="actions" style="margin-bottom:10px;align-items:center">
             <select id="music-fld-root" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
               <option value="" data-i18n="music_src_all">All (Music + Soulseek)</option>
@@ -595,15 +595,21 @@
               <option value="1">Downloads/Soulseek</option>
             </select>
             <input id="music-fld-q" type="text" placeholder="Search albums, artists, folders..." style="flex:1;min-width:180px">
+            <select id="music-fld-limit" title="Per page" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 8px;border-radius:9px">
+              <option value="24">24 / page</option>
+              <option value="48" selected>48 / page</option>
+              <option value="96">96 / page</option>
+            </select>
             <span id="music-fld-msg" class="muted"></span>
           </div>
+          <div id="music-fld-pager-top" class="pager-bar"></div>
           <div id="music-folders-grid" class="music-grid"></div>
-          <div id="music-fld-pager" class="actions" style="margin-top:12px;justify-content:center"></div>
+          <div id="music-fld-pager" class="pager-bar" style="margin-top:12px"></div>
         </div>
       </div>
 
       <div id="music-pane-tracks" class="subpanel">
-        <div class="card">
+        <div id="music-trk-card" class="card">
           <div class="actions" style="margin-bottom:10px;align-items:center">
             <select id="music-trk-root" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
               <option value="" data-i18n="music_src_all">All (Music + Soulseek)</option>
@@ -611,15 +617,21 @@
               <option value="1">Downloads/Soulseek</option>
             </select>
             <input id="music-trk-q" type="text" placeholder="Search title, artist, album, genre..." style="flex:1;min-width:180px">
+            <select id="music-trk-limit" title="Per page" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 8px;border-radius:9px">
+              <option value="50">50 / page</option>
+              <option value="100" selected>100 / page</option>
+              <option value="200">200 / page</option>
+            </select>
             <span id="music-trk-msg" class="muted"></span>
           </div>
+          <div id="music-trk-pager-top" class="pager-bar"></div>
           <div class="table-wrap">
             <table class="tbl">
               <thead><tr><th>#</th><th data-i18n="col_name">Track</th><th data-i18n="music_col_album">Album / Folder</th><th data-i18n="slsk_col_qual">Quality</th><th data-i18n="music_col_dur">Time</th><th data-i18n="col_actions">Actions</th></tr></thead>
               <tbody id="music-trk-body"></tbody>
             </table>
           </div>
-          <div id="music-trk-pager" class="actions" style="margin-top:12px;justify-content:center"></div>
+          <div id="music-trk-pager" class="pager-bar" style="margin-top:12px"></div>
         </div>
       </div>
 
