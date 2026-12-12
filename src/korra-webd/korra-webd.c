@@ -352,6 +352,13 @@ static bool resolve_jailed_path(const char *root, const char *rel, char *out, si
     return true;
 }
 
+/* Close all inherited FDs >= 3 in forked children before exec */
+static void close_extra_fds(void) {
+    long maxfd = sysconf(_SC_OPEN_MAX);
+    if (maxfd < 0 || maxfd > 1024) maxfd = 1024;
+    for (int fd = 3; fd < (int)maxfd; fd++) close(fd);
+}
+
 /* Safe execve helper capturing stdout (never invokes /bin/sh) */
 static int run_exec_capture(char *const argv[], char *out, size_t osz) {
     int pfd[2];
@@ -364,6 +371,7 @@ static int run_exec_capture(char *const argv[], char *out, size_t osz) {
         int devnull = open("/dev/null", O_WRONLY);
         if (devnull >= 0) { dup2(devnull, STDERR_FILENO); close(devnull); }
         close(pfd[1]);
+        close_extra_fds();
         execv(argv[0], argv);
         _exit(127);
     }
@@ -382,7 +390,7 @@ static int run_exec_capture(char *const argv[], char *out, size_t osz) {
 }
 
 static bool send_hwd_cmd(const char *cmd, char *resp, size_t rsz) {
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
     struct sockaddr_un sun;
     memset(&sun, 0, sizeof(sun));
@@ -808,6 +816,7 @@ static void handle_ssh_add_key(int fd, const char *body) {
         dup2(in_p[0], STDIN_FILENO);
         dup2(out_p[1], STDOUT_FILENO);
         close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+        close_extra_fds();
         execl("/usr/sbin/korra-ssh", "korra-ssh", "add-key", (char *)NULL);
         _exit(127);
     }
@@ -874,6 +883,7 @@ static void handle_network_connect(int fd, const char *body) {
         dup2(in_p[0], STDIN_FILENO);
         dup2(out_p[1], STDOUT_FILENO);
         close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+        close_extra_fds();
         execl("/usr/sbin/korra-net", "korra-net", "connect", (char *)NULL);
         _exit(127);
     }
@@ -1417,13 +1427,13 @@ static void handle_power(int fd, const char *body) {
         (void)send_hwd_cmd("reboot\n", resp, sizeof(resp));
         send_json(fd, 200, "OK", "{\"ok\":true,\"action\":\"reboot\"}");
         sync();
-        if (fork() == 0) { sleep(1); execl("/sbin/reboot", "reboot", (char *)NULL); _exit(0); }
+        if (fork() == 0) { close_extra_fds(); sleep(1); execl("/sbin/reboot", "reboot", (char *)NULL); _exit(0); }
     } else if (strcmp(action, "poweroff") == 0) {
         int mfd = open("/run/korra-poweroff", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
         if (mfd >= 0) close(mfd);
         send_json(fd, 200, "OK", "{\"ok\":true,\"action\":\"poweroff\"}");
         sync();
-        if (fork() == 0) { sleep(1); execl("/sbin/poweroff", "poweroff", (char *)NULL); _exit(0); }
+        if (fork() == 0) { close_extra_fds(); sleep(1); execl("/sbin/poweroff", "poweroff", (char *)NULL); _exit(0); }
     } else {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_action\"}");
     }
@@ -1539,7 +1549,7 @@ static bool slsk_str_safe(const char *s, bool disallow_dotdot) {
 }
 
 static bool slsk_ipc_query(const char *cmd, char **out_buf, size_t *out_len) {
-    int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int sfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (sfd < 0) return false;
     struct timeval tv = { 3, 0 };
     setsockopt(sfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -2374,6 +2384,7 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_exec_json(cfd, argv, "{\"state\":\"idle\",\"copied\":0,\"skipped\":0,\"failed\":0,\"percent\":0}");
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/import/start") == 0) {
         if (access("/usr/sbin/korra-import", X_OK) == 0 && fork() == 0) {
+            close_extra_fds();
             execl("/usr/sbin/korra-import", "korra-import", "start", (char *)NULL);
             _exit(127);
         }
@@ -2400,7 +2411,7 @@ static void handle_client(int cfd, uint32_t peer_ip) {
 }
 
 static int open_listen_socket(int port) {
-    int sfd = socket(AF_INET, SOCK_STREAM, 0);
+    int sfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (sfd < 0) return -1;
     int opt = 1;
     setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -2496,6 +2507,7 @@ int main(int argc, char **argv) {
             memset(&peer, 0, sizeof(peer));
             int cfd = accept(http_sfd, (struct sockaddr *)&peer, &plen);
             if (cfd >= 0) {
+                (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
                 memset(&g_client_conn, 0, sizeof(g_client_conn));
                 g_client_conn.fd = cfd;
                 g_client_conn.is_tls = false;
@@ -2511,6 +2523,7 @@ int main(int argc, char **argv) {
             memset(&peer, 0, sizeof(peer));
             int cfd = accept(tls_sfd, (struct sockaddr *)&peer, &plen);
             if (cfd >= 0) {
+                (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
                 struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
                 setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
                 setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));

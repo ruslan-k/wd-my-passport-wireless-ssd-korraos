@@ -2006,7 +2006,7 @@ static void srv_try_connect(void) {
 static void open_listen_port(void) {
     if (g_listen_fd >= 0) { close(g_listen_fd); g_listen_fd = -1; }
     if (g_cfg.listen_port == 0) return;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return;
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -2030,6 +2030,14 @@ static void trigger_rescan(void) {
     mkdir_p(g_cfg.data_dir, 0700);
     pid_t pid = fork();
     if (pid == 0) {
+        /* Close inherited network & IPC sockets before indexing */
+        if (g_ctrl_fd >= 0) close(g_ctrl_fd);
+        if (g_listen_fd >= 0) close(g_listen_fd);
+        if (g_srv_fd >= 0) close(g_srv_fd);
+        for (int i = 0; i < MAX_PEERS; i++) {
+            if (g_peers[i].used && g_peers[i].fd >= 0) close(g_peers[i].fd);
+            if (g_peers[i].used && g_peers[i].stream_fd >= 0) close(g_peers[i].stream_fd);
+        }
         /* Child builds on-disk index & shares.zlib, then exits so kernel reclaims 100% RAM */
         uint32_t nd = 0, nf = 0;
         uint64_t nb = 0;
@@ -2569,7 +2577,7 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
 
 static int open_ctrl_socket(const char *path) {
     unlink(path);
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     struct sockaddr_un sa;
     memset(&sa, 0, sizeof(sa));
