@@ -209,6 +209,93 @@ class MockMetaHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif parsed.path == "/ws/2/release":
+            body = json.dumps({
+                "releases": [
+                    {
+                        "id": "99999999-aaaa-bbbb-cccc-dddddddddddd",
+                        "title": "Who Loves The Sun",
+                        "artist-credit": [{"name": "The Velvet Underground"}],
+                        "date": "1971-04-30",
+                    },
+                    {
+                        "id": "a022f9af-aa7e-48bb-9798-8bdf85015487",
+                        "title": "Who Loves the Sun",
+                        "artist-credit": [{"name": "Chat Pile"}],
+                        "date": "2026-09-04",
+                    },
+                ],
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif parsed.path == "/search/album":
+            body = json.dumps({
+                "data": [{
+                    "id": 777123,
+                    "title": "Who Loves The Sun",
+                    "cover_big": f"http://{host}/cover.jpg",
+                    "artist": {"name": "Chat Pile"},
+                }],
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif parsed.path == "/album/777123":
+            body = json.dumps({
+                "id": 777123,
+                "release_date": "2026-09-04",
+                "genres": {"data": [{"name": "Rock"}]},
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif parsed.path == "/api/fuzzysearch/2/app_autocomplete":
+            body = json.dumps({
+                "results": [
+                    {
+                        "type": "a", "id": 3543734916, "band_id": 1349082205,
+                        "name": "Who Loves The Sun", "band_name": "Chat Pile",
+                        "img": f"http://{host}/cover_3.jpg",
+                    },
+                ],
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif parsed.path == "/api/mobile/24/tralbum_details":
+            body = json.dumps({
+                "id": 3543734916,
+                "release_date": 1788480000,
+                "tags": [{"name": "Oklahoma City", "isloc": True}, {"name": "Noise Rock", "isloc": False}],
+                "tracks": [{"track_num": 1, "title": "Creature"}],
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif parsed.path == "/~cddb/cddb.cgi":
+            qs = urllib.parse.parse_qs(parsed.query)
+            cmd = (qs.get("cmd") or [""])[0]
+            if cmd.startswith("search"):
+                txt = "200 Found 1 matches, list follows\r\nrock 920b8189 Radiohead / OK Computer\r\n.\r\n"
+            else:
+                txt = "210 rock 920b8189 CD database entry follows\r\nDTITLE=Radiohead / OK Computer\r\nDYEAR=1997\r\nDGENRE=Alternative Rock\r\nTTITLE0=Airbag\r\nTTITLE1=Paranoid Android\r\n.\r\n"
+            body = txt.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif parsed.path == "/database/search":
             MockMetaHandler.seen_discogs_auth = self.headers.get("Authorization")
             body = json.dumps({
@@ -446,13 +533,42 @@ def main():
         assert m[0]["year"] == "1992"
 
         st, _, raw = req(web_port, "POST", "/api/music/lookup", {
+            "source": "musicbrainz", "mode": "album", "query": "Chat Pile - Who Loves The Sun",
+        })
+        assert st == 200
+        m = json.loads(raw)["matches"]
+        assert len(m) >= 1 and m[0]["artist"] == "Chat Pile" and m[0]["year"] == "2026", f"Bad MB ranking: {m}"
+
+        st, _, raw = req(web_port, "POST", "/api/music/lookup", {
+            "source": "deezer", "mode": "album", "query": "Chat Pile Who Loves The Sun",
+        })
+        assert st == 200
+        m = json.loads(raw)["matches"]
+        assert len(m) == 1 and m[0]["artist"] == "Chat Pile" and m[0]["year"] == "2026" and m[0]["genre"] == "Rock", f"Bad Deezer: {m}"
+
+        st, _, raw = req(web_port, "POST", "/api/music/lookup", {
+            "source": "bandcamp", "mode": "album", "query": "Chat Pile Who Loves The Sun",
+        })
+        assert st == 200
+        m = json.loads(raw)["matches"]
+        assert len(m) == 1 and m[0]["artist"] == "Chat Pile" and m[0]["year"] == "2026" and m[0]["genre"] == "Noise Rock", f"Bad Bandcamp: {m}"
+        assert m[0]["cover_url"].endswith("_16.jpg")
+
+        st, _, raw = req(web_port, "POST", "/api/music/lookup", {
+            "source": "freedb", "mode": "album", "query": "Radiohead - OK Computer",
+        })
+        assert st == 200
+        m = json.loads(raw)["matches"]
+        assert len(m) == 1 and m[0]["artist"] == "Radiohead" and m[0]["album"] == "OK Computer" and m[0]["year"] == "1997" and m[0]["genre"] == "Alternative Rock", f"Bad FreeDB: {m}"
+
+        st, _, raw = req(web_port, "POST", "/api/music/lookup", {
             "source": "discogs", "query": "Boards of Canada",
         })
         assert st == 200
         m = json.loads(raw)["matches"]
         assert len(m) == 1 and m[0]["artist"] == "Boards of Canada" and m[0]["year"] == "1998"
         assert MockMetaHandler.seen_discogs_auth == "Discogs token=test_discogs_secret_tok_12345"
-        print("  [PASS] T4: Online metadata lookup (iTunes, MusicBrainz, Discogs + auth header)")
+        print("  [PASS] T4: Online metadata lookup (Bandcamp, Deezer, iTunes, MusicBrainz, FreeDB, Discogs)")
 
         # T5: Tag writing (MP3 ID3v2.4 + FLAC Vorbis Comments + cover embedding + batch folder edit)
         st, _, raw = req(web_port, "POST", "/api/music/tags", {

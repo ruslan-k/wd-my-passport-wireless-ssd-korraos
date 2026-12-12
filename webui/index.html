@@ -607,15 +607,22 @@
 
       <div id="music-pane-tags" class="subpanel">
         <div class="card" style="margin-bottom:12px">
-          <div class="card-h" data-i18n="music_lookup_title">Online Metadata Lookup (MusicBrainz · Discogs · iTunes)</div>
+          <div class="card-h" data-i18n="music_lookup_title">Online Metadata Lookup (Bandcamp · Deezer · iTunes · MusicBrainz · FreeDB · Discogs)</div>
           <div id="music-tag-target" class="muted" style="margin-bottom:6px" data-i18n="music_tag_pick">Click ✎ on any track or album folder to edit its tags and rename files.</div>
           <form id="music-lookup-form" class="actions" style="align-items:center">
             <select id="music-lookup-src" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+              <option value="bandcamp">Bandcamp (Indie/Metal + 700px Cover)</option>
+              <option value="deezer">Deezer (Fast + Cover)</option>
               <option value="itunes">iTunes (Fast + 600px Cover)</option>
-              <option value="musicbrainz">MusicBrainz + Cover Art Archive</option>
-              <option value="discogs">Discogs</option>
+              <option value="musicbrainz">MusicBrainz + Cover Art</option>
+              <option value="freedb">FreeDB / GnuDB (CDDB)</option>
+              <option value="discogs">Discogs (Token in Settings)</option>
             </select>
-            <input id="music-lookup-q" type="text" placeholder="Artist Track or Album..." style="flex:1;min-width:200px" required>
+            <select id="music-lookup-mode" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+              <option value="album" data-i18n="music_mode_album">Album</option>
+              <option value="track" data-i18n="music_mode_track">Track</option>
+            </select>
+            <input id="music-lookup-q" type="text" placeholder="Artist - Album or Track..." style="flex:1;min-width:200px" required>
             <button type="submit" class="btn primary sm" data-i18n="btn_music_lookup">Search Metadata</button>
           </form>
           <div id="music-lookup-msg" class="muted"></div>

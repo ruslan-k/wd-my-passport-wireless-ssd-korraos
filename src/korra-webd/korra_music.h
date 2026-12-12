@@ -128,9 +128,10 @@ bool korra_music_rename_track(const char *root0, const char *root1, const char *
                               char *old_rel_out, size_t osz, char *new_rel_out, size_t nsz,
                               char *err_out, size_t esz);
 
-/* HTTPS metadata lookup against MusicBrainz, Discogs, or iTunes (uses GnuTLS).
+/* HTTPS/HTTP metadata lookup against Bandcamp, Deezer, iTunes, MusicBrainz, FreeDB (GnuDB), or Discogs.
+   mode is "album", "track", or NULL (auto).
    api_base_override is optional (NULL for real production APIs, mock URL in host tests). */
-size_t korra_music_lookup(const char *source, const char *query,
+size_t korra_music_lookup(const char *source, const char *mode, const char *query,
                           const char *artist, const char *album, const char *title,
                           const char *discogs_token, const char *api_base_override,
                           korra_meta_match_t *out, size_t max_out,

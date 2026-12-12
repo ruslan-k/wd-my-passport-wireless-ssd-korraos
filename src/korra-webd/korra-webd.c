@@ -3483,8 +3483,9 @@ static void handle_music_tags(int fd, const char *body) {
 }
 
 static void handle_music_lookup(int fd, const char *body) {
-    char source[32] = "musicbrainz", query[256] = "", artist[128] = "", album[160] = "", title[192] = "";
+    char source[32] = "itunes", mode[16] = "", query[256] = "", artist[128] = "", album[160] = "", title[192] = "";
     (void)json_get_str(body, "source", source, sizeof(source));
+    (void)json_get_str(body, "mode", mode, sizeof(mode));
     (void)json_get_str(body, "query", query, sizeof(query));
     (void)json_get_str(body, "artist", artist, sizeof(artist));
     (void)json_get_str(body, "album", album, sizeof(album));
@@ -3494,7 +3495,7 @@ static void handle_music_lookup(int fd, const char *body) {
     web_music_cfg_load(&c);
     korra_meta_match_t matches[8];
     char err[160] = "";
-    size_t cnt = korra_music_lookup(source, query, artist, album, title,
+    size_t cnt = korra_music_lookup(source, mode, query, artist, album, title,
                                     c.discogs_token, g_music_api_base[0] ? g_music_api_base : NULL,
                                     matches, 8, err, sizeof(err));
     if (cnt == 0 && err[0]) {

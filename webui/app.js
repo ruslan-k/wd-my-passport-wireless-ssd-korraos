@@ -66,7 +66,9 @@
       music_tab_folders: 'Albums & Folders', music_tab_tracks: 'All Tracks', music_tab_tags: 'Tag Editor & Rename',
       btn_back: '← Back', btn_play_folder: '▶ Play Folder', btn_tag_album: '✎ Tag / Rename Album',
       music_col_dur: 'Time', music_col_album: 'Album / Folder', music_src_all: 'All (Music + Soulseek)',
-      music_lookup_title: 'Online Metadata Lookup (MusicBrainz · Discogs · iTunes)',
+      music_lookup_title: 'Online Metadata Lookup (Bandcamp · Deezer · iTunes · MusicBrainz · FreeDB · Discogs)',
+      music_mode_album: 'Album',
+      music_mode_track: 'Track',
       music_tag_pick: 'Click ✎ on any track or album folder to edit its tags and rename files.',
       btn_music_lookup: 'Search Metadata', music_tag_edit_hdr: 'Audio Tags (MP3 ID3v2.4 / FLAC Vorbis Comments)',
       music_f_title: 'Title', music_f_artist: 'Artist', music_f_aa: 'Album Artist', music_f_album: 'Album',
@@ -155,7 +157,9 @@
       music_tab_folders: 'Папки и альбомы', music_tab_tracks: 'Все треки', music_tab_tags: 'Теги и переименование',
       btn_back: '← Назад', btn_play_folder: '▶ Играть папку', btn_tag_album: '✎ Теги / Переименовать альбом',
       music_col_dur: 'Время', music_col_album: 'Альбом / Папка', music_src_all: 'Все (Music + Soulseek)',
-      music_lookup_title: 'Подбор тегов онлайн (MusicBrainz · Discogs · iTunes)',
+      music_lookup_title: 'Подбор тегов онлайн (Bandcamp · Deezer · iTunes · MusicBrainz · FreeDB · Discogs)',
+      music_mode_album: 'Альбом',
+      music_mode_track: 'Трек',
       music_tag_pick: 'Нажмите ✎ у любого трека или папки альбома, чтобы редактировать теги и переименовать файлы.',
       btn_music_lookup: 'Найти теги', music_tag_edit_hdr: 'Аудиотеги (MP3 ID3v2.4 / FLAC Vorbis Comments)',
       music_f_title: 'Название', music_f_artist: 'Исполнитель', music_f_aa: 'Исполнитель альбома', music_f_album: 'Альбом',
@@ -2288,7 +2292,8 @@
       $('mt-year').value = t.year || '';
       $('mt-track').value = t.track_no || '';
       $('mt-disc').value = t.disc_no || '';
-      $('music-lookup-q').value = [t.artist, t.title || t.album].filter(Boolean).join(' ');
+      $('music-lookup-mode').value = 'track';
+      $('music-lookup-q').value = [t.artist, t.title || t.album].filter(Boolean).join(' - ');
     } else {
       const f = target.folder, s = target.sample || {};
       $('music-tag-target').textContent = `${tr('Batch editing album folder', 'Пакетное редактирование альбома')} (${f.track_count} ${tr('tracks', 'треков')}): ${f.root_name}/${f.folder}`;
@@ -2300,20 +2305,42 @@
       $('mt-genre').value = s.genre || '';
       $('mt-year').value = f.year || s.year || '';
       $('mt-disc').value = s.disc_no || '';
-      $('music-lookup-q').value = [f.artist, f.title].filter(Boolean).join(' ');
+      $('music-lookup-mode').value = 'album';
+      $('music-lookup-q').value = [f.artist, f.title].filter(Boolean).join(' - ');
     }
   }
 
   $('music-lookup-form').onsubmit = async (ev) => {
     ev.preventDefault();
     const src = $('music-lookup-src').value;
+    const mode = $('music-lookup-mode').value || 'album';
     const q = $('music-lookup-q').value.trim();
     if (!q) return;
     $('music-lookup-msg').textContent = tr('Searching online metadata...', 'Поиск метаданных онлайн...');
     $('music-lookup-res').textContent = '';
-    const r = await api('/api/music/lookup', { method: 'POST', body: JSON.stringify({ source: src, query: q }) });
+    const body = { source: src, mode, query: q };
+    const curAr = $('mt-artist').value.trim();
+    const curAl = $('mt-album').value.trim();
+    const curTi = $('mt-title').disabled ? '' : $('mt-title').value.trim();
+    if (curAr && q.toLowerCase().includes(curAr.toLowerCase())) body.artist = curAr;
+    if (mode === 'album' && curAl && q.toLowerCase().includes(curAl.toLowerCase())) body.album = curAl;
+    if (mode === 'track' && curTi && q.toLowerCase().includes(curTi.toLowerCase())) body.title = curTi;
+    const r = await api('/api/music/lookup', { method: 'POST', body: JSON.stringify(body) });
     if (!r || !r.ok) {
-      $('music-lookup-msg').textContent = `${tr('Error', 'Ошибка')}: ${(r && r.error) || 'lookup_failed'}`;
+      const err = (r && r.error) || 'lookup_failed';
+      if (err === 'discogs_token_required') {
+        $('music-lookup-msg').textContent = tr(
+          'Discogs API requires a free Personal Access Token — add it in Music → Settings (discogs.com/settings/developers), or use Deezer / iTunes / MusicBrainz without a key.',
+          'Discogs API требует бесплатный Personal Access Token — укажите его в «Музыка → Настройки» (discogs.com/settings/developers) или выберите Deezer / iTunes / MusicBrainz без ключа.'
+        );
+      } else if (err === 'discogs_invalid_token') {
+        $('music-lookup-msg').textContent = tr(
+          'Discogs rejected the token (HTTP 401). Please update your Personal Access Token in Music → Settings.',
+          'Discogs отклонил токен (HTTP 401). Проверьте Personal Access Token в «Музыка → Настройки».'
+        );
+      } else {
+        $('music-lookup-msg').textContent = `${tr('Error', 'Ошибка')}: ${err}`;
+      }
       return;
     }
     const ms = r.matches || [];

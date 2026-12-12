@@ -2050,7 +2050,142 @@ static const char *find_matching_brace(const char *open) {
     return NULL;
 }
 
-size_t korra_music_lookup(const char *source, const char *query,
+static void clean_lookup_text(const char *in, char *out, size_t osz) {
+    if (!osz) return;
+    out[0] = '\0';
+    if (!in) return;
+    size_t w = 0;
+    int paren = 0, brack = 0;
+    bool prev_sp = true;
+    for (const char *p = in; *p && w + 1 < osz; p++) {
+        if (*p == '[') { brack++; continue; }
+        if (*p == ']') { if (brack > 0) brack--; continue; }
+        if (*p == '(') { paren++; continue; }
+        if (*p == ')') { if (paren > 0) paren--; continue; }
+        if (brack > 0 || paren > 0) continue;
+        unsigned char c = (unsigned char)*p;
+        if (c == '_' || c == '\t' || c == '\r' || c == '\n' || c == ' ') {
+            if (!prev_sp) { out[w++] = ' '; prev_sp = true; }
+        } else {
+            out[w++] = *p;
+            prev_sp = false;
+        }
+    }
+    while (w > 0 && out[w - 1] == ' ') w--;
+    out[w] = '\0';
+    /* If stripping brackets emptied the string, fall back to simple underscore/space cleanup */
+    if (!out[0] && in[0]) {
+        w = 0; prev_sp = true;
+        for (const char *p = in; *p && w + 1 < osz; p++) {
+            char ch = (*p == '_' || *p == '[' || *p == ']' || *p == '(' || *p == ')') ? ' ' : *p;
+            if (ch == ' ') { if (!prev_sp) { out[w++] = ' '; prev_sp = true; } }
+            else { out[w++] = ch; prev_sp = false; }
+        }
+        while (w > 0 && out[w - 1] == ' ') w--;
+        out[w] = '\0';
+    }
+}
+
+static void lucene_escape(const char *in, char *out, size_t osz) {
+    size_t w = 0;
+    for (const char *p = in; p && *p && w + 2 < osz; p++) {
+        if (*p == '"' || *p == '\\') out[w++] = '\\';
+        out[w++] = *p;
+    }
+    if (osz) out[w] = '\0';
+}
+
+static bool ci_contains_tok(const char *hay, const char *tok) {
+    if (!hay || !hay[0] || !tok || !tok[0]) return false;
+    return strcasestr(hay, tok) != NULL;
+}
+
+typedef struct {
+    korra_meta_match_t m;
+    int score;
+} scored_match_t;
+
+static int score_candidate(const char *q_clean, const char *ar_q, const char *al_q, const char *ti_q,
+                           bool album_mode, const korra_meta_match_t *m) {
+    int score = 0;
+    char combined[640];
+    snprintf(combined, sizeof(combined), "%.127s %.159s %.191s", m->artist, m->album, m->title);
+
+    /* Token coverage across artist + album + title */
+    char qcopy[384];
+    snprintf(qcopy, sizeof(qcopy), "%.383s", q_clean);
+    char *save = NULL;
+    int total_tok = 0, hit_tok = 0, hit_ar = 0, hit_main = 0;
+    for (char *tok = strtok_r(qcopy, " \t-:/.,'\"&", &save); tok; tok = strtok_r(NULL, " \t-:/.,'\"&", &save)) {
+        size_t tl = strlen(tok);
+        if (tl < 2) continue;
+        total_tok++;
+        bool in_ar = ci_contains_tok(m->artist, tok);
+        bool in_al = ci_contains_tok(m->album, tok);
+        bool in_ti = ci_contains_tok(m->title, tok);
+        if (in_ar || in_al || in_ti) {
+            hit_tok++;
+            score += 12;
+            if (in_ar) hit_ar++;
+            if (in_al || in_ti) hit_main++;
+        } else {
+            score -= 6;
+        }
+    }
+    if (total_tok > 0 && hit_tok == total_tok) score += 45;
+    if (hit_ar > 0 && hit_main > 0) score += 35; /* matched BOTH artist AND album/title! */
+
+    /* Explicit structured field bonuses */
+    if (ar_q && ar_q[0]) {
+        if (strcasecmp(m->artist, ar_q) == 0) score += 60;
+        else if (ci_contains_tok(m->artist, ar_q)) score += 30;
+        else score -= 30;
+    }
+    if (al_q && al_q[0]) {
+        if (strcasecmp(m->album, al_q) == 0) score += 60;
+        else if (ci_contains_tok(m->album, al_q)) score += 30;
+        else if (album_mode) score -= 20;
+    }
+    if (ti_q && ti_q[0] && !album_mode) {
+        if (strcasecmp(m->title, ti_q) == 0) score += 60;
+        else if (ci_contains_tok(m->title, ti_q)) score += 30;
+    }
+    if (m->cover_url[0]) score += 5;
+    if (m->year[0]) score += 3;
+    if (m->genre[0]) score += 2;
+    (void)combined;
+    return score;
+}
+
+static int cmp_scored_desc(const void *a, const void *b) {
+    const scored_match_t *sa = (const scored_match_t *)a;
+    const scored_match_t *sb = (const scored_match_t *)b;
+    return sb->score - sa->score;
+}
+
+static bool match_is_dup(const scored_match_t *arr, size_t cnt, const korra_meta_match_t *m, bool album_mode) {
+    for (size_t i = 0; i < cnt; i++) {
+        if (strcasecmp(arr[i].m.artist, m->artist) == 0 &&
+            strcasecmp(arr[i].m.album, m->album) == 0) {
+            if (album_mode || strcasecmp(arr[i].m.title, m->title) == 0) return true;
+        }
+    }
+    return false;
+}
+
+static uint8_t *http_get_mb_retry(const char *url, size_t *out_len, char *err, size_t esz) {
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (err && esz) err[0] = '\0';
+        uint8_t *raw = http_get_raw(url, NULL, 512 * 1024, out_len, NULL, 0, err, esz);
+        if (raw) return raw;
+        if (strcmp(err, "http_503") != 0 || attempt == 2) break;
+        struct timespec ts = { 1, 150000000L }; /* 1.15s MusicBrainz rate-limit backoff */
+        nanosleep(&ts, NULL);
+    }
+    return NULL;
+}
+
+size_t korra_music_lookup(const char *source, const char *mode, const char *query,
                           const char *artist, const char *album, const char *title,
                           const char *discogs_token, const char *api_base_override,
                           korra_meta_match_t *out, size_t max_out,
@@ -2058,110 +2193,612 @@ size_t korra_music_lookup(const char *source, const char *query,
     if (err_out && esz) err_out[0] = '\0';
     if (!source || !max_out) return 0;
 
+    bool album_mode = false;
+    if (mode && strcasecmp(mode, "album") == 0) album_mode = true;
+    else if (mode && strcasecmp(mode, "track") == 0) album_mode = false;
+    else if ((!title || !title[0]) && album && album[0]) album_mode = true;
+
+    char ar_clean[128] = "", al_clean[160] = "", ti_clean[192] = "";
+    clean_lookup_text(artist, ar_clean, sizeof(ar_clean));
+    clean_lookup_text(album, al_clean, sizeof(al_clean));
+    clean_lookup_text(title, ti_clean, sizeof(ti_clean));
+
     char qbuf[384] = "";
-    if (query && query[0]) snprintf(qbuf, sizeof(qbuf), "%s", query);
-    else {
-        snprintf(qbuf, sizeof(qbuf), "%s%s%s%s%s",
-                 artist ? artist : "", (artist && artist[0] && (title && title[0])) ? " " : "",
-                 title ? title : "", ((artist && artist[0]) || (title && title[0])) && (album && album[0]) ? " " : "",
-                 album ? album : "");
+    if (query && query[0]) {
+        /* If user typed "Artist - Album/Title" into the query box, extract structured halves too */
+        const char *dash = strstr(query, " - ");
+        if (dash && (!ar_clean[0] || (!al_clean[0] && !ti_clean[0]))) {
+            char left[160] = "", right[200] = "";
+            size_t ll = (size_t)(dash - query);
+            if (ll >= sizeof(left)) ll = sizeof(left) - 1;
+            memcpy(left, query, ll); left[ll] = '\0';
+            snprintf(right, sizeof(right), "%.199s", dash + 3);
+            if (!ar_clean[0]) clean_lookup_text(left, ar_clean, sizeof(ar_clean));
+            if (album_mode && !al_clean[0]) clean_lookup_text(right, al_clean, sizeof(al_clean));
+            else if (!album_mode && !ti_clean[0]) clean_lookup_text(right, ti_clean, sizeof(ti_clean));
+        }
+        clean_lookup_text(query, qbuf, sizeof(qbuf));
+    } else {
+        snprintf(qbuf, sizeof(qbuf), "%.120s%s%.120s%s%.120s",
+                 ar_clean, (ar_clean[0] && ti_clean[0]) ? " " : "",
+                 ti_clean, ((ar_clean[0] || ti_clean[0]) && al_clean[0]) ? " " : "",
+                 al_clean);
         trim_inplace(qbuf);
     }
     if (!qbuf[0]) { snprintf(err_out, esz, "empty_query"); return 0; }
 
-    char eq[768], url[1200], hdr[320] = "";
-    url_encode_s(qbuf, eq, sizeof(eq));
-
-    if (strcasecmp(source, "musicbrainz") == 0) {
-        const char *base = (api_base_override && api_base_override[0]) ? api_base_override : "https://musicbrainz.org";
-        snprintf(url, sizeof(url), "%s/ws/2/recording?query=%s&fmt=json&limit=%zu", base, eq, max_out);
-    } else if (strcasecmp(source, "discogs") == 0) {
-        const char *base = (api_base_override && api_base_override[0]) ? api_base_override : "https://api.discogs.com";
-        snprintf(url, sizeof(url), "%s/database/search?q=%s&type=release&per_page=%zu", base, eq, max_out);
-        if (discogs_token && discogs_token[0])
-            snprintf(hdr, sizeof(hdr), "Authorization: Discogs token=%s\r\n", discogs_token);
-    } else if (strcasecmp(source, "itunes") == 0) {
-        const char *base = (api_base_override && api_base_override[0]) ? api_base_override : "https://itunes.apple.com";
-        snprintf(url, sizeof(url), "%s/search?term=%s&media=music&entity=song&limit=%zu", base, eq, max_out);
-    } else {
-        snprintf(err_out, esz, "unknown_source");
+    /* Discogs requires a personal access token (unauthenticated calls always return HTTP 401) */
+    if (strcasecmp(source, "discogs") == 0 && (!discogs_token || !discogs_token[0]) &&
+        (!api_base_override || !api_base_override[0])) {
+        snprintf(err_out, esz, "discogs_token_required");
         return 0;
     }
 
-    size_t rlen = 0;
-    uint8_t *raw = http_get_raw(url, hdr[0] ? hdr : NULL, 512 * 1024, &rlen, NULL, 0, err_out, esz);
-    if (!raw) return 0;
+    scored_match_t pool[32];
+    size_t pcnt = 0;
 
-    const char *json = (const char *)raw;
-    const char *arr_key = (strcasecmp(source, "musicbrainz") == 0) ? "\"recordings\"" : "\"results\"";
-    const char *ap = strstr(json, arr_key);
-    if (ap) ap = strchr(ap, '[');
-    size_t cnt = 0;
-
-    if (ap) {
-        const char *p = ap + 1;
-        while (*p && *p != ']' && cnt < max_out) {
-            while (*p && *p != '{' && *p != ']') p++;
-            if (*p != '{') break;
-            const char *end = find_matching_brace(p);
-            if (!end) break;
-
-            korra_meta_match_t *m = &out[cnt];
-            memset(m, 0, sizeof(*m));
-            snprintf(m->source, sizeof(m->source), "%.15s", source);
-
-            if (strcasecmp(source, "itunes") == 0) {
-                j_str_in(p, end, "trackName", m->title, sizeof(m->title));
-                j_str_in(p, end, "artistName", m->artist, sizeof(m->artist));
-                snprintf(m->album_artist, sizeof(m->album_artist), "%s", m->artist);
-                j_str_in(p, end, "collectionName", m->album, sizeof(m->album));
-                j_str_in(p, end, "primaryGenreName", m->genre, sizeof(m->genre));
-                char rd[32] = "";
-                if (j_str_in(p, end, "releaseDate", rd, sizeof(rd))) extract_year(rd, m->year);
-                j_int_in(p, end, "trackNumber", &m->track_no);
-                char aw[512] = "";
-                if (j_str_in(p, end, "artworkUrl100", aw, sizeof(aw))) {
-                    char *s100 = strstr(aw, "100x100");
-                    if (s100) { memcpy(s100, "600x600", 7); }
-                    snprintf(m->cover_url, sizeof(m->cover_url), "%s", aw);
+    if (strcasecmp(source, "itunes") == 0) {
+        const char *base = (api_base_override && api_base_override[0]) ? api_base_override : "https://itunes.apple.com";
+        char eq[768], url[1200];
+        url_encode_s(qbuf, eq, sizeof(eq));
+        /* Apple's entity=song reliably indexes albums where entity=album sometimes returns 0 results;
+           we fetch up to 25 results, deduplicate albums in album_mode, and rank by relevance. */
+        for (int pass = 0; pass < 2 && pcnt == 0; pass++) {
+            const char *ent = (pass == 0) ? "song" : "album";
+            snprintf(url, sizeof(url), "%s/search?term=%.760s&media=music&entity=%s&limit=25", base, eq, ent);
+            size_t rlen = 0;
+            uint8_t *raw = http_get_raw(url, NULL, 512 * 1024, &rlen, NULL, 0, err_out, esz);
+            if (!raw) return 0;
+            const char *ap = strstr((const char *)raw, "\"results\"");
+            if (ap) ap = strchr(ap, '[');
+            if (ap) {
+                const char *p = ap + 1;
+                while (*p && *p != ']' && pcnt < 32) {
+                    while (*p && *p != '{' && *p != ']') p++;
+                    if (*p != '{') break;
+                    const char *end = find_matching_brace(p);
+                    if (!end) break;
+                    korra_meta_match_t m;
+                    memset(&m, 0, sizeof(m));
+                    snprintf(m.source, sizeof(m.source), "itunes");
+                    if (!album_mode) j_str_in(p, end, "trackName", m.title, sizeof(m.title));
+                    j_str_in(p, end, "artistName", m.artist, sizeof(m.artist));
+                    snprintf(m.album_artist, sizeof(m.album_artist), "%s", m.artist);
+                    j_str_in(p, end, "collectionName", m.album, sizeof(m.album));
+                    j_str_in(p, end, "primaryGenreName", m.genre, sizeof(m.genre));
+                    char rd[32] = "";
+                    if (j_str_in(p, end, "releaseDate", rd, sizeof(rd))) extract_year(rd, m.year);
+                    if (!album_mode) j_int_in(p, end, "trackNumber", &m.track_no);
+                    char aw[512] = "";
+                    if (j_str_in(p, end, "artworkUrl100", aw, sizeof(aw))) {
+                        char *s100 = strstr(aw, "100x100");
+                        if (s100) memcpy(s100, "600x600", 7);
+                        snprintf(m.cover_url, sizeof(m.cover_url), "%s", aw);
+                    }
+                    if ((m.title[0] || m.album[0]) && !match_is_dup(pool, pcnt, &m, album_mode)) {
+                        pool[pcnt].m = m;
+                        pool[pcnt].score = score_candidate(qbuf, ar_clean, al_clean, ti_clean, album_mode, &m);
+                        pcnt++;
+                    }
+                    p = end + 1;
                 }
-            } else if (strcasecmp(source, "musicbrainz") == 0) {
-                j_str_in(p, end, "title", m->title, sizeof(m->title));
-                const char *ac = strstr(p, "\"artist-credit\"");
-                if (ac && ac < end) j_str_in(ac, end, "name", m->artist, sizeof(m->artist));
-                snprintf(m->album_artist, sizeof(m->album_artist), "%s", m->artist);
-                const char *rel = strstr(p, "\"releases\"");
-                if (rel && rel < end) {
-                    const char *ro = strchr(rel, '{');
-                    const char *re = ro ? find_matching_brace(ro) : NULL;
-                    if (ro && re && re < end) {
-                        j_str_in(ro, re, "title", m->album, sizeof(m->album));
-                        char rd[32] = "";
-                        if (j_str_in(ro, re, "date", rd, sizeof(rd))) extract_year(rd, m->year);
-                        char rid[64] = "";
-                        if (j_str_in(ro, re, "id", rid, sizeof(rid)) && rid[0])
-                            snprintf(m->cover_url, sizeof(m->cover_url), "https://coverartarchive.org/release/%s/front-500", rid);
-                        j_int_in(ro, re, "number", &m->track_no);
+            }
+            free(raw);
+            if (api_base_override && api_base_override[0]) break;
+        }
+    } else if (strcasecmp(source, "deezer") == 0) {
+        const char *base = (api_base_override && api_base_override[0]) ? api_base_override : "https://api.deezer.com";
+        char eq[768], url[1200];
+        url_encode_s(qbuf, eq, sizeof(eq));
+        snprintf(url, sizeof(url), "%s/search/%s?q=%.760s&limit=15", base, album_mode ? "album" : "track", eq);
+        size_t rlen = 0;
+        uint8_t *raw = http_get_raw(url, NULL, 512 * 1024, &rlen, NULL, 0, err_out, esz);
+        if (!raw) return 0;
+        int album_ids[32];
+        memset(album_ids, 0, sizeof(album_ids));
+        const char *ap = strstr((const char *)raw, "\"data\"");
+        if (ap) ap = strchr(ap, '[');
+        if (ap) {
+            const char *p = ap + 1;
+            while (*p && *p != ']' && pcnt < 32) {
+                while (*p && *p != '{' && *p != ']') p++;
+                if (*p != '{') break;
+                const char *end = find_matching_brace(p);
+                if (!end) break;
+                korra_meta_match_t m;
+                memset(&m, 0, sizeof(m));
+                snprintf(m.source, sizeof(m.source), "deezer");
+                int aid = 0;
+                const char *artp = strstr(p, "\"artist\"");
+                if (artp && artp < end) {
+                    const char *ao = strchr(artp, '{');
+                    const char *ae = ao ? find_matching_brace(ao) : NULL;
+                    if (ao && ae && ae < end) j_str_in(ao, ae, "name", m.artist, sizeof(m.artist));
+                }
+                snprintf(m.album_artist, sizeof(m.album_artist), "%s", m.artist);
+                if (album_mode) {
+                    j_int_in(p, end, "id", &aid);
+                    j_str_in(p, end, "title", m.album, sizeof(m.album));
+                    if (!j_str_in(p, end, "cover_big", m.cover_url, sizeof(m.cover_url)))
+                        j_str_in(p, end, "cover_medium", m.cover_url, sizeof(m.cover_url));
+                } else {
+                    j_str_in(p, end, "title", m.title, sizeof(m.title));
+                    const char *albp = strstr(p, "\"album\"");
+                    if (albp && albp < end) {
+                        const char *lo = strchr(albp, '{');
+                        const char *le = lo ? find_matching_brace(lo) : NULL;
+                        if (lo && le && le < end) {
+                            j_int_in(lo, le, "id", &aid);
+                            j_str_in(lo, le, "title", m.album, sizeof(m.album));
+                            if (!j_str_in(lo, le, "cover_big", m.cover_url, sizeof(m.cover_url)))
+                                j_str_in(lo, le, "cover_medium", m.cover_url, sizeof(m.cover_url));
+                        }
                     }
                 }
-                const char *tgp = strstr(p, "\"tags\"");
-                if (tgp && tgp < end) j_str_in(tgp, end, "name", m->genre, sizeof(m->genre));
-            } else if (strcasecmp(source, "discogs") == 0) {
+                if ((m.title[0] || m.album[0]) && !match_is_dup(pool, pcnt, &m, album_mode)) {
+                    pool[pcnt].m = m;
+                    pool[pcnt].score = score_candidate(qbuf, ar_clean, al_clean, ti_clean, album_mode, &m);
+                    album_ids[pcnt] = aid;
+                    pcnt++;
+                }
+                p = end + 1;
+            }
+        }
+        free(raw);
+
+        /* Sort before enriching top 3 matches with exact release_date (year) & genre from /album/{id} */
+        /* Keep parallel album_ids aligned by simple insertion sort on small array (<=32) */
+        for (size_t i = 1; i < pcnt; i++) {
+            scored_match_t km = pool[i];
+            int ka = album_ids[i];
+            size_t j = i;
+            while (j > 0 && pool[j - 1].score < km.score) {
+                pool[j] = pool[j - 1];
+                album_ids[j] = album_ids[j - 1];
+                j--;
+            }
+            pool[j] = km;
+            album_ids[j] = ka;
+        }
+        for (size_t i = 0; i < pcnt && i < 3 && i < max_out; i++) {
+            if (album_ids[i] <= 0) continue;
+            char aurl[320], aerr[64] = "";
+            snprintf(aurl, sizeof(aurl), "%s/album/%d", base, album_ids[i]);
+            size_t alen = 0;
+            uint8_t *araw = http_get_raw(aurl, NULL, 128 * 1024, &alen, NULL, 0, aerr, sizeof(aerr));
+            if (!araw) continue;
+            const char *aj = (const char *)araw;
+            const char *aend = aj + alen;
+            char rd[32] = "";
+            if (j_str_in(aj, aend, "release_date", rd, sizeof(rd))) extract_year(rd, pool[i].m.year);
+            const char *gp = strstr(aj, "\"genres\"");
+            if (gp && gp < aend) j_str_in(gp, aend, "name", pool[i].m.genre, sizeof(pool[i].m.genre));
+            free(araw);
+        }
+        size_t ret = pcnt < max_out ? pcnt : max_out;
+        for (size_t i = 0; i < ret; i++) out[i] = pool[i].m;
+        return ret;
+    } else if (strcasecmp(source, "musicbrainz") == 0) {
+        const char *base = (api_base_override && api_base_override[0]) ? api_base_override : "https://musicbrainz.org";
+        const char *ep = album_mode ? "release" : "recording";
+        const char *arr_key = album_mode ? "\"releases\"" : "\"recordings\"";
+
+        /* Pass 0: Structured Lucene query if artist + album/title are known; otherwise clean plain query
+           (avoiding chained multi-token AND clauses which MusicBrainz Solr rejects with HTTP 503).
+           Local score_candidate() ranks exact artist+album/title matches first. */
+        bool has_struct = (album_mode && ar_clean[0] && al_clean[0]) || (!album_mode && ar_clean[0] && ti_clean[0]);
+        for (int pass = 0; pass < (has_struct ? 2 : 1) && pcnt == 0; pass++) {
+            char mbq[512] = "";
+            if (pass == 0 && has_struct) {
+                if (album_mode) {
+                    char ea[160], eb[200];
+                    lucene_escape(ar_clean, ea, sizeof(ea));
+                    lucene_escape(al_clean, eb, sizeof(eb));
+                    snprintf(mbq, sizeof(mbq), "artist:\"%.150s\" AND release:\"%.190s\"", ea, eb);
+                } else {
+                    char ea[160], et[200];
+                    lucene_escape(ar_clean, ea, sizeof(ea));
+                    lucene_escape(ti_clean, et, sizeof(et));
+                    snprintf(mbq, sizeof(mbq), "artist:\"%.150s\" AND recording:\"%.190s\"", ea, et);
+                }
+            } else {
+                snprintf(mbq, sizeof(mbq), "%.383s", qbuf);
+            }
+            if (!mbq[0]) continue;
+
+            char eq[900], url[1200];
+            url_encode_s(mbq, eq, sizeof(eq));
+            snprintf(url, sizeof(url), "%s/ws/2/%s?query=%.860s&fmt=json&limit=25", base, ep, eq);
+            size_t rlen = 0;
+            uint8_t *raw = http_get_mb_retry(url, &rlen, err_out, esz);
+            if (!raw) return 0;
+
+            const char *ap = strstr((const char *)raw, arr_key);
+            if (ap) ap = strchr(ap, '[');
+            if (ap) {
+                const char *p = ap + 1;
+                while (*p && *p != ']' && pcnt < 32) {
+                    while (*p && *p != '{' && *p != ']') p++;
+                    if (*p != '{') break;
+                    const char *end = find_matching_brace(p);
+                    if (!end) break;
+                    korra_meta_match_t m;
+                    memset(&m, 0, sizeof(m));
+                    snprintf(m.source, sizeof(m.source), "musicbrainz");
+
+                    if (album_mode) {
+                        j_str_in(p, end, "title", m.album, sizeof(m.album));
+                        const char *ac = strstr(p, "\"artist-credit\"");
+                        if (ac && ac < end) j_str_in(ac, end, "name", m.artist, sizeof(m.artist));
+                        snprintf(m.album_artist, sizeof(m.album_artist), "%s", m.artist);
+                        char rd[32] = "";
+                        if (j_str_in(p, end, "date", rd, sizeof(rd))) extract_year(rd, m.year);
+                        char rid[64] = "";
+                        if (j_str_in(p, end, "id", rid, sizeof(rid)) && rid[0])
+                            snprintf(m.cover_url, sizeof(m.cover_url), "https://coverartarchive.org/release/%s/front-500", rid);
+                        const char *tgp = strstr(p, "\"tags\"");
+                        if (tgp && tgp < end) j_str_in(tgp, end, "name", m.genre, sizeof(m.genre));
+                    } else {
+                        j_str_in(p, end, "title", m.title, sizeof(m.title));
+                        const char *ac = strstr(p, "\"artist-credit\"");
+                        if (ac && ac < end) j_str_in(ac, end, "name", m.artist, sizeof(m.artist));
+                        snprintf(m.album_artist, sizeof(m.album_artist), "%s", m.artist);
+                        const char *rel = strstr(p, "\"releases\"");
+                        if (rel && rel < end) {
+                            const char *ro = strchr(rel, '{');
+                            const char *re = ro ? find_matching_brace(ro) : NULL;
+                            if (ro && re && re < end) {
+                                j_str_in(ro, re, "title", m.album, sizeof(m.album));
+                                char rd[32] = "";
+                                if (j_str_in(ro, re, "date", rd, sizeof(rd))) extract_year(rd, m.year);
+                                char rid[64] = "";
+                                if (j_str_in(ro, re, "id", rid, sizeof(rid)) && rid[0])
+                                    snprintf(m.cover_url, sizeof(m.cover_url), "https://coverartarchive.org/release/%s/front-500", rid);
+                                j_int_in(ro, re, "number", &m.track_no);
+                            }
+                        }
+                        const char *tgp = strstr(p, "\"tags\"");
+                        if (tgp && tgp < end) j_str_in(tgp, end, "name", m.genre, sizeof(m.genre));
+                    }
+                    if ((m.title[0] || m.album[0]) && !match_is_dup(pool, pcnt, &m, album_mode)) {
+                        pool[pcnt].m = m;
+                        pool[pcnt].score = score_candidate(qbuf, ar_clean, al_clean, ti_clean, album_mode, &m);
+                        pcnt++;
+                    }
+                    p = end + 1;
+                }
+            }
+            free(raw);
+            if (api_base_override && api_base_override[0]) break;
+            if (pcnt == 0 && pass == 0) {
+                struct timespec ts = { 1, 100000000L };
+                nanosleep(&ts, NULL);
+            }
+        }
+    } else if (strcasecmp(source, "bandcamp") == 0) {
+        const char *base = (api_base_override && api_base_override[0]) ? api_base_override : "https://bandcamp.com";
+        char eq[768], url[1200];
+        url_encode_s(qbuf, eq, sizeof(eq));
+        snprintf(url, sizeof(url), "%s/api/fuzzysearch/2/app_autocomplete?q=%.760s", base, eq);
+        size_t rlen = 0;
+        uint8_t *raw = http_get_raw(url, NULL, 512 * 1024, &rlen, NULL, 0, err_out, esz);
+        if (!raw) return 0;
+
+        long long band_ids[32], album_ids[32];
+        memset(band_ids, 0, sizeof(band_ids));
+        memset(album_ids, 0, sizeof(album_ids));
+
+        const char *ap = strstr((const char *)raw, "\"results\"");
+        if (ap) ap = strchr(ap, '[');
+        if (ap) {
+            const char *p = ap + 1;
+            while (*p && *p != ']' && pcnt < 32) {
+                while (*p && *p != '{' && *p != ']') p++;
+                if (*p != '{') break;
+                const char *end = find_matching_brace(p);
+                if (!end) break;
+
+                char rtype[8] = "";
+                j_str_in(p, end, "type", rtype, sizeof(rtype));
+                if (rtype[0] == 'a' || rtype[0] == 't') {
+                    korra_meta_match_t m;
+                    memset(&m, 0, sizeof(m));
+                    snprintf(m.source, sizeof(m.source), "bandcamp");
+                    char name[192] = "", bname[128] = "", aname[160] = "", img[512] = "";
+                    j_str_in(p, end, "name", name, sizeof(name));
+                    j_str_in(p, end, "band_name", bname, sizeof(bname));
+                    j_str_in(p, end, "album_name", aname, sizeof(aname));
+                    j_str_in(p, end, "img", img, sizeof(img));
+                    if (img[0]) {
+                        char *s3 = strstr(img, "_3.jpg");
+                        if (s3) snprintf(s3, sizeof(img) - (size_t)(s3 - img), "_16.jpg");
+                        snprintf(m.cover_url, sizeof(m.cover_url), "%s", img);
+                    }
+                    snprintf(m.artist, sizeof(m.artist), "%s", bname);
+                    snprintf(m.album_artist, sizeof(m.album_artist), "%s", bname);
+
+                    long long bid = 0, aid = 0, iid = 0;
+                    const char *kp;
+                    if ((kp = strstr(p, "\"band_id\"")) && kp < end && (kp = strchr(kp, ':'))) bid = strtoll(kp + 1, NULL, 10);
+                    if ((kp = strstr(p, "\"album_id\"")) && kp < end && (kp = strchr(kp, ':'))) aid = strtoll(kp + 1, NULL, 10);
+                    if ((kp = strstr(p, "\"id\"")) && kp < end && (kp = strchr(kp, ':'))) iid = strtoll(kp + 1, NULL, 10);
+
+                    if (rtype[0] == 'a') {
+                        snprintf(m.album, sizeof(m.album), "%s", name);
+                        aid = iid;
+                    } else {
+                        snprintf(m.album, sizeof(m.album), "%s", aname[0] ? aname : name);
+                        if (!album_mode) snprintf(m.title, sizeof(m.title), "%s", name);
+                    }
+
+                    if ((m.title[0] || m.album[0]) && !match_is_dup(pool, pcnt, &m, album_mode)) {
+                        pool[pcnt].m = m;
+                        pool[pcnt].score = score_candidate(qbuf, ar_clean, al_clean, ti_clean, album_mode, &m);
+                        if (album_mode && rtype[0] == 'a') pool[pcnt].score += 10;
+                        if (!album_mode && rtype[0] == 't') pool[pcnt].score += 10;
+                        band_ids[pcnt] = bid;
+                        album_ids[pcnt] = aid;
+                        pcnt++;
+                    }
+                }
+                p = end + 1;
+            }
+        }
+        free(raw);
+
+        /* Sort while keeping band_ids & album_ids aligned */
+        for (size_t i = 1; i < pcnt; i++) {
+            scored_match_t km = pool[i];
+            long long kb = band_ids[i], ka = album_ids[i];
+            size_t j = i;
+            while (j > 0 && pool[j - 1].score < km.score) {
+                pool[j] = pool[j - 1];
+                band_ids[j] = band_ids[j - 1];
+                album_ids[j] = album_ids[j - 1];
+                j--;
+            }
+            pool[j] = km;
+            band_ids[j] = kb;
+            album_ids[j] = ka;
+        }
+
+        /* Enrich top 3 Bandcamp albums with exact release year, genre tag & track number */
+        for (size_t i = 0; i < pcnt && i < 3 && i < max_out; i++) {
+            if (band_ids[i] <= 0 || album_ids[i] <= 0) continue;
+            char durl[400], derr[64] = "";
+            snprintf(durl, sizeof(durl), "%s/api/mobile/24/tralbum_details?band_id=%lld&tralbum_type=a&tralbum_id=%lld",
+                     base, band_ids[i], album_ids[i]);
+            size_t dlen = 0;
+            uint8_t *draw = http_get_raw(durl, NULL, 256 * 1024, &dlen, NULL, 0, derr, sizeof(derr));
+            if (!draw) continue;
+            const char *dj = (const char *)draw;
+            const char *dend = dj + dlen;
+            const char *rdp = strstr(dj, "\"release_date\"");
+            if (rdp && rdp < dend) {
+                const char *col = strchr(rdp, ':');
+                if (col) {
+                    long long ts = strtoll(col + 1, NULL, 10);
+                    if (ts > 0 && ts < 4102444800LL) {
+                        time_t tt = (time_t)ts;
+                        struct tm gtm;
+                        if (gmtime_r(&tt, &gtm) && gtm.tm_year + 1900 >= 1900 && gtm.tm_year + 1900 <= 2100)
+                            snprintf(pool[i].m.year, sizeof(pool[i].m.year), "%04d", gtm.tm_year + 1900);
+                    }
+                }
+            }
+            const char *tgp = strstr(dj, "\"tags\"");
+            if (tgp && tgp < dend) {
+                const char *ta = strchr(tgp, '[');
+                if (ta && ta < dend) {
+                    const char *tp = ta + 1;
+                    while (tp < dend && *tp && *tp != ']') {
+                        while (tp < dend && *tp && *tp != '{' && *tp != ']') tp++;
+                        if (tp >= dend || *tp != '{') break;
+                        const char *te = find_matching_brace(tp);
+                        if (!te || te > dend) break;
+                        bool is_loc = false;
+                        const char *lp = strstr(tp, "\"isloc\"");
+                        if (lp && lp < te) {
+                            lp += 7;
+                            while (lp < te && (*lp == ' ' || *lp == '\t' || *lp == ':')) lp++;
+                            if (lp + 4 <= te && strncmp(lp, "true", 4) == 0) is_loc = true;
+                        }
+                        if (!is_loc) {
+                            if (j_str_in(tp, te, "name", pool[i].m.genre, sizeof(pool[i].m.genre)) && pool[i].m.genre[0])
+                                break;
+                        }
+                        tp = te + 1;
+                    }
+                }
+            }
+            if (!album_mode && pool[i].m.title[0]) {
+                const char *trp = strstr(dj, "\"tracks\"");
+                if (trp && trp < dend) {
+                    const char *ta = strchr(trp, '[');
+                    if (ta && ta < dend) {
+                        const char *tp = ta + 1;
+                        while (tp < dend && *tp && *tp != ']') {
+                            while (tp < dend && *tp && *tp != '{' && *tp != ']') tp++;
+                            if (tp >= dend || *tp != '{') break;
+                            const char *te = find_matching_brace(tp);
+                            if (!te || te > dend) break;
+                            char tname[192] = "";
+                            if (j_str_in(tp, te, "title", tname, sizeof(tname)) && strcasecmp(tname, pool[i].m.title) == 0) {
+                                j_int_in(tp, te, "track_num", &pool[i].m.track_no);
+                                break;
+                            }
+                            tp = te + 1;
+                        }
+                    }
+                }
+            }
+            free(draw);
+        }
+        size_t ret = pcnt < max_out ? pcnt : max_out;
+        for (size_t i = 0; i < ret; i++) out[i] = pool[i].m;
+        return ret;
+    } else if (strcasecmp(source, "freedb") == 0 || strcasecmp(source, "gnudb") == 0) {
+        /* GnuDB (official FreeDB CDDB successor): http://gnudb.gnudb.org/~cddb/cddb.cgi */
+        const char *base = (api_base_override && api_base_override[0]) ? api_base_override : "http://gnudb.gnudb.org";
+        char ear[360] = "", eal[360] = "", url[1200];
+        if (ar_clean[0] && (al_clean[0] || ti_clean[0])) {
+            url_encode_s(ar_clean, ear, sizeof(ear));
+            url_encode_s(al_clean[0] ? al_clean : ti_clean, eal, sizeof(eal));
+        } else {
+            url_encode_s(qbuf, ear, sizeof(ear));
+        }
+        snprintf(url, sizeof(url),
+                 "%s/~cddb/cddb.cgi?cmd=search&artist=%.340s&album=%.340s&hello=korra+korraos.local+KorraOS+1.0&proto=6",
+                 base, ear, eal);
+        size_t rlen = 0;
+        uint8_t *raw = http_get_raw(url, NULL, 256 * 1024, &rlen, NULL, 0, err_out, esz);
+        if (!raw) return 0;
+
+        char cats[32][24], discids[32][24];
+        memset(cats, 0, sizeof(cats));
+        memset(discids, 0, sizeof(discids));
+
+        char *save = NULL;
+        bool in_list = false;
+        for (char *line = strtok_r((char *)raw, "\r\n", &save); line && pcnt < 32; line = strtok_r(NULL, "\r\n", &save)) {
+            if (!in_list) {
+                int code = atoi(line);
+                if (code == 200 || code == 210 || code == 211) {
+                    in_list = true;
+                    continue;
+                }
+                if (code == 202) break;
+                continue;
+            }
+            if (strcmp(line, ".") == 0) break;
+            char cat[24] = "", did[24] = "";
+            int consumed = 0;
+            if (sscanf(line, "%23s %23s %n", cat, did, &consumed) == 2 && consumed > 0) {
+                const char *rest = line + consumed;
+                while (*rest == ' ') rest++;
+                korra_meta_match_t m;
+                memset(&m, 0, sizeof(m));
+                snprintf(m.source, sizeof(m.source), "freedb");
+                const char *sl = strstr(rest, " / ");
+                if (sl) {
+                    size_t al = (size_t)(sl - rest);
+                    if (al >= sizeof(m.artist)) al = sizeof(m.artist) - 1;
+                    memcpy(m.artist, rest, al); m.artist[al] = '\0';
+                    snprintf(m.album_artist, sizeof(m.album_artist), "%s", m.artist);
+                    snprintf(m.album, sizeof(m.album), "%.159s", sl + 3);
+                } else {
+                    snprintf(m.album, sizeof(m.album), "%.159s", rest);
+                }
+                snprintf(m.genre, sizeof(m.genre), "%.63s", cat);
+                if ((m.artist[0] || m.album[0]) && !match_is_dup(pool, pcnt, &m, true)) {
+                    pool[pcnt].m = m;
+                    pool[pcnt].score = score_candidate(qbuf, ar_clean, al_clean, ti_clean, true, &m);
+                    snprintf(cats[pcnt], sizeof(cats[pcnt]), "%s", cat);
+                    snprintf(discids[pcnt], sizeof(discids[pcnt]), "%s", did);
+                    pcnt++;
+                }
+            }
+        }
+        free(raw);
+
+        /* Sort keeping cats & discids aligned */
+        for (size_t i = 1; i < pcnt; i++) {
+            scored_match_t km = pool[i];
+            char kc[24], kd[24];
+            memcpy(kc, cats[i], sizeof(kc));
+            memcpy(kd, discids[i], sizeof(kd));
+            size_t j = i;
+            while (j > 0 && pool[j - 1].score < km.score) {
+                pool[j] = pool[j - 1];
+                memcpy(cats[j], cats[j - 1], sizeof(kc));
+                memcpy(discids[j], discids[j - 1], sizeof(kd));
+                j--;
+            }
+            pool[j] = km;
+            memcpy(cats[j], kc, sizeof(kc));
+            memcpy(discids[j], kd, sizeof(kd));
+        }
+
+        /* Read full CDDB record for top 3 matches to get exact DYEAR, DGENRE, and matching track title */
+        for (size_t i = 0; i < pcnt && i < 3 && i < max_out; i++) {
+            if (!cats[i][0] || !discids[i][0]) continue;
+            char rurl[400], rerr[64] = "";
+            snprintf(rurl, sizeof(rurl),
+                     "%.240s/~cddb/cddb.cgi?cmd=cddb+read+%.23s+%.23s&hello=korra+korraos.local+KorraOS+1.0&proto=6",
+                     base, cats[i], discids[i]);
+            size_t dlen = 0;
+            uint8_t *draw = http_get_raw(rurl, NULL, 128 * 1024, &dlen, NULL, 0, rerr, sizeof(rerr));
+            if (!draw) continue;
+            char *lsave = NULL;
+            for (char *ln = strtok_r((char *)draw, "\r\n", &lsave); ln; ln = strtok_r(NULL, "\r\n", &lsave)) {
+                if (strncmp(ln, "DYEAR=", 6) == 0) extract_year(ln + 6, pool[i].m.year);
+                else if (strncmp(ln, "DGENRE=", 7) == 0 && ln[7]) snprintf(pool[i].m.genre, sizeof(pool[i].m.genre), "%.63s", ln + 7);
+                else if (!album_mode && strncmp(ln, "TTITLE", 6) == 0) {
+                    char *eqp = strchr(ln + 6, '=');
+                    if (eqp && eqp[1]) {
+                        int tnum = atoi(ln + 6) + 1;
+                        const char *tn = eqp + 1;
+                        if (ti_clean[0] && strcasestr(tn, ti_clean)) {
+                            snprintf(pool[i].m.title, sizeof(pool[i].m.title), "%.191s", tn);
+                            pool[i].m.track_no = tnum;
+                        }
+                    }
+                }
+            }
+            free(draw);
+        }
+        size_t ret = pcnt < max_out ? pcnt : max_out;
+        for (size_t i = 0; i < ret; i++) out[i] = pool[i].m;
+        return ret;
+    } else if (strcasecmp(source, "discogs") == 0) {
+        const char *base = (api_base_override && api_base_override[0]) ? api_base_override : "https://api.discogs.com";
+        char eq[768], url[1200], hdr[320] = "";
+        if (ar_clean[0] && (al_clean[0] || ti_clean[0])) {
+            char ear[300], erl[360];
+            url_encode_s(ar_clean, ear, sizeof(ear));
+            url_encode_s(al_clean[0] ? al_clean : ti_clean, erl, sizeof(erl));
+            snprintf(url, sizeof(url), "%s/database/search?artist=%.280s&release_title=%.340s&type=release&per_page=15", base, ear, erl);
+        } else {
+            url_encode_s(qbuf, eq, sizeof(eq));
+            snprintf(url, sizeof(url), "%s/database/search?q=%.760s&type=release&per_page=15", base, eq);
+        }
+        if (discogs_token && discogs_token[0])
+            snprintf(hdr, sizeof(hdr), "Authorization: Discogs token=%s\r\n", discogs_token);
+        size_t rlen = 0;
+        uint8_t *raw = http_get_raw(url, hdr[0] ? hdr : NULL, 512 * 1024, &rlen, NULL, 0, err_out, esz);
+        if (!raw) {
+            if (strcmp(err_out, "http_401") == 0)
+                snprintf(err_out, esz, "%s", (discogs_token && discogs_token[0]) ? "discogs_invalid_token" : "discogs_token_required");
+            return 0;
+        }
+        const char *ap = strstr((const char *)raw, "\"results\"");
+        if (ap) ap = strchr(ap, '[');
+        if (ap) {
+            const char *p = ap + 1;
+            while (*p && *p != ']' && pcnt < 32) {
+                while (*p && *p != '{' && *p != ']') p++;
+                if (*p != '{') break;
+                const char *end = find_matching_brace(p);
+                if (!end) break;
+                korra_meta_match_t m;
+                memset(&m, 0, sizeof(m));
+                snprintf(m.source, sizeof(m.source), "discogs");
                 char full_t[256] = "";
                 j_str_in(p, end, "title", full_t, sizeof(full_t));
                 char *sep = strstr(full_t, " - ");
                 if (sep) {
                     *sep = '\0';
-                    snprintf(m->artist, sizeof(m->artist), "%s", full_t);
-                    snprintf(m->album_artist, sizeof(m->album_artist), "%s", full_t);
-                    snprintf(m->album, sizeof(m->album), "%s", sep + 3);
+                    snprintf(m.artist, sizeof(m.artist), "%s", full_t);
+                    snprintf(m.album_artist, sizeof(m.album_artist), "%s", full_t);
+                    snprintf(m.album, sizeof(m.album), "%s", sep + 3);
                 } else {
-                    snprintf(m->album, sizeof(m->album), "%s", full_t);
+                    snprintf(m.album, sizeof(m.album), "%s", full_t);
                 }
                 char yr[16] = "";
-                if (j_str_in(p, end, "year", yr, sizeof(yr))) extract_year(yr, m->year);
+                if (j_str_in(p, end, "year", yr, sizeof(yr))) extract_year(yr, m.year);
                 else {
-                    int yi = 0; if (j_int_in(p, end, "year", &yi) && yi > 1900 && yi < 2100) snprintf(m->year, sizeof(m->year), "%d", yi);
+                    int yi = 0;
+                    if (j_int_in(p, end, "year", &yi) && yi > 1900 && yi < 2100) snprintf(m.year, sizeof(m.year), "%d", yi);
                 }
                 const char *gp = strstr(p, "\"genre\"");
                 if (gp && gp < end) {
@@ -2169,17 +2806,27 @@ size_t korra_music_lookup(const char *source, const char *query,
                     const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
                     if (q1 && q2 && q2 < end) {
                         size_t gl = (size_t)(q2 - q1 - 1);
-                        if (gl >= sizeof(m->genre)) gl = sizeof(m->genre) - 1;
-                        memcpy(m->genre, q1 + 1, gl); m->genre[gl] = '\0';
+                        if (gl >= sizeof(m.genre)) gl = sizeof(m.genre) - 1;
+                        memcpy(m.genre, q1 + 1, gl); m.genre[gl] = '\0';
                     }
                 }
-                j_str_in(p, end, "cover_image", m->cover_url, sizeof(m->cover_url));
+                j_str_in(p, end, "cover_image", m.cover_url, sizeof(m.cover_url));
+                if ((m.title[0] || m.album[0]) && !match_is_dup(pool, pcnt, &m, true)) {
+                    pool[pcnt].m = m;
+                    pool[pcnt].score = score_candidate(qbuf, ar_clean, al_clean, ti_clean, true, &m);
+                    pcnt++;
+                }
+                p = end + 1;
             }
-            if (m->title[0] || m->album[0]) cnt++;
-            p = end + 1;
         }
+        free(raw);
+    } else {
+        snprintf(err_out, esz, "unknown_source");
+        return 0;
     }
 
-    free(raw);
-    return cnt;
+    if (pcnt > 1) qsort(pool, pcnt, sizeof(scored_match_t), cmp_scored_desc);
+    size_t ret = pcnt < max_out ? pcnt : max_out;
+    for (size_t i = 0; i < ret; i++) out[i] = pool[i].m;
+    return ret;
 }
