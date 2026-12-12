@@ -34,6 +34,7 @@
       <button data-tab="network" data-i18n="nav_network">Network</button>
       <button data-tab="import" data-i18n="nav_import">SD / USB Import</button>
       <button data-tab="slsk" data-i18n="nav_slsk">Soulseek P2P</button>
+      <button data-tab="books" data-i18n="nav_books">Books &amp; OPDS</button>
       <button data-tab="system" data-i18n="nav_system">System &amp; ZRAM</button>
     </nav>
     <div class="sidebar-foot">
@@ -359,6 +360,57 @@
             <span id="slsk-cfg-msg" class="muted"></span>
           </form>
         </div>
+      </div>
+    </section>
+
+    <section id="tab-books" class="tab">
+      <div class="slsk-bar">
+        <div class="top-pills">
+          <span id="books-pill-cnt" class="pill">0 books</span>
+          <span id="books-pill-auth" class="pill">0 authors</span>
+          <span id="books-pill-sz" class="pill">0 MiB</span>
+          <span id="books-pill-opds" class="pill">OPDS</span>
+        </div>
+        <div class="actions">
+          <label class="btn primary sm"><span data-i18n="btn_books_upload">Upload Book</span><input id="books-upload" type="file" accept=".epub,.fb2,.zip,.pdf,.cbz,.mobi,.azw3,.djvu" hidden></label>
+          <button id="btn-books-rescan" type="button" class="btn sm" data-i18n="btn_books_rescan">Rescan</button>
+          <button id="btn-books-cfg-toggle" type="button" class="btn sm ghost" data-i18n="btn_books_settings">OPDS &amp; Settings</button>
+        </div>
+      </div>
+
+      <div id="books-cfg-wrap" class="card hidden" style="margin-bottom:12px">
+        <div class="card-h" data-i18n="books_cfg_title">OPDS 1.2 Catalog &amp; KOReader Sync</div>
+        <div id="books-endpoints" class="kv" style="margin-bottom:10px"></div>
+        <form id="books-cfg-form">
+          <label class="field"><span data-i18n="books_dir_lbl">Books Folder</span><input id="books-dir" type="text" value="/mnt/data/Books"></label>
+          <label class="row"><input id="books-opds-en" type="checkbox" checked> <span data-i18n="books_opds_lbl">Enable OPDS 1.2 Catalog (/opds) — Basic Auth (admin)</span></label>
+          <label class="row"><input id="books-ks-en" type="checkbox" checked> <span data-i18n="books_ks_lbl">Enable KOReader Progress Sync Server (/koreader)</span></label>
+          <div class="actions" style="margin-top:8px">
+            <button type="submit" class="btn primary sm" data-i18n="btn_slsk_save">Save &amp; Apply</button>
+            <span id="books-cfg-msg" class="muted"></span>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="actions" style="margin-bottom:10px;flex-wrap:wrap">
+          <input id="books-search" type="text" placeholder="Search title, author, series..." style="flex:2;min-width:180px">
+          <select id="books-fmt" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+            <option value="">All formats</option>
+            <option value="epub">EPUB</option>
+            <option value="fb2">FB2</option>
+            <option value="pdf">PDF</option>
+            <option value="cbz">CBZ</option>
+            <option value="mobi">MOBI</option>
+          </select>
+          <select id="books-sort" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+            <option value="title">A–Z</option>
+            <option value="recent">Recent</option>
+          </select>
+          <span id="books-msg" class="muted"></span>
+        </div>
+        <div id="books-grid" class="book-grid"></div>
+        <div id="books-pager" class="actions" style="margin-top:12px;justify-content:center"></div>
       </div>
     </section>
 

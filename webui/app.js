@@ -3,7 +3,7 @@
     en: {
       login_sub: 'Portable NAS · WD My Passport Wireless SSD', sign_in: 'Sign In',
       nav_dashboard: 'Dashboard', nav_files: 'Files', nav_storage: 'Storage',
-      nav_network: 'Network', nav_import: 'SD / USB Import', nav_slsk: 'Soulseek P2P', nav_system: 'System & ZRAM',
+      nav_network: 'Network', nav_import: 'SD / USB Import', nav_slsk: 'Soulseek P2P', nav_books: 'Books & OPDS', nav_system: 'System & ZRAM',
       theme_toggle: 'Theme', card_cpu: 'CPU & Load', card_ram: 'Memory (RAM)',
       card_storage: 'SSD Storage', card_power: 'Battery & Thermal', card_zram: 'ZRAM & Swap',
       card_net: 'Network I/O', btn_up: 'Up', btn_mkdir: 'New Folder', btn_upload: 'Upload',
@@ -49,6 +49,10 @@
       slsk_wish_title: 'Wishlist Search (Auto-Polling)', btn_slsk_wish_add: 'Add to Wishlist',
       slsk_browse_title: 'Browse User Shares', btn_slsk_browse: 'Browse Shares',
       slsk_pm_title: 'Private Messages (User-to-User)', slsk_pm_user: 'Recipient Username', btn_send: 'Send',
+      btn_books_upload: 'Upload Book', btn_books_rescan: 'Rescan', btn_books_settings: 'OPDS & Settings',
+      books_cfg_title: 'OPDS 1.2 Catalog & KOReader Sync', books_dir_lbl: 'Books Folder',
+      books_opds_lbl: 'Enable OPDS 1.2 Catalog (/opds) — Basic Auth (admin)',
+      books_ks_lbl: 'Enable KOReader Progress Sync Server (/koreader)',
       ota_title: 'Backup & Firmware Update (OTA)',
       ota_hint: 'Download /config/korraos backup or stage a verified rootfs.tar.gz for transactional Slot-B update.',
       btn_backup: 'Download Config Backup (.tar.gz)', ota_file: 'Firmware Image (rootfs.tar.gz)',
@@ -59,7 +63,7 @@
     ru: {
       login_sub: 'Портативный NAS · WD My Passport Wireless SSD', sign_in: 'Войти',
       nav_dashboard: 'Панель', nav_files: 'Файлы', nav_storage: 'Накопитель',
-      nav_network: 'Сеть', nav_import: 'Импорт SD / USB', nav_slsk: 'Soulseek P2P', nav_system: 'Система и ZRAM',
+      nav_network: 'Сеть', nav_import: 'Импорт SD / USB', nav_slsk: 'Soulseek P2P', nav_books: 'Книги и OPDS', nav_system: 'Система и ZRAM',
       theme_toggle: 'Тема', card_cpu: 'Процессор и нагрузка', card_ram: 'Оперативная память',
       card_storage: 'SSD Накопитель', card_power: 'Батарея и температура', card_zram: 'ZRAM и Swap',
       card_net: 'Сетевой трафик', btn_up: 'Наверх', btn_mkdir: 'Новая папка', btn_upload: 'Загрузить',
@@ -105,6 +109,10 @@
       slsk_wish_title: 'Список желаний (Wishlist Search)', btn_slsk_wish_add: 'Добавить в Wishlist',
       slsk_browse_title: 'Просмотр шары пользователя', btn_slsk_browse: 'Открыть шару',
       slsk_pm_title: 'Личные сообщения (между пользователями)', slsk_pm_user: 'Получатель (логин)', btn_send: 'Отправить',
+      btn_books_upload: 'Загрузить книгу', btn_books_rescan: 'Пересканировать', btn_books_settings: 'OPDS и настройки',
+      books_cfg_title: 'Каталог OPDS 1.2 и синхронизация KOReader', books_dir_lbl: 'Папка с книгами',
+      books_opds_lbl: 'Включить каталог OPDS 1.2 (/opds) — логин admin',
+      books_ks_lbl: 'Включить сервер синхронизации KOReader (/koreader)',
       ota_title: 'Бэкап и обновление прошивки (OTA)',
       ota_hint: 'Скачайте бэкап /config/korraos или загрузите rootfs.tar.gz для транзакционного обновления слота B.',
       btn_backup: 'Скачать бэкап конфига (.tar.gz)', ota_file: 'Образ прошивки (rootfs.tar.gz)',
@@ -277,6 +285,7 @@
       } else {
         stopSlskAuto();
       }
+      if (tab === 'books') { refreshBooksStatus(); loadBooks(0); }
       if (tab === 'system') { refreshMemory(); refreshServices(); refreshSsh(); refreshTls(); refreshSmb(); }
     };
   });
@@ -1180,6 +1189,179 @@
     } else {
       $('slsk-search-msg').textContent = `${tr('Error', 'Ошибка')}: ${res.error || 'offline'}`;
     }
+  };
+
+  /* ---- Books Library & OPDS ---- */
+  let booksOffset = 0;
+  let booksScanPoll = null;
+  async function refreshBooksStatus() {
+    try {
+      const d = await api('/api/books/status');
+      if (!d || !d.ok) return;
+      $('books-pill-cnt').textContent = `${d.total_books || 0} ${tr('books', 'книг')}`;
+      $('books-pill-auth').textContent = `${d.total_authors || 0} ${tr('authors', 'авторов')}`;
+      $('books-pill-sz').textContent = fmtBytes(d.total_bytes || 0);
+      $('books-pill-opds').textContent = d.opds_enabled ? 'OPDS ✓' : 'OPDS ✕';
+      $('books-pill-opds').className = 'pill ' + (d.opds_enabled ? 'ok-txt' : '');
+      if (d.books_dir) $('books-dir').value = d.books_dir;
+      $('books-opds-en').checked = !!d.opds_enabled;
+      $('books-ks-en').checked = !!d.kosync_enabled;
+      const base = location.origin;
+      fillKv($('books-endpoints'), [
+        [tr('OPDS 1.2 URL (KOReader, Moon+, PocketBook)', 'URL каталога OPDS 1.2 (KOReader, Moon+, PocketBook)'), `${base}/opds`, d.opds_enabled ? 'ok-txt' : ''],
+        [tr('OPDS Login', 'Логин OPDS'), `admin + ${tr('KorraOS Web UI password', 'пароль от Web UI KorraOS')}`, ''],
+        [tr('KOReader Sync Server URL', 'Сервер синхронизации KOReader'), `${base}/koreader`, d.kosync_enabled ? 'ok-txt' : ''],
+      ]);
+      if (d.scanning) {
+        $('books-msg').textContent = tr('Scanning books...', 'Сканирование книг...');
+        if (!booksScanPoll) {
+          booksScanPoll = setInterval(async () => {
+            const s2 = await api('/api/books/status');
+            if (!s2.scanning) {
+              clearInterval(booksScanPoll); booksScanPoll = null;
+              refreshBooksStatus(); loadBooks(0);
+            }
+          }, 1500);
+        }
+      }
+    } catch (_) {}
+  }
+  async function loadBooks(offset = 0) {
+    booksOffset = offset;
+    const q = ($('books-search').value || '').trim();
+    const fmt = $('books-fmt').value || '';
+    const sort = $('books-sort').value || 'title';
+    const qs = `?offset=${offset}&limit=36&sort=${encodeURIComponent(sort)}`
+      + (q ? `&q=${encodeURIComponent(q)}` : '')
+      + (fmt ? `&fmt=${encodeURIComponent(fmt)}` : '');
+    try {
+      const d = await api(`/api/books/list${qs}`);
+      const grid = $('books-grid');
+      grid.textContent = '';
+      const list = d.books || [];
+      $('books-msg').textContent = `${d.total || 0} ${tr('books', 'книг')}`;
+      if (!list.length) {
+        const emp = document.createElement('div');
+        emp.className = 'muted';
+        emp.textContent = tr('No books found. Upload EPUB/FB2/PDF/CBZ or copy files to /mnt/data/Books and click Rescan.',
+                             'Книг не найдено. Загрузите EPUB/FB2/PDF/CBZ или скопируйте файлы в /mnt/data/Books и нажмите «Пересканировать».');
+        grid.appendChild(emp);
+      } else {
+        list.forEach((b) => {
+          const card = document.createElement('div');
+          card.className = 'book-card';
+          const cov = document.createElement('div');
+          cov.className = 'book-cov';
+          if (b.has_cover) {
+            const img = document.createElement('img');
+            img.loading = 'lazy';
+            img.src = `/api/books/cover?id=${b.id}`;
+            img.alt = b.title;
+            cov.appendChild(img);
+          } else {
+            const fb = document.createElement('div');
+            fb.className = 'book-cov-fb';
+            const bt = document.createElement('b'); bt.textContent = b.title;
+            const ba = document.createElement('span'); ba.textContent = b.author;
+            fb.append(bt, ba);
+            cov.appendChild(fb);
+          }
+          const fmtTag = document.createElement('span');
+          fmtTag.className = 'book-fmt';
+          fmtTag.textContent = b.fmt;
+          cov.appendChild(fmtTag);
+
+          const info = document.createElement('div');
+          info.className = 'book-info';
+          const tEl = document.createElement('div'); tEl.className = 'book-title'; tEl.textContent = b.title; tEl.title = b.title;
+          const aEl = document.createElement('div'); aEl.className = 'book-author'; aEl.textContent = b.author; aEl.title = b.author;
+          info.append(tEl, aEl);
+          if (b.series) {
+            const sEl = document.createElement('div'); sEl.className = 'book-series'; sEl.textContent = b.series; sEl.title = b.series;
+            info.appendChild(sEl);
+          }
+          const foot = document.createElement('div');
+          foot.className = 'book-foot';
+          const szEl = document.createElement('span'); szEl.className = 'muted'; szEl.style.fontSize = '11px'; szEl.textContent = fmtBytes(b.size);
+          const acts = document.createElement('div'); acts.className = 'actions';
+          const dl = document.createElement('a');
+          dl.className = 'btn primary sm';
+          dl.href = `/api/books/download?id=${b.id}`;
+          dl.textContent = '↓';
+          dl.title = tr('Download', 'Скачать');
+          const del = document.createElement('button');
+          del.type = 'button'; del.className = 'btn ghost sm'; del.textContent = '×';
+          del.title = tr('Delete', 'Удалить');
+          del.onclick = async () => {
+            if (!confirm(`${tr('Delete book', 'Удалить книгу')} "${b.title}"?`)) return;
+            await api('/api/books/delete', { method: 'POST', body: JSON.stringify({ id: b.id }) });
+            setTimeout(() => { refreshBooksStatus(); loadBooks(booksOffset); }, 600);
+          };
+          acts.append(dl, del);
+          foot.append(szEl, acts);
+          info.appendChild(foot);
+          card.append(cov, info);
+          grid.appendChild(card);
+        });
+      }
+      const pager = $('books-pager');
+      pager.textContent = '';
+      if (offset > 0) {
+        const prev = document.createElement('button');
+        prev.type = 'button'; prev.className = 'btn sm ghost'; prev.textContent = '← ' + tr('Prev', 'Назад');
+        prev.onclick = () => loadBooks(Math.max(0, offset - 36));
+        pager.appendChild(prev);
+      }
+      if (offset + list.length < (d.total || 0)) {
+        const nxt = document.createElement('button');
+        nxt.type = 'button'; nxt.className = 'btn sm ghost'; nxt.textContent = tr('Next', 'Вперёд') + ' →';
+        nxt.onclick = () => loadBooks(offset + 36);
+        pager.appendChild(nxt);
+      }
+    } catch (_) {}
+  }
+  $('btn-books-cfg-toggle').onclick = () => { $('books-cfg-wrap').classList.toggle('hidden'); };
+  $('btn-books-rescan').onclick = async () => {
+    $('books-msg').textContent = tr('Scanning books...', 'Сканирование книг...');
+    await api('/api/books/rescan', { method: 'POST', body: '{}' });
+    refreshBooksStatus();
+  };
+  let booksSearchDeb = null;
+  $('books-search').oninput = () => {
+    clearTimeout(booksSearchDeb);
+    booksSearchDeb = setTimeout(() => loadBooks(0), 220);
+  };
+  $('books-fmt').onchange = () => loadBooks(0);
+  $('books-sort').onchange = () => loadBooks(0);
+  $('books-cfg-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const res = await api('/api/books/config', {
+      method: 'POST',
+      body: JSON.stringify({
+        books_dir: $('books-dir').value.trim(),
+        opds_enabled: $('books-opds-en').checked ? 1 : 0,
+        kosync_enabled: $('books-ks-en').checked ? 1 : 0,
+      })
+    });
+    $('books-cfg-msg').textContent = res.ok ? tr('Saved.', 'Сохранено.') : `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
+    if (res.ok) { refreshBooksStatus(); setTimeout(() => loadBooks(0), 800); }
+  };
+  $('books-upload').onchange = (ev) => {
+    const f = ev.target.files[0];
+    if (!f) return;
+    $('books-msg').textContent = `${tr('Uploading', 'Загрузка')} ${f.name}...`;
+    const xhr = new XMLHttpRequest();
+    xhr.onload = () => {
+      ev.target.value = '';
+      try {
+        const res = JSON.parse(xhr.responseText);
+        $('books-msg').textContent = res.ok ? tr('Uploaded, scanning...', 'Загружено, сканирование...') : `${tr('Error', 'Ошибка')}: ${res.error || 'upload_failed'}`;
+      } catch (_) {}
+      refreshBooksStatus();
+      setTimeout(() => { refreshBooksStatus(); loadBooks(0); }, 1200);
+    };
+    xhr.open('POST', `/api/books/upload?name=${encodeURIComponent(f.name)}`);
+    xhr.send(f);
   };
 
   $('ota-form').onsubmit = (ev) => {

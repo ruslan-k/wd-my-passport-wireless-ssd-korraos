@@ -19,10 +19,11 @@ jobs:
           make -C src/korra-slskd all
           python3 tests/test_korra_slskd.py
           make -C src/korra-slskd clean
-      - name: Build and test korra-webd + Web UI
+      - name: Build and test korra-webd + Web UI + Books/OPDS/KOReader Sync
         run: |
           make -C src/korra-webd all
           python3 tests/test_korra_webd.py
+          python3 tests/test_korra_books.py
           make -C src/korra-webd clean
       - name: Validate shell scripts syntax
         run: |

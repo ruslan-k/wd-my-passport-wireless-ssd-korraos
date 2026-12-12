@@ -83,6 +83,19 @@ body { margin: 0; font: 14px/1.45 system-ui, -apple-system, sans-serif; backgrou
 .t-bar { height: 5px; background: var(--panel-2); border-radius: 999px; overflow: hidden; margin-top: 4px; max-width: 240px; }
 .t-bar-fill { height: 100%; background: var(--accent); transition: width 0.25s ease; }
 .t-bar-fill.done { background: var(--ok); }
+.book-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(165px, 1fr)); gap: 12px; }
+.book-card { background: var(--panel-2); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; }
+.book-cov { aspect-ratio: 2 / 3; background: linear-gradient(145deg, #1d2738, #121824); position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.book-cov img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.book-cov-fb { padding: 12px; text-align: center; display: flex; flex-direction: column; gap: 6px; color: #dbe7ff; }
+.book-cov-fb b { font-size: 13px; line-height: 1.25; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+.book-cov-fb span { font-size: 11px; opacity: 0.75; }
+.book-fmt { position: absolute; top: 7px; right: 7px; background: rgba(15, 20, 32, 0.85); color: #fff; font-size: 10px; font-weight: 700; text-transform: uppercase; padding: 2px 6px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.16); }
+.book-info { padding: 9px 10px; display: flex; flex-direction: column; gap: 3px; flex: 1; }
+.book-title { font-weight: 600; font-size: 13px; line-height: 1.25; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.book-author { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.book-series { font-size: 11px; color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.book-foot { display: flex; align-items: center; justify-content: space-between; gap: 4px; margin-top: auto; padding-top: 6px; }
 @media (max-width: 720px) {
   .app { flex-direction: column; }
   .sidebar { width: 100%; border-right: 0; border-bottom: 1px solid var(--border); }

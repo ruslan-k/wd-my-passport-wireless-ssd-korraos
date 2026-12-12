@@ -41,6 +41,7 @@
 #include <gnutls/gnutls.h>
 #include <gnutls/x509.h>
 #endif
+#include "korra_books.h"
 
 #define MAX_REQ_HDR   16384
 #define IO_BUF_SZ     65536
@@ -1307,7 +1308,7 @@ static void handle_system_backup(int fd) {
     /* Exclude private host keys, TLS private keys, Soulseek credentials, password hashes, Samba secret DB, and OTA staging */
     char *argv[] = {
         "/bin/sh", "-c",
-        "umask 077; tar -cf - -C \"$1\" --exclude=ota --exclude=tls --exclude=slsk --exclude=dropbear --exclude=samba --exclude=auth.hash --exclude=.auth.hash.tmp --exclude=msg.sock . 2>/dev/null | gzip -c > \"$2\"",
+        "umask 077; tar -cf - -C \"$1\" --exclude=ota --exclude=tls --exclude=slsk --exclude=books/kosync_users.conf --exclude=dropbear --exclude=samba --exclude=auth.hash --exclude=.auth.hash.tmp --exclude=msg.sock . 2>/dev/null | gzip -c > \"$2\"",
         "_", g_cfg_dir, tmp, NULL
     };
     char dummy[64];
@@ -1967,6 +1968,887 @@ static bool tls_save_conf(bool force_https) {
     return true;
 }
 
+/* ---- Native Books Library, OPDS 1.2 & KOReader Sync ---- */
+
+typedef struct {
+    char books_dir[256];
+    int  opds_enabled;
+    int  kosync_enabled;
+} web_books_cfg_t;
+
+static pid_t g_books_scan_pid = -1;
+
+static void web_books_cache_dir(char *out, size_t osz) {
+    snprintf(out, osz, "%s/.korraos/books", g_data_root);
+}
+
+static void web_books_cfg_load(web_books_cfg_t *c) {
+    memset(c, 0, sizeof(*c));
+    snprintf(c->books_dir, sizeof(c->books_dir), "%.240s/Books", g_data_root);
+    c->opds_enabled = 1;
+    c->kosync_enabled = 1;
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/books/books.conf", g_cfg_dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[384];
+    while (fgets(line, sizeof(line), f)) {
+        size_t n = strlen(line);
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char *k = line, *v = eq + 1;
+        if (strcmp(k, "BOOKS_DIR") == 0 && v[0]) snprintf(c->books_dir, sizeof(c->books_dir), "%.255s", v);
+        else if (strcmp(k, "BOOKS_OPDS") == 0)   c->opds_enabled = atoi(v) ? 1 : 0;
+        else if (strcmp(k, "BOOKS_KOSYNC") == 0) c->kosync_enabled = atoi(v) ? 1 : 0;
+    }
+    fclose(f);
+}
+
+static bool books_is_scanning(void) {
+    if (g_books_scan_pid <= 0) return false;
+    int st = 0;
+    pid_t r = waitpid(g_books_scan_pid, &st, WNOHANG);
+    if (r == g_books_scan_pid || (r < 0 && errno == ECHILD)) {
+        g_books_scan_pid = -1;
+        return false;
+    }
+    return true;
+}
+
+static void books_trigger_scan(void) {
+    if (books_is_scanning()) return;
+    web_books_cfg_t c;
+    web_books_cfg_load(&c);
+    char cache_dir[540];
+    web_books_cache_dir(cache_dir, sizeof(cache_dir));
+    pid_t pid = fork();
+    if (pid == 0) {
+        close_extra_fds();
+        bool ok = korra_books_scan_build(c.books_dir, cache_dir);
+        _exit(ok ? 0 : 1);
+    } else if (pid > 0) {
+        g_books_scan_pid = pid;
+    }
+}
+
+static bool extract_header_val(const char *hdrs, const char *name, char *out, size_t osz) {
+    char pat[80];
+    snprintf(pat, sizeof(pat), "\r\n%s:", name);
+    const char *p = strcasestr(hdrs, pat);
+    if (!p) return false;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t') p++;
+    const char *eol = strstr(p, "\r\n");
+    size_t len = eol ? (size_t)(eol - p) : strlen(p);
+    while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
+    if (len == 0 || len >= osz) return false;
+    memcpy(out, p, len);
+    out[len] = '\0';
+    return true;
+}
+
+static size_t web_b64_decode(const char *in, char *out, size_t osz) {
+    static const int8_t T[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    uint32_t acc = 0;
+    int bits = 0;
+    size_t w = 0;
+    for (size_t i = 0; in[i] && w + 1 < osz; i++) {
+        int8_t v = T[(unsigned char)in[i]];
+        if (v < 0) continue;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out[w++] = (char)((acc >> bits) & 0xFF);
+        }
+    }
+    out[w] = '\0';
+    return w;
+}
+
+static bool check_basic_or_cookie_auth(const char *hdrs, uint32_t peer_ip, bool *rate_limited) {
+    if (rate_limited) *rate_limited = false;
+    if (is_authenticated(hdrs)) return true;
+    char auth[256] = "";
+    if (!extract_header_val(hdrs, "Authorization", auth, sizeof(auth))) return false;
+    if (strncasecmp(auth, "Basic ", 6) != 0) return false;
+    time_t now = time(NULL);
+    login_rate_t *lr = get_login_slot(peer_ip);
+    if (lr->locked_until > now) {
+        if (rate_limited) *rate_limited = true;
+        return false;
+    }
+    char dec[200] = "";
+    web_b64_decode(auth + 6, dec, sizeof(dec));
+    char *colon = strchr(dec, ':');
+    bool ok = false;
+    if (colon) {
+        *colon = '\0';
+        ok = (strcmp(dec, "admin") == 0 && verify_password(colon + 1));
+    }
+    secure_zero(dec, sizeof(dec));
+    secure_zero(auth, sizeof(auth));
+    if (!ok) {
+        if (now - lr->window_start > LOGIN_WINDOW_S) { lr->window_start = now; lr->fails = 0; }
+        lr->fails++;
+        if (lr->fails >= LOGIN_MAX_FAILS) { lr->locked_until = now + LOGIN_LOCKOUT_S; lr->fails = 0; }
+        return false;
+    }
+    lr->fails = 0; lr->locked_until = 0; lr->window_start = 0;
+    return true;
+}
+
+static void url_encode_str(const char *in, char *out, size_t osz) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t w = 0;
+    for (const unsigned char *p = (const unsigned char *)in; *p && w + 4 < osz; p++) {
+        if (isalnum(*p) || *p == '-' || *p == '_' || *p == '.' || *p == '~') {
+            out[w++] = (char)*p;
+        } else {
+            out[w++] = '%';
+            out[w++] = hex[*p >> 4];
+            out[w++] = hex[*p & 0x0F];
+        }
+    }
+    out[w] = '\0';
+}
+
+static bool sb_append(char **buf, size_t *len, size_t *cap, const char *s, size_t slen) {
+    if (*len + slen + 1 > *cap) {
+        size_t nc = *cap ? *cap * 2 : 8192;
+        while (nc < *len + slen + 1) nc *= 2;
+        if (nc > 512 * 1024) return false;
+        char *nb = realloc(*buf, nc);
+        if (!nb) return false;
+        *buf = nb;
+        *cap = nc;
+    }
+    memcpy(*buf + *len, s, slen);
+    *len += slen;
+    (*buf)[*len] = '\0';
+    return true;
+}
+
+static void sb_puts(char **buf, size_t *len, size_t *cap, const char *s) {
+    (void)sb_append(buf, len, cap, s, strlen(s));
+}
+
+static void handle_books_status(int fd) {
+    web_books_cfg_t c;
+    web_books_cfg_load(&c);
+    char cache_dir[540], ed[540];
+    web_books_cache_dir(cache_dir, sizeof(cache_dir));
+    korra_books_stats_t st;
+    (void)korra_books_get_stats(cache_dir, &st);
+    json_escape(c.books_dir, ed, sizeof(ed));
+    char out[1280];
+    snprintf(out, sizeof(out),
+        "{\"ok\":true,\"books_dir\":\"%s\",\"opds_enabled\":%s,\"kosync_enabled\":%s,"
+        "\"scanning\":%s,\"total_books\":%u,\"total_authors\":%u,\"total_bytes\":%llu,"
+        "\"built_at\":%lld,\"formats\":{\"epub\":%u,\"fb2\":%u,\"pdf\":%u,\"cbz\":%u,\"other\":%u}}",
+        ed, c.opds_enabled ? "true" : "false", c.kosync_enabled ? "true" : "false",
+        books_is_scanning() ? "true" : "false",
+        st.total_books, st.total_authors, (unsigned long long)st.total_bytes, (long long)st.built_at,
+        st.fmt_epub, st.fmt_fb2, st.fmt_pdf, st.fmt_cbz, st.fmt_other);
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_books_config(int fd, const char *body) {
+    web_books_cfg_t c;
+    web_books_cfg_load(&c);
+    char old_dir[256];
+    snprintf(old_dir, sizeof(old_dir), "%s", c.books_dir);
+    long iv = 0;
+    if (json_get_int(body, "opds_enabled", &iv))   c.opds_enabled = iv ? 1 : 0;
+    if (json_get_int(body, "kosync_enabled", &iv)) c.kosync_enabled = iv ? 1 : 0;
+    char tmp_s[256];
+    if (json_get_str(body, "books_dir", tmp_s, sizeof(tmp_s)) && tmp_s[0])
+        snprintf(c.books_dir, sizeof(c.books_dir), "%.255s", tmp_s);
+    if (c.books_dir[0] != '/' || !slsk_str_safe(c.books_dir, true)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_books_dir\"}");
+        return;
+    }
+    char dir[544], path[600], tmp[620];
+    snprintf(dir, sizeof(dir), "%s/books", g_cfg_dir);
+    mkdir(dir, 0700); chmod(dir, 0700);
+    snprintf(path, sizeof(path), "%s/books.conf", dir);
+    snprintf(tmp, sizeof(tmp), "%s/.books.conf.tmp", dir);
+    int cfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (cfd < 0) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}"); return; }
+    char buf[512];
+    int blen = snprintf(buf, sizeof(buf), "BOOKS_DIR=%s\nBOOKS_OPDS=%d\nBOOKS_KOSYNC=%d\n",
+                        c.books_dir, c.opds_enabled, c.kosync_enabled);
+    bool ok = (blen > 0 && write_all(cfd, buf, (size_t)blen) == blen);
+    (void)fsync(cfd); close(cfd);
+    if (!ok || rename(tmp, path) != 0) { unlink(tmp); send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}"); return; }
+    chmod(path, 0600);
+    if (strcmp(old_dir, c.books_dir) != 0) books_trigger_scan();
+    handle_books_status(fd);
+}
+
+static void handle_books_list(int fd, const char *qs) {
+    char q[160] = "", fmt[16] = "", author[160] = "", off_s[16] = "0", lim_s[16] = "48", sort_s[16] = "";
+    (void)query_param(qs, "q", q, sizeof(q));
+    (void)query_param(qs, "fmt", fmt, sizeof(fmt));
+    (void)query_param(qs, "author", author, sizeof(author));
+    (void)query_param(qs, "offset", off_s, sizeof(off_s));
+    (void)query_param(qs, "limit", lim_s, sizeof(lim_s));
+    (void)query_param(qs, "sort", sort_s, sizeof(sort_s));
+    size_t offset = (size_t)strtoul(off_s, NULL, 10);
+    size_t limit = (size_t)strtoul(lim_s, NULL, 10);
+    if (limit == 0 || limit > 100) limit = 48;
+    bool recent = (strcmp(sort_s, "recent") == 0);
+
+    char cache_dir[540];
+    web_books_cache_dir(cache_dir, sizeof(cache_dir));
+    korra_book_t *items = calloc(limit, sizeof(korra_book_t));
+    if (!items) { send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    size_t total = 0;
+    size_t got = korra_books_query(cache_dir, q, fmt, author, recent, offset, limit, items, &total);
+
+    char *out = NULL;
+    size_t olen = 0, ocap = 0;
+    char hdr[160];
+    snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"total\":%zu,\"offset\":%zu,\"limit\":%zu,\"books\":[", total, offset, limit);
+    sb_puts(&out, &olen, &ocap, hdr);
+    for (size_t i = 0; i < got; i++) {
+        const korra_book_t *b = &items[i];
+        char et[520], ea[340], es[340], el[40];
+        json_escape(b->title, et, sizeof(et));
+        json_escape(b->author, ea, sizeof(ea));
+        json_escape(b->series, es, sizeof(es));
+        json_escape(b->lang, el, sizeof(el));
+        char row[1536];
+        snprintf(row, sizeof(row),
+            "%s{\"id\":\"%s\",\"title\":\"%s\",\"author\":\"%s\",\"series\":\"%s\","
+            "\"lang\":\"%s\",\"fmt\":\"%s\",\"size\":%llu,\"mtime\":%lld,\"has_cover\":%s}",
+            i ? "," : "", b->id, et, ea, es, el, b->fmt,
+            (unsigned long long)b->size, (long long)b->mtime, b->cover_ext[0] ? "true" : "false");
+        sb_puts(&out, &olen, &ocap, row);
+    }
+    sb_puts(&out, &olen, &ocap, "]}");
+    free(items);
+    if (out) { send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, out, olen); free(out); }
+    else send_json(fd, 500, "Error", "{\"ok\":false}");
+}
+
+static void handle_books_cover(int fd, const char *qs) {
+    char id[32] = "";
+    if (!query_param(qs, "id", id, sizeof(id)) || strlen(id) != 16) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
+        return;
+    }
+    char cache_dir[540];
+    web_books_cache_dir(cache_dir, sizeof(cache_dir));
+    korra_book_t b;
+    if (!korra_books_get_by_id(cache_dir, id, &b) || !b.cover_ext[0]) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "No Cover\n", 9);
+        return;
+    }
+    char cpath[640];
+    snprintf(cpath, sizeof(cpath), "%s/covers/%s.%s", cache_dir, b.id, b.cover_ext);
+    int cfd = open(cpath, O_RDONLY | O_NOFOLLOW);
+    struct stat st;
+    if (cfd < 0 || fstat(cfd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 2 * 1024 * 1024) {
+        if (cfd >= 0) close(cfd);
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "No Cover\n", 9);
+        return;
+    }
+    const char *ct = strcmp(b.cover_ext, "png") == 0 ? "image/png"
+                   : strcmp(b.cover_ext, "webp") == 0 ? "image/webp" : "image/jpeg";
+    uint8_t *buf = malloc((size_t)st.st_size);
+    if (!buf || read(cfd, buf, (size_t)st.st_size) != st.st_size) {
+        free(buf); close(cfd);
+        send_http(fd, 500, "Error", "text/plain", NULL, "Read error\n", 11);
+        return;
+    }
+    close(cfd);
+    send_http(fd, 200, "OK", ct, "Cache-Control: private, max-age=86400\r\n", buf, (size_t)st.st_size);
+    free(buf);
+}
+
+static void handle_books_download(int fd, const char *qs) {
+    char id[32] = "";
+    if (!query_param(qs, "id", id, sizeof(id)) || strlen(id) != 16) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_id\"}");
+        return;
+    }
+    web_books_cfg_t c;
+    web_books_cfg_load(&c);
+    char cache_dir[540];
+    web_books_cache_dir(cache_dir, sizeof(cache_dir));
+    korra_book_t b;
+    if (!korra_books_get_by_id(cache_dir, id, &b)) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}");
+        return;
+    }
+    char full[PATH_MAX];
+    if (!resolve_jailed_path(c.books_dir, b.rel_path, full, sizeof(full), false)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+    int ffd = open(full, O_RDONLY | O_NOFOLLOW);
+    struct stat st;
+    if (ffd < 0 || fstat(ffd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (ffd >= 0) close(ffd);
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}");
+        return;
+    }
+    const char *base = strrchr(b.rel_path, '/');
+    base = base ? base + 1 : b.rel_path;
+    char safe_name[256];
+    size_t sj = 0;
+    for (size_t i = 0; base[i] && sj + 1 < sizeof(safe_name); i++) {
+        unsigned char ch = (unsigned char)base[i];
+        if (ch < 0x20 || ch == 0x7f || ch == '"' || ch == '\\' || ch == ';') continue;
+        safe_name[sj++] = (char)ch;
+    }
+    if (sj == 0) strcpy(safe_name, "book.epub"); else safe_name[sj] = '\0';
+
+    char hdr[768];
+    int hn = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Disposition: attachment; filename=\"%s\"\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "Cache-Control: no-store\r\n"
+        "Content-Length: %lld\r\n"
+        "Connection: close\r\n\r\n",
+        korra_books_mime(b.fmt), safe_name, (long long)st.st_size);
+    if (hn > 0 && (size_t)hn < sizeof(hdr)) (void)net_write_all(fd, hdr, (size_t)hn);
+    uint8_t *io = malloc(IO_BUF_SZ);
+    if (io) {
+        ssize_t n;
+        while ((n = read(ffd, io, IO_BUF_SZ)) > 0) {
+            if (net_write_all(fd, io, (size_t)n) < 0) break;
+        }
+        free(io);
+    }
+    close(ffd);
+}
+
+static bool valid_book_upload_name(const char *name) {
+    if (!name || !name[0] || name[0] == '.' || strchr(name, '/') || strchr(name, '\\') || strstr(name, ".."))
+        return false;
+    size_t n = strlen(name);
+    if (n > 200) return false;
+    if (n > 8 && strcasecmp(name + n - 8, ".fb2.zip") == 0) return true;
+    const char *dot = strrchr(name, '.');
+    if (!dot) return false;
+    return strcasecmp(dot, ".epub") == 0 || strcasecmp(dot, ".fb2") == 0 ||
+           strcasecmp(dot, ".pdf") == 0 || strcasecmp(dot, ".cbz") == 0 ||
+           strcasecmp(dot, ".mobi") == 0 || strcasecmp(dot, ".azw3") == 0 ||
+           strcasecmp(dot, ".djvu") == 0;
+}
+
+static void handle_books_upload(int fd, const char *qs, const uint8_t *initial, size_t init_len, int64_t content_len) {
+    char name[256] = "";
+    if (!query_param(qs, "name", name, sizeof(name)) || !valid_book_upload_name(name) || content_len <= 0) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_book_file\"}");
+        return;
+    }
+    web_books_cfg_t c;
+    web_books_cfg_load(&c);
+    mkdir(c.books_dir, 0755);
+    char full[PATH_MAX];
+    if (!resolve_jailed_path(c.books_dir, name, full, sizeof(full), true)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+    int ffd = open(full, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (ffd < 0) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"create_failed\"}"); return; }
+    int64_t written = 0;
+    if (init_len > 0) {
+        size_t take = (int64_t)init_len > content_len ? (size_t)content_len : init_len;
+        if (write_all(ffd, initial, take) < 0) { close(ffd); unlink(full); send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"write_failed\"}"); return; }
+        written += (int64_t)take;
+    }
+    uint8_t *io = malloc(IO_BUF_SZ);
+    while (io && written < content_len) {
+        size_t want = (content_len - written) > IO_BUF_SZ ? IO_BUF_SZ : (size_t)(content_len - written);
+        ssize_t n = net_read(fd, io, want);
+        if (n <= 0) break;
+        if (write_all(ffd, io, (size_t)n) < 0) { free(io); close(ffd); unlink(full); send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"write_failed\"}"); return; }
+        written += n;
+    }
+    free(io);
+    (void)fsync(ffd);
+    close(ffd);
+    books_trigger_scan();
+    send_json(fd, 200, "OK", "{\"ok\":true,\"scanning\":true}");
+}
+
+static void handle_books_delete(int fd, const char *body) {
+    char id[32] = "";
+    if (!json_get_str(body, "id", id, sizeof(id)) || strlen(id) != 16) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_id\"}");
+        return;
+    }
+    web_books_cfg_t c;
+    web_books_cfg_load(&c);
+    char cache_dir[540];
+    web_books_cache_dir(cache_dir, sizeof(cache_dir));
+    korra_book_t b;
+    if (!korra_books_get_by_id(cache_dir, id, &b)) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}");
+        return;
+    }
+    char full[PATH_MAX];
+    if (!resolve_jailed_path(c.books_dir, b.rel_path, full, sizeof(full), false)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+    if (unlink(full) != 0) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"delete_failed\"}");
+        return;
+    }
+    if (b.cover_ext[0]) {
+        char cpath[640];
+        snprintf(cpath, sizeof(cpath), "%s/covers/%s.%s", cache_dir, b.id, b.cover_ext);
+        unlink(cpath);
+    }
+    books_trigger_scan();
+    send_json(fd, 200, "OK", "{\"ok\":true}");
+}
+
+/* ---- OPDS 1.2 Atom Feed Generator (/opds*) ---- */
+
+static void iso8601_utc(int64_t ts, char *out, size_t osz) {
+    time_t t = (ts > 0) ? (time_t)ts : time(NULL);
+    struct tm g;
+    gmtime_r(&t, &g);
+    (void)strftime(out, osz, "%Y-%m-%dT%H:%M:%SZ", &g);
+}
+
+static void send_opds_entries(int fd, const char *feed_id, const char *feed_title,
+                              const char *self_href, const char *q, const char *fmt,
+                              const char *author, bool recent, size_t offset) {
+    const size_t limit = 30;
+    char cache_dir[540];
+    web_books_cache_dir(cache_dir, sizeof(cache_dir));
+    korra_book_t *items = calloc(limit, sizeof(korra_book_t));
+    if (!items) { send_http(fd, 500, "Error", "text/plain", NULL, "OOM\n", 4); return; }
+    size_t total = 0;
+    size_t got = korra_books_query(cache_dir, q, fmt, author, recent, offset, limit, items, &total);
+
+    char now_s[32], xtitle[384], xself[512];
+    iso8601_utc(0, now_s, sizeof(now_s));
+    korra_xml_escape(feed_title, xtitle, sizeof(xtitle));
+    korra_xml_escape(self_href, xself, sizeof(xself));
+
+    char *xml = NULL;
+    size_t xlen = 0, xcap = 0;
+    char hdr[1600];
+    snprintf(hdr, sizeof(hdr),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<feed xmlns=\"http://www.w3.org/2005/Atom\" xmlns:opds=\"http://opds-spec.org/2010/catalog\">\n"
+        "  <id>urn:korraos:opds:%s</id>\n"
+        "  <title>%s</title>\n"
+        "  <updated>%s</updated>\n"
+        "  <link rel=\"start\" href=\"/opds\" type=\"application/atom+xml;profile=opds-catalog;kind=navigation\"/>\n"
+        "  <link rel=\"self\" href=\"%s\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/>\n"
+        "  <link rel=\"search\" href=\"/opds/opensearch.xml\" type=\"application/opensearchdescription+xml\"/>\n",
+        feed_id, xtitle, now_s, xself);
+    sb_puts(&xml, &xlen, &xcap, hdr);
+
+    if (offset + got < total) {
+        char nxt[768];
+        const char *sep = strchr(self_href, '?') ? "&amp;" : "?";
+        snprintf(nxt, sizeof(nxt),
+            "  <link rel=\"next\" href=\"%s%soffset=%zu\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/>\n",
+            xself, sep, offset + limit);
+        sb_puts(&xml, &xlen, &xcap, nxt);
+    }
+
+    for (size_t i = 0; i < got; i++) {
+        const korra_book_t *b = &items[i];
+        char bt[520], ba[340], bs[340], upd[32], ent[2048];
+        korra_xml_escape(b->title, bt, sizeof(bt));
+        korra_xml_escape(b->author, ba, sizeof(ba));
+        korra_xml_escape(b->series, bs, sizeof(bs));
+        iso8601_utc(b->mtime, upd, sizeof(upd));
+        char cov_xml[320] = "";
+        if (b->cover_ext[0]) {
+            const char *ct = strcmp(b->cover_ext, "png") == 0 ? "image/png"
+                           : strcmp(b->cover_ext, "webp") == 0 ? "image/webp" : "image/jpeg";
+            snprintf(cov_xml, sizeof(cov_xml),
+                "    <link rel=\"http://opds-spec.org/image\" href=\"/api/books/cover?id=%s\" type=\"%s\"/>\n"
+                "    <link rel=\"http://opds-spec.org/image/thumbnail\" href=\"/api/books/cover?id=%s\" type=\"%s\"/>\n",
+                b->id, ct, b->id, ct);
+        }
+        snprintf(ent, sizeof(ent),
+            "  <entry>\n"
+            "    <id>urn:korraos:book:%s</id>\n"
+            "    <title>%s</title>\n"
+            "    <author><name>%s</name></author>\n"
+            "    <updated>%s</updated>\n"
+            "    <summary type=\"text\">%s%s%s (%llu KB)</summary>\n"
+            "%s"
+            "    <link rel=\"http://opds-spec.org/acquisition\" href=\"/api/books/download?id=%s\" type=\"%s\"/>\n"
+            "  </entry>\n",
+            b->id, bt, ba, upd,
+            b->fmt, bs[0] ? " · " : "", bs, (unsigned long long)((b->size + 1023) / 1024),
+            cov_xml, b->id, korra_books_mime(b->fmt));
+        sb_puts(&xml, &xlen, &xcap, ent);
+    }
+    sb_puts(&xml, &xlen, &xcap, "</feed>\n");
+    free(items);
+    if (xml) {
+        send_http(fd, 200, "OK", "application/atom+xml; profile=opds-catalog; charset=utf-8", NULL, xml, xlen);
+        free(xml);
+    } else {
+        send_http(fd, 500, "Error", "text/plain", NULL, "OOM\n", 4);
+    }
+}
+
+static void handle_opds(int fd, const char *target, const char *qs, const char *hdrs, uint32_t peer_ip) {
+    web_books_cfg_t c;
+    web_books_cfg_load(&c);
+    if (!c.opds_enabled) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "OPDS disabled\n", 14);
+        return;
+    }
+    bool rl = false;
+    if (!check_basic_or_cookie_auth(hdrs, peer_ip, &rl)) {
+        if (rl) send_http(fd, 429, "Too Many Requests", "text/plain", NULL, "Too many attempts\n", 18);
+        else send_http(fd, 401, "Unauthorized", "text/plain",
+                       "WWW-Authenticate: Basic realm=\"KorraOS Books OPDS\"\r\n", "Auth required\n", 14);
+        return;
+    }
+
+    if (strcmp(target, "/opds/opensearch.xml") == 0) {
+        static const char os_xml[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<OpenSearchDescription xmlns=\"http://a9.com/-/spec/opensearch/1.1/\">\n"
+            "  <ShortName>KorraOS Books</ShortName>\n"
+            "  <Description>Search KorraOS Book Library</Description>\n"
+            "  <InputEncoding>UTF-8</InputEncoding>\n"
+            "  <Url type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\" template=\"/opds/search?q={searchTerms}\"/>\n"
+            "</OpenSearchDescription>\n";
+        send_http(fd, 200, "OK", "application/opensearchdescription+xml; charset=utf-8", NULL, os_xml, sizeof(os_xml) - 1);
+        return;
+    }
+
+    char off_s[16] = "0";
+    (void)query_param(qs, "offset", off_s, sizeof(off_s));
+    size_t offset = (size_t)strtoul(off_s, NULL, 10);
+
+    if (strcmp(target, "/opds") == 0 || strcmp(target, "/opds/") == 0) {
+        char now_s[32], cache_dir[540];
+        iso8601_utc(0, now_s, sizeof(now_s));
+        web_books_cache_dir(cache_dir, sizeof(cache_dir));
+        korra_books_stats_t st;
+        (void)korra_books_get_stats(cache_dir, &st);
+        char xml[2400];
+        int n = snprintf(xml, sizeof(xml),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<feed xmlns=\"http://www.w3.org/2005/Atom\">\n"
+            "  <id>urn:korraos:opds:root</id>\n"
+            "  <title>KorraOS Books</title>\n"
+            "  <updated>%s</updated>\n"
+            "  <link rel=\"self\" href=\"/opds\" type=\"application/atom+xml;profile=opds-catalog;kind=navigation\"/>\n"
+            "  <link rel=\"start\" href=\"/opds\" type=\"application/atom+xml;profile=opds-catalog;kind=navigation\"/>\n"
+            "  <link rel=\"search\" href=\"/opds/opensearch.xml\" type=\"application/opensearchdescription+xml\"/>\n"
+            "  <entry><id>urn:korraos:opds:all</id><title>All Books (%u)</title><updated>%s</updated>"
+            "<link rel=\"subsection\" href=\"/opds/all\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/></entry>\n"
+            "  <entry><id>urn:korraos:opds:recent</id><title>Recently Added</title><updated>%s</updated>"
+            "<link rel=\"subsection\" href=\"/opds/recent\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/></entry>\n"
+            "  <entry><id>urn:korraos:opds:authors</id><title>By Author (%u)</title><updated>%s</updated>"
+            "<link rel=\"subsection\" href=\"/opds/authors\" type=\"application/atom+xml;profile=opds-catalog;kind=navigation\"/></entry>\n"
+            "  <entry><id>urn:korraos:opds:formats</id><title>By Format</title><updated>%s</updated>"
+            "<link rel=\"subsection\" href=\"/opds/formats\" type=\"application/atom+xml;profile=opds-catalog;kind=navigation\"/></entry>\n"
+            "</feed>\n",
+            now_s, st.total_books, now_s, now_s, st.total_authors, now_s, now_s);
+        if (n > 0) send_http(fd, 200, "OK", "application/atom+xml; profile=opds-catalog; charset=utf-8", NULL, xml, (size_t)n);
+        return;
+    }
+
+    if (strcmp(target, "/opds/all") == 0) {
+        send_opds_entries(fd, "all", "All Books", "/opds/all", "", "", "", false, offset);
+    } else if (strcmp(target, "/opds/recent") == 0) {
+        send_opds_entries(fd, "recent", "Recently Added", "/opds/recent", "", "", "", true, offset);
+    } else if (strcmp(target, "/opds/search") == 0) {
+        char q[160] = "", eq[480] = "", href[512];
+        (void)query_param(qs, "q", q, sizeof(q));
+        url_encode_str(q, eq, sizeof(eq));
+        snprintf(href, sizeof(href), "/opds/search?q=%s", eq);
+        send_opds_entries(fd, "search", "Search Results", href, q, "", "", false, offset);
+    } else if (strcmp(target, "/opds/author") == 0) {
+        char name[160] = "", en[480] = "", href[512];
+        (void)query_param(qs, "name", name, sizeof(name));
+        url_encode_str(name, en, sizeof(en));
+        snprintf(href, sizeof(href), "/opds/author?name=%s", en);
+        send_opds_entries(fd, "author", name[0] ? name : "Author", href, "", "", name, false, offset);
+    } else if (strcmp(target, "/opds/format") == 0) {
+        char ext[16] = "", href[64];
+        (void)query_param(qs, "ext", ext, sizeof(ext));
+        snprintf(href, sizeof(href), "/opds/format?ext=%s", ext);
+        send_opds_entries(fd, "format", ext[0] ? ext : "Format", href, "", ext, "", false, offset);
+    } else if (strcmp(target, "/opds/authors") == 0) {
+        char cache_dir[540], now_s[32];
+        web_books_cache_dir(cache_dir, sizeof(cache_dir));
+        iso8601_utc(0, now_s, sizeof(now_s));
+        korra_book_author_t *auths = calloc(500, sizeof(korra_book_author_t));
+        size_t acnt = auths ? korra_books_list_authors(cache_dir, auths, 500) : 0;
+        char *xml = NULL;
+        size_t xlen = 0, xcap = 0;
+        char hdr[640];
+        snprintf(hdr, sizeof(hdr),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<feed xmlns=\"http://www.w3.org/2005/Atom\">\n"
+            "  <id>urn:korraos:opds:authors</id><title>Authors</title><updated>%s</updated>\n"
+            "  <link rel=\"start\" href=\"/opds\" type=\"application/atom+xml;profile=opds-catalog;kind=navigation\"/>\n", now_s);
+        sb_puts(&xml, &xlen, &xcap, hdr);
+        for (size_t i = 0; i < acnt; i++) {
+            char xn[340], un[480], ent[1200];
+            korra_xml_escape(auths[i].name, xn, sizeof(xn));
+            url_encode_str(auths[i].name, un, sizeof(un));
+            snprintf(ent, sizeof(ent),
+                "  <entry><id>urn:korraos:opds:author:%zu</id><title>%s (%u)</title><updated>%s</updated>"
+                "<link rel=\"subsection\" href=\"/opds/author?name=%s\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/></entry>\n",
+                i, xn, auths[i].count, now_s, un);
+            sb_puts(&xml, &xlen, &xcap, ent);
+        }
+        sb_puts(&xml, &xlen, &xcap, "</feed>\n");
+        free(auths);
+        if (xml) { send_http(fd, 200, "OK", "application/atom+xml; profile=opds-catalog; charset=utf-8", NULL, xml, xlen); free(xml); }
+    } else if (strcmp(target, "/opds/formats") == 0) {
+        char cache_dir[540], now_s[32];
+        web_books_cache_dir(cache_dir, sizeof(cache_dir));
+        iso8601_utc(0, now_s, sizeof(now_s));
+        korra_books_stats_t st;
+        (void)korra_books_get_stats(cache_dir, &st);
+        char xml[2048];
+        int n = snprintf(xml, sizeof(xml),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<feed xmlns=\"http://www.w3.org/2005/Atom\">\n"
+            "  <id>urn:korraos:opds:formats</id><title>Formats</title><updated>%s</updated>\n"
+            "  <link rel=\"start\" href=\"/opds\" type=\"application/atom+xml;profile=opds-catalog;kind=navigation\"/>\n"
+            "  <entry><id>urn:korraos:opds:fmt:epub</id><title>EPUB (%u)</title><updated>%s</updated><link rel=\"subsection\" href=\"/opds/format?ext=epub\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/></entry>\n"
+            "  <entry><id>urn:korraos:opds:fmt:fb2</id><title>FB2 (%u)</title><updated>%s</updated><link rel=\"subsection\" href=\"/opds/format?ext=fb2\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/></entry>\n"
+            "  <entry><id>urn:korraos:opds:fmt:pdf</id><title>PDF (%u)</title><updated>%s</updated><link rel=\"subsection\" href=\"/opds/format?ext=pdf\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/></entry>\n"
+            "  <entry><id>urn:korraos:opds:fmt:cbz</id><title>CBZ (%u)</title><updated>%s</updated><link rel=\"subsection\" href=\"/opds/format?ext=cbz\" type=\"application/atom+xml;profile=opds-catalog;kind=acquisition\"/></entry>\n"
+            "</feed>\n",
+            now_s, st.fmt_epub, now_s, st.fmt_fb2, now_s, st.fmt_pdf, now_s, st.fmt_cbz, now_s);
+        if (n > 0) send_http(fd, 200, "OK", "application/atom+xml; profile=opds-catalog; charset=utf-8", NULL, xml, (size_t)n);
+    } else {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "Unknown OPDS feed\n", 18);
+    }
+}
+
+/* ---- KOReader Sync API (/koreader/...) ---- */
+
+static bool hash_password_sha512(const char *pw, char *out, size_t osz) {
+    static const char b64[] = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    uint8_t rnd[16];
+    if (!read_urandom(rnd, sizeof(rnd))) return false;
+    char salt[24] = "$6$";
+    for (int i = 0; i < 16; i++) salt[3 + i] = b64[rnd[i] & 63];
+    salt[19] = '$'; salt[20] = '\0';
+    secure_zero(rnd, sizeof(rnd));
+    const char *h = crypt(pw, salt);
+    if (!h || strlen(h) >= osz) return false;
+    snprintf(out, osz, "%s", h);
+    return true;
+}
+
+static bool kosync_safe_id(const char *s, size_t max_len) {
+    if (!s || !s[0]) return false;
+    size_t n = strlen(s);
+    if (n == 0 || n > max_len || strstr(s, "..")) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!isalnum(c) && c != '_' && c != '-' && c != '.') return false;
+    }
+    return true;
+}
+
+static bool kosync_verify_user(const char *user, const char *key) {
+    if (!kosync_safe_id(user, 48) || !key || !key[0]) return false;
+    char path[600];
+    snprintf(path, sizeof(path), "%s/books/kosync_users.conf", g_cfg_dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    char line[384];
+    bool ok = false;
+    while (fgets(line, sizeof(line), f)) {
+        size_t n = strlen(line);
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        if (strcmp(line, user) == 0) {
+            const char *stored = eq + 1;
+            const char *res = crypt(key, stored);
+            if (res && ct_streq(res, stored)) ok = true;
+            break;
+        }
+    }
+    fclose(f);
+    return ok;
+}
+
+static void handle_koreader_sync(int fd, const char *method, const char *target,
+                                 const char *hdrs, const char *body, uint32_t peer_ip) {
+    web_books_cfg_t c;
+    web_books_cfg_load(&c);
+    if (!c.kosync_enabled) {
+        send_json(fd, 404, "Not Found", "{\"message\":\"KOReader sync disabled\"}");
+        return;
+    }
+
+    if (strcmp(method, "POST") == 0 && strcmp(target, "/koreader/users/create") == 0) {
+        char user[64] = "", pw[128] = "";
+        if (!json_get_str(body, "username", user, sizeof(user)) ||
+            !json_get_str(body, "password", pw, sizeof(pw)) ||
+            !kosync_safe_id(user, 48) || !pw[0]) {
+            send_json(fd, 400, "Bad Request", "{\"message\":\"Invalid request\"}");
+            return;
+        }
+        char dir[544], path[600];
+        snprintf(dir, sizeof(dir), "%s/books", g_cfg_dir);
+        mkdir(dir, 0700); chmod(dir, 0700);
+        snprintf(path, sizeof(path), "%s/kosync_users.conf", dir);
+        FILE *f = fopen(path, "r");
+        if (f) {
+            char line[384];
+            while (fgets(line, sizeof(line), f)) {
+                char *eq = strchr(line, '=');
+                if (eq) { *eq = '\0'; if (strcmp(line, user) == 0) { fclose(f); send_json(fd, 402, "Payment Required", "{\"message\":\"Username is already registered.\"}"); return; } }
+            }
+            fclose(f);
+        }
+        char hash[256];
+        if (!hash_password_sha512(pw, hash, sizeof(hash))) {
+            secure_zero(pw, sizeof(pw));
+            send_json(fd, 500, "Error", "{\"message\":\"Hash failed\"}");
+            return;
+        }
+        secure_zero(pw, sizeof(pw));
+        int ufd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
+        if (ufd < 0) { send_json(fd, 500, "Error", "{\"message\":\"Save failed\"}"); return; }
+        char rec[360];
+        int rl = snprintf(rec, sizeof(rec), "%s=%s\n", user, hash);
+        if (rl > 0) (void)write_all(ufd, rec, (size_t)rl);
+        (void)fsync(ufd); close(ufd); chmod(path, 0600);
+        char out[128];
+        snprintf(out, sizeof(out), "{\"username\":\"%s\"}", user);
+        send_json(fd, 201, "Created", out);
+        return;
+    }
+
+    /* All other /koreader/ routes require x-auth-user + x-auth-key */
+    char user[64] = "", key[128] = "";
+    (void)extract_header_val(hdrs, "x-auth-user", user, sizeof(user));
+    (void)extract_header_val(hdrs, "x-auth-key", key, sizeof(key));
+    time_t now = time(NULL);
+    login_rate_t *lr = get_login_slot(peer_ip);
+    if (lr->locked_until > now) {
+        send_json(fd, 429, "Too Many Requests", "{\"message\":\"Too many attempts\"}");
+        return;
+    }
+    bool authed = kosync_verify_user(user, key);
+    secure_zero(key, sizeof(key));
+    if (!authed) {
+        if (now - lr->window_start > LOGIN_WINDOW_S) { lr->window_start = now; lr->fails = 0; }
+        lr->fails++;
+        if (lr->fails >= LOGIN_MAX_FAILS) { lr->locked_until = now + LOGIN_LOCKOUT_S; lr->fails = 0; }
+        send_json(fd, 401, "Unauthorized", "{\"message\":\"Unauthorized\"}");
+        return;
+    }
+    lr->fails = 0; lr->locked_until = 0; lr->window_start = 0;
+
+    if (strcmp(method, "GET") == 0 && strcmp(target, "/koreader/users/auth") == 0) {
+        send_json(fd, 200, "OK", "{\"authorized\":\"OK\"}");
+        return;
+    }
+
+    char cache_dir[540], ks_dir[600];
+    web_books_cache_dir(cache_dir, sizeof(cache_dir));
+    char dot_korra[540];
+    snprintf(dot_korra, sizeof(dot_korra), "%s/.korraos", g_data_root);
+    mkdir(dot_korra, 0700);
+    mkdir(cache_dir, 0700);
+    snprintf(ks_dir, sizeof(ks_dir), "%s/kosync", cache_dir);
+    mkdir(ks_dir, 0700);
+
+    if (strcmp(method, "PUT") == 0 && strcmp(target, "/koreader/syncs/progress") == 0) {
+        char doc[132] = "", prog[512] = "", dev[128] = "", dev_id[128] = "";
+        if (!json_get_str(body, "document", doc, sizeof(doc)) || !kosync_safe_id(doc, 128)) {
+            send_json(fd, 400, "Bad Request", "{\"message\":\"Invalid document\"}");
+            return;
+        }
+        (void)json_get_str(body, "progress", prog, sizeof(prog));
+        (void)json_get_str(body, "device", dev, sizeof(dev));
+        (void)json_get_str(body, "device_id", dev_id, sizeof(dev_id));
+        /* Extract floating percentage safely */
+        double pct = 0.0;
+        const char *pp = strstr(body, "\"percentage\"");
+        if (pp) {
+            pp = strchr(pp, ':');
+            if (pp) pct = strtod(pp + 1, NULL);
+        }
+        char ep[1040], edev[260], edid[260], out[2048];
+        json_escape(prog, ep, sizeof(ep));
+        json_escape(dev, edev, sizeof(edev));
+        json_escape(dev_id, edid, sizeof(edid));
+        int olen = snprintf(out, sizeof(out),
+            "{\"document\":\"%s\",\"progress\":\"%s\",\"percentage\":%.6f,"
+            "\"device\":\"%s\",\"device_id\":\"%s\",\"timestamp\":%lld}",
+            doc, ep, pct, edev, edid, (long long)now);
+        char ppath[780], ptmp[800];
+        snprintf(ppath, sizeof(ppath), "%s/%s_%s.json", ks_dir, user, doc);
+        snprintf(ptmp, sizeof(ptmp), "%s/.%s_%s.tmp", ks_dir, user, doc);
+        int pfd = open(ptmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+        if (pfd < 0 || olen <= 0 || write_all(pfd, out, (size_t)olen) != olen) {
+            if (pfd >= 0) close(pfd);
+            unlink(ptmp);
+            send_json(fd, 500, "Error", "{\"message\":\"Save failed\"}");
+            return;
+        }
+        (void)fsync(pfd); close(pfd);
+        (void)rename(ptmp, ppath);
+        char resp[256];
+        snprintf(resp, sizeof(resp), "{\"document\":\"%s\",\"timestamp\":%lld}", doc, (long long)now);
+        send_json(fd, 200, "OK", resp);
+        return;
+    }
+
+    if (strcmp(method, "GET") == 0 && strncmp(target, "/koreader/syncs/progress/", 25) == 0) {
+        const char *doc = target + 25;
+        if (!kosync_safe_id(doc, 128)) {
+            send_json(fd, 400, "Bad Request", "{\"message\":\"Invalid document\"}");
+            return;
+        }
+        char ppath[820];
+        snprintf(ppath, sizeof(ppath), "%s/%s_%.128s.json", ks_dir, user, doc);
+        int pfd = open(ppath, O_RDONLY | O_NOFOLLOW);
+        if (pfd < 0) {
+            send_json(fd, 200, "OK", "{}");
+            return;
+        }
+        char pbuf[2048];
+        ssize_t n = read(pfd, pbuf, sizeof(pbuf) - 1);
+        close(pfd);
+        if (n > 0) { pbuf[n] = '\0'; send_json(fd, 200, "OK", pbuf); }
+        else send_json(fd, 200, "OK", "{}");
+        return;
+    }
+
+    send_json(fd, 404, "Not Found", "{\"message\":\"Unknown koreader endpoint\"}");
+}
+
 static void handle_tls_status(int fd) {
     char out[1024];
     snprintf(out, sizeof(out),
@@ -2240,7 +3122,7 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         }
     }
 
-    if (strcmp(method, "POST") == 0 && !check_csrf_origin(hdrs)) {
+    if ((strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0) && !check_csrf_origin(hdrs)) {
         send_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"csrf_origin_mismatch\"}");
         return;
     }
@@ -2249,13 +3131,16 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     size_t body_init_len = got - hdr_len;
 
     /* Streaming uploads skip buffering body in RAM */
-    if (strcmp(method, "POST") == 0 && (strcmp(target, "/api/files/upload") == 0 || strcmp(target, "/api/system/ota") == 0)) {
+    if (strcmp(method, "POST") == 0 && (strcmp(target, "/api/files/upload") == 0 ||
+        strcmp(target, "/api/system/ota") == 0 || strcmp(target, "/api/books/upload") == 0)) {
         if (!is_authenticated(hdrs)) {
             send_json(cfd, 401, "Unauthorized", "{\"ok\":false,\"error\":\"auth_required\"}");
             return;
         }
         if (strcmp(target, "/api/system/ota") == 0)
             handle_system_ota(cfd, qs, body_init, body_init_len, content_len);
+        else if (strcmp(target, "/api/books/upload") == 0)
+            handle_books_upload(cfd, qs, body_init, body_init_len, content_len);
         else
             handle_files_upload(cfd, qs, body_init, body_init_len, content_len);
         return;
@@ -2298,10 +3183,35 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         return;
     }
 
+    /* OPDS 1.2 Catalog & KOReader Sync API */
+    if (strcmp(target, "/opds") == 0 || strncmp(target, "/opds/", 6) == 0) {
+        if (strcmp(method, "GET") == 0) handle_opds(cfd, target, qs, hdrs, peer_ip);
+        else send_http(cfd, 405, "Method Not Allowed", "text/plain", NULL, "Method Not Allowed\n", 19);
+        return;
+    }
+    if (strncmp(target, "/koreader/", 10) == 0) {
+        handle_koreader_sync(cfd, method, target, hdrs, body, peer_ip);
+        return;
+    }
+
     /* Static UI assets */
     if (strncmp(target, "/api/", 5) != 0) {
         if (strcmp(method, "GET") == 0) serve_static(cfd, target);
         else send_http(cfd, 405, "Method Not Allowed", "text/plain", NULL, "Method Not Allowed\n", 19);
+        return;
+    }
+
+    /* Book download & cover allow either session cookie OR HTTP Basic Auth (for OPDS readers) */
+    if (strcmp(method, "GET") == 0 && (strcmp(target, "/api/books/download") == 0 || strcmp(target, "/api/books/cover") == 0)) {
+        bool rl = false;
+        if (!check_basic_or_cookie_auth(hdrs, peer_ip, &rl)) {
+            if (rl) send_json(cfd, 429, "Too Many Requests", "{\"ok\":false,\"error\":\"too_many_attempts\"}");
+            else send_http(cfd, 401, "Unauthorized", "text/plain",
+                           "WWW-Authenticate: Basic realm=\"KorraOS Books OPDS\"\r\n", "Auth required\n", 14);
+            return;
+        }
+        if (strcmp(target, "/api/books/cover") == 0) handle_books_cover(cfd, qs);
+        else handle_books_download(cfd, qs);
         return;
     }
 
@@ -2361,6 +3271,17 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_slsk_proxy_simple(cfd, "logs\n", "{\"ok\":true,\"lines\":[]}");
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/slsk/logs/clear") == 0) {
         handle_slsk_proxy_simple(cfd, "logs_clear\n", "{\"ok\":true}");
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/books/status") == 0) {
+        handle_books_status(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/books/config") == 0) {
+        handle_books_config(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/books/rescan") == 0) {
+        books_trigger_scan();
+        send_json(cfd, 200, "OK", "{\"ok\":true,\"scanning\":true}");
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/books/list") == 0) {
+        handle_books_list(cfd, qs);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/books/delete") == 0) {
+        handle_books_delete(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/backup") == 0) {
         handle_system_backup(cfd);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/ssh") == 0) {
@@ -2487,7 +3408,20 @@ int main(int argc, char **argv) {
 #endif
     fprintf(stderr, "[korra-webd] Listening on :%d (web=%s data=%s)\n", port, g_web_root, g_data_root);
 
+    /* Initial Books index check on startup (only if books_dir exists and index missing) */
+    {
+        web_books_cfg_t bc;
+        web_books_cfg_load(&bc);
+        char bcache[540], bidx[600];
+        web_books_cache_dir(bcache, sizeof(bcache));
+        snprintf(bidx, sizeof(bidx), "%s/books.idx", bcache);
+        if (access(bc.books_dir, R_OK) == 0 && access(bidx, R_OK) != 0) {
+            books_trigger_scan();
+        }
+    }
+
     while (g_running) {
+        (void)books_is_scanning();
         while (waitpid(-1, NULL, WNOHANG) > 0) {}
         struct pollfd pfds[2];
         int nfds = 0;
