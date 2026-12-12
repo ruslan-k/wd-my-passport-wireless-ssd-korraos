@@ -2,6 +2,28 @@
 
 All notable changes to KorraOS are documented here.
 
+## [1.0.5] — 2026-12-12 (Native Books Library + OPDS 1.2 + KOReader Sync + Soulseek UPnP, Auto-Retries & Reliability)
+
+### Added
+- **Native C Books Library (`korra_books.c` inside `korra-webd`, ~2 MiB total RAM, zero new runtime deps):**
+  - Forked background library indexer for **EPUB** (OPF metadata + cover), **FB2 / FB2.zip** (metadata + base64 cover), **CBZ** (first image cover), **PDF** (`/Title`, `/Author`), and **MOBI / AZW3 / DJVU**.
+  - Compact on-disk binary index (`/mnt/data/.korraos/books/books.idx`) + cover cache, zip-bomb decompression caps, hidden-file & symlink exclusion.
+  - **Books & OPDS** Web UI tab (EN/RU): cover bookshelf grid, instant search by title/author/series, format filter, A–Z / Recent sort, direct book upload & delete, and OPDS/KOReader endpoint card.
+- **OPDS 1.2 Catalog (`/opds`):** Standards-compliant Atom XML catalog with navigation (All Books, Recently Added, By Author, By Format), pagination, OpenSearch (`/opds/opensearch.xml`), covers, and HTTP Basic Auth (`admin` + KorraOS password, brute-force rate-limited) for **KOReader, Moon+ Reader, PocketBook, KyBook, MapleRead, Panels**.
+- **KOReader Progress Sync Server (`/koreader/*`):** Full `kosync` protocol (`users/create`, `users/auth`, `PUT/GET syncs/progress`) with salted SHA-512 `crypt()` user keys in `0600` `kosync_users.conf` (excluded from `/api/system/backup`).
+- **Native C UPnP IGD Auto Port Forwarding (`SLSK_UPNP=1`):** Non-blocking SSDP discovery + SOAP `AddPortMapping` with 45-minute lease renewal, Settings toggle, live router mapping status, plus external port-forwarding self-check (`tools.slsknet.org`) and inbound peer counter (`inbound_peers`) in top bar & Settings.
+- **Soulseek Auto-Retries, Live Transfer Auto-Refresh & Queue Position Polling:**
+  - Automatic 3-attempt backoff retries (`15s` / `30s` / `45s`) for `upload_failed` (code 46), `connection_closed` (resuming `.part`), `connect_timeout` (>45s), and `peer_unreachable`, with full failure/retry/upload logging in **Logs**.
+  - 2-second live auto-refresh on the Soulseek P2P tab, periodic `PlaceInQueueRequest (51)` polling, queue summary strip, visual progress bars, and 1-click **Retry (`↻`)**.
+  - Automatic skip of already-downloaded files (`already_exists`) in both single-file and folder downloads.
+- **Automated Tests:** Added `tests/test_korra_books.py` (EPUB/FB2/PDF indexing, covers, OPDS 1.2 XML + Basic Auth, KOReader Sync, upload/delete) and regression tests in `tests/test_korra_slskd.py` (multi-track same-album download, scoped Clear Finished, duplicate skip, UploadFailed retry/logging, hidden-file share filter, inbound peer tracking).
+
+### Fixed
+- **Critical FD Leak in `korra-webd` & `korra-slskd`:** Added `SOCK_CLOEXEC` / `FD_CLOEXEC` and child FD cleanup (`close_extra_fds()`) so restarting services from the Web UI (e.g. `smbd`) can never inherit ports `:80`/`:443` and block `korra-webd` restarts (`EADDRINUSE`).
+- **Multi-Track Album Download `open_part_failed`:** Recreate `.incomplete/<Album>` parent directory on demand before opening each `.part` file so track #2+ never fails after track #1 cleans up the temporarily empty folder.
+- **Scoped `Clear Finished`:** `Clear Finished` now removes only `completed` transfers per tab (`clear dl` / `clear ul`), with a separate **Clear Failed** button (`clear dl_failed` / `clear ul_failed`) so failed/queued/cancelled transfers are never wiped accidentally.
+- **Shared Library Hidden-File Filter:** Explicitly skip dotfiles (`.*`) plus OS/NAS metadata (`lost+found`, `@eaDir`, `$RECYCLE.BIN`, `System Volume Information`, `Thumbs.db`, `desktop.ini`).
+
 ## [1.0.4] — 2026-12-12 (Native Lightweight Soulseek Daemon `korra-slskd` + Tabbed Web UI)
 
 ### Added
