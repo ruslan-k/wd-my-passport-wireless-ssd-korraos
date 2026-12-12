@@ -67,6 +67,7 @@ typedef struct {
 typedef struct {
     int  fd;
     bool is_tls;
+    bool handed_off;
 #ifdef KORRA_TLS
     gnutls_session_t tls;
 #endif
@@ -83,6 +84,8 @@ static bool g_no_auth              = false;
 static bool g_tls_ready            = false;
 static bool g_force_https          = false;
 static int  g_tls_port             = 0;
+static int  g_http_sfd             = -1;
+static int  g_tls_sfd              = -1;
 static char g_tls_fingerprint[128] = "";
 static client_conn_t g_client_conn = { .fd = -1, .is_tls = false };
 #ifdef KORRA_TLS
@@ -182,7 +185,7 @@ static ssize_t net_write_all(int fd, const void *buf, size_t len) {
         size_t sent = 0;
         while (sent < len) {
             ssize_t r = gnutls_record_send(g_client_conn.tls, p + sent, len - sent);
-            if (r == GNUTLS_E_INTERRUPTED || r == GNUTLS_E_AGAIN) continue;
+            if (r == GNUTLS_E_INTERRUPTED) continue;
             if (r <= 0) return -1;
             sent += (size_t)r;
         }
@@ -1137,6 +1140,41 @@ static void handle_files_download(int fd, const char *qs) {
         "Content-Length: %lld\r\n"
         "Connection: close\r\n\r\n",
         safe_name, (long long)st.st_size);
+
+    /* Offload large downloads (>256 KiB) to a child process so Web UI stays 100% responsive */
+    if (st.st_size > 262144) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            if (g_http_sfd >= 0) close(g_http_sfd);
+            if (g_tls_sfd >= 0) close(g_tls_sfd);
+            struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            if (hn > 0 && (size_t)hn < sizeof(hdr) && net_write_all(fd, hdr, (size_t)hn) == hn) {
+                uint8_t *io = malloc(IO_BUF_SZ);
+                if (io) {
+                    ssize_t n;
+                    while ((n = read(ffd, io, IO_BUF_SZ)) > 0) {
+                        if (net_write_all(fd, io, (size_t)n) < 0) break;
+                    }
+                    free(io);
+                }
+            }
+            close(ffd);
+#ifdef KORRA_TLS
+            if (g_client_conn.is_tls) {
+                (void)gnutls_bye(g_client_conn.tls, GNUTLS_SHUT_WR);
+                gnutls_deinit(g_client_conn.tls);
+            }
+#endif
+            graceful_close_fd(fd);
+            _exit(0);
+        } else if (pid > 0) {
+            close(ffd);
+            g_client_conn.handed_off = true;
+            return;
+        }
+    }
+
     if (hn > 0 && (size_t)hn < sizeof(hdr)) (void)net_write_all(fd, hdr, (size_t)hn);
 
     uint8_t *io = malloc(IO_BUF_SZ);
@@ -3888,6 +3926,7 @@ int main(int argc, char **argv) {
         perror("bind/listen HTTP");
         return 1;
     }
+    g_http_sfd = http_sfd;
 
     int tls_sfd = -1;
 #ifdef KORRA_TLS
@@ -3895,6 +3934,7 @@ int main(int argc, char **argv) {
     if (tls_port > 0 && tls_init()) {
         tls_sfd = open_listen_socket(tls_port);
         if (tls_sfd >= 0) {
+            g_tls_sfd = tls_sfd;
             g_tls_ready = true;
             g_tls_port = tls_port;
             fprintf(stderr, "[korra-webd] HTTPS enabled on :%d (TLS 1.2/1.3, fp=%.23s...)\n",
@@ -3956,8 +3996,10 @@ int main(int argc, char **argv) {
                 g_client_conn.fd = cfd;
                 g_client_conn.is_tls = false;
                 handle_client(cfd, peer.sin_addr.s_addr);
+                bool handed = g_client_conn.handed_off;
                 g_client_conn.fd = -1;
-                graceful_close_fd(cfd);
+                if (handed) close(cfd);
+                else graceful_close_fd(cfd);
             }
         }
 #ifdef KORRA_TLS
@@ -3971,6 +4013,7 @@ int main(int argc, char **argv) {
                 struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
                 setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
                 setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                bool handed = false;
                 gnutls_session_t tls = NULL;
                 if (gnutls_init(&tls, GNUTLS_SERVER) == GNUTLS_E_SUCCESS) {
                     gnutls_priority_set(tls, g_tls_prio);
@@ -3987,13 +4030,15 @@ int main(int argc, char **argv) {
                         g_client_conn.is_tls = true;
                         g_client_conn.tls = tls;
                         handle_client(cfd, peer.sin_addr.s_addr);
-                        (void)gnutls_bye(tls, GNUTLS_SHUT_WR);
+                        handed = g_client_conn.handed_off;
+                        if (!handed) (void)gnutls_bye(tls, GNUTLS_SHUT_WR);
                         g_client_conn.is_tls = false;
                         g_client_conn.fd = -1;
                     }
                     gnutls_deinit(tls);
                 }
-                graceful_close_fd(cfd);
+                if (handed) close(cfd);
+                else graceful_close_fd(cfd);
             }
         }
 #endif
