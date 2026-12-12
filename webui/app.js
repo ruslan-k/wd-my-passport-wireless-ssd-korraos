@@ -364,6 +364,7 @@
       renderFilesTable();
       return;
     }
+    if (!confirm(`${tr('Move', 'Переместить')} "${fmCutItem.name}" ${tr('to', 'в')} ${dstDir}?`)) return;
     const r = await api('/api/files/move', {
       method: 'POST',
       body: JSON.stringify({ from: fmCutItem.path, to: dstPath }),
