@@ -122,6 +122,7 @@ EOF
     wpa_supplicant -B -i "$iface" -D nl80211 -c /run/wpa_supplicant.conf -P /run/wpa.pid >/dev/null 2>&1 || true
     udhcpc -i "$iface" -s /usr/share/udhcpc/default.script -b -p /run/udhcpc.pid -x hostname:korraos >/dev/null 2>&1 || true
     echo "$iface" > /run/korra-sta-iface
+    [ -x /usr/sbin/korra-timesync ] && (/usr/sbin/korra-timesync --wait >/dev/null 2>&1 &)
 }
 
 cmd_status() {

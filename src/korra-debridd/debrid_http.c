@@ -1,0 +1,678 @@
+/*
+ * debrid_http.c — Native C HTTP/HTTPS client using GnuTLS (TLS 1.2/1.3)
+ *
+ * - Zero external binaries (no curl/openssl required)
+ * - Strict TLS certificate validation against /etc/ssl/certs/ca-certificates.crt
+ *   or system trust store, with SNI
+ * - Supports HTTP/1.1 GET/POST/PUT, multipart/form-data, chunked transfer encoding,
+ *   3xx redirects (stripping Authorization across hosts), and Range resume streaming
+ */
+
+#define _GNU_SOURCE
+#include "debrid_http.h"
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#ifdef KORRA_TLS
+#include <gnutls/gnutls.h>
+#include <gnutls/x509.h>
+#endif
+#include <netdb.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifdef KORRA_TLS
+static gnutls_certificate_credentials_t g_tls_cred = NULL;
+static bool g_tls_inited = false;
+
+bool dhttp_global_init(void) {
+    if (g_tls_inited) return true;
+    if (gnutls_global_init() != GNUTLS_E_SUCCESS) return false;
+    if (gnutls_certificate_allocate_credentials(&g_tls_cred) != GNUTLS_E_SUCCESS) {
+        gnutls_global_deinit();
+        return false;
+    }
+    int n = 0;
+    if (access("/etc/ssl/certs/ca-certificates.crt", R_OK) == 0) {
+        n = gnutls_certificate_set_x509_trust_file(g_tls_cred, "/etc/ssl/certs/ca-certificates.crt", GNUTLS_X509_FMT_PEM);
+    }
+    if (n <= 0) {
+        (void)gnutls_certificate_set_x509_system_trust(g_tls_cred);
+    }
+    g_tls_inited = true;
+    return true;
+}
+
+void dhttp_global_cleanup(void) {
+    if (!g_tls_inited) return;
+    if (g_tls_cred) { gnutls_certificate_free_credentials(g_tls_cred); g_tls_cred = NULL; }
+    gnutls_global_deinit();
+    g_tls_inited = false;
+}
+#else
+bool dhttp_global_init(void) { return true; }
+void dhttp_global_cleanup(void) {}
+#endif
+
+void dhttp_resp_free(dhttp_resp_t *r) {
+    if (!r) return;
+    free(r->body);
+    memset(r, 0, sizeof(*r));
+}
+
+void dhttp_url_encode(const char *in, char *out, size_t osz) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t w = 0;
+    for (const unsigned char *p = (const unsigned char *)in; p && *p && w + 4 < osz; p++) {
+        if (isalnum(*p) || *p == '-' || *p == '_' || *p == '.' || *p == '~') {
+            out[w++] = (char)*p;
+        } else {
+            out[w++] = '%';
+            out[w++] = hex[*p >> 4];
+            out[w++] = hex[*p & 0x0F];
+        }
+    }
+    if (osz) out[w] = '\0';
+}
+
+typedef struct {
+    bool     is_https;
+    char     host[256];
+    uint16_t port;
+    char     path[1024];
+} parsed_url_t;
+
+static bool parse_url(const char *url, parsed_url_t *u) {
+    memset(u, 0, sizeof(*u));
+    const char *p = url;
+    if (strncasecmp(p, "https://", 8) == 0) {
+        u->is_https = true;
+        u->port = 443;
+        p += 8;
+    } else if (strncasecmp(p, "http://", 7) == 0) {
+        u->is_https = false;
+        u->port = 80;
+        p += 7;
+    } else {
+        return false;
+    }
+    const char *slash = strchr(p, '/');
+    const char *host_end = slash ? slash : (p + strlen(p));
+    const char *colon = memchr(p, ':', (size_t)(host_end - p));
+    if (colon) {
+        size_t hl = (size_t)(colon - p);
+        if (hl == 0 || hl >= sizeof(u->host)) return false;
+        memcpy(u->host, p, hl); u->host[hl] = '\0';
+        int prt = atoi(colon + 1);
+        if (prt <= 0 || prt > 65535) return false;
+        u->port = (uint16_t)prt;
+    } else {
+        size_t hl = (size_t)(host_end - p);
+        if (hl == 0 || hl >= sizeof(u->host)) return false;
+        memcpy(u->host, p, hl); u->host[hl] = '\0';
+    }
+    snprintf(u->path, sizeof(u->path), "%s", slash ? slash : "/");
+    return true;
+}
+
+typedef struct {
+    int              fd;
+    bool             is_tls;
+#ifdef KORRA_TLS
+    gnutls_session_t tls;
+#endif
+} conn_t;
+
+static void conn_close(conn_t *c) {
+#ifdef KORRA_TLS
+    if (c->is_tls && c->tls) {
+        (void)gnutls_bye(c->tls, GNUTLS_SHUT_WR);
+        gnutls_deinit(c->tls);
+        c->tls = NULL;
+    }
+#endif
+    if (c->fd >= 0) { close(c->fd); c->fd = -1; }
+    c->is_tls = false;
+}
+
+static bool conn_open(const parsed_url_t *u, int timeout_sec, conn_t *c, char *err, size_t esz) {
+    memset(c, 0, sizeof(*c));
+    c->fd = -1;
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    char pstr[16];
+    snprintf(pstr, sizeof(pstr), "%u", u->port);
+    if (getaddrinfo(u->host, pstr, &hints, &res) != 0 || !res) {
+        snprintf(err, esz, "dns_failed");
+        return false;
+    }
+    int fd = -1;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+        if (fd < 0) continue;
+        struct timeval tv = { .tv_sec = timeout_sec, .tv_usec = 0 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd < 0) {
+        snprintf(err, esz, "connect_failed");
+        return false;
+    }
+    c->fd = fd;
+    if (u->is_https) {
+#ifdef KORRA_TLS
+        if (!g_tls_inited && !dhttp_global_init()) {
+            conn_close(c);
+            snprintf(err, esz, "tls_init_failed");
+            return false;
+        }
+        if (gnutls_init(&c->tls, GNUTLS_CLIENT) != GNUTLS_E_SUCCESS) {
+            conn_close(c);
+            snprintf(err, esz, "tls_init_failed");
+            return false;
+        }
+        c->is_tls = true;
+        gnutls_set_default_priority(c->tls);
+        gnutls_credentials_set(c->tls, GNUTLS_CRD_CERTIFICATE, g_tls_cred);
+        gnutls_server_name_set(c->tls, GNUTLS_NAME_DNS, u->host, strlen(u->host));
+        gnutls_session_set_verify_cert(c->tls, u->host, 0);
+        gnutls_transport_set_int(c->tls, fd);
+        gnutls_handshake_set_timeout(c->tls, (unsigned int)(timeout_sec * 1000));
+        int rc;
+        do {
+            rc = gnutls_handshake(c->tls);
+        } while (rc < 0 && gnutls_error_is_fatal(rc) == 0);
+        if (rc < 0) {
+            snprintf(err, esz, "tls_handshake: %.96s", gnutls_strerror(rc));
+            conn_close(c);
+            return false;
+        }
+#else
+        conn_close(c);
+        snprintf(err, esz, "tls_not_compiled");
+        return false;
+#endif
+    }
+    return true;
+}
+
+static ssize_t conn_write_all(conn_t *c, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n;
+#ifdef KORRA_TLS
+        if (c->is_tls) {
+            n = gnutls_record_send(c->tls, p + sent, len - sent);
+            if (n == GNUTLS_E_INTERRUPTED || n == GNUTLS_E_AGAIN) continue;
+        } else
+#endif
+        {
+            n = write(c->fd, p + sent, len - sent);
+            if (n < 0 && errno == EINTR) continue;
+        }
+        if (n <= 0) return -1;
+        sent += (size_t)n;
+    }
+    return (ssize_t)sent;
+}
+
+static ssize_t conn_read(conn_t *c, void *buf, size_t len) {
+    for (;;) {
+        ssize_t n;
+#ifdef KORRA_TLS
+        if (c->is_tls) {
+            n = gnutls_record_recv(c->tls, buf, len);
+            if (n == GNUTLS_E_INTERRUPTED || n == GNUTLS_E_AGAIN) continue;
+            if (n == GNUTLS_E_REHANDSHAKE) continue;
+            if (n < 0) return -1;
+            return n;
+        } else
+#endif
+        {
+            n = read(c->fd, buf, len);
+            if (n < 0 && errno == EINTR) continue;
+            return n;
+        }
+    }
+}
+
+static void extract_hdr(const char *hdrs, const char *name, char *out, size_t osz) {
+    out[0] = '\0';
+    char pat[80];
+    snprintf(pat, sizeof(pat), "\r\n%s:", name);
+    const char *p = strcasestr(hdrs, pat);
+    if (!p) return;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t') p++;
+    const char *eol = strstr(p, "\r\n");
+    size_t n = eol ? (size_t)(eol - p) : strlen(p);
+    while (n > 0 && (p[n - 1] == ' ' || p[n - 1] == '\t')) n--;
+    if (n >= osz) n = osz - 1;
+    memcpy(out, p, n);
+    out[n] = '\0';
+}
+
+static bool decode_chunked(const uint8_t *in, size_t ilen, char **out, size_t *olen) {
+    char *dst = malloc(ilen + 1);
+    if (!dst) return false;
+    size_t pos = 0, w = 0;
+    while (pos < ilen) {
+        const uint8_t *eol = memmem(in + pos, ilen - pos, "\r\n", 2);
+        if (!eol) break;
+        char hbuf[32];
+        size_t hl = (size_t)(eol - (in + pos));
+        if (hl >= sizeof(hbuf)) hl = sizeof(hbuf) - 1;
+        memcpy(hbuf, in + pos, hl);
+        hbuf[hl] = '\0';
+        size_t chunk_sz = (size_t)strtoull(hbuf, NULL, 16);
+        pos = (size_t)((eol - in) + 2);
+        if (chunk_sz == 0) break;
+        if (pos + chunk_sz > ilen) chunk_sz = ilen - pos;
+        memcpy(dst + w, in + pos, chunk_sz);
+        w += chunk_sz;
+        pos += chunk_sz;
+        if (pos + 2 <= ilen && in[pos] == '\r' && in[pos + 1] == '\n') pos += 2;
+    }
+    dst[w] = '\0';
+    *out = dst;
+    *olen = w;
+    return true;
+}
+
+static void resolve_redirect_url(const parsed_url_t *base, const char *loc, char *out, size_t osz) {
+    if (strncasecmp(loc, "http://", 7) == 0 || strncasecmp(loc, "https://", 8) == 0) {
+        snprintf(out, osz, "%s", loc);
+    } else if (loc[0] == '/') {
+        snprintf(out, osz, "%s://%s:%u%s", base->is_https ? "https" : "http", base->host, base->port, loc);
+    } else {
+        snprintf(out, osz, "%s://%s:%u/%s", base->is_https ? "https" : "http", base->host, base->port, loc);
+    }
+}
+
+bool dhttp_request(const char *method, const char *url,
+                   const char *extra_headers,
+                   const char *content_type,
+                   const void *body, size_t body_len,
+                   size_t max_resp_bytes,
+                   dhttp_resp_t *out) {
+    memset(out, 0, sizeof(*out));
+    char cur_url[1024];
+    snprintf(cur_url, sizeof(cur_url), "%s", url);
+    char cur_method[16];
+    snprintf(cur_method, sizeof(cur_method), "%s", method);
+    bool keep_auth = true;
+    const void *cur_body = body;
+    size_t cur_blen = body_len;
+
+    for (int hop = 0; hop < 6; hop++) {
+        parsed_url_t u;
+        if (!parse_url(cur_url, &u)) {
+            snprintf(out->error, sizeof(out->error), "bad_url");
+            return false;
+        }
+        conn_t c;
+        if (!conn_open(&u, 25, &c, out->error, sizeof(out->error))) return false;
+
+        char host_hdr[300];
+        if ((u.is_https && u.port == 443) || (!u.is_https && u.port == 80)) {
+            snprintf(host_hdr, sizeof(host_hdr), "%s", u.host);
+        } else {
+            snprintf(host_hdr, sizeof(host_hdr), "%s:%u", u.host, u.port);
+        }
+        char req_hdr[2048];
+        int hlen = snprintf(req_hdr, sizeof(req_hdr),
+            "%s %s HTTP/1.1\r\n"
+            "Host: %s\r\n"
+            "User-Agent: KorraOS-Debrid/1.0\r\n"
+            "Accept: application/json, */*\r\n"
+            "Connection: close\r\n"
+            "%s%s%s"
+            "%s"
+            "%s",
+            cur_method, u.path,
+            host_hdr,
+            (content_type && content_type[0] && cur_blen > 0) ? "Content-Type: " : "",
+            (content_type && content_type[0] && cur_blen > 0) ? content_type : "",
+            (content_type && content_type[0] && cur_blen > 0) ? "\r\n" : "",
+            (keep_auth && extra_headers) ? extra_headers : "",
+            (cur_blen > 0) ? "" : "\r\n");
+        if (cur_blen > 0 && hlen > 0 && (size_t)hlen + 64 < sizeof(req_hdr)) {
+            hlen += snprintf(req_hdr + hlen, sizeof(req_hdr) - (size_t)hlen,
+                             "Content-Length: %zu\r\n\r\n", cur_blen);
+        }
+        if (hlen <= 0 || conn_write_all(&c, req_hdr, (size_t)hlen) < 0 ||
+            (cur_blen > 0 && conn_write_all(&c, cur_body, cur_blen) < 0)) {
+            conn_close(&c);
+            snprintf(out->error, sizeof(out->error), "write_failed");
+            return false;
+        }
+
+        size_t cap = 16384, got = 0;
+        uint8_t *raw = malloc(cap);
+        if (!raw) { conn_close(&c); snprintf(out->error, sizeof(out->error), "oom"); return false; }
+        size_t hard_lim = max_resp_bytes + 16384;
+        for (;;) {
+            if (got + 4096 > cap) {
+                if (cap >= hard_lim) break;
+                size_t nc = cap * 2;
+                if (nc > hard_lim) nc = hard_lim;
+                uint8_t *nr = realloc(raw, nc);
+                if (!nr) break;
+                raw = nr; cap = nc;
+            }
+            ssize_t n = conn_read(&c, raw + got, cap - got - 1);
+            if (n <= 0) break;
+            got += (size_t)n;
+        }
+        conn_close(&c);
+        raw[got] = '\0';
+
+        uint8_t *sep = memmem(raw, got, "\r\n\r\n", 4);
+        if (!sep) {
+            free(raw);
+            snprintf(out->error, sizeof(out->error), "bad_http_response");
+            return false;
+        }
+        *sep = '\0';
+        const char *rhdrs = (const char *)raw;
+        int code = 0;
+        (void)sscanf(rhdrs, "HTTP/%*d.%*d %d", &code);
+        out->status = code;
+        extract_hdr(rhdrs, "Location", out->location, sizeof(out->location));
+        extract_hdr(rhdrs, "Content-Disposition", out->content_disp, sizeof(out->content_disp));
+        char te[64];
+        extract_hdr(rhdrs, "Transfer-Encoding", te, sizeof(te));
+        bool is_chunked = (strcasestr(te, "chunked") != NULL);
+
+        if ((code == 301 || code == 302 || code == 303 || code == 307 || code == 308) && out->location[0]) {
+            char next_url[1024];
+            resolve_redirect_url(&u, out->location, next_url, sizeof(next_url));
+            parsed_url_t u2;
+            if (parse_url(next_url, &u2) && strcasecmp(u2.host, u.host) != 0) keep_auth = false;
+            snprintf(cur_url, sizeof(cur_url), "%s", next_url);
+            if (code == 303 || (code != 307 && code != 308 && strcmp(cur_method, "GET") != 0)) {
+                snprintf(cur_method, sizeof(cur_method), "GET");
+                cur_body = NULL;
+                cur_blen = 0;
+            }
+            free(raw);
+            continue;
+        }
+
+        uint8_t *bstart = sep + 4;
+        size_t blen = got - (size_t)(bstart - raw);
+        if (is_chunked) {
+            if (!decode_chunked(bstart, blen, &out->body, &out->body_len)) {
+                free(raw);
+                snprintf(out->error, sizeof(out->error), "chunk_decode_failed");
+                return false;
+            }
+        } else {
+            out->body = malloc(blen + 1);
+            if (!out->body) { free(raw); snprintf(out->error, sizeof(out->error), "oom"); return false; }
+            memcpy(out->body, bstart, blen);
+            out->body[blen] = '\0';
+            out->body_len = blen;
+        }
+        free(raw);
+        return true;
+    }
+    snprintf(out->error, sizeof(out->error), "too_many_redirects");
+    return false;
+}
+
+uint8_t *dhttp_build_multipart(const char *boundary,
+                               const dhttp_form_field_t *fields, size_t nfields,
+                               const char *file_field, const char *filename,
+                               const uint8_t *file_data, size_t file_len,
+                               size_t *out_len) {
+    *out_len = 0;
+    size_t est = 1024 + file_len;
+    for (size_t i = 0; i < nfields; i++) {
+        est += strlen(fields[i].name) + strlen(fields[i].value) + 128;
+    }
+    uint8_t *buf = malloc(est);
+    if (!buf) return NULL;
+    size_t pos = 0;
+    for (size_t i = 0; i < nfields; i++) {
+        int n = snprintf((char *)buf + pos, est - pos,
+            "--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n",
+            boundary, fields[i].name, fields[i].value);
+        if (n <= 0 || pos + (size_t)n >= est) { free(buf); return NULL; }
+        pos += (size_t)n;
+    }
+    if (file_field && file_data && file_len > 0) {
+        int n = snprintf((char *)buf + pos, est - pos,
+            "--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\n"
+            "Content-Type: application/octet-stream\r\n\r\n",
+            boundary, file_field, filename ? filename : "upload.bin");
+        if (n <= 0 || pos + (size_t)n + file_len + 64 >= est) { free(buf); return NULL; }
+        pos += (size_t)n;
+        memcpy(buf + pos, file_data, file_len);
+        pos += file_len;
+        memcpy(buf + pos, "\r\n", 2);
+        pos += 2;
+    }
+    int tail = snprintf((char *)buf + pos, est - pos, "--%s--\r\n", boundary);
+    if (tail <= 0 || pos + (size_t)tail >= est) { free(buf); return NULL; }
+    pos += (size_t)tail;
+    *out_len = pos;
+    return buf;
+}
+
+static void parse_cd_filename(const char *cd, char *out, size_t osz) {
+    if (!cd || !cd[0] || !out || osz == 0) return;
+    const char *p = strcasestr(cd, "filename=");
+    if (!p) return;
+    p += 9;
+    while (*p == ' ' || *p == '"') p++;
+    size_t w = 0;
+    while (*p && *p != '"' && *p != ';' && w + 1 < osz) {
+        if (*p != '/' && *p != '\\') out[w++] = *p;
+        p++;
+    }
+    out[w] = '\0';
+}
+
+bool dhttp_download_file(const char *url, const char *extra_headers,
+                         const char *part_path,
+                         dhttp_prog_cb prog_cb, void *prog_ctx,
+                         char *out_filename, size_t fn_sz,
+                         char *err_out, size_t err_sz) {
+    if (out_filename && fn_sz) out_filename[0] = '\0';
+    if (err_out && err_sz) err_out[0] = '\0';
+
+    char cur_url[1024];
+    snprintf(cur_url, sizeof(cur_url), "%s", url);
+    bool keep_auth = true;
+
+    struct stat st;
+    uint64_t existing = 0;
+    if (stat(part_path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+        existing = (uint64_t)st.st_size;
+    }
+
+    for (int hop = 0; hop < 8; hop++) {
+        parsed_url_t u;
+        if (!parse_url(cur_url, &u)) {
+            snprintf(err_out, err_sz, "bad_url");
+            return false;
+        }
+        conn_t c;
+        if (!conn_open(&u, 30, &c, err_out, err_sz)) return false;
+
+        char host_hdr[300];
+        if ((u.is_https && u.port == 443) || (!u.is_https && u.port == 80)) {
+            snprintf(host_hdr, sizeof(host_hdr), "%s", u.host);
+        } else {
+            snprintf(host_hdr, sizeof(host_hdr), "%s:%u", u.host, u.port);
+        }
+        char range_hdr[64] = "";
+        if (existing > 0) snprintf(range_hdr, sizeof(range_hdr), "Range: bytes=%llu-\r\n", (unsigned long long)existing);
+        char req_hdr[2048];
+        int hlen = snprintf(req_hdr, sizeof(req_hdr),
+            "GET %s HTTP/1.1\r\n"
+            "Host: %s\r\n"
+            "User-Agent: KorraOS-Debrid/1.0\r\n"
+            "Connection: close\r\n"
+            "%s%s\r\n",
+            u.path, host_hdr,
+            (keep_auth && extra_headers) ? extra_headers : "",
+            range_hdr);
+        if (hlen <= 0 || conn_write_all(&c, req_hdr, (size_t)hlen) < 0) {
+            conn_close(&c);
+            snprintf(err_out, err_sz, "write_failed");
+            return false;
+        }
+
+        /* Read response headers */
+        uint8_t hbuf[16384];
+        size_t hgot = 0;
+        uint8_t *sep = NULL;
+        while (hgot + 1 < sizeof(hbuf)) {
+            ssize_t n = conn_read(&c, hbuf + hgot, sizeof(hbuf) - 1 - hgot);
+            if (n <= 0) break;
+            hgot += (size_t)n;
+            hbuf[hgot] = '\0';
+            sep = memmem(hbuf, hgot, "\r\n\r\n", 4);
+            if (sep) break;
+        }
+        if (!sep) {
+            conn_close(&c);
+            snprintf(err_out, err_sz, "bad_download_headers");
+            return false;
+        }
+        *sep = '\0';
+        const char *rhdrs = (const char *)hbuf;
+        int code = 0;
+        (void)sscanf(rhdrs, "HTTP/%*d.%*d %d", &code);
+
+        if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+            char loc[1024];
+            extract_hdr(rhdrs, "Location", loc, sizeof(loc));
+            conn_close(&c);
+            if (!loc[0]) { snprintf(err_out, err_sz, "empty_redirect"); return false; }
+            char next_url[1024];
+            resolve_redirect_url(&u, loc, next_url, sizeof(next_url));
+            parsed_url_t u2;
+            if (parse_url(next_url, &u2) && strcasecmp(u2.host, u.host) != 0) keep_auth = false;
+            snprintf(cur_url, sizeof(cur_url), "%s", next_url);
+            continue;
+        }
+
+        if (code == 416 && existing > 0) {
+            /* Already fully downloaded */
+            conn_close(&c);
+            return true;
+        }
+        if (code != 200 && code != 206) {
+            conn_close(&c);
+            snprintf(err_out, err_sz, "http_%d", code);
+            return false;
+        }
+
+        char cd[256], cl_s[64];
+        extract_hdr(rhdrs, "Content-Disposition", cd, sizeof(cd));
+        if (cd[0] && out_filename) parse_cd_filename(cd, out_filename, fn_sz);
+        extract_hdr(rhdrs, "Content-Length", cl_s, sizeof(cl_s));
+        uint64_t content_len = cl_s[0] ? strtoull(cl_s, NULL, 10) : 0;
+
+        bool append = (code == 206 && existing > 0);
+        uint64_t done = append ? existing : 0;
+        uint64_t total = content_len ? (done + content_len) : 0;
+
+        int ffd = open(part_path, O_WRONLY | O_CREAT | O_NOFOLLOW | (append ? O_APPEND : O_TRUNC), 0644);
+        if (ffd < 0) {
+            conn_close(&c);
+            snprintf(err_out, err_sz, "open_part_failed");
+            return false;
+        }
+
+        uint8_t *init_data = sep + 4;
+        size_t init_len = hgot - (size_t)(init_data - hbuf);
+        if (init_len > 0) {
+            size_t w = 0;
+            while (w < init_len) {
+                ssize_t wn = write(ffd, init_data + w, init_len - w);
+                if (wn <= 0) { close(ffd); conn_close(&c); snprintf(err_out, err_sz, "disk_write_failed"); return false; }
+                w += (size_t)wn;
+            }
+            done += init_len;
+        }
+
+        uint8_t *io = malloc(65536);
+        if (!io) { close(ffd); conn_close(&c); snprintf(err_out, err_sz, "oom"); return false; }
+
+        time_t last_tick = time(NULL);
+        uint64_t tick_bytes = init_len;
+        uint32_t speed = 0;
+        bool cancelled = false;
+        bool disk_err = false;
+        if (prog_cb && !prog_cb(done, total, 0, prog_ctx)) {
+            cancelled = true;
+        }
+
+        for (; !cancelled;) {
+            if (total > 0 && done >= total) break;
+            ssize_t n = conn_read(&c, io, 65536);
+            if (n < 0) {
+                /* Network read error before EOF */
+                if (total > 0 && done < total) {
+                    snprintf(err_out, err_sz, "network_read_error");
+                    disk_err = true;
+                }
+                break;
+            }
+            if (n == 0) break;
+            size_t w = 0;
+            while (w < (size_t)n) {
+                ssize_t wn = write(ffd, io + w, (size_t)n - w);
+                if (wn <= 0) { snprintf(err_out, err_sz, "disk_write_failed"); disk_err = true; break; }
+                w += (size_t)wn;
+            }
+            if (disk_err) break;
+            done += (uint64_t)n;
+            tick_bytes += (uint64_t)n;
+            time_t now = time(NULL);
+            if (now > last_tick) {
+                speed = (uint32_t)(tick_bytes / (uint64_t)(now - last_tick));
+                tick_bytes = 0;
+                last_tick = now;
+                if (prog_cb && !prog_cb(done, total, speed, prog_ctx)) {
+                    cancelled = true;
+                    break;
+                }
+            }
+        }
+
+        free(io);
+        (void)fsync(ffd);
+        close(ffd);
+        conn_close(&c);
+
+        if (cancelled) { snprintf(err_out, err_sz, "cancelled"); return false; }
+        if (disk_err) return false;
+        if (total > 0 && done < total) { snprintf(err_out, err_sz, "truncated_download"); return false; }
+        if (prog_cb) (void)prog_cb(done, total ? total : done, speed, prog_ctx);
+        return true;
+    }
+    snprintf(err_out, err_sz, "too_many_redirects");
+    return false;
+}

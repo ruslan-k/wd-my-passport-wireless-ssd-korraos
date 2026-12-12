@@ -34,6 +34,7 @@
       <button data-tab="network" data-i18n="nav_network">Network</button>
       <button data-tab="import" data-i18n="nav_import">SD / USB Import</button>
       <button data-tab="slsk" data-i18n="nav_slsk">Soulseek P2P</button>
+      <button data-tab="debrid" data-i18n="nav_debrid">Debrid</button>
       <button data-tab="books" data-i18n="nav_books">Books &amp; OPDS</button>
       <button data-tab="system" data-i18n="nav_system">System &amp; ZRAM</button>
     </nav>
@@ -359,6 +360,123 @@
             <button type="submit" class="btn primary sm" data-i18n="btn_slsk_save">Save &amp; Apply</button>
             <span id="slsk-cfg-msg" class="muted"></span>
           </form>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-debrid" class="tab">
+      <div class="slsk-bar">
+        <div class="top-pills">
+          <span id="debrid-pill-prov" class="pill">TorBox</span>
+          <span id="debrid-pill-active" class="pill">0 active</span>
+          <span id="debrid-pill-ram" class="pill">0 MiB</span>
+        </div>
+        <button id="btn-debrid-refresh" type="button" class="btn sm ghost" data-i18n="btn_refresh">Refresh</button>
+      </div>
+      <div id="debrid-subtabs" class="subtabs">
+        <button type="button" class="subtab active" data-debrid-tab="downloads"><span data-i18n="debrid_tab_dl">Downloads</span><span id="debrid-badge-dl" class="badge"></span></button>
+        <button type="button" class="subtab" data-debrid-tab="settings"><span data-i18n="debrid_tab_cfg">Settings</span></button>
+        <button type="button" class="subtab" data-debrid-tab="logs"><span data-i18n="debrid_tab_logs">Logs</span></button>
+      </div>
+
+      <div id="debrid-pane-downloads" class="subpanel active">
+        <form id="debrid-add-form" class="card" style="margin-bottom:12px">
+          <div class="card-h" data-i18n="debrid_add_title">Add Torrent, Magnet or NZB</div>
+          <div class="debrid-form-row">
+            <label class="field" style="flex:1;min-width:190px">
+              <span data-i18n="debrid_service">Debrid Service</span>
+              <select id="debrid-add-prov"></select>
+            </label>
+            <label class="field" style="flex:2;min-width:220px">
+              <span data-i18n="debrid_dest_dir">Download Folder</span>
+              <input id="debrid-add-dest" type="text" list="debrid-dest-list" value="/mnt/data/Downloads/Debrid" required>
+              <datalist id="debrid-dest-list">
+                <option value="/mnt/data/Downloads/Debrid"></option>
+                <option value="/mnt/data/Movies"></option>
+                <option value="/mnt/data/TV"></option>
+                <option value="/mnt/data/Music"></option>
+                <option value="/mnt/data/Books"></option>
+              </datalist>
+            </label>
+          </div>
+          <label class="field">
+            <span data-i18n="debrid_magnet_lbl">Magnet Link or Torrent / NZB URL</span>
+            <input id="debrid-add-src" type="text" placeholder="magnet:?xt=urn:btih:... or https://.../file.nzb">
+          </label>
+          <div class="debrid-form-row" style="align-items:flex-end">
+            <label class="field" style="flex:1;min-width:220px">
+              <span data-i18n="debrid_file_lbl">Or Attach File (.torrent / .nzb)</span>
+              <input id="debrid-add-file" type="file" accept=".torrent,.nzb">
+            </label>
+            <div class="actions">
+              <button type="submit" class="btn primary sm" data-i18n="btn_debrid_add">Download via Debrid</button>
+            </div>
+          </div>
+          <div id="debrid-add-msg" class="muted"></div>
+        </form>
+
+        <div class="card">
+          <div class="card-h" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+            <div>
+              <span data-i18n="debrid_queue_title">Debrid Downloads</span>
+              <span id="debrid-dl-meta" class="muted" style="margin-left:10px;font-size:12px"></span>
+            </div>
+            <div class="actions">
+              <button id="btn-debrid-clear" type="button" class="btn ghost sm" data-i18n="btn_slsk_clear">Clear Finished</button>
+              <button id="btn-debrid-clear-fail" type="button" class="btn ghost sm" data-i18n="btn_slsk_clear_fail">Clear Failed</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead>
+                <tr>
+                  <th data-i18n="col_name">Name</th>
+                  <th data-i18n="debrid_col_svc">Service</th>
+                  <th data-i18n="slsk_col_prog">Progress</th>
+                  <th data-i18n="col_actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="debrid-dl-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div id="debrid-pane-settings" class="subpanel">
+        <form id="debrid-cfg-form" class="card">
+          <div class="card-h" data-i18n="debrid_cfg_title">Debrid Providers &amp; Download Paths</div>
+          <p class="muted" data-i18n="debrid_cfg_hint">API keys are stored with 0600 permissions in /config/korraos/debrid/ and excluded from backups. Partial files stream to .incomplete and move atomically upon completion.</p>
+          <div class="debrid-form-row">
+            <label class="field" style="flex:1;min-width:200px">
+              <span data-i18n="debrid_default_prov">Default Debrid Service</span>
+              <select id="debrid-active"></select>
+            </label>
+            <label class="field" style="flex:1;min-width:220px">
+              <span data-i18n="debrid_default_dl">Default Download Folder</span>
+              <input id="debrid-dl-dir" type="text" value="/mnt/data/Downloads/Debrid" required>
+            </label>
+            <label class="field" style="flex:1;min-width:220px">
+              <span data-i18n="debrid_inc_dir">Incomplete Folder</span>
+              <input id="debrid-inc-dir" type="text" value="/mnt/data/Downloads/Debrid/.incomplete" required>
+            </label>
+          </div>
+          <label class="row"><input id="debrid-bat" type="checkbox" checked> <span data-i18n="debrid_pause_bat">Pause local downloads on low battery</span></label>
+          <div class="card-h" style="margin-top:8px" data-i18n="debrid_provs_hdr">Supported Debrid Services (Stremio Ecosystem)</div>
+          <div id="debrid-prov-list" class="debrid-prov-list"></div>
+          <div class="actions" style="margin-top:8px">
+            <button type="submit" class="btn primary sm" data-i18n="btn_slsk_save">Save &amp; Apply</button>
+            <span id="debrid-cfg-msg" class="muted"></span>
+          </div>
+        </form>
+      </div>
+
+      <div id="debrid-pane-logs" class="subpanel">
+        <div class="card">
+          <div class="card-h" style="display:flex;justify-content:space-between;align-items:center">
+            <span data-i18n="debrid_logs_title">Debrid Daemon Logs (korra-debridd)</span>
+            <button id="btn-debrid-logs-clr" type="button" class="btn ghost sm" data-i18n="btn_slsk_logs_clr">Clear</button>
+          </div>
+          <pre id="debrid-logs-pre" class="mono" style="max-height:420px;overflow:auto;background:var(--panel-2);padding:10px;border-radius:10px"></pre>
         </div>
       </div>
     </section>

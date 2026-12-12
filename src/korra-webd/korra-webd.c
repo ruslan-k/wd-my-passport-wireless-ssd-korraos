@@ -78,6 +78,7 @@ static char g_data_root[512]  = "/mnt/data";
 static char g_cfg_dir[512]    = "/config/korraos";
 static char g_hwd_state[512]  = "/run/korra-hwd.json";
 static char g_hwd_sock[104]   = "/run/korra-hwd.sock";
+static char g_debrid_sock[104]= "/run/korra-debridd.sock";
 static bool g_no_auth              = false;
 static bool g_tls_ready            = false;
 static bool g_force_https          = false;
@@ -1305,10 +1306,10 @@ static void handle_system_backup(int fd) {
     fchmod(tfd, 0600);
     close(tfd);
 
-    /* Exclude private host keys, TLS private keys, Soulseek credentials, password hashes, Samba secret DB, and OTA staging */
+    /* Exclude private host keys, TLS private keys, Soulseek & Debrid credentials, password hashes, Samba secret DB, and OTA staging */
     char *argv[] = {
         "/bin/sh", "-c",
-        "umask 077; tar -cf - -C \"$1\" --exclude=ota --exclude=tls --exclude=slsk --exclude=books/kosync_users.conf --exclude=dropbear --exclude=samba --exclude=auth.hash --exclude=.auth.hash.tmp --exclude=msg.sock . 2>/dev/null | gzip -c > \"$2\"",
+        "umask 077; tar -cf - -C \"$1\" --exclude=ota --exclude=tls --exclude=slsk --exclude=debrid --exclude=books/kosync_users.conf --exclude=dropbear --exclude=samba --exclude=auth.hash --exclude=.auth.hash.tmp --exclude=msg.sock . 2>/dev/null | gzip -c > \"$2\"",
         "_", g_cfg_dir, tmp, NULL
     };
     char dummy[64];
@@ -1932,6 +1933,429 @@ static void handle_slsk_download_dir(int fd, const char *body) {
     char cmd[512];
     snprintf(cmd, sizeof(cmd), "download_dir %s\t%s\n", user, dir);
     handle_slsk_proxy_simple(fd, cmd, "{\"ok\":false,\"error\":\"daemon_not_running\"}");
+}
+
+/* ---- Debrid API (/api/debrid/...) ---- */
+
+typedef struct {
+    const char *id;
+    const char *name;
+    const char *cfg_key;
+    const char *json_key;
+    const char *clear_key;
+    bool        torrent;
+    bool        magnet;
+    bool        nzb;
+} web_debrid_prov_t;
+
+static const web_debrid_prov_t g_web_debrid_provs[8] = {
+    { "torbox",     "TorBox",      "DEBRID_KEY_TORBOX",     "key_torbox",     "clear_torbox",     true, true, true  },
+    { "realdebrid", "Real-Debrid", "DEBRID_KEY_REALDEBRID", "key_realdebrid", "clear_realdebrid", true, true, false },
+    { "alldebrid",  "AllDebrid",   "DEBRID_KEY_ALLDEBRID",  "key_alldebrid",  "clear_alldebrid",  true, true, false },
+    { "premiumize", "Premiumize",  "DEBRID_KEY_PREMIUMIZE", "key_premiumize", "clear_premiumize", true, true, true  },
+    { "debridlink", "Debrid-Link", "DEBRID_KEY_DEBRIDLINK", "key_debridlink", "clear_debridlink", true, true, false },
+    { "offcloud",   "Offcloud",    "DEBRID_KEY_OFFCLOUD",   "key_offcloud",   "clear_offcloud",   true, true, true  },
+    { "easydebrid", "EasyDebrid",  "DEBRID_KEY_EASYDEBRID", "key_easydebrid", "clear_easydebrid", true, true, false },
+    { "putio",      "Put.io",      "DEBRID_KEY_PUTIO",      "key_putio",      "clear_putio",      true, true, false },
+};
+
+typedef struct {
+    char active[32];
+    char download_dir[256];
+    char incomplete_dir[300];
+    int  incomplete_explicit;
+    int  pause_on_battery;
+    char keys[8][256];
+} web_debrid_cfg_t;
+
+static int web_debrid_find_prov(const char *id) {
+    if (!id || !id[0]) return -1;
+    for (int i = 0; i < 8; i++) {
+        if (strcasecmp(id, g_web_debrid_provs[i].id) == 0) return i;
+    }
+    return -1;
+}
+
+static void web_debrid_cfg_load(web_debrid_cfg_t *c) {
+    memset(c, 0, sizeof(*c));
+    snprintf(c->active, sizeof(c->active), "torbox");
+    snprintf(c->download_dir, sizeof(c->download_dir), "%.220s/Downloads/Debrid", g_data_root);
+    snprintf(c->incomplete_dir, sizeof(c->incomplete_dir), "%.255s/.incomplete", c->download_dir);
+    c->pause_on_battery = 1;
+
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/debrid/debrid.conf", g_cfg_dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        size_t n = strlen(line);
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char *k = line, *v = eq + 1;
+        if (strcmp(k, "DEBRID_ACTIVE") == 0 && web_debrid_find_prov(v) >= 0) {
+            snprintf(c->active, sizeof(c->active), "%.31s", v);
+        } else if (strcmp(k, "DEBRID_DOWNLOAD_DIR") == 0 && v[0] == '/') {
+            snprintf(c->download_dir, sizeof(c->download_dir), "%.255s", v);
+        } else if (strcmp(k, "DEBRID_INCOMPLETE_DIR") == 0 && v[0] == '/') {
+            snprintf(c->incomplete_dir, sizeof(c->incomplete_dir), "%.299s", v);
+            c->incomplete_explicit = 1;
+        } else if (strcmp(k, "DEBRID_PAUSE_ON_BATTERY") == 0) {
+            c->pause_on_battery = atoi(v) ? 1 : 0;
+        } else {
+            for (int i = 0; i < 8; i++) {
+                if (strcmp(k, g_web_debrid_provs[i].cfg_key) == 0) {
+                    snprintf(c->keys[i], sizeof(c->keys[i]), "%.255s", v);
+                    break;
+                }
+            }
+        }
+    }
+    fclose(f);
+    if (!c->incomplete_explicit)
+        snprintf(c->incomplete_dir, sizeof(c->incomplete_dir), "%.255s/.incomplete", c->download_dir);
+}
+
+static bool debrid_dest_allowed(const char *dir) {
+    if (!dir || dir[0] != '/' || !slsk_str_safe(dir, true)) return false;
+    if (strchr(dir, '\t') != NULL) return false;
+    size_t rlen = strlen(g_data_root);
+    while (rlen > 1 && g_data_root[rlen - 1] == '/') rlen--;
+    if (strncmp(dir, g_data_root, rlen) != 0) return false;
+    return (dir[rlen] == '\0' || dir[rlen] == '/');
+}
+
+static bool debrid_ipc_query(const char *cmd, int timeout_sec, char **out_buf, size_t *out_len) {
+    int sfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (sfd < 0) return false;
+    struct timeval tv = { timeout_sec > 0 ? timeout_sec : 4, 0 };
+    setsockopt(sfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(sfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", g_debrid_sock);
+    if (connect(sfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) { close(sfd); return false; }
+    size_t clen = strlen(cmd);
+    if (write_all(sfd, cmd, clen) != (ssize_t)clen) { close(sfd); return false; }
+    size_t cap = 8192, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) { close(sfd); return false; }
+    for (;;) {
+        if (len + 4096 >= cap) {
+            if (cap >= 262144) break;
+            cap *= 2;
+            char *nb = realloc(buf, cap);
+            if (!nb) { free(buf); close(sfd); return false; }
+            buf = nb;
+        }
+        ssize_t n = read(sfd, buf + len, cap - len - 1);
+        if (n <= 0) break;
+        len += (size_t)n;
+    }
+    close(sfd);
+    buf[len] = '\0';
+    if (len == 0 || buf[0] != '{') { free(buf); return false; }
+    *out_buf = buf;
+    *out_len = len;
+    return true;
+}
+
+static void handle_debrid_proxy_simple(int fd, const char *cmd, int timeout_sec, const char *offline_json) {
+    char *resp = NULL;
+    size_t rlen = 0;
+    if (debrid_ipc_query(cmd, timeout_sec, &resp, &rlen)) {
+        send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, resp, rlen);
+        free(resp);
+    } else {
+        send_json(fd, 200, "OK", offline_json);
+    }
+}
+
+static void handle_debrid_status(int fd) {
+    char *resp = NULL;
+    size_t rlen = 0;
+    if (debrid_ipc_query("status\n", 4, &resp, &rlen)) {
+        send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, resp, rlen);
+        free(resp);
+        return;
+    }
+    web_debrid_cfg_t c;
+    web_debrid_cfg_load(&c);
+    char edl[540], einc[620], out[4096];
+    json_escape(c.download_dir, edl, sizeof(edl));
+    json_escape(c.incomplete_dir, einc, sizeof(einc));
+    int pos = snprintf(out, sizeof(out),
+        "{\"ok\":true,\"online\":false,\"active\":\"%s\",\"download_dir\":\"%s\",\"incomplete_dir\":\"%s\","
+        "\"pause_on_battery\":%s,\"active_tasks\":0,\"rss_kb\":0,\"providers\":[",
+        c.active, edl, einc, c.pause_on_battery ? "true" : "false");
+    for (int i = 0; i < 8 && pos > 0 && (size_t)pos + 200 < sizeof(out); i++) {
+        pos += snprintf(out + pos, sizeof(out) - (size_t)pos,
+            "%s{\"id\":\"%s\",\"name\":\"%s\",\"torrent\":%s,\"magnet\":%s,\"nzb\":%s,\"has_key\":%s}",
+            i ? "," : "", g_web_debrid_provs[i].id, g_web_debrid_provs[i].name,
+            g_web_debrid_provs[i].torrent ? "true" : "false",
+            g_web_debrid_provs[i].magnet ? "true" : "false",
+            g_web_debrid_provs[i].nzb ? "true" : "false",
+            c.keys[i][0] ? "true" : "false");
+    }
+    if (pos > 0 && (size_t)pos + 4 < sizeof(out)) {
+        snprintf(out + pos, sizeof(out) - (size_t)pos, "]}");
+    }
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_debrid_config(int fd, const char *body) {
+    web_debrid_cfg_t c;
+    web_debrid_cfg_load(&c);
+
+    long iv = 0;
+    if (json_get_int(body, "pause_on_battery", &iv)) c.pause_on_battery = iv ? 1 : 0;
+
+    char tmp_s[320];
+    if (json_get_str(body, "active", tmp_s, sizeof(tmp_s)) && tmp_s[0] != '\0') {
+        int pi = web_debrid_find_prov(tmp_s);
+        if (pi < 0) {
+            send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_provider\"}");
+            return;
+        }
+        snprintf(c.active, sizeof(c.active), "%s", g_web_debrid_provs[pi].id);
+    }
+    if (json_get_str(body, "download_dir", tmp_s, sizeof(tmp_s)) && tmp_s[0] != '\0') {
+        snprintf(c.download_dir, sizeof(c.download_dir), "%.255s", tmp_s);
+        if (!c.incomplete_explicit)
+            snprintf(c.incomplete_dir, sizeof(c.incomplete_dir), "%.255s/.incomplete", c.download_dir);
+    }
+    if (json_get_str(body, "incomplete_dir", tmp_s, sizeof(tmp_s)) && tmp_s[0] != '\0') {
+        snprintf(c.incomplete_dir, sizeof(c.incomplete_dir), "%.299s", tmp_s);
+        c.incomplete_explicit = 1;
+    }
+
+    for (int i = 0; i < 8; i++) {
+        long clr = 0;
+        if (json_get_int(body, g_web_debrid_provs[i].clear_key, &clr) && clr) {
+            c.keys[i][0] = '\0';
+        }
+        if (json_get_str(body, g_web_debrid_provs[i].json_key, tmp_s, sizeof(tmp_s)) && tmp_s[0] != '\0') {
+            if (!slsk_str_safe(tmp_s, false)) {
+                send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_api_key\"}");
+                return;
+            }
+            snprintf(c.keys[i], sizeof(c.keys[i]), "%.255s", tmp_s);
+        }
+    }
+
+    if (!debrid_dest_allowed(c.download_dir) || !debrid_dest_allowed(c.incomplete_dir)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_debrid_path\"}");
+        return;
+    }
+
+    char dir[544], path[600], tmp[620];
+    snprintf(dir, sizeof(dir), "%s/debrid", g_cfg_dir);
+    mkdir(dir, 0700);
+    chmod(dir, 0700);
+    snprintf(path, sizeof(path), "%s/debrid.conf", dir);
+    snprintf(tmp, sizeof(tmp), "%s/.debrid.conf.tmp", dir);
+    int cfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (cfd < 0) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}"); return; }
+
+    char buf[4096];
+    int pos = snprintf(buf, sizeof(buf),
+        "DEBRID_ACTIVE=%s\nDEBRID_DOWNLOAD_DIR=%s\nDEBRID_INCOMPLETE_DIR=%s\nDEBRID_PAUSE_ON_BATTERY=%d\n",
+        c.active, c.download_dir, c.incomplete_dir, c.pause_on_battery);
+    for (int i = 0; i < 8 && pos > 0 && (size_t)pos + 320 < sizeof(buf); i++) {
+        if (c.keys[i][0]) {
+            pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "%s=%s\n",
+                            g_web_debrid_provs[i].cfg_key, c.keys[i]);
+        }
+    }
+    bool wok = (pos > 0 && write_all(cfd, buf, (size_t)pos) == pos);
+    secure_zero(buf, sizeof(buf));
+    secure_zero(&c, sizeof(c));
+    (void)fsync(cfd);
+    close(cfd);
+    if (!wok || rename(tmp, path) != 0) {
+        unlink(tmp);
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
+        return;
+    }
+    chmod(path, 0600);
+
+    char *resp = NULL;
+    size_t rlen = 0;
+    if (debrid_ipc_query("reload\n", 4, &resp, &rlen)) {
+        free(resp);
+    } else if (access("/etc/init.d/S66korra-debridd", X_OK) == 0) {
+        char dummy[128];
+        char *argv_act[] = { "/etc/init.d/S66korra-debridd", "reload", NULL };
+        (void)run_exec_capture(argv_act, dummy, sizeof(dummy));
+        usleep(200000);
+    }
+    handle_debrid_status(fd);
+}
+
+static void handle_debrid_verify(int fd, const char *body) {
+    char prov[32] = "";
+    if (!json_get_str(body, "provider", prov, sizeof(prov)) || web_debrid_find_prov(prov) < 0) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_provider\"}");
+        return;
+    }
+    char cmd[64];
+    snprintf(cmd, sizeof(cmd), "verify %s\n", prov);
+    handle_debrid_proxy_simple(fd, cmd, 20, "{\"ok\":false,\"error\":\"daemon_not_running\"}");
+}
+
+static void handle_debrid_add(int fd, const char *body) {
+    web_debrid_cfg_t c;
+    web_debrid_cfg_load(&c);
+
+    char prov[32] = "", kind[16] = "", dest[512] = "", source[4096] = "";
+    (void)json_get_str(body, "provider", prov, sizeof(prov));
+    (void)json_get_str(body, "kind", kind, sizeof(kind));
+    (void)json_get_str(body, "dest_dir", dest, sizeof(dest));
+    if (!json_get_str(body, "source", source, sizeof(source)) || !source[0]) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"empty_source\"}");
+        return;
+    }
+    if (strchr(source, '\t') || strchr(source, '\n') || strchr(source, '\r')) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_source\"}");
+        return;
+    }
+    if (!prov[0]) snprintf(prov, sizeof(prov), "%s", c.active);
+    if (web_debrid_find_prov(prov) < 0) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_provider\"}");
+        return;
+    }
+    if (!dest[0]) snprintf(dest, sizeof(dest), "%s", c.download_dir);
+    if (!debrid_dest_allowed(dest)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_dest_dir\"}");
+        return;
+    }
+    if (!kind[0]) {
+        if (strncasecmp(source, "magnet:", 7) == 0) {
+            snprintf(kind, sizeof(kind), "magnet");
+        } else {
+            size_t sl = strlen(source);
+            if (sl > 4 && strcasecmp(source + sl - 4, ".nzb") == 0)
+                snprintf(kind, sizeof(kind), "nzb");
+            else
+                snprintf(kind, sizeof(kind), "url");
+        }
+    } else if (strcmp(kind, "magnet") != 0 && strcmp(kind, "nzb") != 0 && strcmp(kind, "url") != 0) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_kind\"}");
+        return;
+    }
+
+    char cmd[4800];
+    snprintf(cmd, sizeof(cmd), "add %s\t%s\t%s\t%s\t\n", prov, kind, dest, source);
+    handle_debrid_proxy_simple(fd, cmd, 5, "{\"ok\":false,\"error\":\"daemon_not_running\"}");
+}
+
+static bool valid_debrid_upload_name(const char *name, char *kind_out, size_t ksz) {
+    if (!name || !name[0] || strlen(name) > 200) return false;
+    for (const char *p = name; *p; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch < 0x20 || ch == '/' || ch == '\\' || ch == '\t' || ch == '"') return false;
+    }
+    if (strstr(name, "..") != NULL) return false;
+    const char *dot = strrchr(name, '.');
+    if (!dot) return false;
+    if (strcasecmp(dot, ".torrent") == 0) { snprintf(kind_out, ksz, "torrent"); return true; }
+    if (strcasecmp(dot, ".nzb") == 0)     { snprintf(kind_out, ksz, "nzb");     return true; }
+    return false;
+}
+
+static void handle_debrid_upload(int fd, const char *qs, const uint8_t *initial, size_t init_len, int64_t content_len) {
+    web_debrid_cfg_t c;
+    web_debrid_cfg_load(&c);
+
+    char name[256] = "", prov[32] = "", dest[512] = "", kind[16] = "";
+    if (!query_param(qs, "name", name, sizeof(name)) || !valid_debrid_upload_name(name, kind, sizeof(kind)) ||
+        content_len <= 0 || content_len > 16 * 1024 * 1024) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_debrid_file\"}");
+        return;
+    }
+    if (!query_param(qs, "provider", prov, sizeof(prov)) || !prov[0]) {
+        snprintf(prov, sizeof(prov), "%s", c.active);
+    }
+    if (web_debrid_find_prov(prov) < 0) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_provider\"}");
+        return;
+    }
+    if (!query_param(qs, "dest", dest, sizeof(dest)) || !dest[0]) {
+        snprintf(dest, sizeof(dest), "%s", c.download_dir);
+    }
+    if (!debrid_dest_allowed(dest)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_dest_dir\"}");
+        return;
+    }
+
+    char tmp[128] = "/tmp/.korra-debrid-upload-XXXXXX";
+    int ffd = mkstemp(tmp);
+    if (ffd < 0) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"tmp_failed\"}"); return; }
+    fchmod(ffd, 0600);
+
+    int64_t written = 0;
+    if (init_len > 0) {
+        size_t take = (int64_t)init_len > content_len ? (size_t)content_len : init_len;
+        if (write_all(ffd, initial, take) < 0) { close(ffd); unlink(tmp); send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"write_failed\"}"); return; }
+        written += (int64_t)take;
+    }
+    uint8_t *io = malloc(IO_BUF_SZ);
+    while (io && written < content_len) {
+        size_t want = (content_len - written) > IO_BUF_SZ ? IO_BUF_SZ : (size_t)(content_len - written);
+        ssize_t n = net_read(fd, io, want);
+        if (n <= 0) break;
+        if (write_all(ffd, io, (size_t)n) < 0) { free(io); close(ffd); unlink(tmp); send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"write_failed\"}"); return; }
+        written += n;
+    }
+    free(io);
+    close(ffd);
+    if (written < content_len) {
+        unlink(tmp);
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"incomplete_upload\"}");
+        return;
+    }
+
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd), "add %s\t%s\t%s\t%s\t%s\n", prov, kind, dest, tmp, name);
+    char *resp = NULL;
+    size_t rlen = 0;
+    if (debrid_ipc_query(cmd, 5, &resp, &rlen)) {
+        if (strstr(resp, "\"ok\":true") == NULL) unlink(tmp);
+        send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, resp, rlen);
+        free(resp);
+    } else {
+        unlink(tmp);
+        send_json(fd, 200, "OK", "{\"ok\":false,\"error\":\"daemon_not_running\"}");
+    }
+}
+
+static void handle_debrid_cancel(int fd, const char *body) {
+    long clear = 0, retry = 0, id = 0;
+    if (json_get_int(body, "clear", &clear) && clear) {
+        char scope[32] = "";
+        if (json_get_str(body, "scope", scope, sizeof(scope)) && strcmp(scope, "failed") == 0) {
+            handle_debrid_proxy_simple(fd, "clear failed\n", 4, "{\"ok\":true}");
+        } else {
+            handle_debrid_proxy_simple(fd, "clear\n", 4, "{\"ok\":true}");
+        }
+        return;
+    }
+    if (json_get_int(body, "retry", &retry) && retry > 0) {
+        char cmd[64];
+        snprintf(cmd, sizeof(cmd), "retry %ld\n", retry);
+        handle_debrid_proxy_simple(fd, cmd, 4, "{\"ok\":false,\"error\":\"daemon_not_running\"}");
+        return;
+    }
+    if (!json_get_int(body, "id", &id) || id <= 0) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_id\"}");
+        return;
+    }
+    char cmd[64];
+    snprintf(cmd, sizeof(cmd), "cancel %ld\n", id);
+    handle_debrid_proxy_simple(fd, cmd, 4, "{\"ok\":false,\"error\":\"daemon_not_running\"}");
 }
 
 /* ---- TLS (GnuTLS TLS 1.2 / 1.3 + Auto ECDSA P-256 Self-Signed Cert) ---- */
@@ -3132,7 +3556,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
 
     /* Streaming uploads skip buffering body in RAM */
     if (strcmp(method, "POST") == 0 && (strcmp(target, "/api/files/upload") == 0 ||
-        strcmp(target, "/api/system/ota") == 0 || strcmp(target, "/api/books/upload") == 0)) {
+        strcmp(target, "/api/system/ota") == 0 || strcmp(target, "/api/books/upload") == 0 ||
+        strcmp(target, "/api/debrid/upload") == 0)) {
         if (!is_authenticated(hdrs)) {
             send_json(cfd, 401, "Unauthorized", "{\"ok\":false,\"error\":\"auth_required\"}");
             return;
@@ -3141,6 +3566,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
             handle_system_ota(cfd, qs, body_init, body_init_len, content_len);
         else if (strcmp(target, "/api/books/upload") == 0)
             handle_books_upload(cfd, qs, body_init, body_init_len, content_len);
+        else if (strcmp(target, "/api/debrid/upload") == 0)
+            handle_debrid_upload(cfd, qs, body_init, body_init_len, content_len);
         else
             handle_files_upload(cfd, qs, body_init, body_init_len, content_len);
         return;
@@ -3271,6 +3698,22 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_slsk_proxy_simple(cfd, "logs\n", "{\"ok\":true,\"lines\":[]}");
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/slsk/logs/clear") == 0) {
         handle_slsk_proxy_simple(cfd, "logs_clear\n", "{\"ok\":true}");
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/debrid/status") == 0) {
+        handle_debrid_status(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/debrid/config") == 0) {
+        handle_debrid_config(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/debrid/verify") == 0) {
+        handle_debrid_verify(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/debrid/tasks") == 0) {
+        handle_debrid_proxy_simple(cfd, "tasks\n", 4, "{\"ok\":true,\"tasks\":[]}");
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/debrid/add") == 0) {
+        handle_debrid_add(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/debrid/cancel") == 0) {
+        handle_debrid_cancel(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/debrid/logs") == 0) {
+        handle_debrid_proxy_simple(cfd, "logs\n", 4, "{\"ok\":true,\"lines\":[]}");
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/debrid/logs/clear") == 0) {
+        handle_debrid_proxy_simple(cfd, "logs_clear\n", 4, "{\"ok\":true}");
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/books/status") == 0) {
         handle_books_status(cfd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/books/config") == 0) {
@@ -3367,6 +3810,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--data-root") == 0 && i + 1 < argc) snprintf(g_data_root, sizeof(g_data_root), "%s", argv[++i]);
         else if (strcmp(argv[i], "--cfg-dir") == 0 && i + 1 < argc) snprintf(g_cfg_dir, sizeof(g_cfg_dir), "%s", argv[++i]);
         else if (strcmp(argv[i], "--hwd-state") == 0 && i + 1 < argc) snprintf(g_hwd_state, sizeof(g_hwd_state), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--debrid-sock") == 0 && i + 1 < argc) snprintf(g_debrid_sock, sizeof(g_debrid_sock), "%s", argv[++i]);
         else if (strcmp(argv[i], "--redirect-http") == 0) g_force_https = true;
         else if (strcmp(argv[i], "--no-auth") == 0) g_no_auth = true;
     }

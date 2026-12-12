@@ -1,0 +1,50 @@
+#!/bin/sh
+# KorraOS Debrid download daemon (korra-debridd)
+
+CFG="/config/korraos/debrid/debrid.conf"
+PIDFILE="/run/korra-debridd.pid"
+SOCK="/run/korra-debridd.sock"
+
+case "$1" in
+  start)
+    command -v korra-debridd >/dev/null 2>&1 || exit 0
+    if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then
+        exit 0
+    fi
+    umask 077
+    mkdir -p /run /config/korraos/debrid
+    chmod 0700 /config/korraos/debrid
+    [ -x /usr/sbin/korra-timesync ] && (/usr/sbin/korra-timesync --wait >/dev/null 2>&1 &)
+    echo "[korra] Starting korra-debridd..."
+    korra-debridd --config "$CFG" --sock "$SOCK" >/tmp/korra-debridd.log 2>&1 &
+    echo $! > "$PIDFILE"
+    ;;
+  stop)
+    if [ -f "$PIDFILE" ]; then
+        kill "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null || true
+    fi
+    i=0
+    while [ "$i" -lt 20 ]; do
+        pidof korra-debridd >/dev/null 2>&1 || break
+        sleep 0.1 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+    rm -f "$PIDFILE" "$SOCK"
+    ;;
+  reload)
+    if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then
+        kill -HUP "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null || true
+    else
+        "$0" start
+    fi
+    ;;
+  restart)
+    "$0" stop
+    sleep 1
+    "$0" start
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|reload|restart}"
+    exit 1
+    ;;
+esac

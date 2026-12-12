@@ -1,0 +1,7 @@
+config BR2_PACKAGE_KORRA_DEBRIDD
+	bool "korra-debridd"
+	select BR2_PACKAGE_GNUTLS
+	help
+	  Ultra-lightweight native C Debrid download daemon for KorraOS
+	  supporting TorBox, Real-Debrid, AllDebrid, Premiumize, Debrid-Link,
+	  Offcloud, EasyDebrid, and Put.io for torrents, magnets, and NZBs.

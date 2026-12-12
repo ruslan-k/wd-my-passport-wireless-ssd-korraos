@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""
+End-to-end tests for korra-debridd + korra-webd /api/debrid/* endpoints:
+- Config persistence (0600 permissions, API keys hidden on GET, excluded from backup)
+- All 8 Stremio Debrid providers exposed with capability flags (Torrent/Magnet/NZB)
+- Live account verification (/api/debrid/verify)
+- Magnet add with custom destination folder override + HTTP Range resume from .incomplete
+- Streaming .torrent upload into default Downloads/Debrid folder
+- Streaming .nzb upload via Usenet API + NZB rejection on non-NZB providers
+- Path traversal rejection, duplicate skip, scoped clear (completed vs failed), and logs
+"""
+import hashlib
+import http.client
+import json
+import os
+import shutil
+import socket
+import stat
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DEBRID_BIN = ROOT / "src" / "korra-debridd" / "korra-debridd"
+WEBD_BIN = ROOT / "src" / "korra-webd" / "korra-webd"
+
+API_KEY = "test-tb-secret-key-987654"
+PAYLOAD_MAGNET = bytes([(i * 31 + 7) & 0xFF for i in range(96 * 1024)])
+PAYLOAD_TORRENT = bytes([(i * 17 + 3) & 0xFF for i in range(48 * 1024)])
+PAYLOAD_NZB = bytes([(i * 13 + 11) & 0xFF for i in range(40 * 1024)])
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class MockDebridState:
+    def __init__(self):
+        self.range_requests = 0
+        self.torrent_uploads = 0
+        self.nzb_uploads = 0
+        self.magnet_submits = 0
+        self.items = {
+            "101": {"kind": "torrents", "name": "Demo.Movie.2026", "file_id": "1",
+                    "fname": "Demo.Movie.2026.mkv", "data": PAYLOAD_MAGNET},
+            "102": {"kind": "torrents", "name": "Sample.Album", "file_id": "2",
+                    "fname": "01-Track.flac", "data": PAYLOAD_TORRENT},
+            "201": {"kind": "usenet", "name": "Sample.Usenet.Book", "file_id": "3",
+                    "fname": "Guide.epub", "data": PAYLOAD_NZB},
+        }
+
+
+def make_mock_handler(state: MockDebridState, port: int):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send_json(self, code: int, obj: dict):
+            raw = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _auth_ok(self) -> bool:
+            return self.headers.get("Authorization") == f"Bearer {API_KEY}"
+
+        def do_GET(self):
+            u = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(u.query)
+            if u.path == "/user/me":
+                if not self._auth_ok():
+                    return self._send_json(401, {"success": False, "detail": "invalid_token"})
+                return self._send_json(200, {
+                    "success": True,
+                    "data": {
+                        "email": "tester@korra.local",
+                        "plan": 2,
+                        "premium_expires_at": "2027-01-01T00:00:00Z",
+                    },
+                })
+            if u.path in ("/torrents/mylist", "/usenet/mylist"):
+                if not self._auth_ok():
+                    return self._send_json(401, {"success": False})
+                cid = (qs.get("id") or [""])[0]
+                it = state.items.get(cid)
+                if not it:
+                    return self._send_json(404, {"success": False})
+                return self._send_json(200, {
+                    "success": True,
+                    "data": {
+                        "id": int(cid),
+                        "name": it["name"],
+                        "download_state": "cached",
+                        "progress": 1.0,
+                        "size": len(it["data"]),
+                        "download_present": True,
+                        "download_finished": True,
+                        "files": [{
+                            "id": int(it["file_id"]),
+                            "short_name": it["fname"],
+                            "name": f"{it['name']}/{it['fname']}",
+                            "size": len(it["data"]),
+                        }],
+                    },
+                })
+            if u.path in ("/torrents/requestdl", "/usenet/requestdl"):
+                tok = (qs.get("token") or [""])[0]
+                if tok != API_KEY:
+                    return self._send_json(401, {"success": False})
+                cid = (qs.get("torrent_id") or qs.get("usenet_id") or [""])[0]
+                if cid not in state.items:
+                    return self._send_json(404, {"success": False})
+                return self._send_json(200, {
+                    "success": True,
+                    "data": f"http://127.0.0.1:{port}/cdn/{cid}",
+                })
+            if u.path.startswith("/cdn/"):
+                cid = u.path.split("/")[-1]
+                it = state.items.get(cid)
+                if not it:
+                    self.send_error(404)
+                    return
+                data = it["data"]
+                rng = self.headers.get("Range")
+                if rng and rng.startswith("bytes="):
+                    start = int(rng.split("=")[1].split("-")[0])
+                    state.range_requests += 1
+                    chunk = data[start:]
+                    self.send_response(206)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Range", f"bytes {start}-{len(data)-1}/{len(data)}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            self.send_error(404)
+
+        def do_POST(self):
+            u = urllib.parse.urlparse(self.path)
+            if not self._auth_ok():
+                return self._send_json(401, {"success": False, "detail": "invalid_token"})
+            clen = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(clen) if clen > 0 else b""
+            if u.path == "/torrents/createtorrent":
+                if b'name="file"' in body:
+                    state.torrent_uploads += 1
+                    return self._send_json(200, {"success": True, "data": {"torrent_id": 102}})
+                if b"magnet:?" in body:
+                    state.magnet_submits += 1
+                    return self._send_json(200, {"success": True, "data": {"torrent_id": 101}})
+                return self._send_json(400, {"success": False, "detail": "bad_torrent"})
+            if u.path == "/usenet/createusenetdownload":
+                if b"<nzb>" in body:
+                    state.nzb_uploads += 1
+                    return self._send_json(200, {"success": True, "data": {"usenetdownload_id": 201}})
+                return self._send_json(400, {"success": False, "detail": "bad_nzb"})
+            self.send_error(404)
+
+    return Handler
+
+
+def http_req(port: int, method: str, path: str, body: bytes = None, headers: dict = None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    hdrs = dict(headers or {})
+    if body is not None and "Content-Type" not in hdrs:
+        hdrs["Content-Type"] = "application/json"
+    conn.request(method, path, body=body, headers=hdrs)
+    resp = conn.getresponse()
+    raw = resp.read()
+    conn.close()
+    return resp.status, raw
+
+
+def wait_task_done(port: int, tid: int, timeout: float = 15.0) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        st, raw = http_req(port, "GET", "/api/debrid/tasks")
+        assert st == 200
+        tasks = json.loads(raw)["tasks"]
+        for t in tasks:
+            if t["id"] == tid and t["state"] in ("completed", "failed", "cancelled"):
+                return t
+        time.sleep(0.25)
+    raise AssertionError(f"Task #{tid} did not finish within {timeout}s")
+
+
+def main():
+    assert DEBRID_BIN.exists(), f"Missing {DEBRID_BIN}"
+    assert WEBD_BIN.exists(), f"Missing {WEBD_BIN}"
+
+    tmp = Path(tempfile.mkdtemp(prefix="korra-debrid-test-"))
+    debrid_proc = None
+    webd_proc = None
+    mock_srv = None
+    try:
+        data_dir = tmp / "data"
+        cfg_dir = tmp / "cfg"
+        data_dir.mkdir(parents=True)
+        cfg_dir.mkdir(parents=True)
+        sock_path = tmp / "debrid.sock"
+
+        mock_port = free_port()
+        state = MockDebridState()
+        mock_srv = ThreadingHTTPServer(("127.0.0.1", mock_port), make_mock_handler(state, mock_port))
+        threading.Thread(target=mock_srv.serve_forever, daemon=True).start()
+
+        debrid_proc = subprocess.Popen(
+            [str(DEBRID_BIN), "--config", str(cfg_dir / "debrid" / "debrid.conf"),
+             "--sock", str(sock_path), "--api-base", f"http://127.0.0.1:{mock_port}"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        for _ in range(40):
+            if sock_path.exists():
+                break
+            time.sleep(0.05)
+        assert sock_path.exists(), "korra-debridd socket did not appear"
+
+        web_port = free_port()
+        webd_proc = subprocess.Popen(
+            [str(WEBD_BIN), "--port", str(web_port), "--tls-port", "0",
+             "--web-root", str(ROOT / "webui"), "--data-root", str(data_dir),
+             "--cfg-dir", str(cfg_dir), "--debrid-sock", str(sock_path), "--no-auth"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        for _ in range(40):
+            try:
+                st, _ = http_req(web_port, "GET", "/api/debrid/status")
+                if st == 200:
+                    break
+            except OSError:
+                time.sleep(0.05)
+
+        # T1: Save config, verify 0600 permissions, secret hidden on GET, and excluded from backup
+        dl_default = str(data_dir / "Downloads" / "Debrid")
+        inc_default = str(data_dir / "Downloads" / "Debrid" / ".incomplete")
+        st, raw = http_req(web_port, "POST", "/api/debrid/config", json.dumps({
+            "active": "torbox",
+            "download_dir": dl_default,
+            "incomplete_dir": inc_default,
+            "pause_on_battery": 1,
+            "key_torbox": API_KEY,
+        }).encode())
+        assert st == 200, raw
+        js = json.loads(raw)
+        assert js["ok"] is True
+        assert API_KEY not in raw.decode(), "API key leaked in status response!"
+        assert len(js["providers"]) == 8
+        pmap = {p["id"]: p for p in js["providers"]}
+        assert pmap["torbox"]["has_key"] is True and pmap["torbox"]["nzb"] is True
+        assert pmap["premiumize"]["nzb"] is True and pmap["offcloud"]["nzb"] is True
+        assert pmap["realdebrid"]["nzb"] is False
+
+        conf_file = cfg_dir / "debrid" / "debrid.conf"
+        assert stat.S_IMODE(conf_file.stat().st_mode) == 0o600
+        assert stat.S_IMODE((cfg_dir / "debrid").stat().st_mode) == 0o700
+
+        # Backup must exclude debrid/
+        (cfg_dir / "safe.txt").write_text("ok\n")
+        st, bdata = http_req(web_port, "GET", "/api/system/backup")
+        assert st == 200
+        bpath = tmp / "backup.tar.gz"
+        bpath.write_bytes(bdata)
+        with tarfile.open(bpath, "r:gz") as tf:
+            names = tf.getnames()
+            assert not any("debrid" in n for n in names), f"debrid leaked into backup: {names}"
+        print("[PASS] T1: Config 0600, 8 Stremio providers, API key hidden & backup excluded")
+
+        # T2: Verify TorBox account
+        st, raw = http_req(web_port, "POST", "/api/debrid/verify", json.dumps({"provider": "torbox"}).encode())
+        assert st == 200
+        vj = json.loads(raw)
+        assert vj["ok"] is True and "tester@korra.local" in vj["info"], vj
+        print(f"[PASS] T2: TorBox verify OK ({vj['info']})")
+
+        # T3: Magnet add with custom destination folder + .incomplete HTTP Range resume
+        Path(inc_default).mkdir(parents=True, exist_ok=True)
+        part_file = Path(inc_default) / "d1_0_Demo.Movie.2026.mkv.part"
+        part_file.write_bytes(PAYLOAD_MAGNET[:32768])
+        custom_movies = str(data_dir / "Movies")
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox",
+            "dest_dir": custom_movies,
+            "source": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Demo.Movie.2026",
+        }).encode())
+        assert st == 200, raw
+        t1_id = json.loads(raw)["id"]
+        t1 = wait_task_done(web_port, t1_id)
+        assert t1["state"] == "completed", t1
+        assert state.range_requests >= 1, "Expected HTTP Range resume request!"
+        out_movie = Path(custom_movies) / "Demo.Movie.2026.mkv"
+        assert out_movie.exists() and hashlib.sha256(out_movie.read_bytes()).hexdigest() == hashlib.sha256(PAYLOAD_MAGNET).hexdigest()
+        assert not part_file.exists(), ".part file left behind after atomic move!"
+        print("[PASS] T3: Magnet + custom dest_dir + .incomplete HTTP Range resume + SHA-256")
+
+        # T4: .torrent file streaming upload into default Downloads/Debrid
+        fake_torrent = b"d8:announce15:http://test.lan4:infod4:name11:SampleAlbumee"
+        st, raw = http_req(
+            web_port, "POST",
+            f"/api/debrid/upload?provider=torbox&dest={urllib.parse.quote(dl_default)}&name=SampleAlbum.torrent",
+            body=fake_torrent, headers={"Content-Type": "application/octet-stream"},
+        )
+        assert st == 200, raw
+        t2_id = json.loads(raw)["id"]
+        t2 = wait_task_done(web_port, t2_id)
+        assert t2["state"] == "completed", t2
+        assert state.torrent_uploads == 1
+        out_track = Path(dl_default) / "01-Track.flac"
+        assert out_track.exists() and hashlib.sha256(out_track.read_bytes()).hexdigest() == hashlib.sha256(PAYLOAD_TORRENT).hexdigest()
+        print("[PASS] T4: .torrent streaming upload into default Downloads/Debrid + SHA-256")
+
+        # T5: .nzb file streaming upload into custom /Books + reject NZB on Real-Debrid
+        fake_nzb = b'<?xml version="1.0" encoding="UTF-8"?><nzb><file subject="Guide.epub"/></nzb>'
+        custom_books = str(data_dir / "Books")
+        st, raw = http_req(
+            web_port, "POST",
+            f"/api/debrid/upload?provider=torbox&dest={urllib.parse.quote(custom_books)}&name=Guide.nzb",
+            body=fake_nzb, headers={"Content-Type": "application/octet-stream"},
+        )
+        assert st == 200, raw
+        t3_id = json.loads(raw)["id"]
+        t3 = wait_task_done(web_port, t3_id)
+        assert t3["state"] == "completed", t3
+        assert state.nzb_uploads == 1
+        out_book = Path(custom_books) / "Guide.epub"
+        assert out_book.exists() and hashlib.sha256(out_book.read_bytes()).hexdigest() == hashlib.sha256(PAYLOAD_NZB).hexdigest()
+
+        # Non-NZB provider must reject NZB
+        st, raw = http_req(
+            web_port, "POST",
+            f"/api/debrid/upload?provider=realdebrid&dest={urllib.parse.quote(dl_default)}&name=Guide.nzb",
+            body=fake_nzb, headers={"Content-Type": "application/octet-stream"},
+        )
+        assert st == 200 and json.loads(raw)["ok"] is False
+        print("[PASS] T5: .nzb Usenet upload to custom /Books + non-NZB provider rejection")
+
+        # T6: Path traversal rejection, failed task + scoped clear, and logs
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": "/etc", "source": "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        }).encode())
+        assert st == 400, raw
+
+        # Create a failed task (missing API key on realdebrid)
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "realdebrid", "dest_dir": dl_default,
+            "source": "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        }).encode())
+        assert st == 200
+        t4_id = json.loads(raw)["id"]
+        t4 = wait_task_done(web_port, t4_id)
+        assert t4["state"] == "failed", t4
+
+        # Clear finished must leave failed task intact
+        st, _ = http_req(web_port, "POST", "/api/debrid/cancel", json.dumps({"clear": 1, "scope": "completed"}).encode())
+        assert st == 200
+        st, raw = http_req(web_port, "GET", "/api/debrid/tasks")
+        rem = json.loads(raw)["tasks"]
+        assert len(rem) == 1 and rem[0]["id"] == t4_id and rem[0]["state"] == "failed", rem
+
+        # Clear failed removes failed task
+        st, _ = http_req(web_port, "POST", "/api/debrid/cancel", json.dumps({"clear": 1, "scope": "failed"}).encode())
+        assert st == 200
+        st, raw = http_req(web_port, "GET", "/api/debrid/tasks")
+        assert json.loads(raw)["tasks"] == []
+
+        st, raw = http_req(web_port, "GET", "/api/debrid/logs")
+        logs = json.loads(raw)["lines"]
+        assert len(logs) >= 3, logs
+        print("[PASS] T6: Traversal rejected, scoped clear (completed vs failed), and logs OK")
+        print("ALL DEBRID TESTS PASSED")
+    finally:
+        for p in (webd_proc, debrid_proc):
+            if p:
+                p.terminate()
+                try:
+                    p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+        if mock_srv:
+            mock_srv.shutdown()
+            mock_srv.server_close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

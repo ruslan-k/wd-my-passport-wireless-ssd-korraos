@@ -82,7 +82,19 @@ body { margin: 0; font: 14px/1.45 system-ui, -apple-system, sans-serif; backgrou
 .t-sub { font-size: 11.5px; color: var(--muted); }
 .t-bar { height: 5px; background: var(--panel-2); border-radius: 999px; overflow: hidden; margin-top: 4px; max-width: 240px; }
 .t-bar-fill { height: 100%; background: var(--accent); transition: width 0.25s ease; }
-.t-bar-fill.done { background: var(--ok); }
+.t-bar-fill.done { background: var(--accent2); }
+.t-bar-fill.indet { width: 35% !important; animation: t-indet 1.2s ease-in-out infinite alternate; }
+@keyframes t-indet { from { margin-left: 0%; } to { margin-left: 65%; } }
+.debrid-form-row { display: flex; gap: 10px; flex-wrap: wrap; }
+.debrid-prov-list { display: flex; flex-direction: column; gap: 8px; }
+.debrid-prov-row { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 7px; }
+.debrid-prov-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.debrid-prov-name { font-weight: 600; font-size: 13.5px; display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.tag-pill { font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 6px; border: 1px solid var(--border); color: var(--muted); background: var(--panel); text-transform: uppercase; }
+.tag-pill.nzb { border-color: var(--accent2); color: var(--accent2); }
+.tag-pill.saved { border-color: #22c55e; color: #22c55e; }
+.debrid-prov-ctrl { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.debrid-prov-ctrl input { flex: 1; min-width: 190px; background: var(--panel); border: 1px solid var(--border); color: var(--text); padding: 7px 10px; border-radius: 8px; font: inherit; }
 .book-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(165px, 1fr)); gap: 12px; }
 .book-card { background: var(--panel-2); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; }
 .book-cov { aspect-ratio: 2 / 3; background: linear-gradient(145deg, #1d2738, #121824); position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; }

@@ -3,7 +3,7 @@
     en: {
       login_sub: 'Portable NAS · WD My Passport Wireless SSD', sign_in: 'Sign In',
       nav_dashboard: 'Dashboard', nav_files: 'Files', nav_storage: 'Storage',
-      nav_network: 'Network', nav_import: 'SD / USB Import', nav_slsk: 'Soulseek P2P', nav_books: 'Books & OPDS', nav_system: 'System & ZRAM',
+      nav_network: 'Network', nav_import: 'SD / USB Import', nav_slsk: 'Soulseek P2P', nav_debrid: 'Debrid', nav_books: 'Books & OPDS', nav_system: 'System & ZRAM',
       theme_toggle: 'Theme', card_cpu: 'CPU & Load', card_ram: 'Memory (RAM)',
       card_storage: 'SSD Storage', card_power: 'Battery & Thermal', card_zram: 'ZRAM & Swap',
       card_net: 'Network I/O', btn_up: 'Up', btn_mkdir: 'New Folder', btn_upload: 'Upload',
@@ -49,6 +49,17 @@
       slsk_wish_title: 'Wishlist Search (Auto-Polling)', btn_slsk_wish_add: 'Add to Wishlist',
       slsk_browse_title: 'Browse User Shares', btn_slsk_browse: 'Browse Shares',
       slsk_pm_title: 'Private Messages (User-to-User)', slsk_pm_user: 'Recipient Username', btn_send: 'Send',
+      debrid_tab_dl: 'Downloads', debrid_tab_cfg: 'Settings', debrid_tab_logs: 'Logs',
+      debrid_add_title: 'Add Torrent, Magnet or NZB', debrid_service: 'Debrid Service',
+      debrid_dest_dir: 'Download Folder', debrid_magnet_lbl: 'Magnet Link or Torrent / NZB URL',
+      debrid_file_lbl: 'Or Attach File (.torrent / .nzb)', btn_debrid_add: 'Download via Debrid',
+      debrid_queue_title: 'Debrid Downloads', debrid_col_svc: 'Service',
+      debrid_cfg_title: 'Debrid Providers & Download Paths',
+      debrid_cfg_hint: 'API keys are stored with 0600 permissions in /config/korraos/debrid/ and excluded from backups. Partial files stream to .incomplete and move atomically upon completion.',
+      debrid_default_prov: 'Default Debrid Service', debrid_default_dl: 'Default Download Folder',
+      debrid_inc_dir: 'Incomplete Folder', debrid_pause_bat: 'Pause local downloads on low battery',
+      debrid_provs_hdr: 'Supported Debrid Services (Stremio Ecosystem)',
+      debrid_logs_title: 'Debrid Daemon Logs (korra-debridd)',
       btn_books_upload: 'Upload Book', btn_books_rescan: 'Rescan', btn_books_settings: 'OPDS & Settings',
       books_cfg_title: 'OPDS 1.2 Catalog & KOReader Sync', books_dir_lbl: 'Books Folder',
       books_opds_lbl: 'Enable OPDS 1.2 Catalog (/opds) — Basic Auth (admin)',
@@ -63,7 +74,7 @@
     ru: {
       login_sub: 'Портативный NAS · WD My Passport Wireless SSD', sign_in: 'Войти',
       nav_dashboard: 'Панель', nav_files: 'Файлы', nav_storage: 'Накопитель',
-      nav_network: 'Сеть', nav_import: 'Импорт SD / USB', nav_slsk: 'Soulseek P2P', nav_books: 'Книги и OPDS', nav_system: 'Система и ZRAM',
+      nav_network: 'Сеть', nav_import: 'Импорт SD / USB', nav_slsk: 'Soulseek P2P', nav_debrid: 'Debrid', nav_books: 'Книги и OPDS', nav_system: 'Система и ZRAM',
       theme_toggle: 'Тема', card_cpu: 'Процессор и нагрузка', card_ram: 'Оперативная память',
       card_storage: 'SSD Накопитель', card_power: 'Батарея и температура', card_zram: 'ZRAM и Swap',
       card_net: 'Сетевой трафик', btn_up: 'Наверх', btn_mkdir: 'Новая папка', btn_upload: 'Загрузить',
@@ -109,6 +120,17 @@
       slsk_wish_title: 'Список желаний (Wishlist Search)', btn_slsk_wish_add: 'Добавить в Wishlist',
       slsk_browse_title: 'Просмотр шары пользователя', btn_slsk_browse: 'Открыть шару',
       slsk_pm_title: 'Личные сообщения (между пользователями)', slsk_pm_user: 'Получатель (логин)', btn_send: 'Отправить',
+      debrid_tab_dl: 'Загрузки', debrid_tab_cfg: 'Настройки', debrid_tab_logs: 'Логи',
+      debrid_add_title: 'Добавить Torrent, Magnet или NZB', debrid_service: 'Сервис Debrid',
+      debrid_dest_dir: 'Папка сохранения', debrid_magnet_lbl: 'Magnet-ссылка или URL (.torrent / .nzb)',
+      debrid_file_lbl: 'Или прикрепите файл (.torrent / .nzb)', btn_debrid_add: 'Скачать через Debrid',
+      debrid_queue_title: 'Загрузки Debrid', debrid_col_svc: 'Сервис',
+      debrid_cfg_title: 'Сервисы Debrid и папки загрузок',
+      debrid_cfg_hint: 'API-ключи хранятся с правами 0600 в /config/korraos/debrid/ и не попадают в бэкапы. Незавершённые файлы скачиваются в .incomplete и переносятся после завершения.',
+      debrid_default_prov: 'Основной сервис Debrid', debrid_default_dl: 'Папка загрузок по умолчанию',
+      debrid_inc_dir: 'Папка незавершённых (.incomplete)', debrid_pause_bat: 'Паузить загрузки при низком заряде',
+      debrid_provs_hdr: 'Поддерживаемые сервисы Debrid (из экосистемы Stremio)',
+      debrid_logs_title: 'Логи демона (korra-debridd)',
       btn_books_upload: 'Загрузить книгу', btn_books_rescan: 'Пересканировать', btn_books_settings: 'OPDS и настройки',
       books_cfg_title: 'Каталог OPDS 1.2 и синхронизация KOReader', books_dir_lbl: 'Папка с книгами',
       books_opds_lbl: 'Включить каталог OPDS 1.2 (/opds) — логин admin',
@@ -284,6 +306,12 @@
         startSlskAuto();
       } else {
         stopSlskAuto();
+      }
+      if (tab === 'debrid') {
+        refreshDebridStatus(true); refreshDebridTasks();
+        startDebridAuto();
+      } else {
+        stopDebridAuto();
       }
       if (tab === 'books') { refreshBooksStatus(); loadBooks(0); }
       if (tab === 'system') { refreshMemory(); refreshServices(); refreshSsh(); refreshTls(); refreshSmb(); }
@@ -1362,6 +1390,395 @@
     };
     xhr.open('POST', `/api/books/upload?name=${encodeURIComponent(f.name)}`);
     xhr.send(f);
+  };
+
+  // ---- Debrid ----
+  let debridTab = 'downloads';
+  let debridAutoTimer = null;
+  let debridDefaultDir = '/mnt/data/Downloads/Debrid';
+  let debridDestTouched = false;
+  let debridLastProvs = [];
+
+  function switchDebridTab(name) {
+    debridTab = name;
+    document.querySelectorAll('#debrid-subtabs .subtab').forEach((b) => b.classList.toggle('active', b.dataset.debridTab === name));
+    document.querySelectorAll('#tab-debrid .subpanel').forEach((p) => p.classList.toggle('active', p.id === `debrid-pane-${name}`));
+    if (name === 'downloads') refreshDebridTasks();
+    if (name === 'settings') refreshDebridStatus(true);
+    if (name === 'logs') refreshDebridLogs();
+  }
+  document.querySelectorAll('#debrid-subtabs .subtab').forEach((b) => {
+    b.onclick = () => switchDebridTab(b.dataset.debridTab);
+  });
+
+  function startDebridAuto() {
+    if (debridAutoTimer) return;
+    debridAutoTimer = setInterval(() => {
+      if (!$('tab-debrid').classList.contains('active')) { stopDebridAuto(); return; }
+      if (debridTab === 'downloads') refreshDebridTasks();
+      else if (debridTab === 'logs') refreshDebridLogs();
+    }, 2000);
+  }
+  function stopDebridAuto() {
+    if (debridAutoTimer) { clearInterval(debridAutoTimer); debridAutoTimer = null; }
+  }
+
+  $('debrid-add-dest').addEventListener('input', () => { debridDestTouched = true; });
+
+  function renderDebridProviders(st, rebuildInputs) {
+    const provs = st.providers || [];
+    debridLastProvs = provs;
+    const activeId = st.active || 'torbox';
+
+    const curAddVal = $('debrid-add-prov').value;
+    $('debrid-add-prov').textContent = '';
+    $('debrid-active').textContent = '';
+    provs.forEach((p) => {
+      const label = `${p.name}${p.has_key ? ' ✓' : ''}${p.nzb ? ' [Torrent/Magnet/NZB]' : ' [Torrent/Magnet]'}`;
+      const o1 = document.createElement('option');
+      o1.value = p.id; o1.textContent = label;
+      $('debrid-add-prov').appendChild(o1);
+      const o2 = document.createElement('option');
+      o2.value = p.id; o2.textContent = label;
+      $('debrid-active').appendChild(o2);
+    });
+    $('debrid-add-prov').value = curAddVal && provs.some((p) => p.id === curAddVal) ? curAddVal : activeId;
+    $('debrid-active').value = activeId;
+
+    if (!rebuildInputs && $('debrid-prov-list').children.length === provs.length) return;
+    const wrap = $('debrid-prov-list');
+    wrap.textContent = '';
+    provs.forEach((p) => {
+      const row = document.createElement('div');
+      row.className = 'debrid-prov-row';
+
+      const head = document.createElement('div');
+      head.className = 'debrid-prov-head';
+      const nm = document.createElement('div');
+      nm.className = 'debrid-prov-name';
+      nm.textContent = p.name;
+      if (p.torrent) { const t = document.createElement('span'); t.className = 'tag-pill'; t.textContent = 'Torrent'; nm.appendChild(t); }
+      if (p.magnet) { const t = document.createElement('span'); t.className = 'tag-pill'; t.textContent = 'Magnet'; nm.appendChild(t); }
+      if (p.nzb) { const t = document.createElement('span'); t.className = 'tag-pill nzb'; t.textContent = 'NZB'; nm.appendChild(t); }
+      if (p.has_key) {
+        const t = document.createElement('span');
+        t.className = 'tag-pill saved';
+        t.textContent = tr('API Key Saved', 'Ключ сохранён');
+        nm.appendChild(t);
+      }
+      const vmsg = document.createElement('span');
+      vmsg.id = `debrid-vmsg-${p.id}`;
+      vmsg.className = 'muted';
+      head.append(nm, vmsg);
+
+      const ctrl = document.createElement('div');
+      ctrl.className = 'debrid-prov-ctrl';
+      const inp = document.createElement('input');
+      inp.type = 'password';
+      inp.id = `debrid-key-${p.id}`;
+      inp.autocomplete = 'off';
+      inp.placeholder = p.has_key
+        ? tr('API Key (saved — leave blank to keep)', 'API-ключ (сохранён — оставьте пустым)')
+        : tr(`Enter ${p.name} API Key / Token`, `Введите API-ключ / токен ${p.name}`);
+
+      const btnTest = document.createElement('button');
+      btnTest.type = 'button';
+      btnTest.className = 'btn sm';
+      btnTest.textContent = tr('Test', 'Проверить');
+      btnTest.onclick = async () => {
+        vmsg.className = 'muted';
+        vmsg.textContent = tr('Checking...', 'Проверка...');
+        const r = await api('/api/debrid/verify', { method: 'POST', body: JSON.stringify({ provider: p.id }) });
+        if (r.ok) {
+          vmsg.className = 'ok-txt';
+          vmsg.textContent = `✓ ${r.info || 'OK'}`;
+        } else {
+          vmsg.className = 'err-txt';
+          vmsg.textContent = `× ${r.error || 'failed'}`;
+        }
+      };
+
+      ctrl.append(inp, btnTest);
+      row.append(head, ctrl);
+      wrap.appendChild(row);
+    });
+  }
+
+  async function refreshDebridStatus(rebuildInputs) {
+    const st = await api('/api/debrid/status');
+    if (!st || !st.ok) return;
+    debridDefaultDir = st.download_dir || '/mnt/data/Downloads/Debrid';
+    const actProv = (st.providers || []).find((p) => p.id === st.active);
+    const pName = actProv ? actProv.name : (st.active || 'TorBox');
+    $('debrid-pill-prov').textContent = `${pName} ${actProv && actProv.has_key ? '✓' : '— ' + tr('no key', 'нет ключа')}`;
+    $('debrid-pill-prov').className = 'pill ' + (actProv && actProv.has_key ? 'ok-txt' : '');
+    $('debrid-pill-active').textContent = `${st.active_tasks || 0} ${tr('active', 'активных')}`;
+    $('debrid-pill-ram').textContent = `${((st.rss_kb || 0) / 1024).toFixed(1)} MiB`;
+
+    $('debrid-dl-dir').value = debridDefaultDir;
+    $('debrid-inc-dir').value = st.incomplete_dir || `${debridDefaultDir}/.incomplete`;
+    $('debrid-bat').checked = !!st.pause_on_battery;
+    if (!debridDestTouched || !$('debrid-add-dest').value.trim()) {
+      $('debrid-add-dest').value = debridDefaultDir;
+    }
+    const dlOpt = $('debrid-dest-list').querySelector('option');
+    if (dlOpt) dlOpt.value = debridDefaultDir;
+
+    renderDebridProviders(st, !!rebuildInputs);
+  }
+
+  function fmtEta(remBytes, speedBps) {
+    if (!speedBps || speedBps <= 0 || remBytes <= 0) return '';
+    const s = Math.round(remBytes / speedBps);
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60), rs = s % 60;
+    if (m < 60) return `${m}m ${String(rs).padStart(2, '0')}s`;
+    const h = Math.floor(m / 60), rm = m % 60;
+    return `${h}h ${String(rm).padStart(2, '0')}m`;
+  }
+
+  function renderDebridTasks(tasks) {
+    const tb = $('debrid-dl-body');
+    tb.textContent = '';
+    const rank = { downloading: 0, cloud: 1, submitting: 2, queued: 3, failed: 4, cancelled: 5, completed: 6 };
+    const list = (tasks || []).slice().sort((a, b) => {
+      const ra = rank[a.state] ?? 9, rb = rank[b.state] ?? 9;
+      if (ra !== rb) return ra - rb;
+      return ra <= 3 ? (a.id || 0) - (b.id || 0) : (b.id || 0) - (a.id || 0);
+    });
+    const runCnt = list.filter((t) => ['submitting', 'cloud', 'downloading'].includes(t.state)).length;
+    const qCnt = list.filter((t) => t.state === 'queued').length;
+    const activeCnt = runCnt + qCnt;
+    const doneCnt = list.filter((t) => t.state === 'completed').length;
+    $('debrid-badge-dl').textContent = activeCnt ? String(activeCnt) : '';
+    $('debrid-pill-active').textContent = `${activeCnt} ${tr('in queue', 'в очереди')}`;
+    $('debrid-dl-meta').textContent = list.length
+      ? `${runCnt} ${tr('active', 'активно')} · ${qCnt} ${tr('queued', 'в очереди')} · ${doneCnt} ${tr('done', 'готово')}`
+      : '';
+
+    if (!list.length) {
+      const trEl = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 4;
+      td.className = 'muted';
+      td.textContent = tr('Download queue is empty. Paste a magnet link or attach a .torrent / .nzb file above.', 'Очередь загрузок пуста. Вставьте magnet-ссылку или прикрепите .torrent / .nzb файл выше.');
+      trEl.appendChild(td);
+      tb.appendChild(trEl);
+      return;
+    }
+
+    list.forEach((t) => {
+      const trEl = document.createElement('tr');
+      const tdN = document.createElement('td');
+      const titleDiv = document.createElement('div');
+      titleDiv.style.fontWeight = '600';
+      titleDiv.style.wordBreak = 'break-word';
+      titleDiv.textContent = t.name || `#${t.id}`;
+      const subDiv = document.createElement('div');
+      subDiv.className = 't-sub';
+      let subTxt = `→ ${t.dest_dir || debridDefaultDir}`;
+      if (t.files_total > 1) subTxt += ` · ${t.files_done}/${t.files_total} ${tr('files', 'файлов')}`;
+      if (t.state === 'downloading' && t.current_file && t.current_file !== t.name) subTxt += ` · ${t.current_file}`;
+      subDiv.textContent = subTxt;
+      tdN.append(titleDiv, subDiv);
+
+      const tdS = document.createElement('td');
+      const pSpan = document.createElement('div');
+      pSpan.textContent = t.provider_name || t.provider;
+      const kSpan = document.createElement('span');
+      kSpan.className = 'tag-pill' + (t.kind === 'nzb' ? ' nzb' : '');
+      kSpan.textContent = (t.kind || 'magnet').toUpperCase();
+      tdS.append(pSpan, kSpan);
+
+      const tdP = document.createElement('td');
+      let pct = 0;
+      let label = '';
+      let indet = false;
+      if (t.state === 'completed') {
+        pct = 100;
+        label = `${tr('Completed', 'Готово')} · ${fmtBytes(t.size || t.done || 0)}`;
+      } else if (t.state === 'downloading') {
+        pct = t.size > 0 ? Math.min(100, Math.round((t.done * 100) / t.size)) : 0;
+        const eta = t.size > t.done ? fmtEta(t.size - t.done, t.speed) : '';
+        label = `${tr('Downloading', 'Скачивание')} ${pct}% · ${fmtBytes(t.done)}/${fmtBytes(t.size)}`
+          + (t.speed > 0 ? ` · ${fmtBytes(t.speed)}/s` : '')
+          + (eta ? ` · ${eta}` : '');
+      } else if (t.state === 'cloud') {
+        pct = Math.max(0, Math.min(100, t.cloud_pct || 0));
+        label = `${tr('Debrid cloud', 'Облако Debrid')} (${t.cloud_state || 'caching'}) ${pct}%`;
+      } else if (t.state === 'submitting') {
+        indet = true;
+        label = tr('Submitting to Debrid...', 'Отправка в Debrid...');
+      } else if (t.state === 'queued') {
+        label = `${tr('Queued', 'В очереди')}${t.queue_pos > 0 ? ` (#${t.queue_pos})` : ''}`;
+      } else if (t.state === 'failed') {
+        label = `${tr('Failed', 'Ошибка')}: ${t.error || 'error'}`;
+      } else if (t.state === 'cancelled') {
+        label = tr('Cancelled', 'Отменено');
+      }
+      const lDiv = document.createElement('div');
+      lDiv.className = t.state === 'failed' ? 'err-txt' : (t.state === 'completed' ? 'ok-txt' : '');
+      lDiv.style.fontSize = '12.5px';
+      lDiv.textContent = label;
+      tdP.appendChild(lDiv);
+      if (['queued', 'submitting', 'cloud', 'downloading', 'completed'].includes(t.state)) {
+        const bar = document.createElement('div');
+        bar.className = 't-bar';
+        const fill = document.createElement('div');
+        fill.className = 't-bar-fill' + (t.state === 'completed' ? ' done' : (indet ? ' indet' : ''));
+        if (!indet) fill.style.width = `${pct}%`;
+        bar.appendChild(fill);
+        tdP.appendChild(bar);
+      }
+
+      const tdA = document.createElement('td');
+      const acts = document.createElement('div');
+      acts.className = 'actions';
+      if (t.state === 'failed' || t.state === 'cancelled') {
+        const btnRetry = document.createElement('button');
+        btnRetry.type = 'button';
+        btnRetry.className = 'btn ghost sm';
+        btnRetry.textContent = '↻';
+        btnRetry.title = tr('Retry', 'Повторить');
+        btnRetry.onclick = async () => {
+          await api('/api/debrid/cancel', { method: 'POST', body: JSON.stringify({ retry: t.id }) });
+          refreshDebridTasks();
+        };
+        acts.appendChild(btnRetry);
+      }
+      const btnDel = document.createElement('button');
+      btnDel.type = 'button';
+      btnDel.className = 'btn ghost sm';
+      btnDel.textContent = '×';
+      btnDel.title = ['completed', 'failed', 'cancelled'].includes(t.state) ? tr('Remove', 'Удалить') : tr('Cancel', 'Отменить');
+      btnDel.onclick = async () => {
+        await api('/api/debrid/cancel', { method: 'POST', body: JSON.stringify({ id: t.id }) });
+        refreshDebridTasks();
+      };
+      acts.appendChild(btnDel);
+      tdA.appendChild(acts);
+
+      trEl.append(tdN, tdS, tdP, tdA);
+      tb.appendChild(trEl);
+    });
+  }
+
+  async function refreshDebridTasks() {
+    const r = await api('/api/debrid/tasks');
+    if (r && r.ok) renderDebridTasks(r.tasks || []);
+  }
+
+  async function refreshDebridLogs() {
+    const r = await api('/api/debrid/logs');
+    if (!r || !r.ok) return;
+    const pre = $('debrid-logs-pre');
+    pre.textContent = (r.lines || []).map((l) => {
+      const d = new Date((l.ts || 0) * 1000);
+      return `[${d.toTimeString().slice(0, 8)}] ${l.msg}`;
+    }).join('\n') || tr('No log entries yet.', 'Записей пока нет.');
+    pre.scrollTop = pre.scrollHeight;
+  }
+
+  $('btn-debrid-refresh').onclick = () => {
+    refreshDebridStatus(debridTab === 'settings');
+    if (debridTab === 'downloads') refreshDebridTasks();
+    if (debridTab === 'logs') refreshDebridLogs();
+  };
+
+  $('btn-debrid-clear').onclick = async () => {
+    await api('/api/debrid/cancel', { method: 'POST', body: JSON.stringify({ clear: 1, scope: 'completed' }) });
+    refreshDebridTasks();
+  };
+  $('btn-debrid-clear-fail').onclick = async () => {
+    await api('/api/debrid/cancel', { method: 'POST', body: JSON.stringify({ clear: 1, scope: 'failed' }) });
+    refreshDebridTasks();
+  };
+  $('btn-debrid-logs-clr').onclick = async () => {
+    await api('/api/debrid/logs/clear', { method: 'POST', body: '{}' });
+    refreshDebridLogs();
+  };
+
+  $('debrid-add-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const prov = $('debrid-add-prov').value;
+    const dest = $('debrid-add-dest').value.trim() || debridDefaultDir;
+    const src = $('debrid-add-src').value.trim();
+    const file = $('debrid-add-file').files[0];
+    const msg = $('debrid-add-msg');
+
+    if (!file && !src) {
+      msg.className = 'err-txt';
+      msg.textContent = tr('Paste a magnet/URL link or attach a .torrent / .nzb file.', 'Вставьте magnet/URL ссылку или прикрепите .torrent / .nzb файл.');
+      return;
+    }
+
+    if (file) {
+      msg.className = 'muted';
+      msg.textContent = `${tr('Uploading', 'Загрузка')} ${file.name}...`;
+      const xhr = new XMLHttpRequest();
+      xhr.onload = () => {
+        try {
+          const r = JSON.parse(xhr.responseText);
+          if (r.ok) {
+            msg.className = 'ok-txt';
+            msg.textContent = `${tr('Queued task', 'Добавлено в очередь')} #${r.id} → ${dest}`;
+            $('debrid-add-file').value = '';
+            refreshDebridTasks();
+          } else {
+            msg.className = 'err-txt';
+            msg.textContent = `${tr('Error', 'Ошибка')}: ${r.error || 'upload_failed'}`;
+          }
+        } catch (_) {
+          msg.className = 'err-txt';
+          msg.textContent = tr('Upload failed', 'Ошибка загрузки');
+        }
+      };
+      xhr.onerror = () => { msg.className = 'err-txt'; msg.textContent = tr('Network error', 'Ошибка сети'); };
+      xhr.open('POST', `/api/debrid/upload?provider=${encodeURIComponent(prov)}&dest=${encodeURIComponent(dest)}&name=${encodeURIComponent(file.name)}`);
+      xhr.send(file);
+      return;
+    }
+
+    msg.className = 'muted';
+    msg.textContent = tr('Submitting...', 'Отправка...');
+    const r = await api('/api/debrid/add', {
+      method: 'POST',
+      body: JSON.stringify({ provider: prov, dest_dir: dest, source: src })
+    });
+    if (r.ok) {
+      msg.className = 'ok-txt';
+      msg.textContent = `${tr('Queued task', 'Добавлено в очередь')} #${r.id} → ${dest}`;
+      $('debrid-add-src').value = '';
+      refreshDebridTasks();
+    } else {
+      msg.className = 'err-txt';
+      msg.textContent = `${tr('Error', 'Ошибка')}: ${r.error || 'failed'}`;
+    }
+  };
+
+  $('debrid-cfg-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const payload = {
+      active: $('debrid-active').value,
+      download_dir: $('debrid-dl-dir').value.trim(),
+      incomplete_dir: $('debrid-inc-dir').value.trim(),
+      pause_on_battery: $('debrid-bat').checked ? 1 : 0,
+    };
+    debridLastProvs.forEach((p) => {
+      const el = $(`debrid-key-${p.id}`);
+      if (el && el.value.trim()) payload[`key_${p.id}`] = el.value.trim();
+    });
+    const r = await api('/api/debrid/config', { method: 'POST', body: JSON.stringify(payload) });
+    const msg = $('debrid-cfg-msg');
+    if (r && r.ok) {
+      msg.className = 'ok-txt';
+      msg.textContent = tr('Saved and reloaded.', 'Сохранено и применено.');
+      debridDestTouched = false;
+      refreshDebridStatus(true);
+    } else {
+      msg.className = 'err-txt';
+      msg.textContent = `${tr('Error', 'Ошибка')}: ${(r && r.error) || 'save_failed'}`;
+    }
   };
 
   $('ota-form').onsubmit = (ev) => {
