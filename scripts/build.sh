@@ -31,8 +31,8 @@ if [ "${1:-all}" = "configure-only" ]; then
 fi
 
 echo "[build] Building KorraOS ($(nproc) jobs)..."
-# Pass -std=gnu11 for host tools on GCC 15+ hosts (C23 makes 'constexpr' a keyword in Linux 3.10 unifdef.c)
-make -C "${BR_SRC}" O="${BR_OUT}" HOSTCC="gcc -std=gnu11" -j"$(nproc)"
+# Pass -std=gnu11 via HOSTCFLAGS (not HOSTCC, which breaks CMake) for GCC 15+ hosts building Linux 3.10 headers
+make -C "${BR_SRC}" O="${BR_OUT}" HOSTCFLAGS="-O2 -std=gnu11" -j"$(nproc)"
 
 echo "[build] Build complete! Artifacts:"
 ls -lh "${BR_OUT}/images/"
