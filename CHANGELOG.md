@@ -2,6 +2,30 @@
 
 All notable changes to KorraOS are documented here.
 
+## [1.0.7] — 2026-12-12 (Native Lightweight Music Player, Tag Editor, 6-Source Metadata Lookup & Tag-Based Renamer)
+
+### Added
+- **Native C Music Engine (`korra_music.c` inside `korra-webd`, `216 KiB` total ARMv7 binary, `2.0 MiB` steady-state RSS, zero new Buildroot dependencies):**
+  - Forked background library indexer scanning both `/mnt/data/Music` and `/mnt/data/Downloads/Soulseek` into an on-disk binary index (`/mnt/data/.korraos/music/music.idx`) with deduplicated album cover cache (`/mnt/data/.korraos/music/covers/`), strictly excluding hidden files/folders (`.*`), `.incomplete`, OS junk, and symlinks.
+  - Native C tag readers for **MP3** (ID3v2.2/2.3/2.4 UTF-8/UTF-16/CP1251 + ID3v1 + MPEG/Xing duration/bitrate + `APIC`), **FLAC** (`STREAMINFO` + `VORBIS_COMMENT` + `PICTURE`), **M4A/MP4**, and **OGG/OPUS**.
+  - Atomic on-disk **Tag & Cover Art Writer** for **MP3** (ID3v2.4 UTF-8 + embedded `APIC`) and **FLAC** (`VORBIS_COMMENT` + embedded `PICTURE`) with `.tmp` → `fsync` → `rename`, supporting both single-track editing and batch album-folder editing without overwriting individual track titles/numbers.
+  - **6 Online Metadata Lookup Sources** (native GnuTLS HTTPS/HTTP with Album/Track mode selector, query cleanup, and local relevance ranking):
+    - **Bandcamp** (no key, 700×700 cover art + exact release year & genre tags)
+    - **Deezer** (no key, 500×500 cover art + exact release year & genre)
+    - **iTunes** (no key, 600×600 cover art + album deduplication)
+    - **MusicBrainz** + Cover Art Archive (no key, `/ws/2/release` for albums, `/ws/2/recording` for tracks, structured Lucene queries + automatic `503` retry)
+    - **FreeDB / GnuDB** (no key, classic CDDB lookup via `gnudb.gnudb.org`)
+    - **Discogs** (optional Personal Access Token stored `0600` in `/config/korraos/music/music.conf`, excluded from backups, with structured artist/release search)
+  - **Tag-Based File & Folder Renamer:** Customizable folder & filename templates (`{album_artist}`, `{artist}`, `{album}`, `{title}`, `{year}`, `{track}`, `{track:02d}`, `{disc}`, `{genre}`) with live preview, optional move from `Downloads/Soulseek` into `/mnt/data/Music`, and automatic pruning of empty source directories.
+  - **Two Server-Side Shuffle Modes:** **Shuffle Tracks** (by files) and **Shuffle Folders** (by albums/folders, preserving track-number order within each folder).
+  - **Non-Blocking Audio Streaming:** Forked child streaming with full HTTP `Range` / `206 Partial Content` + `Accept-Ranges: bytes` support.
+- **Music Player Web UI Tab (EN/RU, total `webui` ~202 KiB):**
+  - Sleek gradient hero player with album art (animated spinning vinyl fallback), seek bar, volume, repeat, **Shuffle Tracks** / **Shuffle Folders**, persistent playback across KorraOS tabs, and 4 sub-tabs (**Albums & Folders**, **All Tracks**, **Tag Editor & Rename**, **Settings**).
+- **Automated Tests:** Added `tests/test_korra_music.py` (7/7 E2E tests covering dual-root scan, hidden/symlink exclusion, MP3/FLAC tag read/write & cover embed, HTTP Range streaming `200`/`206`/`416`, track & folder shuffle, all 6 metadata sources, tag-based rename/move/prune, and `0600` config / backup exclusion) wired into GitHub Actions CI.
+
+### Fixed
+- **`korra-webd` JSON Unicode Escape Decoding:** Added `\uXXXX` → UTF-8 decoding in `json_get_str()` for full Cyrillic/Unicode compatibility across all JSON API endpoints.
+
 ## [1.0.6] — 2026-12-12 (Native Debrid Client `korra-debridd` + Queue/Progress UI + Auto Clock Sync + Files Manager Enhancements)
 
 ### Added
