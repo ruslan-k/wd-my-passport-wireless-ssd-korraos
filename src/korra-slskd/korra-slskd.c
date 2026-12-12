@@ -1,0 +1,2176 @@
+/*
+ * korra-slskd — Ultra-lightweight native C Soulseek daemon for KorraOS
+ *
+ * Features:
+ *   - Non-blocking poll() event loop (~2 MiB idle RSS, <10 MiB under load)
+ *   - Full Soulseek binary wire protocol (Login MD5, SetWaitPort, SharedFoldersFiles,
+ *     FileSearch, GetPeerAddress, ConnectToPeer, PierceFirewall, PeerInit,
+ *     SharesRequest/SharesResponse, FileSearchResponse, QueueUpload, TransferRequest/Response,
+ *     FileTransferInit + uint64 FileOffset resume, Distributed leaf node)
+ *   - On-disk binary inverted index + pre-compressed streaming shares.zlib for 250-500+ GB libraries
+ *   - Forked non-blocking library scanner (returns 100% of temporary scan RAM to OS on exit)
+ *   - Battery-aware upload pause via /run/korra-hwd.json
+ *   - Local 0600 Unix-socket JSON IPC (/run/korra-slskd.sock) for korra-webd integration
+ */
+
+#define _GNU_SOURCE
+#include "md5.h"
+#include "slsk_index.h"
+#include "slsk_proto.h"
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_PEERS           64
+#define MAX_PENDING         64
+#define MAX_SEARCHES        6
+#define MAX_SEARCH_RESULTS  250
+#define MAX_TRANSFERS       128
+#define MAX_CTRL_CLIENTS    8
+#define MAX_MSG_SIZE        (4U * 1024U * 1024U)
+#define STREAM_CHUNK        32768U
+
+typedef struct {
+    bool     enabled;
+    char     username[64];
+    char     password[128];
+    char     server[128];
+    uint16_t port;
+    uint16_t listen_port;
+    char     share_dir[512];
+    char     download_dir[512];
+    char     data_dir[512];
+    char     cfg_path[512];
+    char     sock_path[104];
+    char     hwd_state[256];
+    int      upload_slots;
+    bool     pause_on_battery;
+} slsk_cfg_t;
+
+typedef enum {
+    ROLE_INCOMING = 0,
+    ROLE_P,
+    ROLE_F_DL,
+    ROLE_F_UL,
+    ROLE_D
+} peer_role_t;
+
+typedef struct {
+    bool        used;
+    int         fd;
+    peer_role_t role;
+    bool        connecting;
+    bool        outbound;
+    bool        init_done;
+    char        username[64];
+    uint32_t    token;
+    int         transfer_id;
+    time_t      last_active;
+
+    /* Read buffer */
+    uint8_t    *rbuf;
+    size_t      rlen;
+    size_t      rcap;
+
+    /* Write queue */
+    uint8_t    *wbuf;
+    size_t      wlen;
+    size_t      wpos;
+    size_t      wcap;
+
+    /* Zero-RAM file / shares.zlib streaming */
+    int         stream_fd;
+    uint64_t    stream_rem;
+    bool        f_got_token;
+    bool        f_got_offset;
+    uint64_t    f_offset;
+} peer_conn_t;
+
+typedef struct {
+    bool     used;
+    char     username[64];
+    char     conn_type; /* 'P', 'F', 'D' */
+    uint32_t token;
+    int      transfer_id;
+    time_t   created_at;
+    bool     addr_requested;
+    bool     direct_tried;
+    bool     indirect_sent;
+    /* Optional queued search response payload to send once P connects */
+    uint8_t *queued_msg;
+    size_t   queued_len;
+} pending_conn_t;
+
+typedef struct {
+    char     user[64];
+    char     vpath[512];
+    uint64_t size;
+    uint32_t bitrate;
+    uint32_t duration;
+    uint32_t sample_rate;
+    uint16_t bit_depth;
+    uint32_t speed;
+    uint32_t queue_len;
+    bool     slot_free;
+} search_res_t;
+
+typedef struct {
+    bool         used;
+    uint32_t     token;
+    char         query[256];
+    time_t       created_at;
+    search_res_t *results;
+    size_t       res_cnt;
+    size_t       res_cap;
+} search_slot_t;
+
+typedef enum {
+    XFER_QUEUED = 0,
+    XFER_CONNECTING,
+    XFER_ACTIVE,
+    XFER_COMPLETED,
+    XFER_FAILED,
+    XFER_DENIED,
+    XFER_CANCELLED
+} xfer_state_t;
+
+typedef struct {
+    bool         used;
+    int          id;
+    int          direction; /* 0=download, 1=upload */
+    uint32_t     token;
+    char         username[64];
+    char         vpath[512];
+    char         local_path[768];
+    char         part_path[800];
+    uint64_t     size;
+    uint64_t     done;
+    uint32_t     place;
+    xfer_state_t state;
+    char         error[96];
+    time_t       started_at;
+    time_t       updated_at;
+    uint64_t     speed_bytes;
+    time_t       speed_tick;
+    uint32_t     speed_bps;
+    bool         queue_sent;
+    bool         req_sent;
+} transfer_t;
+
+/* Global daemon state */
+static volatile sig_atomic_t g_stop = 0;
+static volatile sig_atomic_t g_reload = 0;
+static slsk_cfg_t    g_cfg;
+static slsk_index_t  g_idx;
+static int           g_srv_fd = -1;
+static bool          g_srv_connecting = false;
+static bool          g_logged_in = false;
+static char          g_own_ip[32] = "";
+static char          g_last_error[128] = "";
+static time_t        g_next_reconnect = 0;
+static int           g_backoff_sec = 5;
+static time_t        g_last_ping = 0;
+static uint32_t      g_next_token = 1000;
+static int           g_next_xfer_id = 1;
+
+static uint8_t      *g_srv_rbuf = NULL;
+static size_t        g_srv_rlen = 0, g_srv_rcap = 0;
+static uint8_t      *g_srv_wbuf = NULL;
+static size_t        g_srv_wlen = 0, g_srv_wpos = 0, g_srv_wcap = 0;
+
+static int           g_listen_fd = -1;
+static int           g_ctrl_fd = -1;
+
+static peer_conn_t    g_peers[MAX_PEERS];
+static pending_conn_t g_pending[MAX_PENDING];
+static search_slot_t  g_searches[MAX_SEARCHES];
+static transfer_t     g_xfers[MAX_TRANSFERS];
+
+/* Background scanner child */
+static pid_t         g_scan_pid = -1;
+static bool          g_scanning = false;
+static time_t        g_last_scan = 0;
+
+/* Battery state & search rate-limit */
+static bool          g_on_battery = false;
+static time_t        g_last_bat_check = 0;
+static time_t        g_search_resp_sec = 0;
+static int           g_search_resp_cnt = 0;
+static bool          g_have_dparent = false;
+
+static void on_sig(int s) {
+    if (s == SIGHUP) g_reload = 1;
+    else g_stop = 1;
+}
+
+static uint32_t alloc_token(void) {
+    g_next_token++;
+    if (g_next_token == 0) g_next_token = 1;
+    return g_next_token;
+}
+
+static bool set_nonblock(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0) return false;
+    return fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0;
+}
+
+static void trim_crlf(char *s) {
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r')) s[--n] = '\0';
+}
+
+/* ---- Config & Battery Helpers ---- */
+
+static void cfg_defaults(void) {
+    memset(&g_cfg, 0, sizeof(g_cfg));
+    g_cfg.enabled = false;
+    snprintf(g_cfg.server, sizeof(g_cfg.server), "server.slsknet.org");
+    g_cfg.port = 2242;
+    g_cfg.listen_port = 50300;
+    snprintf(g_cfg.share_dir, sizeof(g_cfg.share_dir), "/mnt/data/Music");
+    snprintf(g_cfg.download_dir, sizeof(g_cfg.download_dir), "/mnt/data/Downloads/Soulseek");
+    snprintf(g_cfg.data_dir, sizeof(g_cfg.data_dir), "/mnt/data/.korraos/slsk");
+    snprintf(g_cfg.cfg_path, sizeof(g_cfg.cfg_path), "/config/korraos/slsk/slsk.conf");
+    snprintf(g_cfg.sock_path, sizeof(g_cfg.sock_path), "/run/korra-slskd.sock");
+    snprintf(g_cfg.hwd_state, sizeof(g_cfg.hwd_state), "/run/korra-hwd.json");
+    g_cfg.upload_slots = 2;
+    g_cfg.pause_on_battery = true;
+}
+
+static void cfg_load(void) {
+    FILE *f = fopen(g_cfg.cfg_path, "r");
+    if (!f) return;
+    char line[768];
+    while (fgets(line, sizeof(line), f)) {
+        trim_crlf(line);
+        if (!line[0] || line[0] == '#') continue;
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char *k = line;
+        const char *v = eq + 1;
+        if (strcmp(k, "SLSK_ENABLED") == 0)          g_cfg.enabled = (atoi(v) != 0);
+        else if (strcmp(k, "SLSK_USERNAME") == 0)    snprintf(g_cfg.username, sizeof(g_cfg.username), "%s", v);
+        else if (strcmp(k, "SLSK_PASSWORD") == 0)    snprintf(g_cfg.password, sizeof(g_cfg.password), "%s", v);
+        else if (strcmp(k, "SLSK_SERVER") == 0 && v[0]) snprintf(g_cfg.server, sizeof(g_cfg.server), "%s", v);
+        else if (strcmp(k, "SLSK_PORT") == 0 && atoi(v) > 0) g_cfg.port = (uint16_t)atoi(v);
+        else if (strcmp(k, "SLSK_LISTEN_PORT") == 0 && atoi(v) > 0) g_cfg.listen_port = (uint16_t)atoi(v);
+        else if (strcmp(k, "SLSK_SHARE_DIR") == 0 && v[0]) snprintf(g_cfg.share_dir, sizeof(g_cfg.share_dir), "%s", v);
+        else if (strcmp(k, "SLSK_DOWNLOAD_DIR") == 0 && v[0]) snprintf(g_cfg.download_dir, sizeof(g_cfg.download_dir), "%s", v);
+        else if (strcmp(k, "SLSK_DATA_DIR") == 0 && v[0]) snprintf(g_cfg.data_dir, sizeof(g_cfg.data_dir), "%s", v);
+        else if (strcmp(k, "SLSK_UPLOAD_SLOTS") == 0) {
+            int sl = atoi(v);
+            if (sl < 0) sl = 0;
+            if (sl > 8) sl = 8;
+            g_cfg.upload_slots = sl;
+        } else if (strcmp(k, "SLSK_PAUSE_ON_BATTERY") == 0) {
+            g_cfg.pause_on_battery = (atoi(v) != 0);
+        }
+    }
+    fclose(f);
+}
+
+static void check_battery_state(time_t now) {
+    if (now - g_last_bat_check < 10) return;
+    g_last_bat_check = now;
+    FILE *f = fopen(g_cfg.hwd_state, "r");
+    if (!f) { g_on_battery = false; return; }
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    g_on_battery = (strstr(buf, "\"charging\":false") != NULL || strstr(buf, "\"charging\": false") != NULL);
+}
+
+static bool uploads_paused_battery(void) {
+    return g_cfg.pause_on_battery && g_on_battery;
+}
+
+static void mkdir_p(const char *path, mode_t mode) {
+    char tmp[600];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    size_t len = strlen(tmp);
+    while (len > 1 && tmp[len - 1] == '/') tmp[--len] = '\0';
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(tmp, mode);
+            *p = '/';
+        }
+    }
+    mkdir(tmp, mode);
+}
+
+static long read_rss_kb(void) {
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return 0;
+    char line[256];
+    long kb = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "VmRSS:", 6) == 0) {
+            sscanf(line + 6, "%ld", &kb);
+            break;
+        }
+    }
+    fclose(f);
+    return kb;
+}
+
+/* ---- Buffer Queue Helpers ---- */
+
+static bool queue_bytes(uint8_t **buf, size_t *len, size_t *pos, size_t *cap, const void *data, size_t n) {
+    if (n == 0) return true;
+    if (*pos > 0 && *pos == *len) { *pos = 0; *len = 0; }
+    if (*pos > 65536 && *pos * 2 > *len) {
+        memmove(*buf, *buf + *pos, *len - *pos);
+        *len -= *pos;
+        *pos = 0;
+    }
+    if (*len + n > *cap) {
+        size_t nc = *cap ? *cap * 2 : 4096;
+        while (nc < *len + n) {
+            if (nc > MAX_MSG_SIZE) return false;
+            nc *= 2;
+        }
+        uint8_t *nb = realloc(*buf, nc);
+        if (!nb) return false;
+        *buf = nb;
+        *cap = nc;
+    }
+    memcpy(*buf + *len, data, n);
+    *len += n;
+    return true;
+}
+
+static bool srv_queue(const void *data, size_t n) {
+    if (g_srv_fd < 0) return false;
+    return queue_bytes(&g_srv_wbuf, &g_srv_wlen, &g_srv_wpos, &g_srv_wcap, data, n);
+}
+
+static bool peer_queue(peer_conn_t *p, const void *data, size_t n) {
+    return queue_bytes(&p->wbuf, &p->wlen, &p->wpos, &p->wcap, data, n);
+}
+
+/* ---- Server Protocol Senders ---- */
+
+static void srv_send_login(void) {
+    slsk_wbuf_t wb;
+    slsk_wbuf_init(&wb, 256);
+    size_t s = slsk_msg_begin_u32(&wb, SLSK_SRV_LOGIN);
+    slsk_wbuf_put_str(&wb, g_cfg.username);
+    slsk_wbuf_put_str(&wb, g_cfg.password);
+    slsk_wbuf_put_u32(&wb, 177); /* Experimental/third-party client major version per SLSKPROTOCOL */
+    char concat[256];
+    snprintf(concat, sizeof(concat), "%s%s", g_cfg.username, g_cfg.password);
+    char md5[33];
+    korra_md5_hex(concat, strlen(concat), md5);
+    slsk_wbuf_put_str(&wb, md5);
+    slsk_wbuf_put_u32(&wb, 1); /* Minor version */
+    slsk_msg_end(&wb, s);
+    srv_queue(wb.data, wb.len);
+    slsk_wbuf_free(&wb);
+}
+
+static void srv_send_wait_port(uint16_t port) {
+    slsk_wbuf_t wb;
+    slsk_wbuf_init(&wb, 32);
+    size_t s = slsk_msg_begin_u32(&wb, SLSK_SRV_SET_WAIT_PORT);
+    slsk_wbuf_put_u32(&wb, port);
+    slsk_msg_end(&wb, s);
+    srv_queue(wb.data, wb.len);
+    slsk_wbuf_free(&wb);
+}
+
+static void srv_send_shared_counts(void) {
+    if (!g_logged_in) return;
+    slsk_wbuf_t wb;
+    slsk_wbuf_init(&wb, 32);
+    size_t s = slsk_msg_begin_u32(&wb, SLSK_SRV_SHARED_FOLDERS_FILES);
+    slsk_wbuf_put_u32(&wb, g_idx.dir_count);
+    slsk_wbuf_put_u32(&wb, g_idx.file_count);
+    slsk_msg_end(&wb, s);
+    srv_queue(wb.data, wb.len);
+    slsk_wbuf_free(&wb);
+}
+
+static void srv_send_accept_children(bool accept) {
+    slsk_wbuf_t wb;
+    slsk_wbuf_init(&wb, 16);
+    size_t s = slsk_msg_begin_u32(&wb, SLSK_SRV_ACCEPT_CHILDREN);
+    slsk_wbuf_put_u8(&wb, accept ? 1 : 0);
+    slsk_msg_end(&wb, s);
+    srv_queue(wb.data, wb.len);
+    slsk_wbuf_free(&wb);
+}
+
+static void srv_send_have_no_parent(bool no_parent) {
+    slsk_wbuf_t wb;
+    slsk_wbuf_init(&wb, 16);
+    size_t s = slsk_msg_begin_u32(&wb, SLSK_SRV_HAVE_NO_PARENT);
+    slsk_wbuf_put_u8(&wb, no_parent ? 1 : 0);
+    slsk_msg_end(&wb, s);
+    srv_queue(wb.data, wb.len);
+    slsk_wbuf_free(&wb);
+}
+
+static void srv_send_set_status(uint32_t st) {
+    slsk_wbuf_t wb;
+    slsk_wbuf_init(&wb, 16);
+    size_t s = slsk_msg_begin_u32(&wb, SLSK_SRV_SET_STATUS);
+    slsk_wbuf_put_u32(&wb, st);
+    slsk_msg_end(&wb, s);
+    srv_queue(wb.data, wb.len);
+    slsk_wbuf_free(&wb);
+}
+
+static void srv_send_ping(void) {
+    slsk_wbuf_t wb;
+    slsk_wbuf_init(&wb, 16);
+    size_t s = slsk_msg_begin_u32(&wb, SLSK_SRV_PING);
+    slsk_msg_end(&wb, s);
+    srv_queue(wb.data, wb.len);
+    slsk_wbuf_free(&wb);
+}
+
+static void srv_send_get_peer_addr(const char *username) {
+    slsk_wbuf_t wb;
+    slsk_wbuf_init(&wb, 128);
+    size_t s = slsk_msg_begin_u32(&wb, SLSK_SRV_GET_PEER_ADDR);
+    slsk_wbuf_put_str(&wb, username);
+    slsk_msg_end(&wb, s);
+    srv_queue(wb.data, wb.len);
+    slsk_wbuf_free(&wb);
+}
+
+static void srv_send_connect_to_peer(uint32_t token, const char *username, char type) {
+    slsk_wbuf_t wb;
+    slsk_wbuf_init(&wb, 128);
+    size_t s = slsk_msg_begin_u32(&wb, SLSK_SRV_CONNECT_TO_PEER);
+    slsk_wbuf_put_u32(&wb, token);
+    slsk_wbuf_put_str(&wb, username);
+    char ts[2] = { type, '\0' };
+    slsk_wbuf_put_str(&wb, ts);
+    slsk_msg_end(&wb, s);
+    srv_queue(wb.data, wb.len);
+    slsk_wbuf_free(&wb);
+}
+
+static void srv_send_cant_connect(uint32_t token, const char *username) {
+    slsk_wbuf_t wb;
+    slsk_wbuf_init(&wb, 128);
+    size_t s = slsk_msg_begin_u32(&wb, SLSK_SRV_CANT_CONNECT_PEER);
+    slsk_wbuf_put_u32(&wb, token);
+    slsk_wbuf_put_str(&wb, username);
+    slsk_msg_end(&wb, s);
+    srv_queue(wb.data, wb.len);
+    slsk_wbuf_free(&wb);
+}
+
+static void srv_send_file_search(uint32_t token, const char *query) {
+    slsk_wbuf_t wb;
+    slsk_wbuf_init(&wb, 256);
+    size_t s = slsk_msg_begin_u32(&wb, SLSK_SRV_FILE_SEARCH);
+    slsk_wbuf_put_u32(&wb, token);
+    slsk_wbuf_put_str(&wb, query);
+    slsk_msg_end(&wb, s);
+    srv_queue(wb.data, wb.len);
+    slsk_wbuf_free(&wb);
+}
+
+/* ---- Peer Lifecycle & Helpers ---- */
+
+static peer_conn_t *peer_alloc(int fd, peer_role_t role, bool outbound, const char *username) {
+    for (int i = 0; i < MAX_PEERS; i++) {
+        if (!g_peers[i].used) {
+            peer_conn_t *p = &g_peers[i];
+            memset(p, 0, sizeof(*p));
+            p->used = true;
+            p->fd = fd;
+            p->role = role;
+            p->outbound = outbound;
+            p->stream_fd = -1;
+            p->transfer_id = -1;
+            p->last_active = time(NULL);
+            if (username) snprintf(p->username, sizeof(p->username), "%s", username);
+            return p;
+        }
+    }
+    return NULL;
+}
+
+static transfer_t *xfer_find_by_id(int id) {
+    if (id <= 0) return NULL;
+    for (int i = 0; i < MAX_TRANSFERS; i++) {
+        if (g_xfers[i].used && g_xfers[i].id == id) return &g_xfers[i];
+    }
+    return NULL;
+}
+
+static transfer_t *xfer_find_by_token(uint32_t token, int direction) {
+    for (int i = 0; i < MAX_TRANSFERS; i++) {
+        if (g_xfers[i].used && g_xfers[i].direction == direction && g_xfers[i].token == token)
+            return &g_xfers[i];
+    }
+    return NULL;
+}
+
+static transfer_t *xfer_find_match(const char *user, const char *vpath, int direction) {
+    for (int i = 0; i < MAX_TRANSFERS; i++) {
+        if (g_xfers[i].used && g_xfers[i].direction == direction &&
+            (g_xfers[i].state == XFER_QUEUED || g_xfers[i].state == XFER_CONNECTING || g_xfers[i].state == XFER_ACTIVE) &&
+            strcmp(g_xfers[i].username, user) == 0 && strcmp(g_xfers[i].vpath, vpath) == 0)
+            return &g_xfers[i];
+    }
+    return NULL;
+}
+
+static peer_conn_t *peer_find_p(const char *username) {
+    for (int i = 0; i < MAX_PEERS; i++) {
+        if (g_peers[i].used && g_peers[i].role == ROLE_P && !g_peers[i].connecting &&
+            strcmp(g_peers[i].username, username) == 0)
+            return &g_peers[i];
+    }
+    return NULL;
+}
+
+static void peer_close(peer_conn_t *p) {
+    if (!p->used) return;
+    if (p->role == ROLE_D) g_have_dparent = false;
+    if (p->role == ROLE_F_DL && p->transfer_id > 0) {
+        transfer_t *x = xfer_find_by_id(p->transfer_id);
+        if (x && x->state == XFER_ACTIVE) {
+            if (x->size > 0 && x->done >= x->size) {
+                if (p->stream_fd >= 0) { (void)fsync(p->stream_fd); close(p->stream_fd); p->stream_fd = -1; }
+                if (rename(x->part_path, x->local_path) == 0) {
+                    x->state = XFER_COMPLETED;
+                    x->error[0] = '\0';
+                } else {
+                    x->state = XFER_FAILED;
+                    snprintf(x->error, sizeof(x->error), "rename_failed");
+                }
+            } else {
+                x->state = XFER_FAILED;
+                snprintf(x->error, sizeof(x->error), "connection_closed");
+            }
+            x->updated_at = time(NULL);
+        }
+    } else if (p->role == ROLE_F_UL && p->transfer_id > 0) {
+        transfer_t *x = xfer_find_by_id(p->transfer_id);
+        if (x && (x->state == XFER_ACTIVE || x->state == XFER_CONNECTING)) {
+            if (x->done >= x->size && x->size > 0) {
+                x->state = XFER_COMPLETED;
+            } else {
+                x->state = XFER_FAILED;
+                snprintf(x->error, sizeof(x->error), "peer_disconnected");
+            }
+            x->updated_at = time(NULL);
+        }
+    }
+    if (p->stream_fd >= 0) close(p->stream_fd);
+    if (p->fd >= 0) close(p->fd);
+    free(p->rbuf);
+    free(p->wbuf);
+    memset(p, 0, sizeof(*p));
+    p->fd = -1;
+    p->stream_fd = -1;
+}
+
+static int tcp_connect_nb_ip(uint32_t ip_le, uint16_t port, bool *in_progress) {
+    *in_progress = false;
+    if (ip_le == 0 || port == 0) return -1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    set_nonblock(fd);
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    sa.sin_addr.s_addr = htonl(ip_le); /* Soulseek IP uint32 is reversed little-endian octets */
+    int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+    if (rc == 0) return fd;
+    if (errno == EINPROGRESS) { *in_progress = true; return fd; }
+    close(fd);
+    return -1;
+}
+
+static void peer_send_init(peer_conn_t *p, char type) {
+    slsk_wbuf_t wb;
+    slsk_wbuf_init(&wb, 128);
+    size_t s = slsk_msg_begin_u8(&wb, SLSK_PINIT_PEER_INIT);
+    slsk_wbuf_put_str(&wb, g_cfg.username);
+    char ts[2] = { type, '\0' };
+    slsk_wbuf_put_str(&wb, ts);
+    slsk_wbuf_put_u32(&wb, 0);
+    slsk_msg_end(&wb, s);
+    peer_queue(p, wb.data, wb.len);
+    slsk_wbuf_free(&wb);
+    p->init_done = true;
+}
+
+static void peer_send_pierce_fw(peer_conn_t *p, uint32_t token) {
+    slsk_wbuf_t wb;
+    slsk_wbuf_init(&wb, 16);
+    size_t s = slsk_msg_begin_u8(&wb, SLSK_PINIT_PIERCE_FW);
+    slsk_wbuf_put_u32(&wb, token);
+    slsk_msg_end(&wb, s);
+    peer_queue(p, wb.data, wb.len);
+    slsk_wbuf_free(&wb);
+    p->init_done = true;
+}
+
+static void peer_send_queue_upload(peer_conn_t *p, const char *vpath) {
+    slsk_wbuf_t wb;
+    slsk_wbuf_init(&wb, 540);
+    size_t s = slsk_msg_begin_u32(&wb, SLSK_PEER_QUEUE_UPLOAD);
+    slsk_wbuf_put_str(&wb, vpath);
+    slsk_msg_end(&wb, s);
+    peer_queue(p, wb.data, wb.len);
+    slsk_wbuf_free(&wb);
+}
+
+static void peer_send_transfer_req(peer_conn_t *p, uint32_t dir, uint32_t token, const char *vpath, uint64_t size) {
+    slsk_wbuf_t wb;
+    slsk_wbuf_init(&wb, 560);
+    size_t s = slsk_msg_begin_u32(&wb, SLSK_PEER_TRANSFER_REQ);
+    slsk_wbuf_put_u32(&wb, dir);
+    slsk_wbuf_put_u32(&wb, token);
+    slsk_wbuf_put_str(&wb, vpath);
+    if (dir == 1) slsk_wbuf_put_u64(&wb, size);
+    slsk_msg_end(&wb, s);
+    peer_queue(p, wb.data, wb.len);
+    slsk_wbuf_free(&wb);
+}
+
+static void peer_send_transfer_resp(peer_conn_t *p, uint32_t token, bool allowed, const char *reason) {
+    slsk_wbuf_t wb;
+    slsk_wbuf_init(&wb, 128);
+    size_t s = slsk_msg_begin_u32(&wb, SLSK_PEER_TRANSFER_RESP);
+    slsk_wbuf_put_u32(&wb, token);
+    slsk_wbuf_put_u8(&wb, allowed ? 1 : 0);
+    if (!allowed) slsk_wbuf_put_str(&wb, reason ? reason : "Cancelled");
+    slsk_msg_end(&wb, s);
+    peer_queue(p, wb.data, wb.len);
+    slsk_wbuf_free(&wb);
+}
+
+static void peer_send_place_in_queue(peer_conn_t *p, const char *vpath, uint32_t place) {
+    slsk_wbuf_t wb;
+    slsk_wbuf_init(&wb, 540);
+    size_t s = slsk_msg_begin_u32(&wb, SLSK_PEER_PLACE_IN_QUEUE_RESP);
+    slsk_wbuf_put_str(&wb, vpath);
+    slsk_wbuf_put_u32(&wb, place);
+    slsk_msg_end(&wb, s);
+    peer_queue(p, wb.data, wb.len);
+    slsk_wbuf_free(&wb);
+}
+
+static void peer_send_upload_denied(peer_conn_t *p, const char *vpath, const char *reason) {
+    slsk_wbuf_t wb;
+    slsk_wbuf_init(&wb, 560);
+    size_t s = slsk_msg_begin_u32(&wb, SLSK_PEER_UPLOAD_DENIED);
+    slsk_wbuf_put_str(&wb, vpath);
+    slsk_wbuf_put_str(&wb, reason ? reason : "File not shared.");
+    slsk_msg_end(&wb, s);
+    peer_queue(p, wb.data, wb.len);
+    slsk_wbuf_free(&wb);
+}
+
+static void pending_clear(pending_conn_t *pc) {
+    free(pc->queued_msg);
+    memset(pc, 0, sizeof(*pc));
+}
+
+static pending_conn_t *pending_request(const char *username, char conn_type, int transfer_id,
+                                       const uint8_t *msg, size_t msg_len) {
+    if (!g_logged_in || !username || !username[0]) return NULL;
+    for (int i = 0; i < MAX_PENDING; i++) {
+        if (!g_pending[i].used) {
+            pending_conn_t *pc = &g_pending[i];
+            memset(pc, 0, sizeof(*pc));
+            pc->used = true;
+            snprintf(pc->username, sizeof(pc->username), "%s", username);
+            pc->conn_type = conn_type;
+            pc->token = alloc_token();
+            pc->transfer_id = transfer_id;
+            pc->created_at = time(NULL);
+            if (msg && msg_len > 0) {
+                pc->queued_msg = malloc(msg_len);
+                if (pc->queued_msg) {
+                    memcpy(pc->queued_msg, msg, msg_len);
+                    pc->queued_len = msg_len;
+                }
+            }
+            /* Modern Peer Connection Order: send indirect ConnectToPeer + GetPeerAddress */
+            srv_send_connect_to_peer(pc->token, username, conn_type);
+            pc->indirect_sent = true;
+            srv_send_get_peer_addr(username);
+            pc->addr_requested = true;
+            return pc;
+        }
+    }
+    return NULL;
+}
+
+static void flush_queued_transfers_for_peer(peer_conn_t *p) {
+    if (p->role != ROLE_P || !p->username[0]) return;
+    for (int i = 0; i < MAX_TRANSFERS; i++) {
+        transfer_t *x = &g_xfers[i];
+        if (!x->used || strcmp(x->username, p->username) != 0) continue;
+        if (x->direction == 0 && x->state == XFER_QUEUED && !x->queue_sent) {
+            peer_send_queue_upload(p, x->vpath);
+            x->queue_sent = true;
+            x->updated_at = time(NULL);
+        } else if (x->direction == 1 && x->state == XFER_CONNECTING && !x->req_sent) {
+            peer_send_transfer_req(p, 1, x->token, x->vpath, x->size);
+            x->req_sent = true;
+            x->updated_at = time(NULL);
+        }
+    }
+}
+
+/* ---- Download Path Sanitization ---- */
+
+static void build_download_paths(const char *vpath, char *out_local, size_t lsz, char *out_part, size_t psz) {
+    /* Extract last up to 2 components (Album/Track.ext) and sanitize strictly */
+    char clean[512];
+    size_t clen = 0;
+    for (const char *p = vpath; *p && clen + 1 < sizeof(clean); p++) {
+        char c = (*p == '\\') ? '/' : *p;
+        if ((unsigned char)c < 0x20 || c == 0x7F) continue;
+        clean[clen++] = c;
+    }
+    clean[clen] = '\0';
+
+    /* Find last 2 segments */
+    char *last = strrchr(clean, '/');
+    const char *base = last ? last + 1 : clean;
+    char dir_seg[128] = "";
+    if (last && last > clean) {
+        *last = '\0';
+        char *prev = strrchr(clean, '/');
+        const char *parent = prev ? prev + 1 : clean;
+        size_t o = 0;
+        for (const char *s = parent; *s && o + 1 < sizeof(dir_seg); s++) {
+            if (*s == '/' || *s == '\\' || (*s == '.' && (o == 0 || dir_seg[o - 1] == '.'))) continue;
+            dir_seg[o++] = *s;
+        }
+        dir_seg[o] = '\0';
+    }
+    char file_seg[200] = "";
+    size_t fo = 0;
+    for (const char *s = base; *s && fo + 1 < sizeof(file_seg); s++) {
+        if (*s == '/' || *s == '\\') continue;
+        if (fo == 0 && *s == '.') continue;
+        file_seg[fo++] = *s;
+    }
+    file_seg[fo] = '\0';
+    if (!file_seg[0]) snprintf(file_seg, sizeof(file_seg), "download_%u.bin", alloc_token());
+
+    mkdir_p(g_cfg.download_dir, 0755);
+    char ltmp[768];
+    if (dir_seg[0] && strcmp(dir_seg, "..") != 0 && strcmp(dir_seg, ".") != 0 && strncmp(dir_seg, "@@", 2) != 0) {
+        char subdir[660];
+        snprintf(subdir, sizeof(subdir), "%s/%s", g_cfg.download_dir, dir_seg);
+        mkdir_p(subdir, 0755);
+        snprintf(ltmp, sizeof(ltmp), "%.400s/%.120s/%.180s", g_cfg.download_dir, dir_seg, file_seg);
+    } else {
+        snprintf(ltmp, sizeof(ltmp), "%.500s/%.180s", g_cfg.download_dir, file_seg);
+    }
+    snprintf(out_local, lsz, "%s", ltmp);
+    snprintf(out_part, psz, "%s.part", ltmp);
+}
+
+/* ---- Upload Scheduler ---- */
+
+static int count_active_uploads(void) {
+    int c = 0;
+    for (int i = 0; i < MAX_TRANSFERS; i++) {
+        if (g_xfers[i].used && g_xfers[i].direction == 1 &&
+            (g_xfers[i].state == XFER_CONNECTING || g_xfers[i].state == XFER_ACTIVE))
+            c++;
+    }
+    return c;
+}
+
+static uint32_t count_queued_uploads(void) {
+    uint32_t c = 0;
+    for (int i = 0; i < MAX_TRANSFERS; i++) {
+        if (g_xfers[i].used && g_xfers[i].direction == 1 && g_xfers[i].state == XFER_QUEUED)
+            c++;
+    }
+    return c;
+}
+
+static void pump_upload_queue(void) {
+    if (!g_logged_in || uploads_paused_battery()) return;
+    int active = count_active_uploads();
+    for (int i = 0; i < MAX_TRANSFERS && active < g_cfg.upload_slots; i++) {
+        transfer_t *x = &g_xfers[i];
+        if (!x->used || x->direction != 1 || x->state != XFER_QUEUED) continue;
+        x->state = XFER_CONNECTING;
+        x->token = alloc_token();
+        x->req_sent = false;
+        x->updated_at = time(NULL);
+        active++;
+        peer_conn_t *p = peer_find_p(x->username);
+        if (p) {
+            peer_send_transfer_req(p, 1, x->token, x->vpath, x->size);
+            x->req_sent = true;
+        } else {
+            pending_request(x->username, 'P', x->id, NULL, 0);
+        }
+    }
+}
+
+/* ---- Local Search Responder (for incoming FileSearch & DistribSearch) ---- */
+
+static void respond_to_search(const char *requester, uint32_t token, const char *query) {
+    if (!g_logged_in || g_idx.file_count == 0 || !requester[0] || !query[0]) return;
+    if (strcmp(requester, g_cfg.username) == 0) return;
+
+    time_t now = time(NULL);
+    if (now != g_search_resp_sec) {
+        g_search_resp_sec = now;
+        g_search_resp_cnt = 0;
+    }
+    if (g_search_resp_cnt >= 10) return; /* Rate limit CPU/Wi-Fi */
+
+    slsk_hit_t hits[50];
+    size_t nhits = slsk_index_search(&g_idx, query, hits, 50);
+    if (nhits == 0) return;
+    g_search_resp_cnt++;
+
+    /* Build uncompressed FileSearchResponse payload (Peer Code 9) */
+    slsk_wbuf_t raw;
+    slsk_wbuf_init(&raw, 4096);
+    slsk_wbuf_put_str(&raw, g_cfg.username);
+    slsk_wbuf_put_u32(&raw, token);
+    slsk_wbuf_put_u32(&raw, (uint32_t)nhits);
+    for (size_t i = 0; i < nhits; i++) {
+        const slsk_hit_t *h = &hits[i];
+        slsk_wbuf_put_u8(&raw, 1);
+        slsk_wbuf_put_str(&raw, h->vpath);
+        slsk_wbuf_put_u64(&raw, h->size);
+        slsk_wbuf_put_str(&raw, "");
+        uint32_t nattr = 0;
+        if (h->bitrate)     nattr++;
+        if (h->duration)    nattr++;
+        if (h->vbr)         nattr++;
+        if (h->sample_rate) nattr++;
+        if (h->bit_depth)   nattr++;
+        slsk_wbuf_put_u32(&raw, nattr);
+        if (h->bitrate)     { slsk_wbuf_put_u32(&raw, SLSK_ATTR_BITRATE);     slsk_wbuf_put_u32(&raw, h->bitrate); }
+        if (h->duration)    { slsk_wbuf_put_u32(&raw, SLSK_ATTR_DURATION);    slsk_wbuf_put_u32(&raw, h->duration); }
+        if (h->vbr)         { slsk_wbuf_put_u32(&raw, SLSK_ATTR_VBR);         slsk_wbuf_put_u32(&raw, 1); }
+        if (h->sample_rate) { slsk_wbuf_put_u32(&raw, SLSK_ATTR_SAMPLE_RATE); slsk_wbuf_put_u32(&raw, h->sample_rate); }
+        if (h->bit_depth)   { slsk_wbuf_put_u32(&raw, SLSK_ATTR_BIT_DEPTH);   slsk_wbuf_put_u32(&raw, h->bit_depth); }
+    }
+    bool slot_free = (!uploads_paused_battery()) && (count_active_uploads() < g_cfg.upload_slots);
+    slsk_wbuf_put_u8(&raw, slot_free ? 1 : 0);
+    slsk_wbuf_put_u32(&raw, 1024 * 1024); /* nominal 1 MB/s upload speed */
+    slsk_wbuf_put_u32(&raw, count_queued_uploads());
+    slsk_wbuf_put_u32(&raw, 0); /* obsolete unknown */
+    slsk_wbuf_put_u32(&raw, 0); /* private results */
+
+    uint8_t *zdata = NULL;
+    size_t zlen = 0;
+    bool zok = (!raw.err) && slsk_zlib_compress(raw.data, raw.len, &zdata, &zlen);
+    slsk_wbuf_free(&raw);
+    if (!zok) return;
+
+    slsk_wbuf_t framed;
+    slsk_wbuf_init(&framed, zlen + 16);
+    size_t s = slsk_msg_begin_u32(&framed, SLSK_PEER_SEARCH_RESP);
+    slsk_wbuf_put_bytes(&framed, zdata, zlen);
+    slsk_msg_end(&framed, s);
+    free(zdata);
+
+    peer_conn_t *p = peer_find_p(requester);
+    if (p) {
+        peer_queue(p, framed.data, framed.len);
+    } else {
+        pending_request(requester, 'P', -1, framed.data, framed.len);
+    }
+    slsk_wbuf_free(&framed);
+}
+
+/* ---- Peer Message Dispatcher (P / D / F) ---- */
+
+static void start_f_upload_on_peer(peer_conn_t *p, transfer_t *x) {
+    p->role = ROLE_F_UL;
+    p->transfer_id = x->id;
+    p->token = x->token;
+    p->f_got_offset = false;
+    /* Uploader sends raw uint32 token (4 bytes, no length prefix) */
+    uint8_t tok[4] = {
+        (uint8_t)(x->token & 0xFF),
+        (uint8_t)((x->token >> 8) & 0xFF),
+        (uint8_t)((x->token >> 16) & 0xFF),
+        (uint8_t)((x->token >> 24) & 0xFF)
+    };
+    peer_queue(p, tok, 4);
+}
+
+static void handle_peer_search_response(const uint8_t *payload, size_t len) {
+    uint8_t *raw = NULL;
+    size_t raw_len = 0;
+    if (!slsk_zlib_decompress(payload, len, 2U * 1024U * 1024U, &raw, &raw_len)) return;
+
+    slsk_rbuf_t r;
+    slsk_rbuf_init(&r, raw, raw_len);
+    char user[64] = "";
+    slsk_rbuf_get_str(&r, user, sizeof(user));
+    uint32_t token = slsk_rbuf_get_u32(&r);
+    uint32_t nfiles = slsk_rbuf_get_u32(&r);
+    if (r.err || nfiles > 10000) { free(raw); return; }
+
+    search_slot_t *slot = NULL;
+    for (int i = 0; i < MAX_SEARCHES; i++) {
+        if (g_searches[i].used && g_searches[i].token == token) { slot = &g_searches[i]; break; }
+    }
+    if (!slot) { free(raw); return; }
+
+    /* First parse file records into temp array so we can attach trailing slot/speed/queue */
+    size_t room = (slot->res_cnt < MAX_SEARCH_RESULTS) ? (MAX_SEARCH_RESULTS - slot->res_cnt) : 0;
+    size_t take = nfiles < room ? nfiles : room;
+    search_res_t *tmp = take > 0 ? calloc(take, sizeof(search_res_t)) : NULL;
+    size_t got = 0;
+
+    for (uint32_t i = 0; i < nfiles && !r.err; i++) {
+        uint8_t fcode = slsk_rbuf_get_u8(&r);
+        char vpath[512] = "";
+        slsk_rbuf_get_str(&r, vpath, sizeof(vpath));
+        uint64_t fsize = slsk_rbuf_get_u64(&r);
+        slsk_rbuf_get_str(&r, NULL, 0); /* deprecated ext */
+        uint32_t nattr = slsk_rbuf_get_u32(&r);
+        uint32_t br = 0, dur = 0, sr = 0;
+        uint16_t bd = 0;
+        for (uint32_t a = 0; a < nattr && a < 16 && !r.err; a++) {
+            uint32_t ac = slsk_rbuf_get_u32(&r);
+            uint32_t av = slsk_rbuf_get_u32(&r);
+            if (ac == SLSK_ATTR_BITRATE)     br = av;
+            else if (ac == SLSK_ATTR_DURATION)    dur = av;
+            else if (ac == SLSK_ATTR_SAMPLE_RATE) sr = av;
+            else if (ac == SLSK_ATTR_BIT_DEPTH)   bd = (uint16_t)av;
+        }
+        if (fcode == 0) { r.err = true; break; }
+        if (tmp && got < take) {
+            snprintf(tmp[got].user, sizeof(tmp[got].user), "%s", user);
+            snprintf(tmp[got].vpath, sizeof(tmp[got].vpath), "%s", vpath);
+            tmp[got].size = fsize;
+            tmp[got].bitrate = br;
+            tmp[got].duration = dur;
+            tmp[got].sample_rate = sr;
+            tmp[got].bit_depth = bd;
+            got++;
+        }
+    }
+
+    uint8_t slot_free = slsk_rbuf_get_u8(&r);
+    uint32_t speed = slsk_rbuf_get_u32(&r);
+    uint32_t qlen = slsk_rbuf_get_u32(&r);
+
+    if (!r.err && tmp && got > 0) {
+        if (slot->res_cnt + got > slot->res_cap) {
+            size_t nc = slot->res_cap ? slot->res_cap * 2 : 64;
+            while (nc < slot->res_cnt + got) nc *= 2;
+            if (nc > MAX_SEARCH_RESULTS) nc = MAX_SEARCH_RESULTS;
+            search_res_t *nr = realloc(slot->results, nc * sizeof(search_res_t));
+            if (nr) { slot->results = nr; slot->res_cap = nc; }
+        }
+        for (size_t i = 0; i < got && slot->res_cnt < slot->res_cap; i++) {
+            tmp[i].slot_free = (slot_free != 0);
+            tmp[i].speed = speed;
+            tmp[i].queue_len = qlen;
+            slot->results[slot->res_cnt++] = tmp[i];
+        }
+    }
+    free(tmp);
+    free(raw);
+}
+
+static void handle_peer_p_msg(peer_conn_t *p, uint32_t code, const uint8_t *payload, size_t len) {
+    slsk_rbuf_t r;
+    slsk_rbuf_init(&r, payload, len);
+
+    if (code == SLSK_PEER_SHARES_REQ) {
+        /* Stream pre-compressed shares.zlib straight from disk (0 MiB RAM spike!) */
+        if (p->stream_fd >= 0) return; /* already streaming */
+        int zfd = open(g_idx.zlib_path, O_RDONLY | O_NOFOLLOW);
+        struct stat st;
+        if (zfd >= 0 && fstat(zfd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+            uint32_t msg_len = (uint32_t)(4 + (uint64_t)st.st_size);
+            slsk_wbuf_t hdr;
+            slsk_wbuf_init(&hdr, 16);
+            slsk_wbuf_put_u32(&hdr, msg_len);
+            slsk_wbuf_put_u32(&hdr, SLSK_PEER_SHARES_RESP);
+            peer_queue(p, hdr.data, hdr.len);
+            slsk_wbuf_free(&hdr);
+            p->stream_fd = zfd;
+            p->stream_rem = (uint64_t)st.st_size;
+        } else {
+            if (zfd >= 0) close(zfd);
+            /* Empty share list fallback */
+            uint8_t empty_raw[12] = {0};
+            uint8_t *zd = NULL;
+            size_t zl = 0;
+            if (slsk_zlib_compress(empty_raw, sizeof(empty_raw), &zd, &zl)) {
+                slsk_wbuf_t wb;
+                slsk_wbuf_init(&wb, zl + 16);
+                size_t s = slsk_msg_begin_u32(&wb, SLSK_PEER_SHARES_RESP);
+                slsk_wbuf_put_bytes(&wb, zd, zl);
+                slsk_msg_end(&wb, s);
+                peer_queue(p, wb.data, wb.len);
+                slsk_wbuf_free(&wb);
+                free(zd);
+            }
+        }
+    } else if (code == SLSK_PEER_USER_INFO_REQ) {
+        slsk_wbuf_t wb;
+        slsk_wbuf_init(&wb, 128);
+        size_t s = slsk_msg_begin_u32(&wb, SLSK_PEER_USER_INFO_RESP);
+        slsk_wbuf_put_str(&wb, "KorraOS Portable NAS (korra-slskd)");
+        slsk_wbuf_put_u8(&wb, 0); /* no picture */
+        slsk_wbuf_put_u32(&wb, (uint32_t)g_cfg.upload_slots);
+        slsk_wbuf_put_u32(&wb, count_queued_uploads());
+        slsk_wbuf_put_u8(&wb, (!uploads_paused_battery() && count_active_uploads() < g_cfg.upload_slots) ? 1 : 0);
+        slsk_msg_end(&wb, s);
+        peer_queue(p, wb.data, wb.len);
+        slsk_wbuf_free(&wb);
+    } else if (code == SLSK_PEER_SEARCH_RESP) {
+        handle_peer_search_response(payload, len);
+    } else if (code == SLSK_PEER_QUEUE_UPLOAD) {
+        char vpath[512] = "";
+        slsk_rbuf_get_str(&r, vpath, sizeof(vpath));
+        if (r.err || !vpath[0]) return;
+        char realp[512];
+        uint64_t fsz = 0;
+        if (!slsk_index_lookup_vpath(&g_idx, vpath, realp, sizeof(realp), &fsz)) {
+            peer_send_upload_denied(p, vpath, "File not shared.");
+            return;
+        }
+        if (uploads_paused_battery()) {
+            peer_send_upload_denied(p, vpath, "Paused on battery");
+            return;
+        }
+        if (!xfer_find_match(p->username, vpath, 1)) {
+            for (int i = 0; i < MAX_TRANSFERS; i++) {
+                if (!g_xfers[i].used) {
+                    transfer_t *x = &g_xfers[i];
+                    memset(x, 0, sizeof(*x));
+                    x->used = true;
+                    x->id = g_next_xfer_id++;
+                    x->direction = 1;
+                    snprintf(x->username, sizeof(x->username), "%s", p->username);
+                    snprintf(x->vpath, sizeof(x->vpath), "%s", vpath);
+                    snprintf(x->local_path, sizeof(x->local_path), "%s", realp);
+                    x->size = fsz;
+                    x->state = XFER_QUEUED;
+                    x->started_at = time(NULL);
+                    x->updated_at = x->started_at;
+                    break;
+                }
+            }
+        }
+        peer_send_place_in_queue(p, vpath, count_queued_uploads());
+        pump_upload_queue();
+    } else if (code == SLSK_PEER_PLACE_IN_QUEUE_REQ) {
+        char vpath[512] = "";
+        slsk_rbuf_get_str(&r, vpath, sizeof(vpath));
+        if (!r.err && vpath[0]) peer_send_place_in_queue(p, vpath, count_queued_uploads());
+    } else if (code == SLSK_PEER_PLACE_IN_QUEUE_RESP) {
+        char vpath[512] = "";
+        slsk_rbuf_get_str(&r, vpath, sizeof(vpath));
+        uint32_t place = slsk_rbuf_get_u32(&r);
+        if (!r.err) {
+            transfer_t *x = xfer_find_match(p->username, vpath, 0);
+            if (x) { x->place = place; x->updated_at = time(NULL); }
+        }
+    } else if (code == SLSK_PEER_TRANSFER_REQ) {
+        uint32_t dir = slsk_rbuf_get_u32(&r);
+        uint32_t token = slsk_rbuf_get_u32(&r);
+        char vpath[512] = "";
+        slsk_rbuf_get_str(&r, vpath, sizeof(vpath));
+        uint64_t fsz = (dir == 1) ? slsk_rbuf_get_u64(&r) : 0;
+        if (r.err) return;
+
+        if (dir == 0) {
+            /* Deprecated download request: reject with Queued and enqueue safely per spec */
+            peer_send_transfer_resp(p, token, false, "Queued");
+            char realp[512];
+            uint64_t rsz = 0;
+            if (!uploads_paused_battery() && slsk_index_lookup_vpath(&g_idx, vpath, realp, sizeof(realp), &rsz)) {
+                if (!xfer_find_match(p->username, vpath, 1)) {
+                    for (int i = 0; i < MAX_TRANSFERS; i++) {
+                        if (!g_xfers[i].used) {
+                            transfer_t *x = &g_xfers[i];
+                            memset(x, 0, sizeof(*x));
+                            x->used = true;
+                            x->id = g_next_xfer_id++;
+                            x->direction = 1;
+                            snprintf(x->username, sizeof(x->username), "%s", p->username);
+                            snprintf(x->vpath, sizeof(x->vpath), "%s", vpath);
+                            snprintf(x->local_path, sizeof(x->local_path), "%s", realp);
+                            x->size = rsz;
+                            x->state = XFER_QUEUED;
+                            x->started_at = time(NULL);
+                            x->updated_at = x->started_at;
+                            break;
+                        }
+                    }
+                }
+                pump_upload_queue();
+            }
+        } else if (dir == 1) {
+            /* Peer wants to upload a file we queued for download! */
+            transfer_t *x = xfer_find_match(p->username, vpath, 0);
+            if (!x) {
+                peer_send_transfer_resp(p, token, false, "Cancelled");
+                return;
+            }
+            if (fsz > 0) x->size = fsz;
+            x->token = token;
+            x->state = XFER_CONNECTING;
+            x->updated_at = time(NULL);
+            peer_send_transfer_resp(p, token, true, NULL);
+        }
+    } else if (code == SLSK_PEER_TRANSFER_RESP) {
+        uint32_t token = slsk_rbuf_get_u32(&r);
+        uint8_t allowed = slsk_rbuf_get_u8(&r);
+        char reason[96] = "";
+        if (!allowed) slsk_rbuf_get_str(&r, reason, sizeof(reason));
+        if (r.err) return;
+
+        transfer_t *x = xfer_find_by_token(token, 1);
+        if (!x) return;
+        if (!allowed) {
+            x->state = XFER_DENIED;
+            snprintf(x->error, sizeof(x->error), "%s", reason[0] ? reason : "denied");
+            x->updated_at = time(NULL);
+            pump_upload_queue();
+            return;
+        }
+        /* Peer accepted our upload! Establish 'F' connection */
+        pending_request(x->username, 'F', x->id, NULL, 0);
+    } else if (code == SLSK_PEER_UPLOAD_DENIED || code == SLSK_PEER_UPLOAD_FAILED) {
+        char vpath[512] = "", reason[96] = "upload_failed";
+        slsk_rbuf_get_str(&r, vpath, sizeof(vpath));
+        if (code == SLSK_PEER_UPLOAD_DENIED) slsk_rbuf_get_str(&r, reason, sizeof(reason));
+        if (!r.err) {
+            transfer_t *x = xfer_find_match(p->username, vpath, 0);
+            if (x) {
+                x->state = (code == SLSK_PEER_UPLOAD_DENIED) ? XFER_DENIED : XFER_FAILED;
+                snprintf(x->error, sizeof(x->error), "%s", reason);
+                x->updated_at = time(NULL);
+            }
+        }
+    }
+}
+
+static void handle_peer_d_msg(peer_conn_t *p, uint8_t code, const uint8_t *payload, size_t len) {
+    (void)p;
+    slsk_rbuf_t r;
+    slsk_rbuf_init(&r, payload, len);
+    if (code == SLSK_DIST_SEARCH) {
+        uint32_t ident = slsk_rbuf_get_u32(&r);
+        char user[64] = "", query[256] = "";
+        slsk_rbuf_get_str(&r, user, sizeof(user));
+        uint32_t token = slsk_rbuf_get_u32(&r);
+        slsk_rbuf_get_str(&r, query, sizeof(query));
+        if (!r.err && ident == 49) {
+            if (!g_have_dparent) {
+                g_have_dparent = true;
+                srv_send_have_no_parent(false);
+            }
+            respond_to_search(user, token, query);
+        }
+    }
+}
+
+static bool handle_peer_incoming_init(peer_conn_t *p, uint8_t code, const uint8_t *payload, size_t len) {
+    slsk_rbuf_t r;
+    slsk_rbuf_init(&r, payload, len);
+    if (code == SLSK_PINIT_PEER_INIT) {
+        char user[64] = "", ctype[8] = "";
+        slsk_rbuf_get_str(&r, user, sizeof(user));
+        slsk_rbuf_get_str(&r, ctype, sizeof(ctype));
+        uint32_t tok = slsk_rbuf_get_u32(&r);
+        (void)tok;
+        if (r.err || !user[0] || !ctype[0]) return false;
+        snprintf(p->username, sizeof(p->username), "%s", user);
+        p->init_done = true;
+        if (ctype[0] == 'P') {
+            p->role = ROLE_P;
+            flush_queued_transfers_for_peer(p);
+        } else if (ctype[0] == 'F') {
+            p->role = ROLE_F_DL;
+            p->f_got_token = false;
+        } else if (ctype[0] == 'D') {
+            p->role = ROLE_D;
+        } else {
+            return false;
+        }
+        return true;
+    } else if (code == SLSK_PINIT_PIERCE_FW) {
+        uint32_t tok = slsk_rbuf_get_u32(&r);
+        if (r.err) return false;
+        /* Match against pending outbound indirect connection */
+        for (int i = 0; i < MAX_PENDING; i++) {
+            pending_conn_t *pc = &g_pending[i];
+            if (!pc->used || pc->token != tok) continue;
+            snprintf(p->username, sizeof(p->username), "%s", pc->username);
+            p->init_done = true;
+            if (pc->conn_type == 'P') {
+                p->role = ROLE_P;
+                if (pc->queued_msg && pc->queued_len > 0) peer_queue(p, pc->queued_msg, pc->queued_len);
+                flush_queued_transfers_for_peer(p);
+            } else if (pc->conn_type == 'F') {
+                transfer_t *x = xfer_find_by_id(pc->transfer_id);
+                if (!x || x->direction != 1) { pending_clear(pc); return false; }
+                start_f_upload_on_peer(p, x);
+            } else if (pc->conn_type == 'D') {
+                p->role = ROLE_D;
+            }
+            pending_clear(pc);
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+static bool peer_process_read(peer_conn_t *p) {
+    /* File transfer F socket uses unframed binary stream */
+    if (p->role == ROLE_F_DL) {
+        if (!p->f_got_token) {
+            if (p->rlen < 4) return true;
+            uint32_t tok = (uint32_t)p->rbuf[0] | ((uint32_t)p->rbuf[1] << 8) |
+                           ((uint32_t)p->rbuf[2] << 16) | ((uint32_t)p->rbuf[3] << 24);
+            memmove(p->rbuf, p->rbuf + 4, p->rlen - 4);
+            p->rlen -= 4;
+            transfer_t *x = xfer_find_by_token(tok, 0);
+            if (!x) return false;
+            p->f_got_token = true;
+            p->token = tok;
+            p->transfer_id = x->id;
+
+            /* Resume check on .part file */
+            struct stat st;
+            uint64_t off = 0;
+            if (stat(x->part_path, &st) == 0 && S_ISREG(st.st_mode) &&
+                (uint64_t)st.st_size > 0 && (x->size == 0 || (uint64_t)st.st_size < x->size)) {
+                off = (uint64_t)st.st_size;
+            }
+            int fd = open(x->part_path, O_WRONLY | O_CREAT | O_NOFOLLOW | (off > 0 ? O_APPEND : O_TRUNC), 0644);
+            if (fd < 0) {
+                x->state = XFER_FAILED;
+                snprintf(x->error, sizeof(x->error), "open_part_failed");
+                return false;
+            }
+            p->stream_fd = fd;
+            p->f_offset = off;
+            x->done = off;
+            x->state = XFER_ACTIVE;
+            x->speed_tick = time(NULL);
+            x->speed_bytes = 0;
+            x->updated_at = x->speed_tick;
+
+            /* Send raw uint64 FileOffset (8 bytes) */
+            uint8_t ob[8];
+            for (int i = 0; i < 8; i++) ob[i] = (uint8_t)((off >> (8 * i)) & 0xFF);
+            peer_queue(p, ob, 8);
+        }
+        if (p->rlen > 0 && p->stream_fd >= 0) {
+            transfer_t *x = xfer_find_by_id(p->transfer_id);
+            if (!x || x->state != XFER_ACTIVE) return false;
+            size_t to_write = p->rlen;
+            if (x->size > 0 && x->done + to_write > x->size) {
+                to_write = (size_t)(x->size - x->done);
+            }
+            if (to_write > 0) {
+                ssize_t wn = write(p->stream_fd, p->rbuf, to_write);
+                if (wn <= 0) {
+                    x->state = XFER_FAILED;
+                    snprintf(x->error, sizeof(x->error), "disk_write_failed");
+                    return false;
+                }
+                x->done += (uint64_t)wn;
+                x->speed_bytes += (uint64_t)wn;
+                time_t now = time(NULL);
+                if (now > x->speed_tick) {
+                    x->speed_bps = (uint32_t)(x->speed_bytes / (uint64_t)(now - x->speed_tick));
+                    x->speed_bytes = 0;
+                    x->speed_tick = now;
+                }
+                x->updated_at = now;
+            }
+            p->rlen = 0;
+            if (x->size > 0 && x->done >= x->size) {
+                /* Per Soulseek spec: downloader closes F socket on completion */
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if (p->role == ROLE_F_UL) {
+        if (!p->f_got_offset) {
+            if (p->rlen < 8) return true;
+            uint64_t off = 0;
+            for (int i = 0; i < 8; i++) off |= ((uint64_t)p->rbuf[i] << (8 * i));
+            memmove(p->rbuf, p->rbuf + 8, p->rlen - 8);
+            p->rlen -= 8;
+            p->f_got_offset = true;
+
+            transfer_t *x = xfer_find_by_id(p->transfer_id);
+            if (!x) return false;
+            int fd = open(x->local_path, O_RDONLY | O_NOFOLLOW);
+            struct stat st;
+            if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+                if (fd >= 0) close(fd);
+                x->state = XFER_FAILED;
+                snprintf(x->error, sizeof(x->error), "file_open_failed");
+                return false;
+            }
+            if (off > (uint64_t)st.st_size) off = (uint64_t)st.st_size;
+            if (lseek(fd, (off_t)off, SEEK_SET) < 0) {
+                close(fd);
+                x->state = XFER_FAILED;
+                return false;
+            }
+            p->stream_fd = fd;
+            p->stream_rem = (uint64_t)st.st_size - off;
+            x->size = (uint64_t)st.st_size;
+            x->done = off;
+            x->state = XFER_ACTIVE;
+            x->speed_tick = time(NULL);
+            x->speed_bytes = 0;
+            x->updated_at = x->speed_tick;
+        }
+        return true;
+    }
+
+    /* Length-prefixed frames (INCOMING init, P messages, D messages) */
+    while (p->rlen >= 4) {
+        uint32_t mlen = (uint32_t)p->rbuf[0] | ((uint32_t)p->rbuf[1] << 8) |
+                        ((uint32_t)p->rbuf[2] << 16) | ((uint32_t)p->rbuf[3] << 24);
+        if (mlen == 0 || mlen > MAX_MSG_SIZE) return false;
+        if (p->rlen < 4 + mlen) break;
+
+        uint8_t *frame = p->rbuf + 4;
+        if (p->role == ROLE_INCOMING) {
+            if (!handle_peer_incoming_init(p, frame[0], frame + 1, mlen - 1)) return false;
+            size_t cons = 4 + mlen;
+            memmove(p->rbuf, p->rbuf + cons, p->rlen - cons);
+            p->rlen -= cons;
+            /* If transitioned into ROLE_F_DL or ROLE_F_UL, immediately handle any trailing bytes */
+            if (p->role == ROLE_F_DL || p->role == ROLE_F_UL) {
+                return peer_process_read(p);
+            }
+            continue;
+        } else if (p->role == ROLE_P) {
+            if (mlen < 4) return false;
+            uint32_t code = (uint32_t)frame[0] | ((uint32_t)frame[1] << 8) |
+                            ((uint32_t)frame[2] << 16) | ((uint32_t)frame[3] << 24);
+            handle_peer_p_msg(p, code, frame + 4, mlen - 4);
+        } else if (p->role == ROLE_D) {
+            handle_peer_d_msg(p, frame[0], frame + 1, mlen - 1);
+        }
+        size_t cons = 4 + mlen;
+        memmove(p->rbuf, p->rbuf + cons, p->rlen - cons);
+        p->rlen -= cons;
+    }
+    return true;
+}
+
+/* ---- Server Message Dispatcher ---- */
+
+static void handle_srv_msg(uint32_t code, const uint8_t *payload, size_t len) {
+    slsk_rbuf_t r;
+    slsk_rbuf_init(&r, payload, len);
+
+    if (code == SLSK_SRV_LOGIN) {
+        uint8_t ok = slsk_rbuf_get_u8(&r);
+        if (ok) {
+            char motd[256] = "";
+            slsk_rbuf_get_str(&r, motd, sizeof(motd));
+            uint32_t ip = slsk_rbuf_get_u32(&r);
+            snprintf(g_own_ip, sizeof(g_own_ip), "%u.%u.%u.%u",
+                     (ip >> 24) & 0xFF, (ip >> 16) & 0xFF, (ip >> 8) & 0xFF, ip & 0xFF);
+            g_logged_in = true;
+            g_backoff_sec = 5;
+            g_last_error[0] = '\0';
+            g_last_ping = time(NULL);
+            srv_send_wait_port(g_cfg.listen_port);
+            srv_send_shared_counts();
+            srv_send_set_status(2); /* Online */
+            srv_send_accept_children(false); /* Never become a distributed parent (saves CPU & battery) */
+            if (g_idx.file_count > 0) srv_send_have_no_parent(true);
+            fprintf(stderr, "[korra-slskd] Logged in as %s (ip=%s, shares=%u files in %u dirs)\n",
+                    g_cfg.username, g_own_ip, g_idx.file_count, g_idx.dir_count);
+        } else {
+            char reason[96] = "login_rejected";
+            slsk_rbuf_get_str(&r, reason, sizeof(reason));
+            snprintf(g_last_error, sizeof(g_last_error), "%s", reason);
+            g_logged_in = false;
+            fprintf(stderr, "[korra-slskd] Login failed: %s\n", g_last_error);
+        }
+    } else if (code == SLSK_SRV_GET_PEER_ADDR) {
+        char user[64] = "";
+        slsk_rbuf_get_str(&r, user, sizeof(user));
+        uint32_t ip = slsk_rbuf_get_u32(&r);
+        uint32_t port = slsk_rbuf_get_u32(&r);
+        if (r.err || !user[0] || ip == 0 || port == 0) return;
+
+        for (int i = 0; i < MAX_PENDING; i++) {
+            pending_conn_t *pc = &g_pending[i];
+            if (!pc->used || pc->direct_tried || strcmp(pc->username, user) != 0) continue;
+            pc->direct_tried = true;
+            bool in_prog = false;
+            int fd = tcp_connect_nb_ip(ip, (uint16_t)port, &in_prog);
+            if (fd < 0) continue;
+            peer_role_t role = (pc->conn_type == 'F') ? ROLE_F_UL : (pc->conn_type == 'D' ? ROLE_D : ROLE_P);
+            peer_conn_t *p = peer_alloc(fd, role, true, user);
+            if (!p) { close(fd); continue; }
+            p->connecting = in_prog;
+            p->transfer_id = pc->transfer_id;
+            peer_send_init(p, pc->conn_type);
+            if (pc->conn_type == 'P') {
+                if (pc->queued_msg && pc->queued_len > 0) peer_queue(p, pc->queued_msg, pc->queued_len);
+                flush_queued_transfers_for_peer(p);
+            } else if (pc->conn_type == 'F') {
+                transfer_t *x = xfer_find_by_id(pc->transfer_id);
+                if (x && x->direction == 1) start_f_upload_on_peer(p, x);
+            }
+            pending_clear(pc);
+            break;
+        }
+    } else if (code == SLSK_SRV_CONNECT_TO_PEER) {
+        char user[64] = "", ctype[8] = "";
+        slsk_rbuf_get_str(&r, user, sizeof(user));
+        slsk_rbuf_get_str(&r, ctype, sizeof(ctype));
+        uint32_t ip = slsk_rbuf_get_u32(&r);
+        uint32_t port = slsk_rbuf_get_u32(&r);
+        uint32_t tok = slsk_rbuf_get_u32(&r);
+        if (r.err || !user[0] || !ctype[0]) return;
+        if (ctype[0] == 'D' && g_have_dparent) {
+            srv_send_cant_connect(tok, user);
+            return;
+        }
+        bool in_prog = false;
+        int fd = tcp_connect_nb_ip(ip, (uint16_t)port, &in_prog);
+        if (fd < 0) {
+            srv_send_cant_connect(tok, user);
+            return;
+        }
+        peer_role_t role = (ctype[0] == 'F') ? ROLE_F_DL : (ctype[0] == 'D' ? ROLE_D : ROLE_P);
+        peer_conn_t *p = peer_alloc(fd, role, true, user);
+        if (!p) { close(fd); srv_send_cant_connect(tok, user); return; }
+        p->connecting = in_prog;
+        p->token = tok;
+        peer_send_pierce_fw(p, tok);
+    } else if (code == SLSK_SRV_FILE_SEARCH) {
+        char user[64] = "", query[256] = "";
+        slsk_rbuf_get_str(&r, user, sizeof(user));
+        uint32_t tok = slsk_rbuf_get_u32(&r);
+        slsk_rbuf_get_str(&r, query, sizeof(query));
+        if (!r.err) respond_to_search(user, tok, query);
+    } else if (code == SLSK_SRV_EMBEDDED_MSG) {
+        uint8_t dcode = slsk_rbuf_get_u8(&r);
+        if (!r.err && dcode == SLSK_DIST_SEARCH) {
+            handle_peer_d_msg(NULL, dcode, payload + 1, len - 1);
+        }
+    } else if (code == SLSK_SRV_POSSIBLE_PARENTS) {
+        if (g_have_dparent || g_idx.file_count == 0) return;
+        uint32_t cnt = slsk_rbuf_get_u32(&r);
+        /* Connect to at most 1 distributed parent as a leaf node */
+        for (uint32_t i = 0; i < cnt && i < 3 && !r.err; i++) {
+            char user[64] = "";
+            slsk_rbuf_get_str(&r, user, sizeof(user));
+            uint32_t ip = slsk_rbuf_get_u32(&r);
+            uint32_t port = slsk_rbuf_get_u32(&r);
+            if (!user[0] || ip == 0 || port == 0) continue;
+            bool in_prog = false;
+            int fd = tcp_connect_nb_ip(ip, (uint16_t)port, &in_prog);
+            if (fd >= 0) {
+                peer_conn_t *p = peer_alloc(fd, ROLE_D, true, user);
+                if (p) {
+                    p->connecting = in_prog;
+                    peer_send_init(p, 'D');
+                    break;
+                }
+                close(fd);
+            }
+        }
+    }
+}
+
+/* ---- Server Connection Management ---- */
+
+static void srv_disconnect(const char *err) {
+    if (g_srv_fd >= 0) { close(g_srv_fd); g_srv_fd = -1; }
+    g_srv_connecting = false;
+    g_logged_in = false;
+    g_have_dparent = false;
+    g_srv_rlen = 0;
+    g_srv_wlen = 0;
+    g_srv_wpos = 0;
+    if (err && err[0]) snprintf(g_last_error, sizeof(g_last_error), "%s", err);
+    g_next_reconnect = time(NULL) + g_backoff_sec;
+    if (g_backoff_sec < 60) g_backoff_sec *= 2;
+}
+
+static void srv_try_connect(void) {
+    if (!g_cfg.enabled || !g_cfg.username[0] || !g_cfg.password[0]) return;
+    if (g_srv_fd >= 0) return;
+
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    char port_s[16];
+    snprintf(port_s, sizeof(port_s), "%u", g_cfg.port);
+    if (getaddrinfo(g_cfg.server, port_s, &hints, &res) != 0 || !res) {
+        srv_disconnect("dns_failed");
+        return;
+    }
+    int fd = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (fd < 0) { freeaddrinfo(res); srv_disconnect("socket_failed"); return; }
+    set_nonblock(fd);
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    int rc = connect(fd, res->ai_addr, res->ai_addrlen);
+    freeaddrinfo(res);
+    if (rc < 0 && errno != EINPROGRESS) {
+        close(fd);
+        srv_disconnect("connect_failed");
+        return;
+    }
+    g_srv_fd = fd;
+    g_srv_connecting = (rc < 0);
+    g_last_error[0] = '\0';
+    if (!g_srv_connecting) srv_send_login();
+}
+
+static void open_listen_port(void) {
+    if (g_listen_fd >= 0) { close(g_listen_fd); g_listen_fd = -1; }
+    if (g_cfg.listen_port == 0) return;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    set_nonblock(fd);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(g_cfg.listen_port);
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0 && listen(fd, 16) == 0) {
+        g_listen_fd = fd;
+    } else {
+        close(fd);
+    }
+}
+
+/* ---- Background Library Scanner (Forked Worker) ---- */
+
+static void trigger_rescan(void) {
+    if (g_scanning) return;
+    mkdir_p(g_cfg.data_dir, 0700);
+    pid_t pid = fork();
+    if (pid == 0) {
+        /* Child builds on-disk index & shares.zlib, then exits so kernel reclaims 100% RAM */
+        uint32_t nd = 0, nf = 0;
+        uint64_t nb = 0;
+        bool ok = slsk_index_build(g_cfg.share_dir, g_cfg.data_dir, &nd, &nf, &nb);
+        _exit(ok ? 0 : 1);
+    } else if (pid > 0) {
+        g_scan_pid = pid;
+        g_scanning = true;
+    }
+}
+
+static void check_scan_child(void) {
+    if (!g_scanning || g_scan_pid <= 0) return;
+    int st = 0;
+    pid_t r = waitpid(g_scan_pid, &st, WNOHANG);
+    if (r == g_scan_pid) {
+        g_scanning = false;
+        g_scan_pid = -1;
+        g_last_scan = time(NULL);
+        if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+            if (slsk_index_open(&g_idx, g_cfg.share_dir, g_cfg.data_dir)) {
+                fprintf(stderr, "[korra-slskd] Index ready: %u dirs, %u files, %llu bytes (shares.zlib=%llu B)\n",
+                        g_idx.dir_count, g_idx.file_count,
+                        (unsigned long long)g_idx.total_bytes, (unsigned long long)g_idx.zlib_size);
+                srv_send_shared_counts();
+                if (g_logged_in && g_idx.file_count > 0 && !g_have_dparent)
+                    srv_send_have_no_parent(true);
+            }
+        }
+    }
+}
+
+/* ---- JSON Escaping & Unix Control Socket IPC ---- */
+
+static void json_append_esc(slsk_wbuf_t *wb, const char *s) {
+    slsk_wbuf_put_u8(wb, '"');
+    for (; s && *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') { slsk_wbuf_put_u8(wb, '\\'); slsk_wbuf_put_u8(wb, c); }
+        else if (c == '\n') slsk_wbuf_put_bytes(wb, "\\n", 2);
+        else if (c == '\r') slsk_wbuf_put_bytes(wb, "\\r", 2);
+        else if (c == '\t') slsk_wbuf_put_bytes(wb, "\\t", 2);
+        else if (c >= 0x20) slsk_wbuf_put_u8(wb, c);
+    }
+    slsk_wbuf_put_u8(wb, '"');
+}
+
+static void json_append_fmt(slsk_wbuf_t *wb, const char *s) {
+    slsk_wbuf_put_bytes(wb, s, strlen(s));
+}
+
+static const char *xfer_state_str(xfer_state_t s) {
+    switch (s) {
+        case XFER_QUEUED:     return "queued";
+        case XFER_CONNECTING: return "connecting";
+        case XFER_ACTIVE:     return "active";
+        case XFER_COMPLETED:  return "completed";
+        case XFER_FAILED:     return "failed";
+        case XFER_DENIED:     return "denied";
+        case XFER_CANCELLED:  return "cancelled";
+    }
+    return "unknown";
+}
+
+static void handle_ctrl_cmd(int cfd, char *cmd) {
+    trim_crlf(cmd);
+    slsk_wbuf_t out;
+    slsk_wbuf_init(&out, 2048);
+
+    if (strcmp(cmd, "status") == 0) {
+        char buf[512];
+        json_append_fmt(&out, "{\"ok\":true");
+        snprintf(buf, sizeof(buf), ",\"enabled\":%s,\"connected\":%s,\"logged_in\":%s,\"scanning\":%s",
+                 g_cfg.enabled ? "true" : "false",
+                 (g_srv_fd >= 0 && !g_srv_connecting) ? "true" : "false",
+                 g_logged_in ? "true" : "false",
+                 g_scanning ? "true" : "false");
+        json_append_fmt(&out, buf);
+        json_append_fmt(&out, ",\"username\":"); json_append_esc(&out, g_cfg.username);
+        snprintf(buf, sizeof(buf), ",\"has_password\":%s", g_cfg.password[0] ? "true" : "false");
+        json_append_fmt(&out, buf);
+        json_append_fmt(&out, ",\"server\":"); json_append_esc(&out, g_cfg.server);
+        snprintf(buf, sizeof(buf), ",\"port\":%u,\"listen_port\":%u", g_cfg.port, g_cfg.listen_port);
+        json_append_fmt(&out, buf);
+        json_append_fmt(&out, ",\"own_ip\":"); json_append_esc(&out, g_own_ip);
+        json_append_fmt(&out, ",\"share_dir\":"); json_append_esc(&out, g_cfg.share_dir);
+        json_append_fmt(&out, ",\"download_dir\":"); json_append_esc(&out, g_cfg.download_dir);
+        snprintf(buf, sizeof(buf),
+                 ",\"upload_slots\":%d,\"pause_on_battery\":%s,\"battery_paused\":%s,"
+                 "\"shared_dirs\":%u,\"shared_files\":%u,\"shared_bytes\":%llu,\"shares_zlib_bytes\":%llu,"
+                 "\"rss_kb\":%ld,\"last_error\":",
+                 g_cfg.upload_slots,
+                 g_cfg.pause_on_battery ? "true" : "false",
+                 uploads_paused_battery() ? "true" : "false",
+                 g_idx.dir_count, g_idx.file_count,
+                 (unsigned long long)g_idx.total_bytes, (unsigned long long)g_idx.zlib_size,
+                 read_rss_kb());
+        json_append_fmt(&out, buf);
+        json_append_esc(&out, g_last_error);
+        json_append_fmt(&out, "}\n");
+    } else if (strcmp(cmd, "rescan") == 0) {
+        trigger_rescan();
+        json_append_fmt(&out, "{\"ok\":true,\"scanning\":true}\n");
+    } else if (strncmp(cmd, "search ", 7) == 0) {
+        const char *q = cmd + 7;
+        while (*q == ' ') q++;
+        if (!*q) {
+            json_append_fmt(&out, "{\"ok\":false,\"error\":\"empty_query\"}\n");
+        } else if (!g_logged_in) {
+            json_append_fmt(&out, "{\"ok\":false,\"error\":\"not_logged_in\"}\n");
+        } else {
+            uint32_t tok = alloc_token();
+            /* Pick free or oldest search slot */
+            int best = 0;
+            for (int i = 0; i < MAX_SEARCHES; i++) {
+                if (!g_searches[i].used) { best = i; break; }
+                if (g_searches[i].created_at < g_searches[best].created_at) best = i;
+            }
+            free(g_searches[best].results);
+            memset(&g_searches[best], 0, sizeof(search_slot_t));
+            g_searches[best].used = true;
+            g_searches[best].token = tok;
+            snprintf(g_searches[best].query, sizeof(g_searches[best].query), "%.255s", q);
+            g_searches[best].created_at = time(NULL);
+            srv_send_file_search(tok, q);
+            char buf[128];
+            snprintf(buf, sizeof(buf), "{\"ok\":true,\"token\":%u}\n", tok);
+            json_append_fmt(&out, buf);
+        }
+    } else if (strncmp(cmd, "results ", 8) == 0) {
+        uint32_t tok = (uint32_t)strtoul(cmd + 8, NULL, 10);
+        search_slot_t *slot = NULL;
+        for (int i = 0; i < MAX_SEARCHES; i++) {
+            if (g_searches[i].used && g_searches[i].token == tok) { slot = &g_searches[i]; break; }
+        }
+        if (!slot) {
+            json_append_fmt(&out, "{\"ok\":true,\"token\":0,\"results\":[]}\n");
+        } else {
+            char buf[256];
+            snprintf(buf, sizeof(buf), "{\"ok\":true,\"token\":%u,\"query\":", slot->token);
+            json_append_fmt(&out, buf);
+            json_append_esc(&out, slot->query);
+            json_append_fmt(&out, ",\"results\":[");
+            for (size_t i = 0; i < slot->res_cnt; i++) {
+                const search_res_t *sr = &slot->results[i];
+                if (i > 0) slsk_wbuf_put_u8(&out, ',');
+                json_append_fmt(&out, "{\"user\":"); json_append_esc(&out, sr->user);
+                json_append_fmt(&out, ",\"path\":"); json_append_esc(&out, sr->vpath);
+                snprintf(buf, sizeof(buf),
+                         ",\"size\":%llu,\"bitrate\":%u,\"duration\":%u,\"sample_rate\":%u,"
+                         "\"bit_depth\":%u,\"speed\":%u,\"queue\":%u,\"slot_free\":%s}",
+                         (unsigned long long)sr->size, sr->bitrate, sr->duration,
+                         sr->sample_rate, sr->bit_depth, sr->speed, sr->queue_len,
+                         sr->slot_free ? "true" : "false");
+                json_append_fmt(&out, buf);
+            }
+            json_append_fmt(&out, "]}\n");
+        }
+    } else if (strncmp(cmd, "download ", 9) == 0) {
+        /* Format: download <user>\t<size>\t<vpath> */
+        char *p1 = cmd + 9;
+        char *t1 = strchr(p1, '\t');
+        char *t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+        if (!t1 || !t2 || !g_logged_in) {
+            json_append_fmt(&out, "{\"ok\":false,\"error\":\"bad_args_or_offline\"}\n");
+        } else {
+            *t1 = '\0';
+            *t2 = '\0';
+            const char *user = p1;
+            uint64_t fsz = strtoull(t1 + 1, NULL, 10);
+            const char *vpath = t2 + 1;
+            transfer_t *x = NULL;
+            for (int i = 0; i < MAX_TRANSFERS; i++) {
+                if (!g_xfers[i].used) { x = &g_xfers[i]; break; }
+            }
+            if (!x) {
+                json_append_fmt(&out, "{\"ok\":false,\"error\":\"queue_full\"}\n");
+            } else {
+                memset(x, 0, sizeof(*x));
+                x->used = true;
+                x->id = g_next_xfer_id++;
+                x->direction = 0;
+                snprintf(x->username, sizeof(x->username), "%.63s", user);
+                snprintf(x->vpath, sizeof(x->vpath), "%.511s", vpath);
+                x->size = fsz;
+                x->state = XFER_QUEUED;
+                x->started_at = time(NULL);
+                x->updated_at = x->started_at;
+                build_download_paths(vpath, x->local_path, sizeof(x->local_path), x->part_path, sizeof(x->part_path));
+
+                peer_conn_t *p = peer_find_p(user);
+                if (p) {
+                    peer_send_queue_upload(p, vpath);
+                    x->queue_sent = true;
+                } else {
+                    pending_request(user, 'P', x->id, NULL, 0);
+                }
+                char buf[96];
+                snprintf(buf, sizeof(buf), "{\"ok\":true,\"id\":%d}\n", x->id);
+                json_append_fmt(&out, buf);
+            }
+        }
+    } else if (strcmp(cmd, "transfers") == 0) {
+        json_append_fmt(&out, "{\"ok\":true,\"downloads\":[");
+        bool first = true;
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass == 1) { json_append_fmt(&out, "],\"uploads\":["); first = true; }
+            for (int i = 0; i < MAX_TRANSFERS; i++) {
+                const transfer_t *x = &g_xfers[i];
+                if (!x->used || x->direction != pass) continue;
+                if (!first) slsk_wbuf_put_u8(&out, ',');
+                first = false;
+                char buf[256];
+                snprintf(buf, sizeof(buf), "{\"id\":%d,\"user\":", x->id);
+                json_append_fmt(&out, buf);
+                json_append_esc(&out, x->username);
+                json_append_fmt(&out, ",\"path\":");
+                json_append_esc(&out, x->vpath);
+                snprintf(buf, sizeof(buf),
+                         ",\"size\":%llu,\"done\":%llu,\"speed\":%u,\"place\":%u,\"state\":\"%s\",\"error\":",
+                         (unsigned long long)x->size, (unsigned long long)x->done,
+                         x->speed_bps, x->place, xfer_state_str(x->state));
+                json_append_fmt(&out, buf);
+                json_append_esc(&out, x->error);
+                slsk_wbuf_put_u8(&out, '}');
+            }
+        }
+        json_append_fmt(&out, "]}\n");
+    } else if (strncmp(cmd, "cancel ", 7) == 0) {
+        int id = atoi(cmd + 7);
+        transfer_t *x = xfer_find_by_id(id);
+        if (x) {
+            x->state = XFER_CANCELLED;
+            for (int i = 0; i < MAX_PEERS; i++) {
+                if (g_peers[i].used && g_peers[i].transfer_id == id &&
+                    (g_peers[i].role == ROLE_F_DL || g_peers[i].role == ROLE_F_UL)) {
+                    peer_close(&g_peers[i]);
+                }
+            }
+            json_append_fmt(&out, "{\"ok\":true}\n");
+        } else {
+            json_append_fmt(&out, "{\"ok\":false,\"error\":\"not_found\"}\n");
+        }
+    } else if (strcmp(cmd, "clear") == 0) {
+        for (int i = 0; i < MAX_TRANSFERS; i++) {
+            if (g_xfers[i].used && (g_xfers[i].state == XFER_COMPLETED || g_xfers[i].state == XFER_FAILED ||
+                                    g_xfers[i].state == XFER_DENIED || g_xfers[i].state == XFER_CANCELLED)) {
+                g_xfers[i].used = false;
+            }
+        }
+        json_append_fmt(&out, "{\"ok\":true}\n");
+    } else {
+        json_append_fmt(&out, "{\"ok\":false,\"error\":\"unknown_command\"}\n");
+    }
+
+    size_t sent = 0;
+    while (sent < out.len) {
+        ssize_t n = write(cfd, out.data + sent, out.len - sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) { usleep(1000); continue; }
+            break;
+        }
+        if (n == 0) break;
+        sent += (size_t)n;
+    }
+    slsk_wbuf_free(&out);
+}
+
+static int open_ctrl_socket(const char *path) {
+    unlink(path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", path);
+    umask(0077);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(fd, 8) != 0) {
+        close(fd);
+        return -1;
+    }
+    chmod(path, 0600);
+    set_nonblock(fd);
+    return fd;
+}
+
+/* ---- Main Event Loop ---- */
+
+int main(int argc, char **argv) {
+    cfg_defaults();
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--config") == 0 && i + 1 < argc)
+            snprintf(g_cfg.cfg_path, sizeof(g_cfg.cfg_path), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--sock") == 0 && i + 1 < argc)
+            snprintf(g_cfg.sock_path, sizeof(g_cfg.sock_path), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--hwd-state") == 0 && i + 1 < argc)
+            snprintf(g_cfg.hwd_state, sizeof(g_cfg.hwd_state), "%s", argv[++i]);
+    }
+    cfg_load();
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sig;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGHUP, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
+
+    g_idx.fd = -1;
+    mkdir_p(g_cfg.data_dir, 0700);
+    if (!slsk_index_open(&g_idx, g_cfg.share_dir, g_cfg.data_dir)) {
+        trigger_rescan();
+    } else {
+        fprintf(stderr, "[korra-slskd] Loaded index: %u dirs, %u files, %llu bytes\n",
+                g_idx.dir_count, g_idx.file_count, (unsigned long long)g_idx.total_bytes);
+    }
+
+    g_ctrl_fd = open_ctrl_socket(g_cfg.sock_path);
+    if (g_ctrl_fd < 0) {
+        perror("open_ctrl_socket");
+        return 1;
+    }
+    open_listen_port();
+    if (g_cfg.enabled) srv_try_connect();
+
+    while (!g_stop) {
+        time_t now = time(NULL);
+        check_scan_child();
+        check_battery_state(now);
+
+        if (g_reload) {
+            g_reload = 0;
+            bool was_en = g_cfg.enabled;
+            uint16_t old_lp = g_cfg.listen_port;
+            char old_share[512];
+            snprintf(old_share, sizeof(old_share), "%s", g_cfg.share_dir);
+            cfg_load();
+            if (g_cfg.listen_port != old_lp) open_listen_port();
+            if (strcmp(old_share, g_cfg.share_dir) != 0) trigger_rescan();
+            if (!g_cfg.enabled && g_srv_fd >= 0) srv_disconnect("disabled");
+            else if (g_cfg.enabled && (!was_en || g_srv_fd < 0)) { g_next_reconnect = 0; srv_try_connect(); }
+        }
+
+        if (g_cfg.enabled && g_srv_fd < 0 && now >= g_next_reconnect) {
+            srv_try_connect();
+        }
+        if (g_logged_in && now - g_last_ping >= 60) {
+            srv_send_ping();
+            g_last_ping = now;
+        }
+        pump_upload_queue();
+
+        /* Expire stale pending connections & idle peers */
+        for (int i = 0; i < MAX_PENDING; i++) {
+            if (g_pending[i].used && now - g_pending[i].created_at > 45)
+                pending_clear(&g_pending[i]);
+        }
+        for (int i = 0; i < MAX_PEERS; i++) {
+            if (g_peers[i].used && g_peers[i].role != ROLE_D && now - g_peers[i].last_active > 120)
+                peer_close(&g_peers[i]);
+        }
+
+        /* Build pollfd table */
+        struct pollfd pfds[3 + MAX_PEERS];
+        int map[3 + MAX_PEERS];
+        int nfds = 0;
+
+        if (g_ctrl_fd >= 0) { pfds[nfds].fd = g_ctrl_fd; pfds[nfds].events = POLLIN; map[nfds++] = -1; }
+        if (g_listen_fd >= 0) { pfds[nfds].fd = g_listen_fd; pfds[nfds].events = POLLIN; map[nfds++] = -2; }
+        if (g_srv_fd >= 0) {
+            pfds[nfds].fd = g_srv_fd;
+            pfds[nfds].events = POLLIN | ((g_srv_connecting || g_srv_wpos < g_srv_wlen) ? POLLOUT : 0);
+            map[nfds++] = -3;
+        }
+        for (int i = 0; i < MAX_PEERS; i++) {
+            if (!g_peers[i].used || g_peers[i].fd < 0) continue;
+            peer_conn_t *p = &g_peers[i];
+            short ev = POLLIN;
+            bool want_out = p->connecting || (p->wpos < p->wlen) ||
+                            (p->stream_fd >= 0 && (p->role == ROLE_P || (p->role == ROLE_F_UL && p->f_got_offset)));
+            if (want_out) ev |= POLLOUT;
+            pfds[nfds].fd = p->fd;
+            pfds[nfds].events = ev;
+            map[nfds++] = i;
+        }
+
+        int prc = poll(pfds, (nfds_t)nfds, 500);
+        if (prc <= 0) continue;
+
+        for (int k = 0; k < nfds; k++) {
+            short re = pfds[k].revents;
+            if (!re) continue;
+            int idx = map[k];
+
+            if (idx == -1 && (re & POLLIN)) {
+                int cfd = accept(g_ctrl_fd, NULL, NULL);
+                if (cfd >= 0) {
+                    struct timeval tv = { 2, 0 };
+                    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                    char cbuf[1024];
+                    ssize_t n = read(cfd, cbuf, sizeof(cbuf) - 1);
+                    if (n > 0) {
+                        cbuf[n] = '\0';
+                        handle_ctrl_cmd(cfd, cbuf);
+                    }
+                    close(cfd);
+                }
+            } else if (idx == -2 && (re & POLLIN)) {
+                int pfd = accept(g_listen_fd, NULL, NULL);
+                if (pfd >= 0) {
+                    set_nonblock(pfd);
+                    if (!peer_alloc(pfd, ROLE_INCOMING, false, NULL)) close(pfd);
+                }
+            } else if (idx == -3) {
+                if (re & (POLLERR | POLLHUP | POLLNVAL)) {
+                    srv_disconnect("server_disconnected");
+                    continue;
+                }
+                if (g_srv_connecting && (re & POLLOUT)) {
+                    int soerr = 0;
+                    socklen_t slen = sizeof(soerr);
+                    if (getsockopt(g_srv_fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) != 0 || soerr != 0) {
+                        srv_disconnect("connect_error");
+                        continue;
+                    }
+                    g_srv_connecting = false;
+                    srv_send_login();
+                }
+                if ((re & POLLOUT) && g_srv_wpos < g_srv_wlen) {
+                    ssize_t wn = write(g_srv_fd, g_srv_wbuf + g_srv_wpos, g_srv_wlen - g_srv_wpos);
+                    if (wn > 0) {
+                        g_srv_wpos += (size_t)wn;
+                        if (g_srv_wpos == g_srv_wlen) { g_srv_wpos = 0; g_srv_wlen = 0; }
+                    } else if (wn < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                        srv_disconnect("write_error");
+                        continue;
+                    }
+                }
+                if (re & POLLIN) {
+                    uint8_t tmp[16384];
+                    ssize_t rn = read(g_srv_fd, tmp, sizeof(tmp));
+                    if (rn <= 0) {
+                        if (rn == 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+                            srv_disconnect("eof");
+                        continue;
+                    }
+                    if (g_srv_rlen + (size_t)rn > g_srv_rcap) {
+                        size_t nc = g_srv_rcap ? g_srv_rcap * 2 : 16384;
+                        while (nc < g_srv_rlen + (size_t)rn) nc *= 2;
+                        uint8_t *nb = realloc(g_srv_rbuf, nc);
+                        if (!nb) { srv_disconnect("oom"); continue; }
+                        g_srv_rbuf = nb; g_srv_rcap = nc;
+                    }
+                    memcpy(g_srv_rbuf + g_srv_rlen, tmp, (size_t)rn);
+                    g_srv_rlen += (size_t)rn;
+
+                    while (g_srv_rlen >= 4) {
+                        uint32_t mlen = (uint32_t)g_srv_rbuf[0] | ((uint32_t)g_srv_rbuf[1] << 8) |
+                                        ((uint32_t)g_srv_rbuf[2] << 16) | ((uint32_t)g_srv_rbuf[3] << 24);
+                        if (mlen < 4 || mlen > MAX_MSG_SIZE) { srv_disconnect("bad_frame"); break; }
+                        if (g_srv_rlen < 4 + mlen) break;
+                        uint32_t mcode = (uint32_t)g_srv_rbuf[4] | ((uint32_t)g_srv_rbuf[5] << 8) |
+                                         ((uint32_t)g_srv_rbuf[6] << 16) | ((uint32_t)g_srv_rbuf[7] << 24);
+                        handle_srv_msg(mcode, g_srv_rbuf + 8, mlen - 4);
+                        size_t cons = 4 + mlen;
+                        memmove(g_srv_rbuf, g_srv_rbuf + cons, g_srv_rlen - cons);
+                        g_srv_rlen -= cons;
+                    }
+                }
+            } else if (idx >= 0) {
+                peer_conn_t *p = &g_peers[idx];
+                if (!p->used) continue;
+                if (re & (POLLERR | POLLNVAL)) { peer_close(p); continue; }
+                if (p->connecting && (re & POLLOUT)) {
+                    int soerr = 0;
+                    socklen_t slen = sizeof(soerr);
+                    if (getsockopt(p->fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) != 0 || soerr != 0) {
+                        peer_close(p);
+                        continue;
+                    }
+                    p->connecting = false;
+                }
+                if (re & POLLOUT) {
+                    /* Refill write buffer from stream_fd in 32 KiB chunks (zero-RAM streaming!) */
+                    if (p->wpos == p->wlen && p->stream_fd >= 0 &&
+                        (p->role == ROLE_P || (p->role == ROLE_F_UL && p->f_got_offset))) {
+                        if (p->stream_rem > 0) {
+                            uint8_t chunk[STREAM_CHUNK];
+                            size_t want = p->stream_rem < sizeof(chunk) ? (size_t)p->stream_rem : sizeof(chunk);
+                            ssize_t rn = read(p->stream_fd, chunk, want);
+                            if (rn > 0) {
+                                peer_queue(p, chunk, (size_t)rn);
+                                p->stream_rem -= (uint64_t)rn;
+                                if (p->role == ROLE_F_UL && p->transfer_id > 0) {
+                                    transfer_t *x = xfer_find_by_id(p->transfer_id);
+                                    if (x) {
+                                        x->done += (uint64_t)rn;
+                                        x->speed_bytes += (uint64_t)rn;
+                                        if (now > x->speed_tick) {
+                                            x->speed_bps = (uint32_t)(x->speed_bytes / (uint64_t)(now - x->speed_tick));
+                                            x->speed_bytes = 0;
+                                            x->speed_tick = now;
+                                        }
+                                        x->updated_at = now;
+                                    }
+                                }
+                            } else {
+                                close(p->stream_fd);
+                                p->stream_fd = -1;
+                                p->stream_rem = 0;
+                            }
+                        } else {
+                            close(p->stream_fd);
+                            p->stream_fd = -1;
+                            if (p->role == ROLE_F_UL && p->transfer_id > 0) {
+                                transfer_t *x = xfer_find_by_id(p->transfer_id);
+                                if (x && x->done >= x->size) x->state = XFER_COMPLETED;
+                                pump_upload_queue();
+                            }
+                        }
+                    }
+                    if (p->wpos < p->wlen) {
+                        ssize_t wn = write(p->fd, p->wbuf + p->wpos, p->wlen - p->wpos);
+                        if (wn > 0) {
+                            p->wpos += (size_t)wn;
+                            p->last_active = now;
+                            if (p->wpos == p->wlen) { p->wpos = 0; p->wlen = 0; }
+                        } else if (wn < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                            peer_close(p);
+                            continue;
+                        }
+                    }
+                }
+                if (re & (POLLIN | POLLHUP)) {
+                    uint8_t tmp[STREAM_CHUNK];
+                    ssize_t rn = read(p->fd, tmp, sizeof(tmp));
+                    if (rn > 0) {
+                        p->last_active = now;
+                        if (p->rlen + (size_t)rn > p->rcap) {
+                            size_t nc = p->rcap ? p->rcap * 2 : 16384;
+                            while (nc < p->rlen + (size_t)rn) nc *= 2;
+                            if (nc > MAX_MSG_SIZE + 65536) { peer_close(p); continue; }
+                            uint8_t *nb = realloc(p->rbuf, nc);
+                            if (!nb) { peer_close(p); continue; }
+                            p->rbuf = nb; p->rcap = nc;
+                        }
+                        memcpy(p->rbuf + p->rlen, tmp, (size_t)rn);
+                        p->rlen += (size_t)rn;
+                        if (!peer_process_read(p)) { peer_close(p); continue; }
+                    } else if (rn == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+                        peer_close(p);
+                        continue;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Clean shutdown */
+    for (int i = 0; i < MAX_PEERS; i++) peer_close(&g_peers[i]);
+    for (int i = 0; i < MAX_PENDING; i++) pending_clear(&g_pending[i]);
+    for (int i = 0; i < MAX_SEARCHES; i++) free(g_searches[i].results);
+    srv_disconnect(NULL);
+    free(g_srv_rbuf);
+    free(g_srv_wbuf);
+    slsk_index_close(&g_idx);
+    if (g_listen_fd >= 0) close(g_listen_fd);
+    if (g_ctrl_fd >= 0) close(g_ctrl_fd);
+    unlink(g_cfg.sock_path);
+    return 0;
+}

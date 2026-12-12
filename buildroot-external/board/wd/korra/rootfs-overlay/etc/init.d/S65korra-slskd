@@ -1,0 +1,52 @@
+#!/bin/sh
+# Optional Soulseek daemon (korra-slskd) — only runs if SLSK_ENABLED=1 in /config/korraos/slsk/slsk.conf
+
+CFG="/config/korraos/slsk/slsk.conf"
+PIDFILE="/run/korra-slskd.pid"
+SOCK="/run/korra-slskd.sock"
+SLSK_ENABLED=0
+[ -f "$CFG" ] && . "$CFG"
+
+case "$1" in
+  start)
+    [ "$SLSK_ENABLED" = "1" ] || exit 0
+    command -v korra-slskd >/dev/null 2>&1 || exit 0
+    if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then
+        exit 0
+    fi
+    umask 077
+    mkdir -p /run /config/korraos/slsk
+    chmod 0700 /config/korraos/slsk
+    echo "[korra] Starting korra-slskd..."
+    korra-slskd --config "$CFG" --sock "$SOCK" >/tmp/korra-slskd.log 2>&1 &
+    echo $! > "$PIDFILE"
+    ;;
+  stop)
+    if [ -f "$PIDFILE" ]; then
+        kill "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null || true
+    fi
+    i=0
+    while [ "$i" -lt 20 ]; do
+        pidof korra-slskd >/dev/null 2>&1 || break
+        sleep 0.1 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+    rm -f "$PIDFILE" "$SOCK"
+    ;;
+  reload)
+    if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then
+        kill -HUP "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null || true
+    else
+        "$0" start
+    fi
+    ;;
+  restart)
+    "$0" stop
+    sleep 1
+    "$0" start
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|reload|restart}"
+    exit 1
+    ;;
+esac

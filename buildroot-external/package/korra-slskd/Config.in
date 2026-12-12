@@ -1,0 +1,7 @@
+config BR2_PACKAGE_KORRA_SLSKD
+	bool "korra-slskd"
+	select BR2_PACKAGE_ZLIB
+	help
+	  Ultra-lightweight native C Soulseek P2P daemon for KorraOS with
+	  on-disk binary inverted search index and pre-compressed streaming
+	  share list.

@@ -321,7 +321,29 @@ def main():
             assert e.code == 400, e.code
         print("14b. SMB3 enable/disable API & services.conf 0600 persistence: PASS")
 
-        # 14c. Oversized JSON (413), NUL-byte URL (400/403), and Logout
+        # 14c. Soulseek API config persistence, secret hiding, backup exclusion & traversal guard
+        slsk_cfg = json.loads(op2.open(urllib.request.Request(
+            f"{base}/api/slsk/config",
+            data=b'{"enabled":0,"username":"testuser","password":"topsecret","share_dir":"/mnt/data/Music","download_dir":"/mnt/data/Downloads/Soulseek","listen_port":50300,"upload_slots":2,"pause_on_battery":1}',
+            method="POST",
+        )).read())
+        assert slsk_cfg["ok"] is True and slsk_cfg["username"] == "testuser" and slsk_cfg["has_password"] is True, slsk_cfg
+        assert "topsecret" not in json.dumps(slsk_cfg), slsk_cfg
+        slsk_conf_p = os.path.join(tmpd, "cfg", "slsk", "slsk.conf")
+        assert (os.stat(slsk_conf_p).st_mode & 0o777) == 0o600
+        # Verify backup excludes slsk/ credentials
+        bak3 = op2.open(f"{base}/api/system/backup").read()
+        with tarfile.open(fileobj=io.BytesIO(bak3), mode="r:gz") as tf:
+            assert not any("slsk.conf" in n for n in tf.getnames())
+        # Reject traversal in share_dir
+        try:
+            op2.open(urllib.request.Request(f"{base}/api/slsk/config", data=b'{"share_dir":"/mnt/data/../etc"}', method="POST"))
+            raise AssertionError("Expected 400 on .. in share_dir")
+        except urllib.error.HTTPError as e:
+            assert e.code == 400, e.code
+        print("14c. Soulseek API config 0600, password hidden, backup excluded & path guard: PASS")
+
+        # 14d. Oversized JSON (413), NUL-byte URL (400/403), and Logout
         try:
             op2.open(urllib.request.Request(f"{base}/api/files/mkdir", data=b"A" * 9000, method="POST"))
             raise AssertionError("Expected 413 on oversized JSON")

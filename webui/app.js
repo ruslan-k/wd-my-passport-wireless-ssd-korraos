@@ -3,7 +3,7 @@
     en: {
       login_sub: 'Portable NAS · WD My Passport Wireless SSD', sign_in: 'Sign In',
       nav_dashboard: 'Dashboard', nav_files: 'Files', nav_storage: 'Storage',
-      nav_network: 'Network', nav_import: 'SD / USB Import', nav_system: 'System & ZRAM',
+      nav_network: 'Network', nav_import: 'SD / USB Import', nav_slsk: 'Soulseek P2P', nav_system: 'System & ZRAM',
       theme_toggle: 'Theme', card_cpu: 'CPU & Load', card_ram: 'Memory (RAM)',
       card_storage: 'SSD Storage', card_power: 'Battery & Thermal', card_zram: 'ZRAM & Swap',
       card_net: 'Network I/O', btn_up: 'Up', btn_mkdir: 'New Folder', btn_upload: 'Upload',
@@ -32,6 +32,15 @@
       smb_title: 'SMB3 File Server (Samba)',
       smb_hint: 'SMB2/SMB3 only on port 445 (SMB1 and guest disabled). Disable when using SFTP/Web UI only.',
       smb_enable_lbl: 'Enable SMB3 File Sharing (port 445)', btn_smb_save: 'Save SMB Settings',
+      slsk_status_title: 'Soulseek Status & Shared Library',
+      slsk_hint: 'Ultra-lightweight native C daemon (~2 MiB RAM) with on-disk index for 250–500 GB libraries.',
+      btn_slsk_rescan: 'Rescan Library', slsk_cfg_title: 'Soulseek Connection & Sharing',
+      slsk_enable: 'Enable Soulseek Daemon (korra-slskd)', slsk_user: 'Username', slsk_pass: 'Password',
+      slsk_share: 'Shared Folder', slsk_dl: 'Download Folder', slsk_port: 'Listen Port (forward on router for sharing)',
+      slsk_slots: 'Upload Slots (0–8)', slsk_pause_bat: 'Pause uploads on battery', btn_slsk_save: 'Save & Apply',
+      slsk_search_title: 'Search Soulseek Network', btn_slsk_search: 'Search',
+      slsk_col_user: 'Peer', slsk_col_qual: 'Quality', slsk_xfer_title: 'Downloads & Uploads',
+      btn_slsk_clear: 'Clear Finished', slsk_col_dir: 'Dir', slsk_col_prog: 'Progress',
       ota_title: 'Backup & Firmware Update (OTA)',
       ota_hint: 'Download /config/korraos backup or stage a verified rootfs.tar.gz for transactional Slot-B update.',
       btn_backup: 'Download Config Backup (.tar.gz)', ota_file: 'Firmware Image (rootfs.tar.gz)',
@@ -42,7 +51,7 @@
     ru: {
       login_sub: 'Портативный NAS · WD My Passport Wireless SSD', sign_in: 'Войти',
       nav_dashboard: 'Панель', nav_files: 'Файлы', nav_storage: 'Накопитель',
-      nav_network: 'Сеть', nav_import: 'Импорт SD / USB', nav_system: 'Система и ZRAM',
+      nav_network: 'Сеть', nav_import: 'Импорт SD / USB', nav_slsk: 'Soulseek P2P', nav_system: 'Система и ZRAM',
       theme_toggle: 'Тема', card_cpu: 'Процессор и нагрузка', card_ram: 'Оперативная память',
       card_storage: 'SSD Накопитель', card_power: 'Батарея и температура', card_zram: 'ZRAM и Swap',
       card_net: 'Сетевой трафик', btn_up: 'Наверх', btn_mkdir: 'Новая папка', btn_upload: 'Загрузить',
@@ -71,6 +80,15 @@
       smb_title: 'Файловый сервер SMB3 (Samba)',
       smb_hint: 'Только SMB2/SMB3 на порту 445 (SMB1 и гостевой вход отключены). Можно отключить при работе через SFTP/Web UI.',
       smb_enable_lbl: 'Включить файловый сервер SMB3 (порт 445)', btn_smb_save: 'Сохранить SMB',
+      slsk_status_title: 'Статус Soulseek и шара',
+      slsk_hint: 'Сверхлёгкий нативный C-демон (~2 МиБ RAM) с дисковым индексом для библиотек 250–500 ГБ.',
+      btn_slsk_rescan: 'Пересканировать', slsk_cfg_title: 'Подключение и настройки Soulseek',
+      slsk_enable: 'Включить демон Soulseek (korra-slskd)', slsk_user: 'Логин Soulseek', slsk_pass: 'Пароль',
+      slsk_share: 'Папка для раздачи (Share)', slsk_dl: 'Папка загрузок', slsk_port: 'Порт прослушивания (пробросьте на роутере)',
+      slsk_slots: 'Слоты отдачи (0–8)', slsk_pause_bat: 'Паузить раздачу от батареи', btn_slsk_save: 'Сохранить и применить',
+      slsk_search_title: 'Поиск в сети Soulseek', btn_slsk_search: 'Искать',
+      slsk_col_user: 'Пир', slsk_col_qual: 'Качество', slsk_xfer_title: 'Загрузки и раздачи',
+      btn_slsk_clear: 'Очистить завершённые', slsk_col_dir: 'Тип', slsk_col_prog: 'Прогресс',
       ota_title: 'Бэкап и обновление прошивки (OTA)',
       ota_hint: 'Скачайте бэкап /config/korraos или загрузите rootfs.tar.gz для транзакционного обновления слота B.',
       btn_backup: 'Скачать бэкап конфига (.tar.gz)', ota_file: 'Образ прошивки (rootfs.tar.gz)',
@@ -219,6 +237,7 @@
       if (tab === 'storage') refreshStorage();
       if (tab === 'network') refreshNetwork();
       if (tab === 'import') refreshImport();
+      if (tab === 'slsk') { refreshSlsk(); refreshSlskTransfers(); }
       if (tab === 'system') { refreshMemory(); refreshServices(); refreshSsh(); refreshTls(); refreshSmb(); }
     };
   });
@@ -337,6 +356,7 @@
         [tr('Wi-Fi Access Point (hostapd)', 'Точка доступа Wi-Fi (hostapd)'), d.hostapd],
         [tr('DHCP Server (dnsmasq)', 'DHCP-сервер (dnsmasq)'), d.dnsmasq],
         [tr('SMB3 File Server (smbd)', 'Файловый сервер SMB3 (smbd)'), d.smbd],
+        ['Soulseek P2P (korra-slskd)', d.korra_slskd],
       ];
       fillKv($('services-detail'), names.map(([label, ok]) => [label, ok ? tr('Running', 'Работает') : tr('Stopped', 'Остановлен'), ok ? 'ok-txt' : 'err-txt']));
     } catch (_) {}
@@ -390,6 +410,101 @@
   }
   async function refreshSmb() {
     try { renderSmb(await api('/api/system/smb')); } catch (_) {}
+  }
+
+  let slskSearchToken = 0;
+  let slskPollTimer = null;
+  function renderSlskStatus(d) {
+    if (!d) return;
+    $('slsk-en').checked = !!d.enabled;
+    if (d.username && !$('slsk-user').value) $('slsk-user').value = d.username;
+    $('slsk-pass').placeholder = d.has_password ? tr('(saved — leave blank to keep)', '(сохранён — оставьте пустым)') : tr('Soulseek password', 'Пароль Soulseek');
+    if (d.share_dir) $('slsk-share').value = d.share_dir;
+    if (d.download_dir) $('slsk-dl').value = d.download_dir;
+    if (d.listen_port) $('slsk-port').value = d.listen_port;
+    if (d.upload_slots !== undefined) $('slsk-slots').value = d.upload_slots;
+    $('slsk-bat').checked = d.pause_on_battery !== false;
+    const connTxt = d.logged_in
+      ? `${tr('Logged in', 'В сети')} (${d.username}${d.own_ip ? ' · ' + d.own_ip : ''})`
+      : (d.enabled ? (d.last_error ? `${tr('Error', 'Ошибка')}: ${d.last_error}` : tr('Connecting...', 'Подключение...')) : tr('Disabled', 'Отключён'));
+    const idxTxt = d.scanning
+      ? tr('Scanning library...', 'Сканирование библиотеки...')
+      : `${d.shared_files || 0} ${tr('files', 'файлов')} / ${d.shared_dirs || 0} ${tr('dirs', 'папок')} (${fmtBytes(d.shared_bytes || 0)})`;
+    fillKv($('slsk-status-detail'), [
+      [tr('Connection', 'Подключение'), connTxt, d.logged_in ? 'ok-txt' : (d.last_error ? 'err-txt' : '')],
+      [tr('Shared Index', 'Индекс шары'), idxTxt, ''],
+      [tr('Pre-compressed Shares', 'Сжатый список шар'), fmtBytes(d.shares_zlib_bytes || 0), ''],
+      [tr('Daemon RAM', 'Память демона'), d.rss_kb ? `${(d.rss_kb / 1024).toFixed(1)} MiB` : '0 MiB', ''],
+      [tr('Uploads on Battery', 'Раздача от батареи'), d.battery_paused ? tr('Paused (battery)', 'На паузе (батарея)') : tr('Active', 'Активна'), d.battery_paused ? '' : 'ok-txt'],
+    ]);
+  }
+  async function refreshSlsk() {
+    try { renderSlskStatus(await api('/api/slsk/status')); } catch (_) {}
+  }
+  async function pollSlskResults() {
+    if (!slskSearchToken) return;
+    try {
+      const d = await api(`/api/slsk/results?token=${slskSearchToken}`);
+      const tb = $('slsk-res-body');
+      tb.textContent = '';
+      const list = d.results || [];
+      $('slsk-search-msg').textContent = `${list.length} ${tr('results', 'результатов')}`;
+      list.forEach((r) => {
+        const row = document.createElement('tr');
+        const fname = (r.path || '').split('\\').slice(-2).join(' / ');
+        const qual = [r.bitrate ? `${r.bitrate}k` : '', r.sample_rate ? `${(r.sample_rate / 1000).toFixed(1)}kHz` : '', r.bit_depth ? `${r.bit_depth}b` : '', r.slot_free ? 'slot' : `q:${r.queue || 0}`].filter(Boolean).join(' · ');
+        [fname, r.user, fmtBytes(r.size), qual].forEach((val) => {
+          const td = document.createElement('td'); td.textContent = val; row.appendChild(td);
+        });
+        const tdA = document.createElement('td');
+        const btn = document.createElement('button');
+        btn.className = 'btn primary sm'; btn.textContent = tr('Download', 'Скачать');
+        btn.onclick = async () => {
+          btn.disabled = true;
+          const res = await api('/api/slsk/download', { method: 'POST', body: JSON.stringify({ user: r.user, size: r.size, path: r.path }) });
+          btn.textContent = res.ok ? tr('Queued', 'В очереди') : tr('Err', 'Ош.');
+          refreshSlskTransfers();
+        };
+        tdA.appendChild(btn); row.appendChild(tdA); tb.appendChild(row);
+      });
+    } catch (_) {}
+  }
+  async function refreshSlskTransfers() {
+    try {
+      const d = await api('/api/slsk/transfers');
+      const tb = $('slsk-xfer-body');
+      tb.textContent = '';
+      const rows = [
+        ...(d.downloads || []).map((x) => ({ ...x, dir: '↓ DL' })),
+        ...(d.uploads || []).map((x) => ({ ...x, dir: '↑ UL' })),
+      ];
+      if (!rows.length) {
+        const trEl = document.createElement('tr');
+        const td = document.createElement('td'); td.colSpan = 5; td.className = 'muted';
+        td.textContent = tr('No active transfers.', 'Нет активных передач.');
+        trEl.appendChild(td); tb.appendChild(trEl); return;
+      }
+      rows.forEach((x) => {
+        const trEl = document.createElement('tr');
+        const pct = x.size ? Math.min(100, Math.round((x.done / x.size) * 100)) : 0;
+        const fname = (x.path || '').split('\\').slice(-1)[0] || x.path;
+        const prog = `${pct}% (${fmtBytes(x.done)} / ${fmtBytes(x.size)}) · ${x.state}${x.speed ? ' · ' + fmtBytes(x.speed) + '/s' : ''}${x.error ? ' (' + x.error + ')' : ''}`;
+        [x.dir, fname, x.user, prog].forEach((val) => {
+          const td = document.createElement('td'); td.textContent = val; trEl.appendChild(td);
+        });
+        const tdA = document.createElement('td');
+        if (x.state === 'queued' || x.state === 'connecting' || x.state === 'active') {
+          const btn = document.createElement('button');
+          btn.className = 'btn ghost sm'; btn.textContent = '×';
+          btn.onclick = async () => {
+            await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ id: x.id }) });
+            refreshSlskTransfers();
+          };
+          tdA.appendChild(btn);
+        }
+        trEl.appendChild(tdA); tb.appendChild(trEl);
+      });
+    } catch (_) {}
   }
 
   $('btn-storage-refresh').onclick = refreshStorage;
@@ -490,6 +605,47 @@
     $('smb-msg').textContent = res.ok ? tr('Saved.', 'Сохранено.') : `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
     if (res.ok) { renderSmb(res); refreshServices(); }
   };
+  $('slsk-cfg-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    $('slsk-cfg-msg').textContent = tr('Saving...', 'Сохранение...');
+    const payload = {
+      enabled: $('slsk-en').checked ? 1 : 0,
+      username: $('slsk-user').value.trim(),
+      share_dir: $('slsk-share').value.trim(),
+      download_dir: $('slsk-dl').value.trim(),
+      listen_port: Number($('slsk-port').value),
+      upload_slots: Number($('slsk-slots').value),
+      pause_on_battery: $('slsk-bat').checked ? 1 : 0,
+    };
+    if ($('slsk-pass').value) payload.password = $('slsk-pass').value;
+    const res = await api('/api/slsk/config', { method: 'POST', body: JSON.stringify(payload) });
+    $('slsk-cfg-msg').textContent = res.ok ? tr('Saved.', 'Сохранено.') : `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
+    if (res.ok) { $('slsk-pass').value = ''; renderSlskStatus(res); refreshServices(); }
+  };
+  $('btn-slsk-rescan').onclick = async () => {
+    await api('/api/slsk/rescan', { method: 'POST' });
+    setTimeout(refreshSlsk, 500);
+  };
+  $('btn-slsk-refresh').onclick = () => { refreshSlsk(); refreshSlskTransfers(); if (slskSearchToken) pollSlskResults(); };
+  $('btn-slsk-clear').onclick = async () => {
+    await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ clear: 1 }) });
+    refreshSlskTransfers();
+  };
+  $('slsk-search-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const q = $('slsk-query').value.trim();
+    if (!q) return;
+    $('slsk-search-msg').textContent = tr('Searching...', 'Поиск...');
+    const res = await api('/api/slsk/search', { method: 'POST', body: JSON.stringify({ query: q }) });
+    if (res.ok && res.token) {
+      slskSearchToken = res.token;
+      if (slskPollTimer) clearInterval(slskPollTimer);
+      setTimeout(pollSlskResults, 1200);
+      slskPollTimer = setInterval(pollSlskResults, 3000);
+    } else {
+      $('slsk-search-msg').textContent = `${tr('Error', 'Ошибка')}: ${res.error || 'offline'}`;
+    }
+  };
 
   $('ota-form').onsubmit = (ev) => {
     ev.preventDefault();
@@ -530,7 +686,7 @@
     localStorage.setItem('korra_lang', lang);
     applyI18n();
     if (!$('app').classList.contains('hidden')) {
-      refreshStorage(); refreshNetwork(); refreshImport(); refreshServices(); refreshTls(); refreshSmb();
+      refreshStorage(); refreshNetwork(); refreshImport(); refreshServices(); refreshTls(); refreshSmb(); refreshSlsk();
     }
   };
 

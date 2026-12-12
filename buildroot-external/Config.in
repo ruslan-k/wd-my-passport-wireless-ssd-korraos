@@ -1,4 +1,5 @@
 menu "KorraOS packages"
 	source "$BR2_EXTERNAL_KORRAOS_PATH/package/korra-hwd/Config.in"
 	source "$BR2_EXTERNAL_KORRAOS_PATH/package/korra-webd/Config.in"
+	source "$BR2_EXTERNAL_KORRAOS_PATH/package/korra-slskd/Config.in"
 endmenu

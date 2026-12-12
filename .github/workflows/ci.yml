@@ -10,10 +10,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install GnuTLS dev headers for HTTPS tests
-        run: sudo apt-get update && sudo apt-get install -y libgnutls28-dev pkg-config
+      - name: Install GnuTLS and zlib dev headers
+        run: sudo apt-get update && sudo apt-get install -y libgnutls28-dev zlib1g-dev pkg-config
       - name: Build and test korra-hwd
         run: make -C src/korra-hwd test all clean
+      - name: Build and test korra-slskd (protocol, security & 20k-file scale benchmark)
+        run: |
+          make -C src/korra-slskd all
+          python3 tests/test_korra_slskd.py
+          make -C src/korra-slskd clean
       - name: Build and test korra-webd + Web UI
         run: |
           make -C src/korra-webd all

@@ -680,12 +680,13 @@ static bool is_pidfile_alive(const char *pidfile) {
 static void handle_services(int fd) {
     char out[512];
     snprintf(out, sizeof(out),
-        "{\"korra_hwd\":%s,\"korra_webd\":true,\"dropbear\":%s,\"hostapd\":%s,\"dnsmasq\":%s,\"smbd\":%s}",
+        "{\"korra_hwd\":%s,\"korra_webd\":true,\"dropbear\":%s,\"hostapd\":%s,\"dnsmasq\":%s,\"smbd\":%s,\"korra_slskd\":%s}",
         is_pidfile_alive("/run/korra-hwd.pid") ? "true" : "false",
         is_pidfile_alive("/var/run/dropbear.pid") || is_pidfile_alive("/run/dropbear.pid") ? "true" : "false",
         is_pidfile_alive("/run/hostapd-5g.pid") || is_pidfile_alive("/run/hostapd-2g.pid") || is_pidfile_alive("/run/hostapd.pid") ? "true" : "false",
         is_pidfile_alive("/run/dnsmasq.pid") ? "true" : "false",
-        is_pidfile_alive("/run/samba/smbd.pid") || is_pidfile_alive("/var/run/smbd.pid") ? "true" : "false");
+        is_pidfile_alive("/run/samba/smbd.pid") || is_pidfile_alive("/var/run/smbd.pid") ? "true" : "false",
+        is_pidfile_alive("/run/korra-slskd.pid") ? "true" : "false");
     send_json(fd, 200, "OK", out);
 }
 
@@ -1293,10 +1294,10 @@ static void handle_system_backup(int fd) {
     fchmod(tfd, 0600);
     close(tfd);
 
-    /* Exclude private host keys, TLS private keys, password hashes, Samba secret DB, and OTA staging */
+    /* Exclude private host keys, TLS private keys, Soulseek credentials, password hashes, Samba secret DB, and OTA staging */
     char *argv[] = {
         "/bin/sh", "-c",
-        "umask 077; tar -cf - -C \"$1\" --exclude=ota --exclude=tls --exclude=dropbear --exclude=samba --exclude=auth.hash --exclude=.auth.hash.tmp --exclude=msg.sock . 2>/dev/null | gzip -c > \"$2\"",
+        "umask 077; tar -cf - -C \"$1\" --exclude=ota --exclude=tls --exclude=slsk --exclude=dropbear --exclude=samba --exclude=auth.hash --exclude=.auth.hash.tmp --exclude=msg.sock . 2>/dev/null | gzip -c > \"$2\"",
         "_", g_cfg_dir, tmp, NULL
     };
     char dummy[64];
@@ -1466,6 +1467,262 @@ static void serve_static(int fd, const char *url_path) {
     close(ffd);
     if (n >= 0) send_http(fd, 200, "OK", mime_for(full), NULL, data, (size_t)n);
     free(data);
+}
+
+/* ---- Soulseek Daemon (korra-slskd) Config & Unix Socket Proxy ---- */
+
+typedef struct {
+    int  enabled;
+    char username[64];
+    char password[128];
+    char server[128];
+    long port;
+    long listen_port;
+    char share_dir[256];
+    char download_dir[256];
+    long upload_slots;
+    int  pause_on_battery;
+} web_slsk_cfg_t;
+
+static void web_slsk_cfg_load(web_slsk_cfg_t *c) {
+    memset(c, 0, sizeof(*c));
+    snprintf(c->server, sizeof(c->server), "server.slsknet.org");
+    c->port = 2242;
+    c->listen_port = 50300;
+    snprintf(c->share_dir, sizeof(c->share_dir), "/mnt/data/Music");
+    snprintf(c->download_dir, sizeof(c->download_dir), "/mnt/data/Downloads/Soulseek");
+    c->upload_slots = 2;
+    c->pause_on_battery = 1;
+
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/slsk/slsk.conf", g_cfg_dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        size_t n = strlen(line);
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char *k = line, *v = eq + 1;
+        if (strcmp(k, "SLSK_ENABLED") == 0)               c->enabled = atoi(v) ? 1 : 0;
+        else if (strcmp(k, "SLSK_USERNAME") == 0)         snprintf(c->username, sizeof(c->username), "%.63s", v);
+        else if (strcmp(k, "SLSK_PASSWORD") == 0)         snprintf(c->password, sizeof(c->password), "%.127s", v);
+        else if (strcmp(k, "SLSK_SERVER") == 0 && v[0])   snprintf(c->server, sizeof(c->server), "%.127s", v);
+        else if (strcmp(k, "SLSK_PORT") == 0 && atoi(v) > 0) c->port = atoi(v);
+        else if (strcmp(k, "SLSK_LISTEN_PORT") == 0 && atoi(v) > 0) c->listen_port = atoi(v);
+        else if (strcmp(k, "SLSK_SHARE_DIR") == 0 && v[0]) snprintf(c->share_dir, sizeof(c->share_dir), "%.255s", v);
+        else if (strcmp(k, "SLSK_DOWNLOAD_DIR") == 0 && v[0]) snprintf(c->download_dir, sizeof(c->download_dir), "%.255s", v);
+        else if (strcmp(k, "SLSK_UPLOAD_SLOTS") == 0)     c->upload_slots = atoi(v);
+        else if (strcmp(k, "SLSK_PAUSE_ON_BATTERY") == 0) c->pause_on_battery = atoi(v) ? 1 : 0;
+    }
+    fclose(f);
+}
+
+static bool slsk_str_safe(const char *s, bool disallow_dotdot) {
+    for (const char *p = s; *p; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch < 0x20 || ch == 0x7F || ch == '\'' || ch == '"' || ch == '`' || ch == '$' || ch == ';') return false;
+    }
+    if (disallow_dotdot && strstr(s, "..") != NULL) return false;
+    return true;
+}
+
+static bool slsk_ipc_query(const char *cmd, char **out_buf, size_t *out_len) {
+    int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (sfd < 0) return false;
+    struct timeval tv = { 3, 0 };
+    setsockopt(sfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(sfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof(sa.sun_path), "/run/korra-slskd.sock");
+    if (connect(sfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) { close(sfd); return false; }
+    size_t clen = strlen(cmd);
+    if (write_all(sfd, cmd, clen) != (ssize_t)clen) { close(sfd); return false; }
+    size_t cap = 8192, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) { close(sfd); return false; }
+    for (;;) {
+        if (len + 4096 >= cap) {
+            if (cap >= 262144) break;
+            cap *= 2;
+            char *nb = realloc(buf, cap);
+            if (!nb) { free(buf); close(sfd); return false; }
+            buf = nb;
+        }
+        ssize_t n = read(sfd, buf + len, cap - len - 1);
+        if (n <= 0) break;
+        len += (size_t)n;
+    }
+    close(sfd);
+    buf[len] = '\0';
+    if (len == 0 || buf[0] != '{') { free(buf); return false; }
+    *out_buf = buf;
+    *out_len = len;
+    return true;
+}
+
+static void handle_slsk_status(int fd) {
+    char *resp = NULL;
+    size_t rlen = 0;
+    if (slsk_ipc_query("status\n", &resp, &rlen)) {
+        send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, resp, rlen);
+        free(resp);
+        return;
+    }
+    web_slsk_cfg_t c;
+    web_slsk_cfg_load(&c);
+    char eu[160], es[256], esh[540], edl[540];
+    json_escape(c.username, eu, sizeof(eu));
+    json_escape(c.server, es, sizeof(es));
+    json_escape(c.share_dir, esh, sizeof(esh));
+    json_escape(c.download_dir, edl, sizeof(edl));
+    char out[2048];
+    snprintf(out, sizeof(out),
+        "{\"ok\":true,\"enabled\":%s,\"connected\":false,\"logged_in\":false,\"scanning\":false,"
+        "\"username\":\"%s\",\"has_password\":%s,\"server\":\"%s\",\"port\":%ld,\"listen_port\":%ld,"
+        "\"own_ip\":\"\",\"share_dir\":\"%s\",\"download_dir\":\"%s\","
+        "\"upload_slots\":%ld,\"pause_on_battery\":%s,\"battery_paused\":false,"
+        "\"shared_dirs\":0,\"shared_files\":0,\"shared_bytes\":0,\"shares_zlib_bytes\":0,\"rss_kb\":0,\"last_error\":\"\"}",
+        c.enabled ? "true" : "false", eu, c.password[0] ? "true" : "false", es, c.port, c.listen_port,
+        esh, edl, c.upload_slots, c.pause_on_battery ? "true" : "false");
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_slsk_config(int fd, const char *body) {
+    web_slsk_cfg_t c;
+    web_slsk_cfg_load(&c);
+
+    long iv = 0;
+    if (json_get_int(body, "enabled", &iv))          c.enabled = iv ? 1 : 0;
+    if (json_get_int(body, "port", &iv))             c.port = iv;
+    if (json_get_int(body, "listen_port", &iv))      c.listen_port = iv;
+    if (json_get_int(body, "upload_slots", &iv))     c.upload_slots = iv;
+    if (json_get_int(body, "pause_on_battery", &iv)) c.pause_on_battery = iv ? 1 : 0;
+
+    char tmp_s[256];
+    if (json_get_str(body, "username", tmp_s, sizeof(tmp_s)))
+        snprintf(c.username, sizeof(c.username), "%.63s", tmp_s);
+    if (json_get_str(body, "password", tmp_s, sizeof(tmp_s)) && tmp_s[0] != '\0')
+        snprintf(c.password, sizeof(c.password), "%.127s", tmp_s);
+    if (json_get_str(body, "server", tmp_s, sizeof(tmp_s)) && tmp_s[0] != '\0')
+        snprintf(c.server, sizeof(c.server), "%.127s", tmp_s);
+    if (json_get_str(body, "share_dir", tmp_s, sizeof(tmp_s)) && tmp_s[0] != '\0')
+        snprintf(c.share_dir, sizeof(c.share_dir), "%.255s", tmp_s);
+    if (json_get_str(body, "download_dir", tmp_s, sizeof(tmp_s)) && tmp_s[0] != '\0')
+        snprintf(c.download_dir, sizeof(c.download_dir), "%.255s", tmp_s);
+
+    if (c.port < 1 || c.port > 65535 || c.listen_port < 1024 || c.listen_port > 65535 ||
+        c.upload_slots < 0 || c.upload_slots > 8 ||
+        !slsk_str_safe(c.username, false) || !slsk_str_safe(c.password, false) ||
+        !slsk_str_safe(c.server, false) ||
+        !slsk_str_safe(c.share_dir, true) || !slsk_str_safe(c.download_dir, true) ||
+        c.share_dir[0] != '/' || c.download_dir[0] != '/') {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_slsk_config\"}");
+        return;
+    }
+
+    char dir[544], path[600], tmp[620];
+    snprintf(dir, sizeof(dir), "%s/slsk", g_cfg_dir);
+    mkdir(dir, 0700);
+    chmod(dir, 0700);
+    snprintf(path, sizeof(path), "%s/slsk.conf", dir);
+    snprintf(tmp, sizeof(tmp), "%s/.slsk.conf.tmp", dir);
+    int cfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (cfd < 0) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}"); return; }
+
+    char buf[1536];
+    int blen = snprintf(buf, sizeof(buf),
+        "SLSK_ENABLED=%d\nSLSK_USERNAME=%s\nSLSK_PASSWORD=%s\n"
+        "SLSK_SERVER=%s\nSLSK_PORT=%ld\nSLSK_LISTEN_PORT=%ld\n"
+        "SLSK_SHARE_DIR=%s\nSLSK_DOWNLOAD_DIR=%s\n"
+        "SLSK_UPLOAD_SLOTS=%ld\nSLSK_PAUSE_ON_BATTERY=%d\n",
+        c.enabled, c.username, c.password, c.server, c.port, c.listen_port,
+        c.share_dir, c.download_dir, c.upload_slots, c.pause_on_battery);
+    bool wok = (blen > 0 && write_all(cfd, buf, (size_t)blen) == blen);
+    (void)fsync(cfd);
+    close(cfd);
+    if (!wok || rename(tmp, path) != 0) {
+        unlink(tmp);
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
+        return;
+    }
+    chmod(path, 0600);
+
+    if (access("/etc/init.d/S65korra-slskd", X_OK) == 0) {
+        char dummy[128];
+        char *argv_act[] = { "/etc/init.d/S65korra-slskd", c.enabled ? "reload" : "stop", NULL };
+        (void)run_exec_capture(argv_act, dummy, sizeof(dummy));
+        usleep(200000);
+    }
+    handle_slsk_status(fd);
+}
+
+static void handle_slsk_proxy_simple(int fd, const char *cmd, const char *offline_json) {
+    char *resp = NULL;
+    size_t rlen = 0;
+    if (slsk_ipc_query(cmd, &resp, &rlen)) {
+        send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, resp, rlen);
+        free(resp);
+    } else {
+        send_json(fd, 200, "OK", offline_json);
+    }
+}
+
+static void handle_slsk_search(int fd, const char *body) {
+    char q[256] = "";
+    if (!json_get_str(body, "query", q, sizeof(q)) || !q[0]) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"empty_query\"}");
+        return;
+    }
+    for (char *p = q; *p; p++) if (*p == '\r' || *p == '\n') *p = ' ';
+    char cmd[300];
+    snprintf(cmd, sizeof(cmd), "search %s\n", q);
+    handle_slsk_proxy_simple(fd, cmd, "{\"ok\":false,\"error\":\"daemon_not_running\"}");
+}
+
+static void handle_slsk_results(int fd, const char *qs) {
+    char tok[32] = "0";
+    (void)query_param(qs, "token", tok, sizeof(tok));
+    unsigned long t = strtoul(tok, NULL, 10);
+    char cmd[64];
+    snprintf(cmd, sizeof(cmd), "results %lu\n", t);
+    handle_slsk_proxy_simple(fd, cmd, "{\"ok\":true,\"token\":0,\"results\":[]}");
+}
+
+static void handle_slsk_download(int fd, const char *body) {
+    char user[64] = "", vpath[512] = "";
+    long sz = 0;
+    if (!json_get_str(body, "user", user, sizeof(user)) || !user[0] ||
+        !json_get_str(body, "path", vpath, sizeof(vpath)) || !vpath[0]) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_user_or_path\"}");
+        return;
+    }
+    (void)json_get_int(body, "size", &sz);
+    if (sz < 0) sz = 0;
+    for (char *p = user; *p; p++) if (*p == '\r' || *p == '\n' || *p == '\t') *p = ' ';
+    for (char *p = vpath; *p; p++) if (*p == '\r' || *p == '\n' || *p == '\t') *p = ' ';
+    char cmd[700];
+    snprintf(cmd, sizeof(cmd), "download %s\t%ld\t%s\n", user, sz, vpath);
+    handle_slsk_proxy_simple(fd, cmd, "{\"ok\":false,\"error\":\"daemon_not_running\"}");
+}
+
+static void handle_slsk_cancel(int fd, const char *body) {
+    long clr = 0, id = 0;
+    if (json_get_int(body, "clear", &clr) && clr) {
+        handle_slsk_proxy_simple(fd, "clear\n", "{\"ok\":true}");
+        return;
+    }
+    if (!json_get_int(body, "id", &id) || id <= 0) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_id\"}");
+        return;
+    }
+    char cmd[64];
+    snprintf(cmd, sizeof(cmd), "cancel %ld\n", id);
+    handle_slsk_proxy_simple(fd, cmd, "{\"ok\":false,\"error\":\"daemon_not_running\"}");
 }
 
 /* ---- TLS (GnuTLS TLS 1.2 / 1.3 + Auto ECDSA P-256 Self-Signed Cert) ---- */
@@ -1858,6 +2115,22 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_smb_status(cfd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/smb") == 0) {
         handle_smb_set(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/slsk/status") == 0) {
+        handle_slsk_status(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/slsk/config") == 0) {
+        handle_slsk_config(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/slsk/rescan") == 0) {
+        handle_slsk_proxy_simple(cfd, "rescan\n", "{\"ok\":false,\"error\":\"daemon_not_running\"}");
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/slsk/search") == 0) {
+        handle_slsk_search(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/slsk/results") == 0) {
+        handle_slsk_results(cfd, qs);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/slsk/download") == 0) {
+        handle_slsk_download(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/slsk/transfers") == 0) {
+        handle_slsk_proxy_simple(cfd, "transfers\n", "{\"ok\":true,\"downloads\":[],\"uploads\":[]}");
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/slsk/transfer/cancel") == 0) {
+        handle_slsk_cancel(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/backup") == 0) {
         handle_system_backup(cfd);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/ssh") == 0) {

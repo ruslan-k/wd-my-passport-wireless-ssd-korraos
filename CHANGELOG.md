@@ -2,6 +2,19 @@
 
 All notable changes to KorraOS are documented here.
 
+## [1.0.4] — 2026-12-12 (Native Lightweight Soulseek Daemon `korra-slskd` + Web UI)
+
+### Added
+- **`korra-slskd` (Native C Soulseek P2P Daemon):** Ultra-lightweight event-driven C daemon (~50 KiB stripped ARMv7 binary, **~2 MiB RAM** even with a 20,000-file / ~500 GB FLAC library, zero extra Buildroot runtime dependencies beyond already-present `zlib`).
+- **On-Disk Inverted Search Index & Streaming Shares:**
+  - Builds compact binary `shares.idx` + pre-compressed streaming `shares.zlib` in a forked worker process (100% of temporary scan RAM returned to OS on exit).
+  - Zero-dependency audio header parser for FLAC (`STREAMINFO`), MP3 (MPEG/Xing/VBRI), and WAV metadata.
+  - Sub-millisecond on-disk token search (`AND` + `-exclusions`), O(log N) exact virtual-path upload lookup (symlink & path-traversal immune), and 0 MiB RAM-spike streaming `SharesResponse`.
+  - Sets `AcceptChildren=0` (leaf node) and supports **battery-aware upload auto-pause** via `/run/korra-hwd.json`.
+- **Full Soulseek Wire Protocol:** Server Login (MD5), `SetWaitPort`, `SharedFoldersFiles`, `FileSearch`, `GetPeerAddress`, `ConnectToPeer`, `PierceFirewall`, `PeerInit`, `SharesRequest`/`SharesResponse`, `FileSearchResponse`, `QueueUpload`, `TransferRequest`/`TransferResponse`, and `F`-socket P2P transfers with `uint64` `.part` resume.
+- **Web UI & REST API (`/api/slsk/*`):** New **Soulseek P2P** tab (EN/RU) with status/RAM/index telemetry, connection & sharing settings (`0600` `/config/korraos/slsk/slsk.conf`, excluded from config backups, password never exposed via GET), live network search, 1-click downloads, and transfer queue/cancel controls.
+- **Automated Protocol E2E & 20K-File Scale Benchmark:** Added `tests/test_korra_slskd.py` (8 tests covering full mock Soulseek server/peer downloads with resume, uploads, battery pause, and 20,000-file scale benchmark) and wired into GitHub Actions CI.
+
 ## [1.0.3] — 2026-12-12 (SMB3 Enable/Disable Toggle)
 
 ### Added
