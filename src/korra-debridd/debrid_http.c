@@ -28,6 +28,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -177,6 +178,16 @@ static bool conn_open(const parsed_url_t *u, int timeout_sec, conn_t *c, char *e
     c->fd = fd;
     if (u->is_https) {
 #ifdef KORRA_TLS
+        /* If device RTC is unset (e.g. cold boot before background sync), sync clock once before TLS verify */
+        if (time(NULL) < 1735689600 && access("/usr/sbin/korra-timesync", X_OK) == 0) {
+            pid_t pid = fork();
+            if (pid == 0) {
+                execl("/usr/sbin/korra-timesync", "korra-timesync", (char *)NULL);
+                _exit(127);
+            } else if (pid > 0) {
+                (void)waitpid(pid, NULL, 0);
+            }
+        }
         if (!g_tls_inited && !dhttp_global_init()) {
             conn_close(c);
             snprintf(err, esz, "tls_init_failed");

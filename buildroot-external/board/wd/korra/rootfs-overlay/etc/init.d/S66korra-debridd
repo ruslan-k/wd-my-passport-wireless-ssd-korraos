@@ -11,10 +11,10 @@ case "$1" in
     if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then
         exit 0
     fi
-    umask 077
     mkdir -p /run /config/korraos/debrid
     chmod 0700 /config/korraos/debrid
     [ -x /usr/sbin/korra-timesync ] && (/usr/sbin/korra-timesync --wait >/dev/null 2>&1 &)
+    umask 022
     echo "[korra] Starting korra-debridd..."
     korra-debridd --config "$CFG" --sock "$SOCK" >/tmp/korra-debridd.log 2>&1 &
     echo $! > "$PIDFILE"

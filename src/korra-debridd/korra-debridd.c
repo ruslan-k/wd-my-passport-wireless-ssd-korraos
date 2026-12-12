@@ -33,7 +33,7 @@
 #include <unistd.h>
 
 #define MAX_TASKS       64
-#define MAX_CLOUD_FILES 64
+#define MAX_CLOUD_FILES 1024
 #define MAX_LOG_LINES   128
 #define MAX_RETRIES     3
 
@@ -82,7 +82,7 @@ typedef enum {
 
 typedef struct {
     char     id[64];
-    char     name[256];
+    char     name[384];
     char     dl_url[1024];
     uint64_t size;
 } cloud_file_t;
@@ -721,8 +721,15 @@ static size_t parse_torbox_files(const char *json, cloud_file_t *out, size_t max
         cloud_file_t *cf = &out[cnt];
         memset(cf, 0, sizeof(*cf));
         if (json_get_id_str(sub, "id", cf->id, sizeof(cf->id))) {
-            if (!json_get_str(sub, "short_name", cf->name, sizeof(cf->name)) || !cf->name[0])
-                (void)json_get_str(sub, "name", cf->name, sizeof(cf->name));
+            char full_nm[384] = "", short_nm[256] = "";
+            (void)json_get_str(sub, "name", full_nm, sizeof(full_nm));
+            (void)json_get_str(sub, "short_name", short_nm, sizeof(short_nm));
+            if (full_nm[0] && strchr(full_nm, '/') != NULL)
+                snprintf(cf->name, sizeof(cf->name), "%s", full_nm);
+            else if (short_nm[0])
+                snprintf(cf->name, sizeof(cf->name), "%s", short_nm);
+            else if (full_nm[0])
+                snprintf(cf->name, sizeof(cf->name), "%s", full_nm);
             double sz = 0;
             if (json_get_num(sub, "size", &sz) && sz > 0) cf->size = (uint64_t)sz;
             if (!cf->name[0]) snprintf(cf->name, sizeof(cf->name), "file_%s.bin", cf->id);
@@ -770,7 +777,7 @@ static int poll_cloud_task(debrid_task_t *t, const char *key, cloud_file_t *file
         snprintf(hdr, sizeof(hdr), "Authorization: Bearer %s\r\n", key);
         snprintf(url, sizeof(url), "%s/%s/mylist?id=%s&bypass_cache=true",
                  base, is_nzb ? "usenet" : "torrents", t->cloud_id);
-        if (!dhttp_request("GET", url, hdr, NULL, NULL, 0, 262144, &r)) {
+        if (!dhttp_request("GET", url, hdr, NULL, NULL, 0, 2 * 1024 * 1024, &r)) {
             snprintf(err, esz, "%s", r.error); dhttp_resp_free(&r); return 0; /* transient */
         }
         if (r.status < 200 || r.status >= 300 || !r.body) {
@@ -798,34 +805,13 @@ static int poll_cloud_task(debrid_task_t *t, const char *key, cloud_file_t *file
         if (dl_present || dl_fin || t->cloud_pct >= 100 || strcasecmp(dst, "cached") == 0 || strcasecmp(dst, "completed") == 0) {
             size_t cnt = parse_torbox_files(r.body, files, MAX_CLOUD_FILES);
             dhttp_resp_free(&r);
-            if (cnt == 0) {
-                snprintf(err, esz, "no_files_in_torbox_item");
-                return -1;
+            if (!dl_present || cnt == 0) {
+                /* TorBox marks download_finished=true slightly before CDN sync populates download_present & files[] */
+                snprintf(t->cloud_state, sizeof(t->cloud_state), "finalizing");
+                return 0;
             }
-            /* Resolve CDN URL per file via requestdl */
-            char ek[320]; dhttp_url_encode(key, ek, sizeof(ek));
-            size_t ready_cnt = 0;
-            for (size_t i = 0; i < cnt; i++) {
-                char rurl[768];
-                snprintf(rurl, sizeof(rurl), "%s/%s/requestdl?token=%s&%s=%s&file_id=%s&zip_link=false",
-                         base, is_nzb ? "usenet" : "torrents", ek,
-                         is_nzb ? "usenet_id" : "torrent_id", t->cloud_id, files[i].id);
-                dhttp_resp_t dr;
-                if (dhttp_request("GET", rurl, NULL, NULL, NULL, 0, 16384, &dr)) {
-                    if (dr.status >= 200 && dr.status < 300 && dr.body &&
-                        json_get_str(dr.body, "data", files[ready_cnt].dl_url, sizeof(files[ready_cnt].dl_url)) &&
-                        files[ready_cnt].dl_url[0]) {
-                        if (ready_cnt != i) {
-                            snprintf(files[ready_cnt].name, sizeof(files[ready_cnt].name), "%s", files[i].name);
-                            files[ready_cnt].size = files[i].size;
-                        }
-                        ready_cnt++;
-                    }
-                    dhttp_resp_free(&dr);
-                }
-            }
-            if (ready_cnt == 0) { snprintf(err, esz, "requestdl_failed"); return -1; }
-            *nfiles = ready_cnt;
+            /* Resolve TorBox CDN URLs lazily per file inside download_cloud_files() */
+            *nfiles = cnt;
             return 1;
         }
         dhttp_resp_free(&r);
@@ -847,7 +833,8 @@ static int poll_cloud_task(debrid_task_t *t, const char *key, cloud_file_t *file
             snprintf(err, esz, "rd_%s", st); dhttp_resp_free(&r); return -1;
         }
         if (strcmp(st, "downloaded") == 0) {
-            cloud_file_t links[MAX_CLOUD_FILES];
+            cloud_file_t *links = calloc(MAX_CLOUD_FILES, sizeof(cloud_file_t));
+            if (!links) { dhttp_resp_free(&r); snprintf(err, esz, "oom"); return -1; }
             size_t lcnt = parse_string_array(r.body, "links", links, MAX_CLOUD_FILES);
             dhttp_resp_free(&r);
             size_t ready_cnt = 0;
@@ -869,6 +856,7 @@ static int poll_cloud_task(debrid_task_t *t, const char *key, cloud_file_t *file
                     dhttp_resp_free(&ur);
                 }
             }
+            free(links);
             if (ready_cnt == 0) { snprintf(err, esz, "rd_unrestrict_failed"); return -1; }
             *nfiles = ready_cnt;
             return 1;
@@ -1166,14 +1154,68 @@ static bool on_dl_progress(uint64_t done, uint64_t file_total, uint32_t speed, v
     return cont;
 }
 
-static void download_cloud_files(int task_idx, const cloud_file_t *files, size_t nfiles) {
-    char dest_dir[512], inc_dir[540], rel_name[256];
+static void sanitize_rel_path(const char *in, char *out, size_t osz, char *base_out, size_t bsz) {
+    char tmp[384];
+    snprintf(tmp, sizeof(tmp), "%s", in ? in : "file.bin");
+    out[0] = '\0';
+    base_out[0] = '\0';
+    size_t w = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(tmp, "/\\", &save); tok; tok = strtok_r(NULL, "/\\", &save)) {
+        if (tok[0] == '\0' || strcmp(tok, ".") == 0 || strcmp(tok, "..") == 0) continue;
+        char seg[200];
+        sanitize_filename(tok, seg, sizeof(seg));
+        if (!seg[0] || strcmp(seg, ".") == 0 || strcmp(seg, "..") == 0) continue;
+        size_t sl = strlen(seg);
+        if (w + sl + 2 >= osz) break;
+        if (w > 0) out[w++] = '/';
+        memcpy(out + w, seg, sl);
+        w += sl;
+        out[w] = '\0';
+        snprintf(base_out, bsz, "%s", seg);
+    }
+    if (!out[0]) {
+        snprintf(out, osz, "file.bin");
+        snprintf(base_out, bsz, "file.bin");
+    }
+}
+
+static bool resolve_torbox_dl_url(prov_id_t prov, const char *kind, const char *key,
+                                  const char *cloud_id, const char *file_id,
+                                  char *url_out, size_t usz, char *err, size_t esz) {
+    url_out[0] = '\0';
+    const char *base = prov_base_url(prov);
+    bool is_nzb = (strcmp(kind, "nzb") == 0);
+    char ek[320], rurl[768];
+    dhttp_url_encode(key, ek, sizeof(ek));
+    snprintf(rurl, sizeof(rurl), "%s/%s/requestdl?token=%s&%s=%s&file_id=%s&zip_link=false",
+             base, is_nzb ? "usenet" : "torrents", ek,
+             is_nzb ? "usenet_id" : "torrent_id", cloud_id, file_id);
+    dhttp_resp_t dr;
+    if (!dhttp_request("GET", rurl, NULL, NULL, NULL, 0, 16384, &dr)) {
+        snprintf(err, esz, "%s", dr.error[0] ? dr.error : "requestdl_net_err");
+        dhttp_resp_free(&dr);
+        return false;
+    }
+    bool ok = (dr.status >= 200 && dr.status < 300 && dr.body &&
+               json_get_str(dr.body, "data", url_out, usz) && url_out[0]);
+    if (!ok) snprintf(err, esz, "requestdl_http_%d", dr.status);
+    dhttp_resp_free(&dr);
+    return ok;
+}
+
+static void download_cloud_files(int task_idx, const char *key, cloud_file_t *files, size_t nfiles) {
+    char dest_dir[512], inc_dir[540], rel_name[256], cloud_id[128], kind[16];
     int task_id;
+    prov_id_t prov;
     pthread_mutex_lock(&g_mu);
     task_id = g_tasks[task_idx].id;
+    prov = g_tasks[task_idx].prov;
     snprintf(dest_dir, sizeof(dest_dir), "%s", g_tasks[task_idx].dest_dir);
     snprintf(inc_dir, sizeof(inc_dir), "%s", g_cfg.incomplete_dir);
     snprintf(rel_name, sizeof(rel_name), "%s", g_tasks[task_idx].name);
+    snprintf(cloud_id, sizeof(cloud_id), "%s", g_tasks[task_idx].cloud_id);
+    snprintf(kind, sizeof(kind), "%s", g_tasks[task_idx].kind);
     g_tasks[task_idx].state = DT_DOWNLOADING;
     g_tasks[task_idx].files_total = (int)nfiles;
     g_tasks[task_idx].files_done = 0;
@@ -1187,8 +1229,15 @@ static void download_cloud_files(int task_idx, const cloud_file_t *files, size_t
     mkdir_p(dest_dir, 0755);
     mkdir_p(inc_dir, 0755);
 
+    bool has_subdirs = false;
+    if (nfiles > 1) {
+        for (size_t i = 0; i < nfiles; i++) {
+            if (strchr(files[i].name, '/') != NULL) { has_subdirs = true; break; }
+        }
+    }
+
     char sub_dir[640];
-    if (nfiles > 1 && rel_name[0]) {
+    if (nfiles > 1 && !has_subdirs && rel_name[0]) {
         char safe_rel[180];
         sanitize_filename(rel_name, safe_rel, sizeof(safe_rel));
         snprintf(sub_dir, sizeof(sub_dir), "%.440s/%.180s", dest_dir, safe_rel);
@@ -1208,16 +1257,23 @@ static void download_cloud_files(int task_idx, const cloud_file_t *files, size_t
         pthread_mutex_unlock(&g_mu);
         if (cancelled) { all_ok = false; snprintf(last_err, sizeof(last_err), "cancelled"); break; }
 
-        char safe_fn[200];
-        sanitize_filename(files[i].name[0] ? files[i].name : "file.bin", safe_fn, sizeof(safe_fn));
+        char rel_clean[384], base_fn[200];
+        if (has_subdirs) {
+            sanitize_rel_path(files[i].name, rel_clean, sizeof(rel_clean), base_fn, sizeof(base_fn));
+        } else {
+            const char *leaf = strrchr(files[i].name, '/');
+            leaf = leaf ? (leaf + 1) : files[i].name;
+            sanitize_filename(leaf[0] ? leaf : "file.bin", base_fn, sizeof(base_fn));
+            snprintf(rel_clean, sizeof(rel_clean), "%s", base_fn);
+        }
         pthread_mutex_lock(&g_mu);
         if (g_tasks[task_idx].used) {
-            snprintf(g_tasks[task_idx].current_file, sizeof(g_tasks[task_idx].current_file), "%s", safe_fn);
+            snprintf(g_tasks[task_idx].current_file, sizeof(g_tasks[task_idx].current_file), "%.255s", rel_clean);
         }
         pthread_mutex_unlock(&g_mu);
-        char final_path[900], part_path[920];
-        snprintf(final_path, sizeof(final_path), "%.640s/%.200s", sub_dir, safe_fn);
-        snprintf(part_path, sizeof(part_path), "%.540s/d%d_%zu_%.180s.part", inc_dir, task_id, i, safe_fn);
+        char final_path[1040], part_path[920];
+        snprintf(final_path, sizeof(final_path), "%.640s/%.380s", sub_dir, rel_clean);
+        snprintf(part_path, sizeof(part_path), "%.540s/d%d_%zu_%.180s.part", inc_dir, task_id, i, base_fn);
 
         /* Skip if exact file already exists on SSD */
         struct stat st;
@@ -1235,6 +1291,14 @@ static void download_cloud_files(int task_idx, const cloud_file_t *files, size_t
         bool file_ok = false;
         char cd_fn[200] = "";
         for (int attempt = 1; attempt <= MAX_RETRIES && !g_stop; attempt++) {
+            if (!files[i].dl_url[0] && prov == PROV_TORBOX) {
+                if (!resolve_torbox_dl_url(prov, kind, key, cloud_id, files[i].id,
+                                           files[i].dl_url, sizeof(files[i].dl_url), last_err, sizeof(last_err))) {
+                    dlog("TorBox requestdl %s attempt %d/%d failed (%s)", base_fn, attempt, MAX_RETRIES, last_err);
+                    sleep(2);
+                    continue;
+                }
+            }
             mkdir_p(inc_dir, 0755);
             prog_ctx_t pc = { .task_id = task_id, .base_done = base_done, .total_all = sum_sz };
             if (dhttp_download_file(files[i].dl_url, NULL, part_path, on_dl_progress, &pc,
@@ -1243,18 +1307,23 @@ static void download_cloud_files(int task_idx, const cloud_file_t *files, size_t
                 break;
             }
             if (strcmp(last_err, "cancelled") == 0) break;
-            dlog("Debrid file %s attempt %d/%d failed (%s)", safe_fn, attempt, MAX_RETRIES, last_err);
+            if (prov == PROV_TORBOX) files[i].dl_url[0] = '\0'; /* refresh CDN URL on retry */
+            dlog("Debrid file %s attempt %d/%d failed (%s)", base_fn, attempt, MAX_RETRIES, last_err);
             sleep(3);
         }
 
         if (!file_ok) { all_ok = false; break; }
 
-        if (cd_fn[0] && (!files[i].name[0] || strncmp(files[i].name, "file_", 5) == 0)) {
+        if (!has_subdirs && cd_fn[0] && (!files[i].name[0] || strncmp(files[i].name, "file_", 5) == 0)) {
             char safe_cd[200];
             sanitize_filename(cd_fn, safe_cd, sizeof(safe_cd));
             snprintf(final_path, sizeof(final_path), "%.640s/%.200s", sub_dir, safe_cd);
         }
-        mkdir_p(sub_dir, 0755);
+        /* Ensure parent directory of final_path exists */
+        char parent_dir[1040];
+        snprintf(parent_dir, sizeof(parent_dir), "%s", final_path);
+        char *slash = strrchr(parent_dir, '/');
+        if (slash && slash > parent_dir) { *slash = '\0'; mkdir_p(parent_dir, 0755); }
         if (!move_file_atomic(part_path, final_path)) {
             all_ok = false;
             snprintf(last_err, sizeof(last_err), "rename_failed");
@@ -1262,7 +1331,9 @@ static void download_cloud_files(int task_idx, const cloud_file_t *files, size_t
             break;
         }
         if (stat(final_path, &st) == 0) base_done += (uint64_t)st.st_size;
-        dlog("Downloaded: %s (%llu B)", final_path, (unsigned long long)st.st_size);
+        if (nfiles <= 8 || i + 1 == nfiles) {
+            dlog("Downloaded: %s (%llu B)", final_path, (unsigned long long)st.st_size);
+        }
         pthread_mutex_lock(&g_mu);
         g_tasks[task_idx].files_done = (int)(i + 1);
         g_tasks[task_idx].done_bytes = base_done;
@@ -1365,7 +1436,7 @@ static void *worker_loop(void *arg) {
                 }
                 pthread_mutex_unlock(&g_mu);
                 dlog("Task #%d ready on %s (%zu file(s)) -> downloading to %s", snap.id, g_provs[snap.prov].name, nfiles, snap.dest_dir);
-                download_cloud_files(work_idx, files, nfiles);
+                download_cloud_files(work_idx, key, files, nfiles);
             } else if (prc < 0) {
                 pthread_mutex_lock(&g_mu);
                 if (g_tasks[work_idx].used) {
@@ -1676,9 +1747,10 @@ static int open_ctrl_sock(const char *path) {
 }
 
 static int run_cli_cmd(const char *sock_path, const char *cmd) {
+    signal(SIGPIPE, SIG_IGN);
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return 1;
-    struct timeval tv = { 15, 0 };
+    struct timeval tv = { 20, 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     struct sockaddr_un sa;
     memset(&sa, 0, sizeof(sa));
@@ -1686,7 +1758,14 @@ static int run_cli_cmd(const char *sock_path, const char *cmd) {
     snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", sock_path);
     if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) { close(fd); return 1; }
     size_t cl = strlen(cmd);
-    if (write(fd, cmd, cl) != (ssize_t)cl || write(fd, "\n", 1) != 1) { close(fd); return 1; }
+    char *line = malloc(cl + 2);
+    if (!line) { close(fd); return 1; }
+    memcpy(line, cmd, cl);
+    line[cl] = '\n';
+    line[cl + 1] = '\0';
+    ssize_t w = write(fd, line, cl + 1);
+    free(line);
+    if (w != (ssize_t)(cl + 1)) { close(fd); return 1; }
     char buf[4096];
     ssize_t n;
     while ((n = read(fd, buf, sizeof(buf))) > 0) {

@@ -196,7 +196,9 @@ def wait_task_done(port: int, tid: int, timeout: float = 15.0) -> dict:
             if t["id"] == tid and t["state"] in ("completed", "failed", "cancelled"):
                 return t
         time.sleep(0.25)
-    raise AssertionError(f"Task #{tid} did not finish within {timeout}s")
+    _, raw_t = http_req(port, "GET", "/api/debrid/tasks")
+    _, raw_l = http_req(port, "GET", "/api/debrid/logs")
+    raise AssertionError(f"Task #{tid} did not finish within {timeout}s\ntasks={raw_t.decode()}\nlogs={raw_l.decode()}")
 
 
 def main():
