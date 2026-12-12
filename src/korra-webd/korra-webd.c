@@ -150,7 +150,7 @@ static ssize_t net_read(int fd, void *buf, size_t len) {
     if (g_client_conn.is_tls && fd == g_client_conn.fd) {
         for (;;) {
             ssize_t r = gnutls_record_recv(g_client_conn.tls, buf, len);
-            if (r == GNUTLS_E_INTERRUPTED) continue;
+            if (r == GNUTLS_E_INTERRUPTED || r == GNUTLS_E_REHANDSHAKE) continue;
             if (r < 0) return -1;
             return r;
         }
@@ -161,6 +161,18 @@ static ssize_t net_read(int fd, void *buf, size_t len) {
         if (r < 0 && errno == EINTR) continue;
         return r;
     }
+}
+
+static void graceful_close_fd(int cfd) {
+    (void)shutdown(cfd, SHUT_WR);
+    uint8_t trash[4096];
+    struct pollfd p = { .fd = cfd, .events = POLLIN };
+    for (int i = 0; i < 8; i++) {
+        if (poll(&p, 1, 30) <= 0 || !(p.revents & POLLIN)) break;
+        ssize_t n = recv(cfd, trash, sizeof(trash), MSG_DONTWAIT);
+        if (n <= 0) break;
+    }
+    close(cfd);
 }
 
 static ssize_t net_write_all(int fd, const void *buf, size_t len) {
@@ -2252,18 +2264,36 @@ static void handle_debrid_add(int fd, const char *body) {
     handle_debrid_proxy_simple(fd, cmd, 5, "{\"ok\":false,\"error\":\"daemon_not_running\"}");
 }
 
-static bool valid_debrid_upload_name(const char *name, char *kind_out, size_t ksz) {
-    if (!name || !name[0] || strlen(name) > 200) return false;
-    for (const char *p = name; *p; p++) {
-        unsigned char ch = (unsigned char)*p;
-        if (ch < 0x20 || ch == '/' || ch == '\\' || ch == '\t' || ch == '"') return false;
-    }
-    if (strstr(name, "..") != NULL) return false;
+static bool valid_debrid_upload_name(char *name, size_t nsz, char *kind_out, size_t ksz) {
+    if (!name || !name[0]) return false;
     const char *dot = strrchr(name, '.');
     if (!dot) return false;
-    if (strcasecmp(dot, ".torrent") == 0) { snprintf(kind_out, ksz, "torrent"); return true; }
-    if (strcasecmp(dot, ".nzb") == 0)     { snprintf(kind_out, ksz, "nzb");     return true; }
-    return false;
+    if (strcasecmp(dot, ".torrent") == 0)      snprintf(kind_out, ksz, "torrent");
+    else if (strcasecmp(dot, ".nzb") == 0)     snprintf(kind_out, ksz, "nzb");
+    else return false;
+
+    /* Sanitize display filename safely (preserve extension, strip path/control/tab/quote chars) */
+    char clean[256];
+    size_t w = 0;
+    for (const char *p = name; *p && w + 1 < sizeof(clean) && w + 1 < nsz; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch < 0x20 || ch == 0x7F || ch == '/' || ch == '\\' || ch == '\t' || ch == '"')
+            clean[w++] = '_';
+        else
+            clean[w++] = *p;
+    }
+    clean[w] = '\0';
+    snprintf(name, nsz, "%s", clean);
+    return true;
+}
+
+static void mkdir_p_simple(const char *path, mode_t mode) {
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') { *p = '\0'; mkdir(tmp, mode); *p = '/'; }
+    }
+    mkdir(tmp, mode);
 }
 
 static void handle_debrid_upload(int fd, const char *qs, const uint8_t *initial, size_t init_len, int64_t content_len) {
@@ -2271,8 +2301,8 @@ static void handle_debrid_upload(int fd, const char *qs, const uint8_t *initial,
     web_debrid_cfg_load(&c);
 
     char name[256] = "", prov[32] = "", dest[512] = "", kind[16] = "";
-    if (!query_param(qs, "name", name, sizeof(name)) || !valid_debrid_upload_name(name, kind, sizeof(kind)) ||
-        content_len <= 0 || content_len > 16 * 1024 * 1024) {
+    if (!query_param(qs, "name", name, sizeof(name)) || !valid_debrid_upload_name(name, sizeof(name), kind, sizeof(kind)) ||
+        content_len <= 0 || content_len > 64LL * 1024 * 1024) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_debrid_file\"}");
         return;
     }
@@ -2291,8 +2321,18 @@ static void handle_debrid_upload(int fd, const char *qs, const uint8_t *initial,
         return;
     }
 
-    char tmp[128] = "/tmp/.korra-debrid-upload-XXXXXX";
-    int ffd = mkstemp(tmp);
+    /* Stage on SSD (.incomplete) so large NZBs (>16 MiB) never exhaust 32 MiB /tmp tmpfs */
+    char tmp[360];
+    int ffd = -1;
+    if (c.incomplete_dir[0] == '/') {
+        mkdir_p_simple(c.incomplete_dir, 0755);
+        snprintf(tmp, sizeof(tmp), "%.300s/.upload-XXXXXX", c.incomplete_dir);
+        ffd = mkstemp(tmp);
+    }
+    if (ffd < 0) {
+        snprintf(tmp, sizeof(tmp), "/tmp/.korra-debrid-upload-XXXXXX");
+        ffd = mkstemp(tmp);
+    }
     if (ffd < 0) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"tmp_failed\"}"); return; }
     fchmod(ffd, 0600);
 
@@ -2318,7 +2358,7 @@ static void handle_debrid_upload(int fd, const char *qs, const uint8_t *initial,
         return;
     }
 
-    char cmd[1024];
+    char cmd[1400];
     snprintf(cmd, sizeof(cmd), "add %s\t%s\t%s\t%s\t%s\n", prov, kind, dest, tmp, name);
     char *resp = NULL;
     size_t rlen = 0;
@@ -3900,7 +3940,7 @@ int main(int argc, char **argv) {
                 g_client_conn.is_tls = false;
                 handle_client(cfd, peer.sin_addr.s_addr);
                 g_client_conn.fd = -1;
-                close(cfd);
+                graceful_close_fd(cfd);
             }
         }
 #ifdef KORRA_TLS
@@ -3936,7 +3976,7 @@ int main(int argc, char **argv) {
                     }
                     gnutls_deinit(tls);
                 }
-                close(cfd);
+                graceful_close_fd(cfd);
             }
         }
 #endif

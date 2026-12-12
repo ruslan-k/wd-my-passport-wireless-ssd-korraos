@@ -1716,6 +1716,12 @@
       msg.className = 'muted';
       msg.textContent = `${tr('Uploading', 'Загрузка')} ${file.name}...`;
       const xhr = new XMLHttpRequest();
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable) {
+          const pct = Math.round((e.loaded * 100) / e.total);
+          msg.textContent = `${tr('Uploading', 'Загрузка')} ${file.name} (${pct}%)...`;
+        }
+      };
       xhr.onload = () => {
         try {
           const r = JSON.parse(xhr.responseText);
@@ -1730,7 +1736,7 @@
           }
         } catch (_) {
           msg.className = 'err-txt';
-          msg.textContent = tr('Upload failed', 'Ошибка загрузки');
+          msg.textContent = `${tr('Upload failed', 'Ошибка загрузки')} (HTTP ${xhr.status})`;
         }
       };
       xhr.onerror = () => { msg.className = 'err-txt'; msg.textContent = tr('Network error', 'Ошибка сети'); };

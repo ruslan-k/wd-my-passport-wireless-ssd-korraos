@@ -532,7 +532,7 @@ static bool submit_task_to_cloud(debrid_task_t *t, const char *key, char *err, s
     size_t flen = 0;
     uint8_t *fdata = NULL;
     if (is_file) {
-        fdata = read_entire_file(t->source, 16 * 1024 * 1024, &flen);
+        fdata = read_entire_file(t->source, 64 * 1024 * 1024, &flen);
         if (!fdata) { snprintf(err, esz, "upload_file_missing"); return false; }
     }
 
