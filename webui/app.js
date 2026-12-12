@@ -36,13 +36,15 @@
       slsk_hint: 'Ultra-lightweight native C daemon (~2 MiB RAM) with on-disk index for 250–500 GB libraries.',
       btn_slsk_rescan: 'Rescan Library', slsk_cfg_title: 'Soulseek Connection & Sharing',
       slsk_enable: 'Enable Soulseek Daemon (korra-slskd)', slsk_user: 'Username', slsk_pass: 'Password',
+      slsk_srv: 'Server', slsk_srv_port: 'Port',
       slsk_share: 'Shared Folder', slsk_dl: 'Download Folder', slsk_inc: 'Incomplete Folder', slsk_port: 'Listen Port (forward on router for sharing)',
       slsk_slots: 'Upload Slots (0–8)', slsk_pause_bat: 'Pause uploads on battery', btn_slsk_save: 'Save & Apply',
       slsk_search_title: 'Search Soulseek Network', btn_slsk_search: 'Search',
       slsk_col_user: 'Peer', slsk_col_qual: 'Quality', slsk_xfer_title: 'Downloads & Uploads',
       btn_slsk_clear: 'Clear Finished', slsk_col_dir: 'Dir', slsk_col_prog: 'Progress',
       slsk_tab_search: 'Search', slsk_tab_dl: 'Downloads', slsk_tab_ul: 'Uploads',
-      slsk_tab_browse: 'Browse Shares', slsk_tab_wish: 'Wishlist', slsk_tab_pm: 'Messages', slsk_tab_cfg: 'Settings',
+      slsk_tab_browse: 'Browse Shares', slsk_tab_wish: 'Wishlist', slsk_tab_pm: 'Messages', slsk_tab_logs: 'Logs', slsk_tab_cfg: 'Settings',
+      slsk_logs_title: 'Daemon Logs', btn_slsk_logs_clr: 'Clear',
       slsk_dl_title: 'Downloads', slsk_ul_title: 'Uploads',
       slsk_wish_title: 'Wishlist Search (Auto-Polling)', btn_slsk_wish_add: 'Add to Wishlist',
       slsk_browse_title: 'Browse User Shares', btn_slsk_browse: 'Browse Shares',
@@ -90,13 +92,15 @@
       slsk_hint: 'Сверхлёгкий нативный C-демон (~2 МиБ RAM) с дисковым индексом для библиотек 250–500 ГБ.',
       btn_slsk_rescan: 'Пересканировать', slsk_cfg_title: 'Подключение и настройки Soulseek',
       slsk_enable: 'Включить демон Soulseek (korra-slskd)', slsk_user: 'Логин Soulseek', slsk_pass: 'Пароль',
+      slsk_srv: 'Сервер', slsk_srv_port: 'Порт',
       slsk_share: 'Папка для раздачи (Share)', slsk_dl: 'Папка загрузок', slsk_inc: 'Папка незавершённых (.incomplete)', slsk_port: 'Порт прослушивания (пробросьте на роутере)',
       slsk_slots: 'Слоты отдачи (0–8)', slsk_pause_bat: 'Паузить раздачу от батареи', btn_slsk_save: 'Сохранить и применить',
       slsk_search_title: 'Поиск в сети Soulseek', btn_slsk_search: 'Искать',
       slsk_col_user: 'Пир', slsk_col_qual: 'Качество', slsk_xfer_title: 'Загрузки и раздачи',
       btn_slsk_clear: 'Очистить завершённые', slsk_col_dir: 'Тип', slsk_col_prog: 'Прогресс',
       slsk_tab_search: 'Поиск', slsk_tab_dl: 'Загрузки', slsk_tab_ul: 'Раздачи',
-      slsk_tab_browse: 'Шары', slsk_tab_wish: 'Wishlist', slsk_tab_pm: 'Сообщения', slsk_tab_cfg: 'Настройки',
+      slsk_tab_browse: 'Шары', slsk_tab_wish: 'Wishlist', slsk_tab_pm: 'Сообщения', slsk_tab_logs: 'Логи', slsk_tab_cfg: 'Настройки',
+      slsk_logs_title: 'Логи демона (korra-slskd)', btn_slsk_logs_clr: 'Очистить',
       slsk_dl_title: 'Загрузки', slsk_ul_title: 'Раздачи',
       slsk_wish_title: 'Список желаний (Wishlist Search)', btn_slsk_wish_add: 'Добавить в Wishlist',
       slsk_browse_title: 'Просмотр шары пользователя', btn_slsk_browse: 'Открыть шару',
@@ -434,6 +438,7 @@
     if (name === 'downloads' || name === 'uploads') refreshSlskTransfers();
     if (name === 'wishlist') refreshSlskWishlist();
     if (name === 'messages') refreshSlskChat();
+    if (name === 'logs') refreshSlskLogs();
     if (name === 'settings') refreshSlsk();
   }
   document.querySelectorAll('#slsk-subtabs .subtab').forEach((btn) => {
@@ -444,6 +449,8 @@
     $('slsk-en').checked = !!d.enabled;
     if (d.username && !$('slsk-user').value) $('slsk-user').value = d.username;
     $('slsk-pass').placeholder = d.has_password ? tr('(saved — leave blank to keep)', '(сохранён — оставьте пустым)') : tr('Soulseek password', 'Пароль Soulseek');
+    if (d.server) $('slsk-srv').value = d.server;
+    if (d.port) $('slsk-srv-port').value = d.port;
     if (d.share_dir) $('slsk-share').value = d.share_dir;
     if (d.download_dir) $('slsk-dl').value = d.download_dir;
     if (d.incomplete_dir) $('slsk-inc').value = d.incomplete_dir;
@@ -474,13 +481,14 @@
   async function refreshSlsk() {
     try { renderSlskStatus(await api('/api/slsk/status')); } catch (_) {}
   }
+  let slskLastResults = [];
+  const slskOpenGroups = new Set();
   async function pollSlskResults() {
     if (!slskSearchToken) return;
     try {
       const d = await api(`/api/slsk/results?token=${slskSearchToken}`);
-      const list = d.results || [];
-      $('slsk-search-msg').textContent = `${list.length} ${tr('results', 'результатов')}`;
-      renderSlskResultRows($('slsk-res-body'), list);
+      slskLastResults = d.results || [];
+      renderSlskResultRows($('slsk-res-body'), slskLastResults, $('slsk-search-filter').value);
     } catch (_) {}
   }
   function renderTransferTable(tb, rows, emptyMsg) {
@@ -587,39 +595,138 @@
       });
     } catch (_) {}
   }
-  function renderSlskResultRows(tb, list) {
-    tb.textContent = '';
+  function renderSlskResultRows(box, list, filterText = '') {
+    box.textContent = '';
+    const flt = (filterText || '').trim().toLowerCase();
+    const groups = new Map();
     (list || []).forEach((r) => {
-      const row = document.createElement('tr');
-      const fname = (r.path || '').split('\\').slice(-2).join(' / ');
-      const qual = [r.bitrate ? `${r.bitrate}k` : '', r.sample_rate ? `${(r.sample_rate / 1000).toFixed(1)}kHz` : '', r.bit_depth ? `${r.bit_depth}b` : '', r.slot_free ? 'slot' : `q:${r.queue || 0}`].filter(Boolean).join(' · ');
-      [fname, r.user, fmtBytes(r.size), qual].forEach((val) => {
-        const td = document.createElement('td'); td.textContent = val; row.appendChild(td);
+      if (flt && !(r.path || '').toLowerCase().includes(flt) && !(r.user || '').toLowerCase().includes(flt)) return;
+      const parts = (r.path || '').split('\\');
+      const fname = parts.pop() || r.path || '';
+      const fullDir = parts.join('\\');
+      const shortDir = parts.slice(-2).join(' / ') || fullDir || '/';
+      const key = `${r.user}\t${fullDir}`;
+      let g = groups.get(key);
+      if (!g) {
+        g = { key, user: r.user, fullDir, shortDir, files: [], totalBytes: 0, maxBr: 0, sr: 0, bd: 0, slot_free: !!r.slot_free, queue: r.queue || 0, speed: r.speed || 0 };
+        groups.set(key, g);
+      }
+      g.files.push({ ...r, fname });
+      g.totalBytes += (r.size || 0);
+      if ((r.bitrate || 0) > g.maxBr) g.maxBr = r.bitrate;
+      if (r.sample_rate && !g.sr) g.sr = r.sample_rate;
+      if (r.bit_depth && !g.bd) g.bd = r.bit_depth;
+    });
+
+    const sorted = Array.from(groups.values()).sort((a, b) =>
+      (b.slot_free - a.slot_free) || (b.files.length - a.files.length) || (b.maxBr - a.maxBr) || (b.speed - a.speed)
+    );
+    if (box.id === 'slsk-res-body') {
+      const totalFiles = sorted.reduce((acc, g) => acc + g.files.length, 0);
+      $('slsk-search-msg').textContent = `${sorted.length} ${tr('folders', 'папок')} · ${totalFiles} ${tr('files', 'файлов')}`;
+    }
+    if (!sorted.length) {
+      const emp = document.createElement('div');
+      emp.className = 'muted';
+      emp.textContent = tr('No matching folders.', 'Подходящих папок не найдено.');
+      box.appendChild(emp);
+      return;
+    }
+
+    sorted.forEach((g) => {
+      const card = document.createElement('div');
+      card.className = 'grp-box';
+      const isOpen = slskOpenGroups.has(g.key);
+
+      const head = document.createElement('div');
+      head.className = 'grp-head';
+      const left = document.createElement('div');
+      left.style.flex = '1';
+      const title = document.createElement('div');
+      title.className = 'grp-title';
+      title.textContent = `${isOpen ? '▾' : '▸'} 📁 ${g.shortDir}`;
+      const meta = document.createElement('div');
+      meta.className = 'grp-meta';
+      const qual = [g.maxBr ? `${g.maxBr}k` : '', g.sr ? `${(g.sr / 1000).toFixed(1)}kHz` : '', g.bd ? `${g.bd}b` : ''].filter(Boolean).join('/');
+      const slotTxt = g.slot_free ? tr('free slot', 'слот свободен') : `${tr('queue', 'очередь')}:${g.queue}`;
+      const spdTxt = g.speed ? `${fmtBytes(g.speed)}/s` : '';
+      [g.user, `${g.files.length} ${tr('files', 'файлов')}`, fmtBytes(g.totalBytes), qual, slotTxt, spdTxt].filter(Boolean).forEach((t, idx) => {
+        const sp = document.createElement('span');
+        if (idx === 4 && g.slot_free) sp.className = 'ok-txt';
+        sp.textContent = t;
+        meta.appendChild(sp);
       });
-      const tdA = document.createElement('td');
-      tdA.style.cssText = 'display:flex;gap:4px;flex-wrap:wrap';
-      const btn = document.createElement('button');
-      btn.className = 'btn primary sm'; btn.textContent = tr('Download', 'Скачать');
-      btn.onclick = async () => {
-        btn.disabled = true;
-        const res = await api('/api/slsk/download', { method: 'POST', body: JSON.stringify({ user: r.user, size: r.size, path: r.path }) });
-        btn.textContent = res.ok ? tr('Queued', 'В очереди') : tr('Err', 'Ош.');
+      left.append(title, meta);
+
+      const acts = document.createElement('div');
+      acts.className = 'actions';
+      const dlAll = document.createElement('button');
+      dlAll.type = 'button'; dlAll.className = 'btn primary sm';
+      dlAll.textContent = `${tr('Download Folder', 'Скачать папку')} (${g.files.length})`;
+      dlAll.onclick = async (ev) => {
+        ev.stopPropagation();
+        dlAll.disabled = true;
+        let okCnt = 0;
+        for (const f of g.files) {
+          const res = await api('/api/slsk/download', { method: 'POST', body: JSON.stringify({ user: f.user, size: f.size, path: f.path }) });
+          if (res.ok) okCnt++;
+        }
+        dlAll.textContent = `${tr('Queued', 'В очереди')} (${okCnt})`;
         refreshSlskTransfers();
       };
       const brw = document.createElement('button');
-      brw.className = 'btn sm'; brw.textContent = tr('Shares', 'Шара');
-      brw.onclick = () => {
+      brw.type = 'button'; brw.className = 'btn sm'; brw.textContent = tr('Shares', 'Шара');
+      brw.onclick = (ev) => {
+        ev.stopPropagation();
         selectSlskTab('browse');
-        startBrowseUser(r.user);
+        startBrowseUser(g.user);
       };
       const pm = document.createElement('button');
-      pm.className = 'btn ghost sm'; pm.textContent = tr('PM', 'Чат');
-      pm.onclick = () => {
+      pm.type = 'button'; pm.className = 'btn ghost sm'; pm.textContent = tr('PM', 'Чат');
+      pm.onclick = (ev) => {
+        ev.stopPropagation();
         selectSlskTab('messages');
-        $('slsk-pm-user').value = r.user;
+        $('slsk-pm-user').value = g.user;
         $('slsk-pm-msg').focus();
       };
-      tdA.append(btn, brw, pm); row.appendChild(tdA); tb.appendChild(row);
+      acts.append(dlAll, brw, pm);
+      head.append(left, acts);
+
+      const fwrap = document.createElement('div');
+      fwrap.className = 'grp-files table-wrap' + (isOpen ? '' : ' hidden');
+      const tbl = document.createElement('table');
+      tbl.className = 'tbl';
+      const tb = document.createElement('tbody');
+      g.files.sort((a, b) => a.fname.localeCompare(b.fname)).forEach((f) => {
+        const trEl = document.createElement('tr');
+        const fq = [f.bitrate ? `${f.bitrate}k` : '', f.duration ? `${Math.floor(f.duration / 60)}:${String(f.duration % 60).padStart(2, '0')}` : ''].filter(Boolean).join(' · ');
+        [`🎵 ${f.fname}`, fmtBytes(f.size), fq].forEach((val) => {
+          const td = document.createElement('td'); td.textContent = val; trEl.appendChild(td);
+        });
+        const tdA = document.createElement('td');
+        tdA.style.textAlign = 'right';
+        const btn = document.createElement('button');
+        btn.type = 'button'; btn.className = 'btn sm'; btn.textContent = tr('Download', 'Скачать');
+        btn.onclick = async () => {
+          btn.disabled = true;
+          const res = await api('/api/slsk/download', { method: 'POST', body: JSON.stringify({ user: f.user, size: f.size, path: f.path }) });
+          btn.textContent = res.ok ? tr('Queued', 'В очереди') : tr('Err', 'Ош.');
+          refreshSlskTransfers();
+        };
+        tdA.appendChild(btn); trEl.appendChild(tdA); tb.appendChild(trEl);
+      });
+      tbl.appendChild(tb);
+      fwrap.appendChild(tbl);
+
+      head.onclick = () => {
+        const nowOpen = fwrap.classList.toggle('hidden') === false;
+        if (nowOpen) slskOpenGroups.add(g.key);
+        else slskOpenGroups.delete(g.key);
+        title.textContent = `${nowOpen ? '▾' : '▸'} 📁 ${g.shortDir}`;
+      };
+
+      card.append(head, fwrap);
+      box.appendChild(card);
     });
   }
   async function loadWishHits(id, query) {
@@ -791,6 +898,8 @@
     const payload = {
       enabled: $('slsk-en').checked ? 1 : 0,
       username: $('slsk-user').value.trim(),
+      server: $('slsk-srv').value.trim(),
+      port: Number($('slsk-srv-port').value),
       share_dir: $('slsk-share').value.trim(),
       download_dir: $('slsk-dl').value.trim(),
       incomplete_dir: $('slsk-inc').value.trim(),
@@ -807,7 +916,29 @@
     await api('/api/slsk/rescan', { method: 'POST' });
     setTimeout(refreshSlsk, 500);
   };
-  $('btn-slsk-refresh').onclick = () => { refreshSlsk(); refreshSlskTransfers(); refreshSlskWishlist(); refreshSlskChat(); if (slskSearchToken) pollSlskResults(); };
+  async function refreshSlskLogs() {
+    try {
+      const d = await api('/api/slsk/logs');
+      const box = $('slsk-log-box');
+      const lines = d.lines || [];
+      if (!lines.length) {
+        box.textContent = tr('No logs yet (enable daemon in Settings).', 'Логов пока нет (включите демон в Настройках).');
+        return;
+      }
+      box.textContent = lines.map((l) => {
+        const dt = l.ts ? new Date(l.ts * 1000).toTimeString().slice(0, 8) : '--:--:--';
+        return `[${dt}] ${l.msg}`;
+      }).join('\n');
+      box.scrollTop = box.scrollHeight;
+    } catch (_) {}
+  }
+  $('btn-slsk-logs-ref').onclick = refreshSlskLogs;
+  $('btn-slsk-logs-clr').onclick = async () => {
+    await api('/api/slsk/logs/clear', { method: 'POST' });
+    refreshSlskLogs();
+  };
+
+  $('btn-slsk-refresh').onclick = () => { refreshSlsk(); refreshSlskTransfers(); refreshSlskWishlist(); refreshSlskChat(); refreshSlskLogs(); if (slskSearchToken) pollSlskResults(); };
   $('slsk-wish-form').onsubmit = async (ev) => {
     ev.preventDefault();
     const q = $('slsk-wish-in').value.trim();
@@ -835,10 +966,16 @@
     refreshSlskTransfers();
   };
   $('btn-slsk-clear-ul').onclick = $('btn-slsk-clear').onclick;
+  $('slsk-search-filter').oninput = () => {
+    renderSlskResultRows($('slsk-res-body'), slskLastResults, $('slsk-search-filter').value);
+  };
   $('slsk-search-form').onsubmit = async (ev) => {
     ev.preventDefault();
     const q = $('slsk-query').value.trim();
     if (!q) return;
+    slskOpenGroups.clear();
+    slskLastResults = [];
+    $('slsk-res-body').textContent = '';
     $('slsk-search-msg').textContent = tr('Searching...', 'Поиск...');
     const res = await api('/api/slsk/search', { method: 'POST', body: JSON.stringify({ query: q }) });
     if (res.ok && res.token) {

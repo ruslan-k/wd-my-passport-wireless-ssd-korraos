@@ -72,6 +72,13 @@ body { margin: 0; font: 14px/1.45 system-ui, -apple-system, sans-serif; backgrou
 .subpanel { display: none; }
 .subpanel.active { display: block; }
 .actions input { background: var(--panel-2); border: 1px solid var(--border); color: var(--text); padding: 7px 10px; border-radius: 9px; font: inherit; }
+.grp-list { display: flex; flex-direction: column; gap: 8px; }
+.grp-box { border: 1px solid var(--border); border-radius: 10px; background: var(--panel-2); overflow: hidden; }
+.grp-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 12px; cursor: pointer; flex-wrap: wrap; }
+.grp-head:hover { background: rgba(59,130,246,0.08); }
+.grp-title { font-weight: 600; font-size: 13.5px; word-break: break-word; }
+.grp-meta { font-size: 12px; color: var(--muted); display: flex; gap: 10px; flex-wrap: wrap; }
+.grp-files { border-top: 1px solid var(--border); background: var(--panel); }
 @media (max-width: 720px) {
   .app { flex-direction: column; }
   .sidebar { width: 100%; border-right: 0; border-bottom: 1px solid var(--border); }

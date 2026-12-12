@@ -527,6 +527,14 @@ def run_tests():
             assert dl_dir_res["ok"] is True and dl_dir_res["queued"] == 2, dl_dir_res
             print("5d. Browse User Shares (SharesRequest/Response + filter + Download Folder): PASS")
 
+            # 5e. Daemon ring-buffer logs & clear
+            lg = ipc_cmd(sock_path, "logs")
+            assert lg["ok"] is True and len(lg["lines"]) >= 3, lg
+            assert any("Logged in" in x["msg"] for x in lg["lines"]), lg
+            assert ipc_cmd(sock_path, "logs_clear")["ok"] is True
+            assert len(ipc_cmd(sock_path, "logs")["lines"]) == 0
+            print("5e. Daemon ring-buffer Logs & Clear: PASS")
+
             # 6. Upload from daemon's shared library + SHA-256 match
             vpath_share = "@@korra\\Pink Floyd\\Wish You Were Here\\01 Shine On.flac"
             denied = peer.request_upload_from_daemon(vpath_share)

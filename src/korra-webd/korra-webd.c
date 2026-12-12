@@ -1488,8 +1488,8 @@ typedef struct {
 
 static void web_slsk_cfg_load(web_slsk_cfg_t *c) {
     memset(c, 0, sizeof(*c));
-    snprintf(c->server, sizeof(c->server), "server.slsknet.org");
-    c->port = 2242;
+    snprintf(c->server, sizeof(c->server), "vps.slsknet.org");
+    c->port = 2271;
     c->listen_port = 50300;
     snprintf(c->share_dir, sizeof(c->share_dir), "/mnt/data/Music");
     snprintf(c->download_dir, sizeof(c->download_dir), "/mnt/data/Downloads/Soulseek");
@@ -2329,6 +2329,10 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_slsk_browse_get(cfd, qs);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/slsk/download/dir") == 0) {
         handle_slsk_download_dir(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/slsk/logs") == 0) {
+        handle_slsk_proxy_simple(cfd, "logs\n", "{\"ok\":true,\"lines\":[]}");
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/slsk/logs/clear") == 0) {
+        handle_slsk_proxy_simple(cfd, "logs_clear\n", "{\"ok\":true}");
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/backup") == 0) {
         handle_system_backup(cfd);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/ssh") == 0) {

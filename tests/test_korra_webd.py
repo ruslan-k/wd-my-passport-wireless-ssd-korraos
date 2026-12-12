@@ -346,6 +346,8 @@ def main():
         assert chat0["ok"] is True and "pm" in chat0 and "rooms" not in chat0, chat0
         br0 = json.loads(op2.open(f"{base}/api/slsk/browse").read())
         assert br0["ok"] is True and "files" in br0, br0
+        lg0 = json.loads(op2.open(f"{base}/api/slsk/logs").read())
+        assert lg0["ok"] is True and "lines" in lg0, lg0
         # Verify backup excludes slsk/ credentials
         bak3 = op2.open(f"{base}/api/system/backup").read()
         with tarfile.open(fileobj=io.BytesIO(bak3), mode="r:gz") as tf:

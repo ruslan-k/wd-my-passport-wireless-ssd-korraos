@@ -27,6 +27,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -48,6 +49,7 @@
 #define MAX_WISHLIST        32
 #define MAX_WISH_RESULTS    100
 #define MAX_PM_MSGS         160
+#define MAX_LOG_LINES       150
 #define MAX_BROWSE_DIRS     1024
 #define MAX_BROWSE_FILES    4000
 #define MAX_TRANSFERS       128
@@ -256,9 +258,17 @@ static uint32_t       g_wish_interval = 720; /* Server WishlistInterval (104), d
 static time_t         g_next_wish_at = 0;
 static int            g_wish_cursor = 0;
 
+typedef struct {
+    time_t ts;
+    char   msg[224];
+} log_line_t;
+
 static pm_msg_t       g_pms[MAX_PM_MSGS];
 static size_t         g_pm_head = 0, g_pm_cnt = 0;
 static uint32_t       g_next_pm_local_id = 1;
+
+static log_line_t     g_logs[MAX_LOG_LINES];
+static size_t         g_log_head = 0, g_log_cnt = 0;
 
 static browse_state_t g_browse;
 
@@ -303,8 +313,8 @@ static void trim_crlf(char *s) {
 static void cfg_defaults(void) {
     memset(&g_cfg, 0, sizeof(g_cfg));
     g_cfg.enabled = false;
-    snprintf(g_cfg.server, sizeof(g_cfg.server), "server.slsknet.org");
-    g_cfg.port = 2242;
+    snprintf(g_cfg.server, sizeof(g_cfg.server), "vps.slsknet.org");
+    g_cfg.port = 2271;
     g_cfg.listen_port = 50300;
     snprintf(g_cfg.share_dir, sizeof(g_cfg.share_dir), "/mnt/data/Music");
     snprintf(g_cfg.download_dir, sizeof(g_cfg.download_dir), "/mnt/data/Downloads/Soulseek");
@@ -420,6 +430,24 @@ static void pm_push(uint32_t id, time_t ts, const char *peer, bool from_me, cons
     snprintf(m->peer, sizeof(m->peer), "%.63s", peer ? peer : "");
     m->from_me = from_me;
     snprintf(m->text, sizeof(m->text), "%.383s", text ? text : "");
+}
+
+static void slsk_log(const char *fmt, ...) {
+    char msg[224];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    time_t now = time(NULL);
+    size_t idx = (g_log_head + g_log_cnt) % MAX_LOG_LINES;
+    if (g_log_cnt == MAX_LOG_LINES) g_log_head = (g_log_head + 1) % MAX_LOG_LINES;
+    else g_log_cnt++;
+    g_logs[idx].ts = now;
+    snprintf(g_logs[idx].msg, sizeof(g_logs[idx].msg), "%s", msg);
+    struct tm tm_s;
+    localtime_r(&now, &tm_s);
+    fprintf(stderr, "[%02d:%02d:%02d] [korra-slskd] %s\n", tm_s.tm_hour, tm_s.tm_min, tm_s.tm_sec, msg);
+    fflush(stderr);
 }
 
 static void browse_clear(void) {
@@ -796,9 +824,11 @@ static void peer_close(peer_conn_t *p) {
                     cleanup_empty_inc_parent(x->part_path);
                     x->state = XFER_COMPLETED;
                     x->error[0] = '\0';
+                    slsk_log("Download completed: %s (%llu B) -> %s", x->username, (unsigned long long)x->done, x->local_path);
                 } else {
                     x->state = XFER_FAILED;
                     snprintf(x->error, sizeof(x->error), "rename_failed");
+                    slsk_log("Download move failed: %s -> %s (errno=%d)", x->part_path, x->local_path, errno);
                 }
             } else {
                 x->state = XFER_FAILED;
@@ -1378,6 +1408,7 @@ static void handle_peer_p_msg(peer_conn_t *p, uint32_t code, const uint8_t *payl
         }
         g_browse.loading = false;
         g_browse.ready = true;
+        slsk_log("Shares received from %s: %u dirs, %u files (cached %zu)", g_browse.user, g_browse.total_dirs, g_browse.total_files, g_browse.file_cnt);
         free(raw);
     } else if (code == SLSK_PEER_USER_INFO_REQ) {
         slsk_wbuf_t wb;
@@ -1760,14 +1791,14 @@ static void handle_srv_msg(uint32_t code, const uint8_t *payload, size_t len) {
             srv_send_set_status(2); /* Online */
             srv_send_accept_children(false); /* Never become a distributed parent (saves CPU & battery) */
             if (g_idx.file_count > 0) srv_send_have_no_parent(true);
-            fprintf(stderr, "[korra-slskd] Logged in as %s (ip=%s, shares=%u files in %u dirs)\n",
-                    g_cfg.username, g_own_ip, g_idx.file_count, g_idx.dir_count);
+            slsk_log("Logged in as %s (ip=%s, shares=%u files in %u dirs)",
+                     g_cfg.username, g_own_ip, g_idx.file_count, g_idx.dir_count);
         } else {
             char reason[96] = "login_rejected";
             slsk_rbuf_get_str(&r, reason, sizeof(reason));
             snprintf(g_last_error, sizeof(g_last_error), "%s", reason);
             g_logged_in = false;
-            fprintf(stderr, "[korra-slskd] Login failed: %s\n", g_last_error);
+            slsk_log("Login failed: %s", g_last_error);
         }
     } else if (code == SLSK_SRV_GET_PEER_ADDR) {
         char user[64] = "";
@@ -1838,7 +1869,7 @@ static void handle_srv_msg(uint32_t code, const uint8_t *payload, size_t len) {
         uint32_t sec = slsk_rbuf_get_u32(&r);
         if (!r.err && sec > 0) {
             g_wish_interval = sec;
-            fprintf(stderr, "[korra-slskd] Wishlist interval set by server: %u s\n", g_wish_interval);
+            slsk_log("Wishlist interval set by server: %u s", g_wish_interval);
         }
     } else if (code == SLSK_SRV_MESSAGE_USER) {
         uint32_t mid = slsk_rbuf_get_u32(&r);
@@ -1849,6 +1880,7 @@ static void handle_srv_msg(uint32_t code, const uint8_t *payload, size_t len) {
         if (!r.err && user[0]) {
             pm_push(mid, (time_t)ts, user, false, msg);
             srv_send_message_acked(mid);
+            slsk_log("PM received from %s (acked id=%u)", user, mid);
         }
     } else if (code == SLSK_SRV_POSSIBLE_PARENTS) {
         if (g_have_dparent || g_idx.file_count == 0) return;
@@ -1885,7 +1917,10 @@ static void srv_disconnect(const char *err) {
     g_srv_rlen = 0;
     g_srv_wlen = 0;
     g_srv_wpos = 0;
-    if (err && err[0]) snprintf(g_last_error, sizeof(g_last_error), "%s", err);
+    if (err && err[0]) {
+        snprintf(g_last_error, sizeof(g_last_error), "%s", err);
+        slsk_log("Server disconnected: %s (retry in %ds)", err, g_backoff_sec);
+    }
     g_next_reconnect = time(NULL) + g_backoff_sec;
     if (g_backoff_sec < 60) g_backoff_sec *= 2;
 }
@@ -1919,6 +1954,7 @@ static void srv_try_connect(void) {
     g_srv_fd = fd;
     g_srv_connecting = (rc < 0);
     g_last_error[0] = '\0';
+    slsk_log("Connecting to %s:%u as %s...", g_cfg.server, g_cfg.port, g_cfg.username);
     if (!g_srv_connecting) srv_send_login();
 }
 
@@ -1957,6 +1993,7 @@ static void trigger_rescan(void) {
     } else if (pid > 0) {
         g_scan_pid = pid;
         g_scanning = true;
+        slsk_log("Library rescan started: %s", g_cfg.share_dir);
     }
 }
 
@@ -1970,13 +2007,15 @@ static void check_scan_child(void) {
         g_last_scan = time(NULL);
         if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
             if (slsk_index_open(&g_idx, g_cfg.share_dir, g_cfg.data_dir)) {
-                fprintf(stderr, "[korra-slskd] Index ready: %u dirs, %u files, %llu bytes (shares.zlib=%llu B)\n",
-                        g_idx.dir_count, g_idx.file_count,
-                        (unsigned long long)g_idx.total_bytes, (unsigned long long)g_idx.zlib_size);
+                slsk_log("Index ready: %u dirs, %u files, %llu bytes (shares.zlib=%llu B)",
+                         g_idx.dir_count, g_idx.file_count,
+                         (unsigned long long)g_idx.total_bytes, (unsigned long long)g_idx.zlib_size);
                 srv_send_shared_counts();
                 if (g_logged_in && g_idx.file_count > 0 && !g_have_dparent)
                     srv_send_have_no_parent(true);
             }
+        } else {
+            slsk_log("Library scan failed (status=%d)", st);
         }
     }
 }
@@ -2079,6 +2118,7 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
             snprintf(g_searches[best].query, sizeof(g_searches[best].query), "%.255s", q);
             g_searches[best].created_at = time(NULL);
             srv_send_file_search(tok, q);
+            slsk_log("Search started: \"%s\" (token=%u)", q, tok);
             char buf[128];
             snprintf(buf, sizeof(buf), "{\"ok\":true,\"token\":%u}\n", tok);
             json_append_fmt(&out, buf);
@@ -2348,6 +2388,7 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
             else   pending_request(user, 'P', -1, req.data, req.len);
             slsk_wbuf_free(&req);
             json_append_fmt(&out, "{\"ok\":true,\"loading\":true}\n");
+            slsk_log("Browse shares requested: %s", user);
         }
     } else if (strcmp(cmd, "browse_get") == 0 || strncmp(cmd, "browse_get ", 11) == 0) {
         const char *flt = (strncmp(cmd, "browse_get ", 11) == 0) ? cmd + 11 : "";
@@ -2419,7 +2460,24 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
             char buf[96];
             snprintf(buf, sizeof(buf), "{\"ok\":true,\"queued\":%d}\n", queued);
             json_append_fmt(&out, buf);
+            if (queued > 0) slsk_log("Queued folder from %s (%d files): %s", user, queued, target_dir);
         }
+    } else if (strcmp(cmd, "logs") == 0) {
+        char buf[64];
+        json_append_fmt(&out, "{\"ok\":true,\"lines\":[");
+        for (size_t i = 0; i < g_log_cnt; i++) {
+            const log_line_t *l = &g_logs[(g_log_head + i) % MAX_LOG_LINES];
+            if (i > 0) slsk_wbuf_put_u8(&out, ',');
+            snprintf(buf, sizeof(buf), "{\"ts\":%lld,\"msg\":", (long long)l->ts);
+            json_append_fmt(&out, buf);
+            json_append_esc(&out, l->msg);
+            slsk_wbuf_put_u8(&out, '}');
+        }
+        json_append_fmt(&out, "]}\n");
+    } else if (strcmp(cmd, "logs_clear") == 0) {
+        g_log_head = 0;
+        g_log_cnt = 0;
+        json_append_fmt(&out, "{\"ok\":true}\n");
     } else {
         json_append_fmt(&out, "{\"ok\":false,\"error\":\"unknown_command\"}\n");
     }
@@ -2463,6 +2521,7 @@ static void pump_wishlist(time_t now) {
         if (!g_wishlist[idx].used || !g_wishlist[idx].query[0]) continue;
         if (g_wishlist[idx].token == 0) g_wishlist[idx].token = alloc_token();
         srv_send_wishlist_search(g_wishlist[idx].token, g_wishlist[idx].query);
+        slsk_log("Wishlist poll: \"%s\" (token=%u)", g_wishlist[idx].query, g_wishlist[idx].token);
         g_wishlist[idx].last_searched = now;
         g_wish_cursor = (idx + 1) % MAX_WISHLIST;
         g_next_wish_at = now + (time_t)(g_wish_interval ? g_wish_interval : 720);
@@ -2470,10 +2529,39 @@ static void pump_wishlist(time_t now) {
     }
 }
 
+static int run_cli_cmd(const char *sock_path, const char *cmd) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) { perror("socket"); return 1; }
+    struct timeval tv = { 5, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", sock_path);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        perror("connect");
+        close(fd);
+        return 1;
+    }
+    size_t clen = strlen(cmd);
+    if (write(fd, cmd, clen) != (ssize_t)clen || write(fd, "\n", 1) != 1) {
+        close(fd);
+        return 1;
+    }
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+        if (write(STDOUT_FILENO, buf, (size_t)n) < 0) break;
+    }
+    close(fd);
+    return 0;
+}
+
 /* ---- Main Event Loop ---- */
 
 int main(int argc, char **argv) {
     cfg_defaults();
+    const char *cli_cmd = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--config") == 0 && i + 1 < argc)
             snprintf(g_cfg.cfg_path, sizeof(g_cfg.cfg_path), "%s", argv[++i]);
@@ -2481,7 +2569,10 @@ int main(int argc, char **argv) {
             snprintf(g_cfg.sock_path, sizeof(g_cfg.sock_path), "%s", argv[++i]);
         else if (strcmp(argv[i], "--hwd-state") == 0 && i + 1 < argc)
             snprintf(g_cfg.hwd_state, sizeof(g_cfg.hwd_state), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--cmd") == 0 && i + 1 < argc)
+            cli_cmd = argv[++i];
     }
+    if (cli_cmd) return run_cli_cmd(g_cfg.sock_path, cli_cmd);
     cfg_load();
     wishlist_load();
 
@@ -2498,8 +2589,8 @@ int main(int argc, char **argv) {
     if (!slsk_index_open(&g_idx, g_cfg.share_dir, g_cfg.data_dir)) {
         trigger_rescan();
     } else {
-        fprintf(stderr, "[korra-slskd] Loaded index: %u dirs, %u files, %llu bytes\n",
-                g_idx.dir_count, g_idx.file_count, (unsigned long long)g_idx.total_bytes);
+        slsk_log("Loaded index: %u dirs, %u files, %llu bytes",
+                 g_idx.dir_count, g_idx.file_count, (unsigned long long)g_idx.total_bytes);
     }
 
     g_ctrl_fd = open_ctrl_socket(g_cfg.sock_path);
