@@ -55,6 +55,10 @@
 #define MCU_CMD_USB_HOST_NOTICE  0x29
 #define MCU_CMD_SYNC_PROGRESS    0x2A
 #define MCU_CMD_QUERY_BTN        0x2C
+#define MCU_CMD_BAT_PROTECT_SET  0x2E
+#define MCU_CMD_BAT_PROTECT_GET  0x2F
+
+#define KORRA_POWER_CONF         "/config/korraos/power.conf"
 
 /* Thermal thresholds (Celsius) matching Korra safe envelope */
 #define TEMP_WARN_BAT_C   52
@@ -75,6 +79,9 @@ typedef struct {
     bool     overheat_warn;
     bool     fw_updating;
     bool     shutdown_requested;
+    bool     bat_protect_supported;
+    int      bat_protect_mode;
+    bool     bat_protect_paused;
     char     last_event[64];
     time_t   updated_at;
 } korra_hw_state_t;
@@ -93,7 +100,7 @@ static size_t mcu_rx_payload_len(uint8_t cmd) {
         case 0x02: case 0x05: case 0x06: case 0x0C:
         case 0x0E: case 0x15:
             return 1;
-        case 0x0D: case 0x11: case 0x14:
+        case 0x0D: case 0x11: case 0x14: case 0x21:
             return 2;
         case 0x04:
             return 3;
@@ -229,6 +236,12 @@ size_t korra_mcu_parse_rx(korra_hw_state_t *st, const korra_hw_ops_t *ops,
                 snprintf(st->last_event, sizeof(st->last_event), "usb_eject");
                 if (ops->on_event) ops->on_event(ops->ctx, "usb_eject", st);
                 break;
+            case 0x21:
+                st->bat_protect_supported = true;
+                st->bat_protect_mode = p[0];
+                st->bat_protect_paused = (p[1] != 0);
+                snprintf(st->last_event, sizeof(st->last_event), "battery_protect");
+                break;
             default:
                 snprintf(st->last_event, sizeof(st->last_event), "mcu_cmd_0x%02x", cmd);
                 break;
@@ -244,8 +257,9 @@ int korra_hw_state_to_json(const korra_hw_state_t *st, char *out, size_t out_sz)
         "{\"mcu_version\":\"%s\",\"battery_percent\":%d,\"charging\":%s,"
         "\"ac_present\":%s,\"battery_mv\":%d,\"battery_cycles\":%d,"
         "\"chemical_id\":\"%s\",\"temp_c\":[%d,%d,%d,%d],"
-        "\"das_locked\":%s,\"overheat_warn\":%s,\"last_event\":\"%s\","
-        "\"updated_at\":%lld}\n",
+        "\"das_locked\":%s,\"overheat_warn\":%s,"
+        "\"bat_protect_supported\":%s,\"bat_protect_mode\":%d,\"bat_protect_paused\":%s,"
+        "\"last_event\":\"%s\",\"updated_at\":%lld}\n",
         st->mcu_version,
         st->battery_percent,
         st->charging ? "true" : "false",
@@ -256,6 +270,9 @@ int korra_hw_state_to_json(const korra_hw_state_t *st, char *out, size_t out_sz)
         st->temp_c[0], st->temp_c[1], st->temp_c[2], st->temp_c[3],
         st->das_locked ? "true" : "false",
         st->overheat_warn ? "true" : "false",
+        st->bat_protect_supported ? "true" : "false",
+        st->bat_protect_mode,
+        st->bat_protect_paused ? "true" : "false",
         st->last_event,
         (long long)st->updated_at
     );
@@ -430,6 +447,40 @@ static int open_control_socket(const char *sock_path) {
     return fd;
 }
 
+static bool bat_protect_mode_valid(int m) {
+    return (m == 0 || m == 1 || m == 2 || (m >= 50 && m <= 99));
+}
+
+static int load_bat_protect_cfg(void) {
+    FILE *f = fopen(KORRA_POWER_CONF, "r");
+    if (!f) return 0;
+    char line[128];
+    int mode = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "BAT_PROTECT_MODE=", 17) == 0) {
+            int v = atoi(line + 17);
+            if (bat_protect_mode_valid(v)) mode = v;
+        }
+    }
+    fclose(f);
+    return mode;
+}
+
+static void save_bat_protect_cfg(int mode) {
+    mkdir("/config/korraos", 0700);
+    char tmp[128];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", KORRA_POWER_CONF);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "BAT_PROTECT_MODE=%d\n", mode);
+    if (n > 0) safe_write_str(fd, buf, (size_t)n);
+    fsync(fd);
+    close(fd);
+    rename(tmp, KORRA_POWER_CONF);
+    chmod(KORRA_POWER_CONF, 0600);
+}
+
 static void handle_client_cmd(int cfd, korra_hw_state_t *st, const korra_hw_ops_t *ops) {
     char req[128];
     ssize_t n = read(cfd, req, sizeof(req) - 1);
@@ -464,6 +515,27 @@ static void handle_client_cmd(int cfd, korra_hw_state_t *st, const korra_hw_ops_
         safe_write_str(cfd, "{\"ok\":true}\n", 12);
     } else if (strcmp(req, "poll_mcu") == 0) {
         (void)korra_mcu_send_cmd(ops, MCU_CMD_GET_BATTERY, 0);
+        if (st->bat_protect_supported) {
+            usleep(60000);
+            (void)korra_mcu_send_cmd(ops, MCU_CMD_BAT_PROTECT_GET, 0);
+        }
+        safe_write_str(cfd, "{\"ok\":true}\n", 12);
+    } else if (strncmp(req, "bat_protect ", 12) == 0) {
+        int m = atoi(req + 12);
+        if (!bat_protect_mode_valid(m)) {
+            safe_write_str(cfd, "{\"ok\":false,\"error\":\"invalid_mode\"}\n", 36);
+            return;
+        }
+        save_bat_protect_cfg(m);
+        int rc = korra_mcu_send_cmd(ops, MCU_CMD_BAT_PROTECT_SET, (uint8_t)m);
+        if (rc == 0) {
+            st->bat_protect_mode = m;
+            if (m == 0) st->bat_protect_paused = false;
+        }
+        snprintf(resp, sizeof(resp), "{\"ok\":%s,\"mode\":%d}\n", rc == 0 ? "true" : "false", m);
+        safe_write_str(cfd, resp, strlen(resp));
+    } else if (strcmp(req, "bat_protect_status") == 0) {
+        (void)korra_mcu_send_cmd(ops, MCU_CMD_BAT_PROTECT_GET, 0);
         safe_write_str(cfd, "{\"ok\":true}\n", 12);
     } else {
         safe_write_str(cfd, "{\"ok\":false,\"error\":\"unknown_cmd\"}\n", 35);
@@ -534,7 +606,8 @@ int main(int argc, char **argv) {
 
     uint8_t rxbuf[256];
     size_t rxlen = 0;
-    int init_probe_step = 0; /* 0: version, 1: battery, 2: cycles, 3: chem_id, 4+: 60s poll */
+    int init_probe_step = 0; /* 0: version, 1: battery, 2: cycles, 3: chem_id, 4: bat_protect, 5+: 60s poll */
+    int saved_bp_mode = load_bat_protect_cfg();
     time_t last_sd_btn = 0;
 
     while (g_running) {
@@ -570,7 +643,7 @@ int main(int argc, char **argv) {
             nfds++;
         }
 
-        int timeout_ms = (init_probe_step < 4) ? 1500 : 60000;
+        int timeout_ms = (init_probe_step < 5) ? 1500 : 60000;
         int rc = poll(pfds, (nfds_t)nfds, timeout_ms);
         if (rc < 0) {
             if (errno == EINTR) continue;
@@ -590,12 +663,22 @@ int main(int argc, char **argv) {
                 } else if (init_probe_step == 3) {
                     korra_mcu_send_cmd(&ops, MCU_CMD_GET_CHEM_ID, 0);
                     init_probe_step = 4;
+                } else if (init_probe_step == 4) {
+                    if (saved_bp_mode > 0)
+                        korra_mcu_send_cmd(&ops, MCU_CMD_BAT_PROTECT_SET, (uint8_t)saved_bp_mode);
+                    else
+                        korra_mcu_send_cmd(&ops, MCU_CMD_BAT_PROTECT_GET, 0);
+                    init_probe_step = 5;
                 } else {
                     /* Low-frequency 60s refresh only */
                     korra_mcu_send_cmd(&ops, MCU_CMD_GET_BATTERY, 0);
+                    if (st.bat_protect_supported) {
+                        usleep(60000);
+                        korra_mcu_send_cmd(&ops, MCU_CMD_BAT_PROTECT_GET, 0);
+                    }
                 }
             } else {
-                init_probe_step = 4;
+                init_probe_step = 5;
             }
             continue;
         }

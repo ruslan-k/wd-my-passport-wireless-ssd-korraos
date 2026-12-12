@@ -31,6 +31,14 @@
       tls_force_lbl: 'Redirect HTTP (80) → HTTPS (443)', btn_tls_save: 'Save TLS Settings',
       smb_title: 'SMB3 File Server (Samba)',
       smb_hint: 'SMB2/SMB3 only on port 445 (SMB1 and guest disabled). Disable when using SFTP/Web UI only.',
+      batp_title: 'Battery Protection (Hardware MCU)',
+      batp_hint: 'Stops Li-Ion charging via TI BQ2419x NVDC Power Path while keeping USB wall power active to extend battery lifespan.',
+      batp_mode_lbl: 'Protection Mode',
+      batp_off: 'Off — Charge to 100%',
+      batp_basic: 'Basic — Stop at 100%, resume at 95%',
+      batp_max: 'Maximum — Stop at 80%, resume at 75% (Recommended 24/7)',
+      batp_custom: 'Custom limit (50–99%)',
+      batp_custom_lbl: 'Stop Charging At (%) — resumes at −5%',
       smb_enable_lbl: 'Enable SMB3 File Sharing (port 445)', btn_smb_save: 'Save SMB Settings',
       slsk_status_title: 'Soulseek Status & Shared Library',
       slsk_hint: 'Ultra-lightweight native C daemon (~2 MiB RAM) with on-disk index for 250–500 GB libraries.',
@@ -122,6 +130,14 @@
       tls_force_lbl: 'Перенаправлять HTTP (80) → HTTPS (443)', btn_tls_save: 'Сохранить TLS',
       smb_title: 'Файловый сервер SMB3 (Samba)',
       smb_hint: 'Только SMB2/SMB3 на порту 445 (SMB1 и гостевой вход отключены). Можно отключить при работе через SFTP/Web UI.',
+      batp_title: 'Защита батареи (аппаратный MCU)',
+      batp_hint: 'Останавливает заряд Li-Ion через TI BQ2419x NVDC Power Path, оставляя питание от USB-блока, чтобы продлить ресурс аккумулятора.',
+      batp_mode_lbl: 'Режим защиты',
+      batp_off: 'Выкл — Заряд до 100%',
+      batp_basic: 'Базовый — Стоп на 100%, возобновление на 95%',
+      batp_max: 'Максимальный — Стоп на 80%, возобновление на 75% (для работы 24/7)',
+      batp_custom: 'Свой предел (50–99%)',
+      batp_custom_lbl: 'Остановить заряд на (%) — возобновление на −5%',
       smb_enable_lbl: 'Включить файловый сервер SMB3 (порт 445)', btn_smb_save: 'Сохранить SMB',
       slsk_status_title: 'Статус Soulseek и шара',
       slsk_hint: 'Сверхлёгкий нативный C-демон (~2 МиБ RAM) с дисковым индексом для библиотек 250–500 ГБ.',
@@ -267,11 +283,17 @@
 
       const hw = d.hardware || {};
       const bat = hw.battery_percent >= 0 ? `${hw.battery_percent}%` : 'n/a';
-      const chg = hw.charging ? 'Charging' : 'Battery';
+      const chg = hw.bat_protect_paused
+        ? tr('Protected · USB', 'Защита · USB')
+        : (hw.charging ? tr('Charging', 'Зарядка') : tr('Battery', 'Батарея'));
       $('val-bat').textContent = `${bat} (${chg})`;
       const temps = (hw.temp_c || []).join(' / ');
-      $('sub-bat').textContent = `${hw.battery_mv || 0} mV · Temps: ${temps} °C · MCU ${hw.mcu_version || 'n/a'}`;
+      const bpLabel = hw.bat_protect_mode === 1 ? ' · Basic 95–100%'
+        : (hw.bat_protect_mode === 2 ? ' · Max 80%'
+        : (hw.bat_protect_mode >= 50 ? ` · Limit ${hw.bat_protect_mode}%` : ''));
+      $('sub-bat').textContent = `${hw.battery_mv || 0} mV · Temps: ${temps} °C · MCU ${hw.mcu_version || 'n/a'}${bpLabel}`;
       $('pill-bat').textContent = `BAT ${bat}`;
+      renderBatProtect(hw);
       $('pill-temp').textContent = `${(hw.temp_c && hw.temp_c[0]) || '--'}°C`;
       $('pill-up').textContent = `up ${fmtUptime(d.uptime_s || 0)}`;
 
@@ -1142,6 +1164,54 @@
     });
     $('tls-msg').textContent = res.ok ? tr('Saved.', 'Сохранено.') : `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
     if (res.ok) renderTls(res);
+  };
+  let batpSyncedOnce = false;
+  function renderBatProtect(hw) {
+    const det = $('batp-detail');
+    if (!det) return;
+    const sup = !!hw.bat_protect_supported;
+    const m = Number(hw.bat_protect_mode || 0);
+    const paused = !!hw.bat_protect_paused;
+    const modeTxt = m === 0 ? tr('Off (100%)', 'Выкл (100%)')
+      : m === 1 ? tr('Basic (100% / 95%)', 'Базовый (100% / 95%)')
+      : m === 2 ? tr('Maximum (80% / 75%)', 'Максимальный (80% / 75%)')
+      : `${tr('Custom', 'Свой')} (${m}% / ${m - 5}%)`;
+    const stateTxt = paused
+      ? tr('PAUSED — charging stopped (USB NVDC power active)', 'ПАУЗА — заряд остановлен (питание от USB NVDC)')
+      : tr('Normal — charging allowed below threshold', 'Штатный — заряд разрешён ниже порога');
+    det.textContent = `${tr('MCU Support', 'Поддержка MCU')}: ${sup ? tr('Active (patched STM32F0)', 'Активна (патч STM32F0)') : tr('Not detected (stock MCU)', 'Не обнаружена (сток MCU)')}\n${tr('Active Mode', 'Текущий режим')}: ${modeTxt}\n${tr('Charger State', 'Состояние зарядника')}: ${stateTxt}`;
+    if (!batpSyncedOnce && sup) {
+      batpSyncedOnce = true;
+      if (m >= 50 && m <= 99) {
+        $('batp-mode').value = 'custom';
+        $('batp-custom-val').value = String(m);
+        $('batp-custom-wrap').style.display = '';
+      } else {
+        $('batp-mode').value = String(m);
+        $('batp-custom-wrap').style.display = 'none';
+      }
+    }
+  }
+  $('batp-mode').onchange = () => {
+    $('batp-custom-wrap').style.display = $('batp-mode').value === 'custom' ? '' : 'none';
+  };
+  $('batp-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const sel = $('batp-mode').value;
+    const mode = sel === 'custom' ? Math.max(50, Math.min(99, parseInt($('batp-custom-val').value, 10) || 80)) : parseInt(sel, 10);
+    $('batp-msg').textContent = tr('Applying...', 'Применение...');
+    const res = await api('/api/system/battery-protect', {
+      method: 'POST',
+      body: JSON.stringify({ mode })
+    });
+    if (res && res.ok) {
+      $('batp-msg').textContent = tr('Saved & applied to MCU.', 'Сохранено и применено в MCU.');
+      batpSyncedOnce = false;
+      if (res.hardware) renderBatProtect(res.hardware);
+      refreshOverview();
+    } else {
+      $('batp-msg').textContent = `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
+    }
   };
   $('smb-form').onsubmit = async (ev) => {
     ev.preventDefault();

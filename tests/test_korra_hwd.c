@@ -73,12 +73,22 @@ int main(void) {
     const uint8_t partial[] = { 0xA0, 0x0F, 35, 36 };
     assert(korra_mcu_parse_rx(&st, &ops, partial, sizeof(partial)) == 0);
 
-    /* 6. JSON serialization sanity */
+    /* 6. Battery Protection RX 0x21 + TX 0x2E/0x2F */
+    const uint8_t bp_pkt[] = { 0xA0, 0x21, 2, 1 };
+    assert(korra_mcu_parse_rx(&st, &ops, bp_pkt, sizeof(bp_pkt)) == sizeof(bp_pkt));
+    assert(st.bat_protect_supported == true && st.bat_protect_mode == 2 && st.bat_protect_paused == true);
+    assert(korra_mcu_send_cmd(&ops, MCU_CMD_BAT_PROTECT_SET, 2) == 0);
+    assert(korra_mcu_send_cmd(&ops, MCU_CMD_BAT_PROTECT_GET, 0) == 0);
+
+    /* 7. JSON serialization sanity */
     char json[512];
     int jn = korra_hw_state_to_json(&st, json, sizeof(json));
     assert(jn > 0 && strstr(json, "\"mcu_version\":\"5.19\"") != NULL);
     assert(strstr(json, "\"battery_mv\":4120") != NULL);
+    assert(strstr(json, "\"bat_protect_supported\":true") != NULL);
+    assert(strstr(json, "\"bat_protect_mode\":2") != NULL);
+    assert(strstr(json, "\"bat_protect_paused\":true") != NULL);
 
-    printf("test_korra_hwd: ALL 6 TEST GROUPS PASSED!\n");
+    printf("test_korra_hwd: ALL 7 TEST GROUPS PASSED!\n");
     return 0;
 }

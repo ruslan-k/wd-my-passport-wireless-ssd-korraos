@@ -39,6 +39,7 @@ KorraOS uses **only** verified commands documented below — never blind command
 | `0x14` | 2 bytes | Battery Chemical ID |
 | `0x15` | 1 byte | SD Copy button event -> trigger SD/USB import |
 | `0x20` | 0 bytes | External USB eject event |
+| `0x21` | 2 bytes (`mode, paused`) | KorraOS MCU Battery Protection status (`0`=Off, `1`=Basic 95–100%, `2`=Max 75–80%, `50..99`=Custom; `paused`: `0/1` BQ2419x NVDC charge-pause state) |
 
 ## Verified TX Commands (SoC -> MCU, `[0xB0, cmd, arg]`)
 
@@ -63,6 +64,8 @@ KorraOS uses **only** verified commands documented below — never blind command
 | `0x29` | `arg` | USB host port notice |
 | `0x2A` | `0,25,50,75,100,124,125` | SD/USB sync progress LED (`0x7C`=error, `0x7D`=done) |
 | `0x2C` | `0x00` | Query button status from suspend |
+| `0x2E` | `0,1,2,50..99` | KorraOS patched MCU: Set Battery Protection mode (stops charging via TI BQ2419x `REG01[4]=0` keeping NVDC USB power active) |
+| `0x2F` | `0x00` | KorraOS patched MCU: Query Battery Protection state (replies with RX `0x21`) |
 
 Commands `0x1B`/`0x1C` (MCU flash update) and `0x22`–`0x24` (factory test mode) are intentionally **excluded** from `korra-hwd` for safety.
 

@@ -787,6 +787,28 @@
           </form>
         </div>
         <div class="card">
+          <div class="card-h" data-i18n="batp_title">Battery Protection (Hardware MCU)</div>
+          <p class="muted" data-i18n="batp_hint">Stops Li-Ion charging via TI BQ2419x NVDC Power Path while keeping USB wall power active to extend battery lifespan.</p>
+          <div id="batp-detail" class="kv">Loading...</div>
+          <form id="batp-form" style="margin-top:8px">
+            <label class="field">
+              <span data-i18n="batp_mode_lbl">Protection Mode</span>
+              <select id="batp-mode" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+                <option value="0" data-i18n="batp_off">Off — Charge to 100%</option>
+                <option value="1" data-i18n="batp_basic">Basic — Stop at 100%, resume at 95%</option>
+                <option value="2" data-i18n="batp_max">Maximum — Stop at 80%, resume at 75% (Recommended 24/7)</option>
+                <option value="custom" data-i18n="batp_custom">Custom limit (50–99%)</option>
+              </select>
+            </label>
+            <label id="batp-custom-wrap" class="field" style="display:none">
+              <span data-i18n="batp_custom_lbl">Stop Charging At (%) — resumes at −5%</span>
+              <input id="batp-custom-val" type="number" min="50" max="99" value="80">
+            </label>
+            <button type="submit" class="btn primary sm" data-i18n="btn_apply">Apply</button>
+            <span id="batp-msg" class="muted"></span>
+          </form>
+        </div>
+        <div class="card">
           <div class="card-h" data-i18n="services_title">System Services</div>
           <div id="services-detail" class="kv">Loading...</div>
           <div class="card-h" style="margin-top:12px" data-i18n="power_title">Device Power Control</div>

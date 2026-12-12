@@ -1496,6 +1496,28 @@ static void handle_system_ota(int fd, const char *qs, const uint8_t *init, size_
     }
 }
 
+static void handle_battery_protect(int fd, const char *body) {
+    long mode = -1;
+    if (!json_get_int(body, "mode", &mode) ||
+        !(mode == 0 || mode == 1 || mode == 2 || (mode >= 50 && mode <= 99))) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_mode\"}");
+        return;
+    }
+    char cmd[64], resp[256] = "";
+    snprintf(cmd, sizeof(cmd), "bat_protect %ld\n", mode);
+    if (!send_hwd_cmd(cmd, resp, sizeof(resp)) || strstr(resp, "\"ok\":true") == NULL) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"hwd_failed\"}");
+        return;
+    }
+    usleep(180000); /* allow STM32F0 to reply with RX 0x21 and update /run/korra-hwd.json */
+    char hw[768] = "{}";
+    read_file_str("/run/korra-hwd.json", hw, sizeof(hw), "{}");
+    if (hw[0] != '{') snprintf(hw, sizeof(hw), "{}");
+    char out[1024];
+    snprintf(out, sizeof(out), "{\"ok\":true,\"mode\":%ld,\"hardware\":%s}", mode, hw);
+    send_json(fd, 200, "OK", out);
+}
+
 static void handle_power(int fd, const char *body) {
     char action[32] = "";
     if (!json_get_str(body, "action", action, sizeof(action))) {
@@ -4550,6 +4572,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_memory_apply(cfd, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/power") == 0) {
         handle_power(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/battery-protect") == 0) {
+        handle_battery_protect(cfd, body);
     } else {
         send_json(cfd, 404, "Not Found", "{\"ok\":false,\"error\":\"unknown_endpoint\"}");
     }
