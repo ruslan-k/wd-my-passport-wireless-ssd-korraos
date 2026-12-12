@@ -836,8 +836,8 @@ static int poll_cloud_task(debrid_task_t *t, const char *key, cloud_file_t *file
         (void)json_get_bool(r.body, "download_present", &dl_present);
         (void)json_get_bool(r.body, "download_finished", &dl_fin);
 
-        if (strcasecmp(dst, "error") == 0 || strcasecmp(dst, "failed") == 0) {
-            snprintf(err, esz, "cloud_%s", dst);
+        if (strncasecmp(dst, "error", 5) == 0 || strncasecmp(dst, "failed", 6) == 0) {
+            snprintf(err, esz, "%.159s", dst);
             dhttp_resp_free(&r);
             return -1;
         }
