@@ -221,8 +221,11 @@
 
       <div id="slsk-pane-downloads" class="subpanel">
         <div class="card">
-          <div class="card-h" style="display:flex;justify-content:space-between;align-items:center">
-            <span data-i18n="slsk_dl_title">Downloads</span>
+          <div class="card-h" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+            <div>
+              <span data-i18n="slsk_dl_title">Downloads</span>
+              <span id="slsk-dl-meta" class="muted" style="margin-left:10px;font-size:12px"></span>
+            </div>
             <div class="actions">
               <button id="btn-slsk-clear" type="button" class="btn ghost sm" data-i18n="btn_slsk_clear">Clear Finished</button>
               <button id="btn-slsk-clear-fail" type="button" class="btn ghost sm" data-i18n="btn_slsk_clear_fail">Clear Failed</button>
@@ -239,8 +242,11 @@
 
       <div id="slsk-pane-uploads" class="subpanel">
         <div class="card">
-          <div class="card-h" style="display:flex;justify-content:space-between;align-items:center">
-            <span data-i18n="slsk_ul_title">Uploads</span>
+          <div class="card-h" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+            <div>
+              <span data-i18n="slsk_ul_title">Uploads</span>
+              <span id="slsk-ul-meta" class="muted" style="margin-left:10px;font-size:12px"></span>
+            </div>
             <div class="actions">
               <button id="btn-slsk-clear-ul" type="button" class="btn ghost sm" data-i18n="btn_slsk_clear">Clear Finished</button>
               <button id="btn-slsk-clear-ul-fail" type="button" class="btn ghost sm" data-i18n="btn_slsk_clear_fail">Clear Failed</button>

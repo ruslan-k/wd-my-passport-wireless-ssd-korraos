@@ -182,6 +182,7 @@ typedef struct {
     uint64_t     speed_bytes;
     time_t       speed_tick;
     uint32_t     speed_bps;
+    time_t       last_piq_at;
     bool         queue_sent;
     bool         req_sent;
 } transfer_t;
@@ -948,6 +949,16 @@ static void peer_send_place_in_queue(peer_conn_t *p, const char *vpath, uint32_t
     slsk_wbuf_free(&wb);
 }
 
+static void peer_send_place_in_queue_req(peer_conn_t *p, const char *vpath) {
+    slsk_wbuf_t wb;
+    slsk_wbuf_init(&wb, 540);
+    size_t s = slsk_msg_begin_u32(&wb, SLSK_PEER_PLACE_IN_QUEUE_REQ);
+    slsk_wbuf_put_str(&wb, vpath);
+    slsk_msg_end(&wb, s);
+    peer_queue(p, wb.data, wb.len);
+    slsk_wbuf_free(&wb);
+}
+
 static void peer_send_upload_denied(peer_conn_t *p, const char *vpath, const char *reason) {
     slsk_wbuf_t wb;
     slsk_wbuf_init(&wb, 560);
@@ -1097,6 +1108,21 @@ static uint32_t count_queued_uploads(void) {
             c++;
     }
     return c;
+}
+
+static void pump_download_queue(time_t now) {
+    if (!g_logged_in) return;
+    for (int i = 0; i < MAX_TRANSFERS; i++) {
+        transfer_t *x = &g_xfers[i];
+        if (!x->used || x->direction != 0 || x->state != XFER_QUEUED || !x->queue_sent) continue;
+        time_t interval = (x->place == 0) ? 5 : 30;
+        if (now - x->last_piq_at < interval) continue;
+        peer_conn_t *p = peer_find_p(x->username);
+        if (p) {
+            peer_send_place_in_queue_req(p, x->vpath);
+            x->last_piq_at = now;
+        }
+    }
 }
 
 static void pump_upload_queue(void) {
@@ -2241,9 +2267,9 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
                 json_append_fmt(&out, ",\"path\":");
                 json_append_esc(&out, x->vpath);
                 snprintf(buf, sizeof(buf),
-                         ",\"size\":%llu,\"done\":%llu,\"speed\":%u,\"place\":%u,\"state\":\"%s\",\"error\":",
+                         ",\"size\":%llu,\"done\":%llu,\"speed\":%u,\"place\":%u,\"queue_sent\":%s,\"state\":\"%s\",\"error\":",
                          (unsigned long long)x->size, (unsigned long long)x->done,
-                         x->speed_bps, x->place, xfer_state_str(x->state));
+                         x->speed_bps, x->place, x->queue_sent ? "true" : "false", xfer_state_str(x->state));
                 json_append_fmt(&out, buf);
                 json_append_esc(&out, x->error);
                 slsk_wbuf_put_u8(&out, '}');
@@ -2672,6 +2698,7 @@ int main(int argc, char **argv) {
             g_last_ping = now;
         }
         pump_wishlist(now);
+        pump_download_queue(now);
         pump_upload_queue();
 
         /* Expire stale pending connections & idle peers */

@@ -144,8 +144,26 @@
     return r.json();
   }
 
+  let slskAutoTimer = null;
+  let slskAutoTick = 0;
+  function stopSlskAuto() {
+    if (slskAutoTimer) { clearInterval(slskAutoTimer); slskAutoTimer = null; }
+  }
+  function startSlskAuto() {
+    if (slskAutoTimer) return;
+    slskAutoTick = 0;
+    slskAutoTimer = setInterval(() => {
+      if (document.hidden || !$('tab-slsk').classList.contains('active')) return;
+      slskAutoTick++;
+      refreshSlskTransfers();
+      if ($('slsk-pane-logs').classList.contains('active')) refreshSlskLogs();
+      if (slskAutoTick % 3 === 0) refreshSlsk();
+    }, 2000);
+  }
+
   function showLogin() {
     clearInterval(timer);
+    stopSlskAuto();
     $('app').classList.add('hidden');
     $('login-screen').classList.remove('hidden');
   }
@@ -253,7 +271,12 @@
       if (tab === 'storage') refreshStorage();
       if (tab === 'network') refreshNetwork();
       if (tab === 'import') refreshImport();
-      if (tab === 'slsk') { refreshSlsk(); refreshSlskTransfers(); refreshSlskWishlist(); refreshSlskChat(); }
+      if (tab === 'slsk') {
+        refreshSlsk(); refreshSlskTransfers(); refreshSlskWishlist(); refreshSlskChat();
+        startSlskAuto();
+      } else {
+        stopSlskAuto();
+      }
       if (tab === 'system') { refreshMemory(); refreshServices(); refreshSsh(); refreshTls(); refreshSmb(); }
     };
   });
@@ -491,6 +514,48 @@
       renderSlskResultRows($('slsk-res-body'), slskLastResults, $('slsk-search-filter').value);
     } catch (_) {}
   }
+  function formatTransferStatus(x, isDownload) {
+    const pct = x.size ? Math.min(100, Math.round((x.done / x.size) * 100)) : 0;
+    if (x.state === 'active') {
+      const verb = isDownload ? tr('Downloading', 'Качается') : tr('Uploading', 'Раздаётся');
+      const spd = x.speed ? ` · ${fmtBytes(x.speed)}/s` : '';
+      return { text: `${verb} · ${pct}% (${fmtBytes(x.done)} / ${fmtBytes(x.size)})${spd}`, cls: '', barPct: pct };
+    }
+    if (x.state === 'connecting') {
+      return { text: `${tr('Connecting...', 'Подключение...')} (${fmtBytes(x.size)})`, cls: 'muted', barPct: pct };
+    }
+    if (x.state === 'queued') {
+      let qtxt;
+      if (x.place > 0) qtxt = `${tr('Queued', 'В очереди')} · #${x.place}`;
+      else if (isDownload && x.queue_sent === false) qtxt = tr('Connecting to peer...', 'Подключение к пиру...');
+      else qtxt = tr('Queued (waiting slot)', 'В очереди (ожидание слота)');
+      return { text: `${qtxt} · ${fmtBytes(x.size)}`, cls: 'muted', barPct: pct };
+    }
+    if (x.state === 'completed') {
+      return { text: `${isDownload ? tr('Completed', 'Скачано') : tr('Uploaded', 'Раздано')} · ${fmtBytes(x.size)}`, cls: 'ok-txt', barPct: 100 };
+    }
+    const label = x.state === 'denied' ? tr('Denied', 'Отклонено')
+                : x.state === 'cancelled' ? tr('Cancelled', 'Отменено')
+                : tr('Failed', 'Ошибка');
+    return { text: `${label}${x.error ? ' (' + x.error + ')' : ''} · ${pct}%`, cls: 'err-txt', barPct: 0 };
+  }
+  function updateTransferSummary(el, rows, isDownload) {
+    if (!el) return;
+    if (!rows.length) { el.textContent = ''; return; }
+    let active = 0, queued = 0, done = 0, failed = 0, spd = 0;
+    rows.forEach((x) => {
+      if (x.state === 'active' || x.state === 'connecting') { active++; spd += (x.speed || 0); }
+      else if (x.state === 'queued') queued++;
+      else if (x.state === 'completed') done++;
+      else failed++;
+    });
+    const parts = [];
+    if (active) parts.push(`${isDownload ? tr('Active', 'Качается') : tr('Active', 'Раздаётся')}: ${active}${spd ? ' (' + fmtBytes(spd) + '/s)' : ''}`);
+    if (queued) parts.push(`${tr('Queued', 'В очереди')}: ${queued}`);
+    if (done) parts.push(`${isDownload ? tr('Done', 'Скачано') : tr('Done', 'Готово')}: ${done}`);
+    if (failed) parts.push(`${tr('Failed', 'Ошибок')}: ${failed}`);
+    el.textContent = parts.join(' · ');
+  }
   function renderTransferTable(tb, rows, emptyMsg, isDownload = false) {
     tb.textContent = '';
     if (!rows.length) {
@@ -501,12 +566,32 @@
     }
     rows.forEach((x) => {
       const trEl = document.createElement('tr');
-      const pct = x.size ? Math.min(100, Math.round((x.done / x.size) * 100)) : 0;
-      const fname = (x.path || '').split('\\').slice(-1)[0] || x.path;
-      const prog = `${pct}% (${fmtBytes(x.done)} / ${fmtBytes(x.size)}) · ${x.state}${x.speed ? ' · ' + fmtBytes(x.speed) + '/s' : ''}${x.error ? ' (' + x.error + ')' : ''}`;
-      [fname, x.user, prog].forEach((val) => {
-        const td = document.createElement('td'); td.textContent = val; trEl.appendChild(td);
-      });
+      const parts = (x.path || '').split('\\');
+      const fname = parts.pop() || x.path;
+      const folder = parts.slice(-1)[0] || '';
+      const tdF = document.createElement('td');
+      const fnDiv = document.createElement('div'); fnDiv.textContent = fname;
+      tdF.appendChild(fnDiv);
+      if (folder) {
+        const sub = document.createElement('div'); sub.className = 't-sub'; sub.textContent = `📁 ${folder}`;
+        tdF.appendChild(sub);
+      }
+      const tdU = document.createElement('td'); tdU.textContent = x.user;
+      const tdP = document.createElement('td');
+      const st = formatTransferStatus(x, isDownload);
+      const stDiv = document.createElement('div');
+      if (st.cls) stDiv.className = st.cls;
+      stDiv.textContent = st.text;
+      tdP.appendChild(stDiv);
+      if (x.state === 'active' || x.state === 'completed' || (x.state === 'connecting' && st.barPct > 0)) {
+        const bar = document.createElement('div'); bar.className = 't-bar';
+        const fill = document.createElement('div');
+        fill.className = 't-bar-fill' + (x.state === 'completed' ? ' done' : '');
+        fill.style.width = `${st.barPct}%`;
+        bar.appendChild(fill);
+        tdP.appendChild(bar);
+      }
+      trEl.append(tdF, tdU, tdP);
       const tdA = document.createElement('td');
       const act = document.createElement('div');
       act.className = 'actions';
@@ -542,6 +627,8 @@
       const uls = d.uploads || [];
       $('slsk-badge-dl').textContent = dls.length ? String(dls.length) : '';
       $('slsk-badge-ul').textContent = uls.length ? String(uls.length) : '';
+      updateTransferSummary($('slsk-dl-meta'), dls, true);
+      updateTransferSummary($('slsk-ul-meta'), uls, false);
       renderTransferTable($('slsk-dl-body'), dls, tr('No downloads.', 'Нет загрузок.'), true);
       renderTransferTable($('slsk-ul-body'), uls, tr('No uploads.', 'Нет раздач.'), false);
     } catch (_) {}

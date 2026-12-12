@@ -79,6 +79,10 @@ body { margin: 0; font: 14px/1.45 system-ui, -apple-system, sans-serif; backgrou
 .grp-title { font-weight: 600; font-size: 13.5px; word-break: break-word; }
 .grp-meta { font-size: 12px; color: var(--muted); display: flex; gap: 10px; flex-wrap: wrap; }
 .grp-files { border-top: 1px solid var(--border); background: var(--panel); }
+.t-sub { font-size: 11.5px; color: var(--muted); }
+.t-bar { height: 5px; background: var(--panel-2); border-radius: 999px; overflow: hidden; margin-top: 4px; max-width: 240px; }
+.t-bar-fill { height: 100%; background: var(--accent); transition: width 0.25s ease; }
+.t-bar-fill.done { background: var(--ok); }
 @media (max-width: 720px) {
   .app { flex-direction: column; }
   .sidebar { width: 100%; border-right: 0; border-bottom: 1px solid var(--border); }
