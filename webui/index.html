@@ -94,7 +94,12 @@
     <section id="tab-files" class="tab">
       <div class="toolbar">
         <div id="fm-crumb" class="crumb">/</div>
-        <div class="actions">
+        <div class="actions" style="align-items:center">
+          <label class="row muted" style="font-size:12.5px;cursor:pointer;margin-right:4px">
+            <input id="fm-hidden" type="checkbox">
+            <span data-i18n="fm_show_hidden">Show hidden files</span>
+          </label>
+          <button id="fm-refresh" class="btn sm ghost" data-i18n="btn_refresh">Refresh</button>
           <button id="fm-up" class="btn sm" data-i18n="btn_up">Up</button>
           <button id="fm-mkdir" class="btn sm" data-i18n="btn_mkdir">New Folder</button>
           <label class="btn primary sm">

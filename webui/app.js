@@ -6,7 +6,7 @@
       nav_network: 'Network', nav_import: 'SD / USB Import', nav_slsk: 'Soulseek P2P', nav_debrid: 'Debrid', nav_books: 'Books & OPDS', nav_system: 'System & ZRAM',
       theme_toggle: 'Theme', card_cpu: 'CPU & Load', card_ram: 'Memory (RAM)',
       card_storage: 'SSD Storage', card_power: 'Battery & Thermal', card_zram: 'ZRAM & Swap',
-      card_net: 'Network I/O', btn_up: 'Up', btn_mkdir: 'New Folder', btn_upload: 'Upload',
+      card_net: 'Network I/O', btn_up: 'Up', btn_mkdir: 'New Folder', btn_upload: 'Upload', fm_show_hidden: 'Show hidden files',
       col_name: 'Name', col_size: 'Size', col_actions: 'Actions',
       storage_title: 'Internal SSD & Filesystem', smart_title: 'SMART Health & Endurance',
       disks_title: 'Block Devices & Multi-LUN Layout', col_dev: 'Device', col_role: 'Role', col_model: 'Model', col_sectors: 'Sectors',
@@ -77,7 +77,7 @@
       nav_network: 'Сеть', nav_import: 'Импорт SD / USB', nav_slsk: 'Soulseek P2P', nav_debrid: 'Debrid', nav_books: 'Книги и OPDS', nav_system: 'Система и ZRAM',
       theme_toggle: 'Тема', card_cpu: 'Процессор и нагрузка', card_ram: 'Оперативная память',
       card_storage: 'SSD Накопитель', card_power: 'Батарея и температура', card_zram: 'ZRAM и Swap',
-      card_net: 'Сетевой трафик', btn_up: 'Наверх', btn_mkdir: 'Новая папка', btn_upload: 'Загрузить',
+      card_net: 'Сетевой трафик', btn_up: 'Наверх', btn_mkdir: 'Новая папка', btn_upload: 'Загрузить', fm_show_hidden: 'Скрытые файлы',
       col_name: 'Имя', col_size: 'Размер', col_actions: 'Действия',
       storage_title: 'Внутренний SSD и ФС', smart_title: 'Здоровье SMART и ресурс SSD',
       disks_title: 'Блочные устройства и Multi-LUN', col_dev: 'Устройство', col_role: 'Назначение', col_model: 'Модель', col_sectors: 'Секторы',
@@ -254,13 +254,17 @@
     } catch (_) {}
   }
 
+  let showHiddenFiles = localStorage.getItem('korra_show_hidden') === '1';
+  if ($('fm-hidden')) $('fm-hidden').checked = showHiddenFiles;
+
   async function loadFiles(path) {
     curPath = path || '/';
     $('fm-crumb').textContent = curPath;
-    const d = await api(`/api/files/list?path=${encodeURIComponent(curPath)}&offset=0&limit=200`);
+    const d = await api(`/api/files/list?path=${encodeURIComponent(curPath)}&offset=0&limit=500`);
     const tb = $('fm-body');
     tb.textContent = '';
-    (d.entries || []).sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === 'dir' ? -1 : 1)).forEach((e) => {
+    const entries = (d.entries || []).filter((e) => showHiddenFiles || !e.name.startsWith('.'));
+    entries.sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === 'dir' ? -1 : 1)).forEach((e) => {
       const tr = document.createElement('tr');
       const full = curPath === '/' ? `/${e.name}` : `${curPath}/${e.name}`;
       const tdN = document.createElement('td');
@@ -1830,6 +1834,12 @@
     }
   };
 
+  $('fm-hidden').onchange = () => {
+    showHiddenFiles = $('fm-hidden').checked;
+    localStorage.setItem('korra_show_hidden', showHiddenFiles ? '1' : '0');
+    loadFiles(curPath);
+  };
+  $('fm-refresh').onclick = () => loadFiles(curPath);
   $('fm-up').onclick = () => {
     if (curPath === '/') return;
     const p = curPath.replace(/\/[^/]+$/, '') || '/';
