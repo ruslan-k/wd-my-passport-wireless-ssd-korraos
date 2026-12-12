@@ -187,97 +187,154 @@
     </section>
 
     <section id="tab-slsk" class="tab">
-      <div class="grid">
+      <div class="slsk-bar">
+        <div class="top-pills">
+          <span id="slsk-pill-conn" class="pill">Offline</span>
+          <span id="slsk-pill-shares" class="pill">0 files</span>
+          <span id="slsk-pill-ram" class="pill">0 MiB</span>
+        </div>
+        <button id="btn-slsk-refresh" type="button" class="btn sm ghost" data-i18n="btn_refresh">Refresh</button>
+      </div>
+      <div id="slsk-subtabs" class="subtabs">
+        <button type="button" class="subtab active" data-slsk-tab="search"><span data-i18n="slsk_tab_search">Search</span></button>
+        <button type="button" class="subtab" data-slsk-tab="downloads"><span data-i18n="slsk_tab_dl">Downloads</span><span id="slsk-badge-dl" class="badge"></span></button>
+        <button type="button" class="subtab" data-slsk-tab="uploads"><span data-i18n="slsk_tab_ul">Uploads</span><span id="slsk-badge-ul" class="badge"></span></button>
+        <button type="button" class="subtab" data-slsk-tab="browse"><span data-i18n="slsk_tab_browse">Browse Shares</span></button>
+        <button type="button" class="subtab" data-slsk-tab="wishlist"><span data-i18n="slsk_tab_wish">Wishlist</span><span id="slsk-badge-wish" class="badge"></span></button>
+        <button type="button" class="subtab" data-slsk-tab="messages"><span data-i18n="slsk_tab_pm">Messages</span><span id="slsk-badge-pm" class="badge"></span></button>
+        <button type="button" class="subtab" data-slsk-tab="settings"><span data-i18n="slsk_tab_cfg">Settings</span></button>
+      </div>
+
+      <div id="slsk-pane-search" class="subpanel active">
         <div class="card">
-          <div class="card-h" data-i18n="slsk_status_title">Soulseek Status &amp; Shared Library</div>
-          <p class="muted" data-i18n="slsk_hint">Ultra-lightweight native C daemon (~2 MiB RAM) with on-disk index for 250–500 GB libraries.</p>
-          <div id="slsk-status-detail" class="kv">Loading...</div>
-          <div class="actions" style="margin-top:8px">
-            <button id="btn-slsk-rescan" type="button" class="btn sm" data-i18n="btn_slsk_rescan">Rescan Library</button>
-            <button id="btn-slsk-refresh" type="button" class="btn sm ghost" data-i18n="btn_refresh">Refresh</button>
+          <div class="card-h" data-i18n="slsk_search_title">Search Soulseek Network</div>
+          <form id="slsk-search-form" class="actions" style="margin-bottom:8px">
+            <input id="slsk-query" type="text" placeholder="Artist Album flac" style="flex:1;min-width:180px" required>
+            <button type="submit" class="btn primary sm" data-i18n="btn_slsk_search">Search</button>
+            <span id="slsk-search-msg" class="muted"></span>
+          </form>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead><tr><th data-i18n="col_name">File</th><th data-i18n="slsk_col_user">Peer</th><th data-i18n="col_size">Size</th><th data-i18n="slsk_col_qual">Quality</th><th data-i18n="col_actions">Action</th></tr></thead>
+              <tbody id="slsk-res-body"></tbody>
+            </table>
           </div>
         </div>
-        <form id="slsk-cfg-form" class="card">
-          <div class="card-h" data-i18n="slsk_cfg_title">Soulseek Connection &amp; Sharing</div>
-          <label class="row"><input id="slsk-en" type="checkbox"> <span data-i18n="slsk_enable">Enable Soulseek Daemon (korra-slskd)</span></label>
-          <label class="field"><span data-i18n="slsk_user">Username</span><input id="slsk-user" type="text" placeholder="soulseek_user"></label>
-          <label class="field"><span data-i18n="slsk_pass">Password</span><input id="slsk-pass" type="password" placeholder="Leave blank to keep saved"></label>
-          <label class="field"><span data-i18n="slsk_share">Shared Folder</span><input id="slsk-share" type="text" value="/mnt/data/Music"></label>
-          <label class="field"><span data-i18n="slsk_dl">Download Folder</span><input id="slsk-dl" type="text" value="/mnt/data/Downloads/Soulseek"></label>
-          <label class="field"><span data-i18n="slsk_inc">Incomplete Folder</span><input id="slsk-inc" type="text" value="/mnt/data/Downloads/Soulseek/.incomplete"></label>
-          <label class="field"><span data-i18n="slsk_port">Listen Port (forward on router for sharing)</span><input id="slsk-port" type="number" min="1024" max="65535" value="50300"></label>
-          <label class="field"><span data-i18n="slsk_slots">Upload Slots (0–8)</span><input id="slsk-slots" type="number" min="0" max="8" value="2"></label>
-          <label class="row"><input id="slsk-bat" type="checkbox" checked> <span data-i18n="slsk_pause_bat">Pause uploads on battery</span></label>
-          <button type="submit" class="btn primary sm" data-i18n="btn_slsk_save">Save &amp; Apply</button>
-          <span id="slsk-cfg-msg" class="muted"></span>
-        </form>
       </div>
-      <div class="card" style="margin-top:12px">
-        <div class="card-h" data-i18n="slsk_search_title">Search Soulseek Network</div>
-        <form id="slsk-search-form" class="actions" style="margin-bottom:8px">
-          <input id="slsk-query" type="text" placeholder="Artist Album flac" style="flex:1;min-width:180px" required>
-          <button type="submit" class="btn primary sm" data-i18n="btn_slsk_search">Search</button>
-          <span id="slsk-search-msg" class="muted"></span>
-        </form>
-        <table class="tbl">
-          <thead><tr><th data-i18n="col_name">File</th><th data-i18n="slsk_col_user">User</th><th data-i18n="col_size">Size</th><th data-i18n="slsk_col_qual">Quality</th><th data-i18n="col_actions">Action</th></tr></thead>
-          <tbody id="slsk-res-body"></tbody>
-        </table>
-      </div>
-      <div class="card" style="margin-top:12px">
-        <div class="card-h" style="display:flex;justify-content:space-between;align-items:center">
-          <span data-i18n="slsk_xfer_title">Downloads &amp; Uploads</span>
-          <button id="btn-slsk-clear" type="button" class="btn ghost sm" data-i18n="btn_slsk_clear">Clear Finished</button>
-        </div>
-        <table class="tbl">
-          <thead><tr><th data-i18n="slsk_col_dir">Dir</th><th data-i18n="col_name">File</th><th data-i18n="slsk_col_user">Peer</th><th data-i18n="slsk_col_prog">Progress</th><th data-i18n="col_actions">Action</th></tr></thead>
-          <tbody id="slsk-xfer-body"></tbody>
-        </table>
-      </div>
-      <div class="card" style="margin-top:12px">
-        <div class="card-h" style="display:flex;justify-content:space-between;align-items:center">
-          <span data-i18n="slsk_wish_title">Wishlist Search (Auto-Polling)</span>
-          <span id="slsk-wish-meta" class="muted"></span>
-        </div>
-        <form id="slsk-wish-form" class="actions" style="margin-bottom:8px">
-          <input id="slsk-wish-in" type="text" placeholder="Rare Album flac" style="flex:1;min-width:180px" required>
-          <button type="submit" class="btn primary sm" data-i18n="btn_slsk_wish_add">Add to Wishlist</button>
-        </form>
-        <div id="slsk-wish-list" class="kv"></div>
-        <div id="slsk-wish-hits-wrap" class="hidden" style="margin-top:10px">
-          <div id="slsk-wish-hits-hdr" class="muted" style="margin-bottom:6px"></div>
-          <table class="tbl">
-            <thead><tr><th data-i18n="col_name">File</th><th data-i18n="slsk_col_user">Peer</th><th data-i18n="col_size">Size</th><th data-i18n="slsk_col_qual">Quality</th><th data-i18n="col_actions">Action</th></tr></thead>
-            <tbody id="slsk-wish-hits-body"></tbody>
-          </table>
-        </div>
-      </div>
-      <div class="card" style="margin-top:12px">
-        <div class="card-h" style="display:flex;justify-content:space-between;align-items:center">
-          <span data-i18n="slsk_browse_title">Browse User Shares</span>
-          <span id="slsk-browse-meta" class="muted"></span>
-        </div>
-        <form id="slsk-browse-form" class="actions" style="margin-bottom:8px">
-          <input id="slsk-browse-user" type="text" placeholder="Username" style="max-width:220px" required>
-          <button type="submit" class="btn primary sm" data-i18n="btn_slsk_browse">Browse Shares</button>
-          <input id="slsk-browse-filter" type="text" placeholder="Filter files / folders..." style="flex:1;min-width:140px">
-        </form>
-        <table class="tbl">
-          <thead><tr><th data-i18n="col_name">Folder / File</th><th data-i18n="col_size">Size</th><th data-i18n="slsk_col_qual">Quality</th><th data-i18n="col_actions">Action</th></tr></thead>
-          <tbody id="slsk-browse-body"></tbody>
-        </table>
-      </div>
-      <div class="card" style="margin-top:12px">
-        <div class="card-h" data-i18n="slsk_pm_title">Private Messages (User-to-User)</div>
-        <div id="slsk-pm-log" class="kv" style="max-height:240px;overflow:auto;margin-bottom:8px"></div>
-        <form id="slsk-pm-form">
-          <label class="field"><span data-i18n="slsk_pm_user">Recipient Username</span><input id="slsk-pm-user" type="text" placeholder="username" required></label>
-          <div class="actions">
-            <input id="slsk-pm-msg" type="text" placeholder="Message..." style="flex:1" required>
-            <button type="submit" class="btn primary sm" data-i18n="btn_send">Send</button>
+
+      <div id="slsk-pane-downloads" class="subpanel">
+        <div class="card">
+          <div class="card-h" style="display:flex;justify-content:space-between;align-items:center">
+            <span data-i18n="slsk_dl_title">Downloads</span>
+            <button id="btn-slsk-clear" type="button" class="btn ghost sm" data-i18n="btn_slsk_clear">Clear Finished</button>
           </div>
-          <div id="slsk-pm-status" class="muted" style="margin-top:4px"></div>
-        </form>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead><tr><th data-i18n="col_name">File</th><th data-i18n="slsk_col_user">Peer</th><th data-i18n="slsk_col_prog">Progress</th><th data-i18n="col_actions">Action</th></tr></thead>
+              <tbody id="slsk-dl-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div id="slsk-pane-uploads" class="subpanel">
+        <div class="card">
+          <div class="card-h" style="display:flex;justify-content:space-between;align-items:center">
+            <span data-i18n="slsk_ul_title">Uploads</span>
+            <button id="btn-slsk-clear-ul" type="button" class="btn ghost sm" data-i18n="btn_slsk_clear">Clear Finished</button>
+          </div>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead><tr><th data-i18n="col_name">File</th><th data-i18n="slsk_col_user">Peer</th><th data-i18n="slsk_col_prog">Progress</th><th data-i18n="col_actions">Action</th></tr></thead>
+              <tbody id="slsk-ul-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div id="slsk-pane-browse" class="subpanel">
+        <div class="card">
+          <div class="card-h" style="display:flex;justify-content:space-between;align-items:center">
+            <span data-i18n="slsk_browse_title">Browse User Shares</span>
+            <span id="slsk-browse-meta" class="muted"></span>
+          </div>
+          <form id="slsk-browse-form" class="actions" style="margin-bottom:8px">
+            <input id="slsk-browse-user" type="text" placeholder="Username" style="max-width:220px" required>
+            <button type="submit" class="btn primary sm" data-i18n="btn_slsk_browse">Browse Shares</button>
+            <input id="slsk-browse-filter" type="text" placeholder="Filter files / folders..." style="flex:1;min-width:140px">
+          </form>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead><tr><th data-i18n="col_name">Folder / File</th><th data-i18n="col_size">Size</th><th data-i18n="slsk_col_qual">Quality</th><th data-i18n="col_actions">Action</th></tr></thead>
+              <tbody id="slsk-browse-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div id="slsk-pane-wishlist" class="subpanel">
+        <div class="card">
+          <div class="card-h" style="display:flex;justify-content:space-between;align-items:center">
+            <span data-i18n="slsk_wish_title">Wishlist Search (Auto-Polling)</span>
+            <span id="slsk-wish-meta" class="muted"></span>
+          </div>
+          <form id="slsk-wish-form" class="actions" style="margin-bottom:8px">
+            <input id="slsk-wish-in" type="text" placeholder="Rare Album flac" style="flex:1;min-width:180px" required>
+            <button type="submit" class="btn primary sm" data-i18n="btn_slsk_wish_add">Add to Wishlist</button>
+          </form>
+          <div id="slsk-wish-list" class="kv"></div>
+          <div id="slsk-wish-hits-wrap" class="hidden" style="margin-top:10px">
+            <div id="slsk-wish-hits-hdr" class="muted" style="margin-bottom:6px"></div>
+            <div class="table-wrap">
+              <table class="tbl">
+                <thead><tr><th data-i18n="col_name">File</th><th data-i18n="slsk_col_user">Peer</th><th data-i18n="col_size">Size</th><th data-i18n="slsk_col_qual">Quality</th><th data-i18n="col_actions">Action</th></tr></thead>
+                <tbody id="slsk-wish-hits-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="slsk-pane-messages" class="subpanel">
+        <div class="card">
+          <div class="card-h" data-i18n="slsk_pm_title">Private Messages (User-to-User)</div>
+          <div id="slsk-pm-log" class="kv" style="max-height:300px;overflow:auto;margin-bottom:8px"></div>
+          <form id="slsk-pm-form">
+            <label class="field"><span data-i18n="slsk_pm_user">Recipient Username</span><input id="slsk-pm-user" type="text" placeholder="username" required></label>
+            <div class="actions" style="margin-top:6px">
+              <input id="slsk-pm-msg" type="text" placeholder="Message..." style="flex:1" required>
+              <button type="submit" class="btn primary sm" data-i18n="btn_send">Send</button>
+            </div>
+            <div id="slsk-pm-status" class="muted" style="margin-top:4px"></div>
+          </form>
+        </div>
+      </div>
+
+      <div id="slsk-pane-settings" class="subpanel">
+        <div class="grid">
+          <div class="card">
+            <div class="card-h" data-i18n="slsk_status_title">Soulseek Status &amp; Shared Library</div>
+            <p class="muted" data-i18n="slsk_hint">Ultra-lightweight native C daemon (~2 MiB RAM) with on-disk index for 250–500 GB libraries.</p>
+            <div id="slsk-status-detail" class="kv">Loading...</div>
+            <div class="actions" style="margin-top:8px">
+              <button id="btn-slsk-rescan" type="button" class="btn sm" data-i18n="btn_slsk_rescan">Rescan Library</button>
+            </div>
+          </div>
+          <form id="slsk-cfg-form" class="card">
+            <div class="card-h" data-i18n="slsk_cfg_title">Soulseek Connection &amp; Sharing</div>
+            <label class="row"><input id="slsk-en" type="checkbox"> <span data-i18n="slsk_enable">Enable Soulseek Daemon (korra-slskd)</span></label>
+            <label class="field"><span data-i18n="slsk_user">Username</span><input id="slsk-user" type="text" placeholder="soulseek_user"></label>
+            <label class="field"><span data-i18n="slsk_pass">Password</span><input id="slsk-pass" type="password" placeholder="Leave blank to keep saved"></label>
+            <label class="field"><span data-i18n="slsk_share">Shared Folder</span><input id="slsk-share" type="text" value="/mnt/data/Music"></label>
+            <label class="field"><span data-i18n="slsk_dl">Download Folder</span><input id="slsk-dl" type="text" value="/mnt/data/Downloads/Soulseek"></label>
+            <label class="field"><span data-i18n="slsk_inc">Incomplete Folder</span><input id="slsk-inc" type="text" value="/mnt/data/Downloads/Soulseek/.incomplete"></label>
+            <label class="field"><span data-i18n="slsk_port">Listen Port (forward on router for sharing)</span><input id="slsk-port" type="number" min="1024" max="65535" value="50300"></label>
+            <label class="field"><span data-i18n="slsk_slots">Upload Slots (0–8)</span><input id="slsk-slots" type="number" min="0" max="8" value="2"></label>
+            <label class="row"><input id="slsk-bat" type="checkbox" checked> <span data-i18n="slsk_pause_bat">Pause uploads on battery</span></label>
+            <button type="submit" class="btn primary sm" data-i18n="btn_slsk_save">Save &amp; Apply</button>
+            <span id="slsk-cfg-msg" class="muted"></span>
+          </form>
+        </div>
       </div>
     </section>
 

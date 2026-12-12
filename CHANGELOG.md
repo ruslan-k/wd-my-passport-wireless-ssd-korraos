@@ -2,27 +2,22 @@
 
 All notable changes to KorraOS are documented here.
 
-## [1.0.5] — 2026-12-12 (Soulseek `.incomplete` Downloads, Wishlist Search, User Share Browsing & Private Messages)
+## [1.0.4] — 2026-12-12 (Native Lightweight Soulseek Daemon `korra-slskd` + Tabbed Web UI)
 
 ### Added
-- **Incomplete Downloads Directory (`/mnt/data/Downloads/Soulseek/.incomplete`):** Partial `.part` files now download into `<download_dir>/.incomplete` by default (configurable via `SLSK_INCOMPLETE_DIR`), resume via `uint64 FileOffset`, and move atomically into `<download_dir>` on completion (cleaning up empty `.incomplete` subdirectories).
-- **Wishlist Search (`WishlistSearch 103` + `WishlistInterval 104`):** Persistent wishlist queries saved in `0600` `/config/korraos/slsk/wishlist.conf`, automatically polled round-robin respecting the server's interval, with deduplicated per-item hit lists and 1-click downloads in Web UI (`/api/slsk/wishlist`, `/api/slsk/wishlist/results`).
-- **Browse & Download User Shares (`SharesRequest 4` → `SharesResponse 5`):** Click **Shares** on any user in search/wishlist results (or enter any username) to browse their shared folders & files, filter locally, download individual files, or click **Download Folder** to queue an entire album (`/api/slsk/browse`, `/api/slsk/download/dir`).
-- **User-to-User Private Messages (`MessageUser 22` + `MessageAcked 23`):** Direct PM-only chat between users (no public chat rooms) with automatic server ack, click-to-reply, and 1-click **PM** shortcut from search results (`/api/slsk/chat`, `/api/slsk/chat/pm`).
-- **Automated E2E Coverage:** Extended `tests/test_korra_slskd.py` and `tests/test_korra_webd.py` to test `.incomplete` download + 64 KiB resume + atomic move, Wishlist interval/search/persistence, user share browsing + folder download, and PM messaging end-to-end.
-
-## [1.0.4] — 2026-12-12 (Native Lightweight Soulseek Daemon `korra-slskd` + Web UI)
-
-### Added
-- **`korra-slskd` (Native C Soulseek P2P Daemon):** Ultra-lightweight event-driven C daemon (~50 KiB stripped ARMv7 binary, **~2 MiB RAM** even with a 20,000-file / ~500 GB FLAC library, zero extra Buildroot runtime dependencies beyond already-present `zlib`).
+- **`korra-slskd` (Native C Soulseek P2P Daemon):** Ultra-lightweight event-driven C daemon (`~69 KiB` stripped ARMv7 binary, **~0.7–2 MiB RAM** even with a 20,000-file / ~500 GB FLAC library, zero extra Buildroot runtime dependencies beyond already-present `zlib`).
 - **On-Disk Inverted Search Index & Streaming Shares:**
-  - Builds compact binary `shares.idx` + pre-compressed streaming `shares.zlib` in a forked worker process (100% of temporary scan RAM returned to OS on exit).
+  - Builds compact binary `shares.idx` + pre-compressed streaming `shares.zlib` in a forked worker process (100% of temporary scan RAM returned to OS on exit; 0 MiB RAM spike on `SharesRequest`).
   - Zero-dependency audio header parser for FLAC (`STREAMINFO`), MP3 (MPEG/Xing/VBRI), and WAV metadata.
-  - Sub-millisecond on-disk token search (`AND` + `-exclusions`), O(log N) exact virtual-path upload lookup (symlink & path-traversal immune), and 0 MiB RAM-spike streaming `SharesResponse`.
-  - Sets `AcceptChildren=0` (leaf node) and supports **battery-aware upload auto-pause** via `/run/korra-hwd.json`.
-- **Full Soulseek Wire Protocol:** Server Login (MD5), `SetWaitPort`, `SharedFoldersFiles`, `FileSearch`, `GetPeerAddress`, `ConnectToPeer`, `PierceFirewall`, `PeerInit`, `SharesRequest`/`SharesResponse`, `FileSearchResponse`, `QueueUpload`, `TransferRequest`/`TransferResponse`, and `F`-socket P2P transfers with `uint64` `.part` resume.
-- **Web UI & REST API (`/api/slsk/*`):** New **Soulseek P2P** tab (EN/RU) with status/RAM/index telemetry, connection & sharing settings (`0600` `/config/korraos/slsk/slsk.conf`, excluded from config backups, password never exposed via GET), live network search, 1-click downloads, and transfer queue/cancel controls.
-- **Automated Protocol E2E & 20K-File Scale Benchmark:** Added `tests/test_korra_slskd.py` (8 tests covering full mock Soulseek server/peer downloads with resume, uploads, battery pause, and 20,000-file scale benchmark) and wired into GitHub Actions CI.
+  - Sub-millisecond on-disk token search (`AND` + `-exclusions`), O(log N) exact virtual-path upload lookup (symlink & path-traversal immune), `AcceptChildren=0` leaf node, and **battery-aware upload auto-pause** via `/run/korra-hwd.json`.
+- **Full Soulseek Wire Protocol & `.incomplete` Downloads:**
+  - Server Login (MD5), `SetWaitPort`, `SharedFoldersFiles`, `FileSearch`, `GetPeerAddress`, `ConnectToPeer`, `PierceFirewall`, `PeerInit`, `SharesRequest`/`SharesResponse`, `FileSearchResponse`, `QueueUpload`, `TransferRequest`/`TransferResponse`, and P2P `F`-socket transfers with `uint64` `.part` resume.
+  - Partial downloads are stored in `/mnt/data/Downloads/Soulseek/.incomplete` by default (configurable via `SLSK_INCOMPLETE_DIR`) and moved atomically into the completed download folder on finish.
+- **Wishlist Search (`WishlistSearch 103` + `WishlistInterval 104`):** Persistent wishlist queries in `0600` `/config/korraos/slsk/wishlist.conf`, auto-polled round-robin respecting the server interval with deduplicated per-item hit lists.
+- **Browse & Download User Shares (`SharesRequest 4` → `SharesResponse 5`):** Browse any peer's shared folders/files directly from search/wishlist results (or by username), filter locally, download individual files, or queue an entire album via **Download Folder**.
+- **User-to-User Private Messages (`MessageUser 22` + `MessageAcked 23`):** Direct PM-only chat between users (no public chat rooms) with automatic server acknowledgement and 1-click **PM** from search results.
+- **Tabbed Soulseek Web UI & REST API (`/api/slsk/*`):** Dedicated **Soulseek P2P** section (EN/RU) with top status pills and 7 client-style sub-tabs (**Search**, **Downloads**, **Uploads**, **Browse Shares**, **Wishlist**, **Messages**, **Settings**) with live count badges. Credentials are stored in `0600` `/config/korraos/slsk/slsk.conf`, excluded from `/api/system/backup`, and never returned in `GET` responses.
+- **Automated Protocol E2E & 20K-File Scale Benchmark:** Added `tests/test_korra_slskd.py` (MD5 login, `.incomplete` + 64 KiB resume + atomic move, Wishlist Search, user share browse + Download Folder, PM recv/ack/send, upload, battery auto-pause, and 20,000-file scale benchmark) and wired into GitHub Actions CI.
 
 ## [1.0.3] — 2026-12-12 (SMB3 Enable/Disable Toggle)
 
