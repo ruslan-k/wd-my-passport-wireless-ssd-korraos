@@ -2,7 +2,7 @@
 
 All notable changes to KorraOS are documented here.
 
-## [1.0.9] — 2026-12-12 (Automatic Unclean-Shutdown & Manual EXT4 Filesystem Check)
+## [1.0.9] — 2026-12-12 (Automatic Unclean-Shutdown & Manual EXT4 Filesystem Check + Player & Files UX)
 
 ### Added
 - **Automatic Unclean-Shutdown Detection & Pre-Mount EXT4 Filesystem Check (`korra-fsck` + `e2fsck.conf` + Init Hooks):**
@@ -13,6 +13,14 @@ All notable changes to KorraOS are documented here.
 - **Storage Filesystem Check API & Web UI:**
   - Added `GET /api/storage/fsck` and `POST /api/storage/fsck` (`run_quick`, `run_full`, `schedule`, `unschedule`, `config`) to `korra-webd`.
   - Added **Filesystem Check & Unclean Shutdown Recovery (EXT4)** card in the **Storage** tab (EN/RU) with unclean-shutdown alert banner, 3-partition health table, auto-check toggle, **Quick Check Now**, **Full Deep Check**, **Schedule Check on Next Reboot**, and live 2-second auto-refreshing log viewer.
+- **File Manager Cut & Paste (`Files` Tab + Overwrite Protection):**
+  - Added **Cut (`✂`)** and **Paste (`📋`)** buttons next to Delete in the file list plus a toolbar **Paste here** button with cancel (`×`) for pasting into the current directory (including empty folders).
+  - Hardened `POST /api/files/move` in `korra-webd` with `lstat()` overwrite protection (`409 Conflict` / `target_exists`) and self-folder recursion guard in UI.
+
+### Changed
+- **Music Player Controls & Renamer Cleanup:**
+  - Added a cycling **Shuffle** button right after **Repeat** in the player transport bar (default **Off** → **Track Shuffle** icon → **Folder Shuffle** icon → **Off** without interrupting playback) and removed redundant top-bar shuffle buttons next to Rescan.
+  - Removed the `Move Soulseek downloads into /mnt/data/Music` option across Web UI and `korra-webd` so tag-based renaming always stays strictly inside each source root.
 
 ## [1.0.8] — 2026-12-12 (Hardware STM32F0 Battery Protection via TI BQ2419x NVDC Power Path)
 
