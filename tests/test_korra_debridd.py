@@ -49,6 +49,7 @@ class MockDebridState:
         self.nzb_uploads = 0
         self.magnet_submits = 0
         self.webdl_submits = 0
+        self.slow_cid = None
         self.items = {
             "101": {"kind": "torrents", "name": "Demo.Movie.2026", "file_id": "1",
                     "fname": "Demo.Movie.2026.mkv", "data": PAYLOAD_MAGNET},
@@ -58,6 +59,8 @@ class MockDebridState:
                     "fname": "Guide.epub", "data": PAYLOAD_NZB},
             "301": {"kind": "webdl", "name": "Hoster.Archive", "file_id": "4",
                     "fname": "Archive.zip", "data": PAYLOAD_WEBDL},
+            "302": {"kind": "webdl", "name": "Second.Hoster.File", "file_id": "5",
+                    "fname": "Second.zip", "data": PAYLOAD_WEBDL},
         }
 
 
@@ -150,7 +153,14 @@ def make_mock_handler(state: MockDebridState, port: int):
                 self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
-                self.wfile.write(data)
+                if state.slow_cid == cid:
+                    half = len(data) // 2
+                    self.wfile.write(data[:half])
+                    self.wfile.flush()
+                    time.sleep(1.2)
+                    self.wfile.write(data[half:])
+                else:
+                    self.wfile.write(data)
                 return
             self.send_error(404)
 
@@ -174,6 +184,9 @@ def make_mock_handler(state: MockDebridState, port: int):
                     return self._send_json(200, {"success": True, "data": {"usenetdownload_id": 201}})
                 return self._send_json(400, {"success": False, "detail": "bad_nzb"})
             if u.path == "/webdl/createwebdownload":
+                if b"https://gofile.io/d/Second" in body:
+                    state.webdl_submits += 1
+                    return self._send_json(200, {"success": True, "data": {"webdownload_id": 302}})
                 if b"https://gofile.io/" in body:
                     state.webdl_submits += 1
                     return self._send_json(200, {"success": True, "data": {"webdownload_id": 301}})
@@ -406,6 +419,44 @@ def main():
         out_web = Path(dl_default) / "Archive.zip"
         assert out_web.exists() and hashlib.sha256(out_web.read_bytes()).hexdigest() == hashlib.sha256(PAYLOAD_WEBDL).hexdigest()
         print("[PASS] T7: Web / file-hoster URL download via TorBox webdl API + SHA-256")
+
+        # T8: Parallel cloud submit/poll while SSD download is in progress (2-thread worker)
+        out_web.unlink()
+        state.slow_cid = "301"
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": dl_default,
+            "source": "https://gofile.io/d/DemoSlow",
+        }).encode())
+        assert st == 200
+        t6_id = json.loads(raw)["id"]
+        # Wait until t6 enters downloading state
+        for _ in range(30):
+            _, rt = http_req(web_port, "GET", "/api/debrid/tasks")
+            cur = [x for x in json.loads(rt)["tasks"] if x["id"] == t6_id]
+            if cur and cur[0]["state"] == "downloading":
+                break
+            time.sleep(0.05)
+        # Submit t7 while t6 is still downloading -> cloud_worker must process t7 to ready immediately!
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": dl_default,
+            "source": "https://gofile.io/d/Second",
+        }).encode())
+        assert st == 200
+        t7_id = json.loads(raw)["id"]
+        saw_parallel_ready = False
+        for _ in range(25):
+            _, rt = http_req(web_port, "GET", "/api/debrid/tasks")
+            by_id = {x["id"]: x for x in json.loads(rt)["tasks"]}
+            if by_id.get(t6_id, {}).get("state") == "downloading" and by_id.get(t7_id, {}).get("state") in ("cloud", "ready"):
+                saw_parallel_ready = True
+                break
+            time.sleep(0.05)
+        t6 = wait_task_done(web_port, t6_id)
+        t7 = wait_task_done(web_port, t7_id)
+        assert t6["state"] == "completed" and t7["state"] == "completed", (t6, t7)
+        assert saw_parallel_ready, "Expected second task to submit/cache in cloud while first task downloads to SSD!"
+        assert (Path(dl_default) / "Second.zip").exists()
+        print("[PASS] T8: 2-thread worker (parallel cloud submit/poll + FIFO SSD download)")
         print("ALL DEBRID TESTS PASSED")
     finally:
         for p in (webd_proc, debrid_proc):

@@ -1545,14 +1545,14 @@
   function renderDebridTasks(tasks) {
     const tb = $('debrid-dl-body');
     tb.textContent = '';
-    const rank = { downloading: 0, cloud: 1, submitting: 2, queued: 3, failed: 4, cancelled: 5, completed: 6 };
+    const rank = { downloading: 0, ready: 1, cloud: 2, submitting: 3, queued: 4, failed: 5, cancelled: 6, completed: 7 };
     const list = (tasks || []).slice().sort((a, b) => {
       const ra = rank[a.state] ?? 9, rb = rank[b.state] ?? 9;
       if (ra !== rb) return ra - rb;
-      return ra <= 3 ? (a.id || 0) - (b.id || 0) : (b.id || 0) - (a.id || 0);
+      return ra <= 4 ? (a.id || 0) - (b.id || 0) : (b.id || 0) - (a.id || 0);
     });
     const runCnt = list.filter((t) => ['submitting', 'cloud', 'downloading'].includes(t.state)).length;
-    const qCnt = list.filter((t) => t.state === 'queued').length;
+    const qCnt = list.filter((t) => t.state === 'queued' || t.state === 'ready').length;
     const activeCnt = runCnt + qCnt;
     const doneCnt = list.filter((t) => t.state === 'completed').length;
     $('debrid-badge-dl').textContent = activeCnt ? String(activeCnt) : '';
@@ -1608,6 +1608,10 @@
         label = `${tr('Downloading', 'Скачивание')} ${pct}% · ${fmtBytes(t.done)}/${fmtBytes(t.size)}`
           + (t.speed > 0 ? ` · ${fmtBytes(t.speed)}/s` : '')
           + (eta ? ` · ${eta}` : '');
+      } else if (t.state === 'ready') {
+        pct = 100;
+        label = `${tr('Ready in cloud — SSD queue', 'Готово в облаке — очередь SSD')}${t.queue_pos > 0 ? ` #${t.queue_pos}` : ''}`
+          + (t.size > 0 ? ` · ${fmtBytes(t.size)}` : '');
       } else if (t.state === 'cloud') {
         pct = Math.max(0, Math.min(100, t.cloud_pct || 0));
         label = `${tr('Debrid cloud', 'Облако Debrid')} (${t.cloud_state || 'caching'}) ${pct}%`;
@@ -1626,7 +1630,7 @@
       lDiv.style.fontSize = '12.5px';
       lDiv.textContent = label;
       tdP.appendChild(lDiv);
-      if (['queued', 'submitting', 'cloud', 'downloading', 'completed'].includes(t.state)) {
+      if (['queued', 'submitting', 'cloud', 'ready', 'downloading', 'completed'].includes(t.state)) {
         const bar = document.createElement('div');
         bar.className = 't-bar';
         const fill = document.createElement('div');

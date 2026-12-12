@@ -74,6 +74,7 @@ typedef enum {
     DT_QUEUED = 0,
     DT_SUBMITTING,
     DT_CLOUD,
+    DT_READY,
     DT_DOWNLOADING,
     DT_COMPLETED,
     DT_FAILED,
@@ -111,7 +112,17 @@ typedef struct {
     time_t       created_at;
     time_t       updated_at;
     time_t       next_poll_at;
+    cloud_file_t *ready_files;
+    size_t       ready_nfiles;
 } debrid_task_t;
+
+static void task_free_files(debrid_task_t *t) {
+    if (t && t->ready_files) {
+        free(t->ready_files);
+        t->ready_files = NULL;
+        t->ready_nfiles = 0;
+    }
+}
 
 typedef struct {
     char cfg_path[512];
@@ -1462,7 +1473,7 @@ static void download_cloud_files(int task_idx, const char *key, cloud_file_t *fi
     pthread_mutex_unlock(&g_mu);
 }
 
-static void *worker_loop(void *arg) {
+static void *cloud_worker(void *arg) {
     (void)arg;
     while (!g_stop) {
         time_t now = time(NULL);
@@ -1472,24 +1483,30 @@ static void *worker_loop(void *arg) {
 
         pthread_mutex_lock(&g_mu);
         int best_id = 0x7fffffff;
-        for (int i = 0; i < MAX_TASKS; i++) {
-            if (!g_tasks[i].used) continue;
-            bool ready = (g_tasks[i].state == DT_QUEUED ||
-                         (g_tasks[i].state == DT_CLOUD && now >= g_tasks[i].next_poll_at));
-            if (ready && g_tasks[i].id < best_id) {
-                best_id = g_tasks[i].id;
-                work_idx = i;
+        /* Prefer submitting newly queued tasks immediately, then poll cloud tasks whose timer elapsed */
+        for (int pass = 0; pass < 2 && work_idx < 0; pass++) {
+            for (int i = 0; i < MAX_TASKS; i++) {
+                if (!g_tasks[i].used) continue;
+                bool match = (pass == 0)
+                    ? (g_tasks[i].state == DT_QUEUED)
+                    : (g_tasks[i].state == DT_CLOUD && now >= g_tasks[i].next_poll_at);
+                if (match && g_tasks[i].id < best_id) {
+                    best_id = g_tasks[i].id;
+                    work_idx = i;
+                }
             }
         }
         if (work_idx >= 0) {
             snap = g_tasks[work_idx];
+            snap.ready_files = NULL;
+            snap.ready_nfiles = 0;
             snprintf(key, sizeof(key), "%s", g_cfg.keys[snap.prov]);
             if (g_tasks[work_idx].state == DT_QUEUED) g_tasks[work_idx].state = DT_SUBMITTING;
         }
         pthread_mutex_unlock(&g_mu);
 
         if (work_idx < 0) {
-            usleep(400000);
+            usleep(300000);
             continue;
         }
 
@@ -1531,15 +1548,31 @@ static void *worker_loop(void *arg) {
             char err[160] = "";
             int prc = files ? poll_cloud_task(&snap, key, files, &nfiles, err, sizeof(err)) : -1;
             if (prc == 1 && nfiles > 0) {
+                /* Shrink heap buffer to exact file count while waiting for SSD download slot */
+                cloud_file_t *shrunk = realloc(files, nfiles * sizeof(cloud_file_t));
+                if (shrunk) files = shrunk;
+                uint64_t sum_sz = 0;
+                for (size_t i = 0; i < nfiles; i++) sum_sz += files[i].size;
+                bool handed_off = false;
                 pthread_mutex_lock(&g_mu);
-                if (g_tasks[work_idx].used) {
+                if (g_tasks[work_idx].used && !g_tasks[work_idx].cancel_req) {
+                    task_free_files(&g_tasks[work_idx]);
                     if (snap.name[0]) snprintf(g_tasks[work_idx].name, sizeof(g_tasks[work_idx].name), "%s", snap.name);
                     g_tasks[work_idx].cloud_pct = 100;
                     snprintf(g_tasks[work_idx].cloud_state, sizeof(g_tasks[work_idx].cloud_state), "ready");
+                    if (sum_sz > 0) g_tasks[work_idx].total_bytes = sum_sz;
+                    g_tasks[work_idx].files_total = (int)nfiles;
+                    g_tasks[work_idx].ready_files = files;
+                    g_tasks[work_idx].ready_nfiles = nfiles;
+                    g_tasks[work_idx].state = DT_READY;
+                    g_tasks[work_idx].updated_at = time(NULL);
+                    handed_off = true;
                 }
                 pthread_mutex_unlock(&g_mu);
-                dlog("Task #%d ready on %s (%zu file(s)) -> downloading to %s", snap.id, g_provs[snap.prov].name, nfiles, snap.dest_dir);
-                download_cloud_files(work_idx, key, files, nfiles);
+                if (handed_off) {
+                    dlog("Task #%d ready on %s (%zu file(s)) -> queued for SSD (%s)", snap.id, g_provs[snap.prov].name, nfiles, snap.dest_dir);
+                    files = NULL;
+                }
             } else if (prc < 0) {
                 pthread_mutex_lock(&g_mu);
                 if (g_tasks[work_idx].used) {
@@ -1567,6 +1600,49 @@ static void *worker_loop(void *arg) {
     return NULL;
 }
 
+static void *dl_worker(void *arg) {
+    (void)arg;
+    while (!g_stop) {
+        int work_idx = -1;
+        cloud_file_t *files = NULL;
+        size_t nfiles = 0;
+        char key[256] = "";
+        int tid = 0;
+        prov_id_t prov = PROV_TORBOX;
+        char dest_dir[512] = "";
+
+        pthread_mutex_lock(&g_mu);
+        int best_id = 0x7fffffff;
+        for (int i = 0; i < MAX_TASKS; i++) {
+            if (g_tasks[i].used && g_tasks[i].state == DT_READY && g_tasks[i].ready_files && g_tasks[i].id < best_id) {
+                best_id = g_tasks[i].id;
+                work_idx = i;
+            }
+        }
+        if (work_idx >= 0) {
+            files = g_tasks[work_idx].ready_files;
+            nfiles = g_tasks[work_idx].ready_nfiles;
+            g_tasks[work_idx].ready_files = NULL;
+            g_tasks[work_idx].ready_nfiles = 0;
+            g_tasks[work_idx].state = DT_DOWNLOADING;
+            tid = g_tasks[work_idx].id;
+            prov = g_tasks[work_idx].prov;
+            snprintf(key, sizeof(key), "%s", g_cfg.keys[prov]);
+            snprintf(dest_dir, sizeof(dest_dir), "%s", g_tasks[work_idx].dest_dir);
+        }
+        pthread_mutex_unlock(&g_mu);
+
+        if (work_idx < 0 || !files) {
+            usleep(300000);
+            continue;
+        }
+        dlog("Starting SSD download for task #%d (%s, %zu file(s)) -> %s", tid, g_provs[prov].name, nfiles, dest_dir);
+        download_cloud_files(work_idx, key, files, nfiles);
+        free(files);
+    }
+    return NULL;
+}
+
 /* ---- Control Socket IPC ---- */
 
 static const char *task_state_str(task_state_t s) {
@@ -1574,6 +1650,7 @@ static const char *task_state_str(task_state_t s) {
         case DT_QUEUED:      return "queued";
         case DT_SUBMITTING:  return "submitting";
         case DT_CLOUD:       return "cloud";
+        case DT_READY:       return "ready";
         case DT_DOWNLOADING: return "downloading";
         case DT_COMPLETED:   return "completed";
         case DT_FAILED:      return "failed";
@@ -1611,7 +1688,7 @@ static void handle_cmd(int cfd, char *cmd) {
         int active_cnt = 0;
         for (int i = 0; i < MAX_TASKS; i++) {
             if (g_tasks[i].used && (g_tasks[i].state == DT_QUEUED || g_tasks[i].state == DT_SUBMITTING ||
-                g_tasks[i].state == DT_CLOUD || g_tasks[i].state == DT_DOWNLOADING)) active_cnt++;
+                g_tasks[i].state == DT_CLOUD || g_tasks[i].state == DT_READY || g_tasks[i].state == DT_DOWNLOADING)) active_cnt++;
         }
         snprintf(buf, sizeof(buf),
             "{\"ok\":true,\"active\":\"%s\",\"download_dir\":\"%s\",\"incomplete_dir\":\"%s\","
@@ -1653,10 +1730,10 @@ static void handle_cmd(int cfd, char *cmd) {
             const debrid_task_t *t = &g_tasks[i];
             if (!t->used) continue;
             int qpos = 0;
-            if (t->state == DT_QUEUED) {
+            if (t->state == DT_QUEUED || t->state == DT_READY) {
                 qpos = 1;
                 for (int j = 0; j < MAX_TASKS; j++) {
-                    if (g_tasks[j].used && g_tasks[j].state == DT_QUEUED && g_tasks[j].id < t->id) qpos++;
+                    if (g_tasks[j].used && g_tasks[j].state == t->state && g_tasks[j].id < t->id) qpos++;
                 }
             }
             char en[520], ed[600], ec[128], ee[320], ef[520], row[2600];
@@ -1755,10 +1832,12 @@ static void handle_cmd(int cfd, char *cmd) {
             if (g_tasks[i].used && g_tasks[i].id == id) {
                 found = true;
                 if (g_tasks[i].state == DT_COMPLETED || g_tasks[i].state == DT_FAILED || g_tasks[i].state == DT_CANCELLED) {
+                    task_free_files(&g_tasks[i]);
                     g_tasks[i].used = false;
                 } else {
                     g_tasks[i].cancel_req = true;
-                    if (g_tasks[i].state == DT_QUEUED || g_tasks[i].state == DT_CLOUD) {
+                    if (g_tasks[i].state == DT_QUEUED || g_tasks[i].state == DT_CLOUD || g_tasks[i].state == DT_READY) {
+                        task_free_files(&g_tasks[i]);
                         g_tasks[i].state = DT_CANCELLED;
                         snprintf(g_tasks[i].error, sizeof(g_tasks[i].error), "cancelled");
                     }
@@ -1794,7 +1873,7 @@ static void handle_cmd(int cfd, char *cmd) {
             bool match = failed_only
                 ? (g_tasks[i].state == DT_FAILED || g_tasks[i].state == DT_CANCELLED)
                 : (g_tasks[i].state == DT_COMPLETED);
-            if (match) g_tasks[i].used = false;
+            if (match) { task_free_files(&g_tasks[i]); g_tasks[i].used = false; }
         }
         pthread_mutex_unlock(&g_mu);
         sb_add(&out, &olen, &ocap, "{\"ok\":true}\n");
@@ -1913,9 +1992,16 @@ int main(int argc, char **argv) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 512 * 1024);
-    pthread_t wtid;
-    if (pthread_create(&wtid, &attr, worker_loop, NULL) != 0) {
-        perror("pthread_create");
+    pthread_t ctid, dtid;
+    if (pthread_create(&ctid, &attr, cloud_worker, NULL) != 0) {
+        perror("pthread_create cloud_worker");
+        close(g_ctrl_fd);
+        return 1;
+    }
+    if (pthread_create(&dtid, &attr, dl_worker, NULL) != 0) {
+        perror("pthread_create dl_worker");
+        g_stop = 1;
+        pthread_join(ctid, NULL);
         close(g_ctrl_fd);
         return 1;
     }
@@ -1947,7 +2033,9 @@ int main(int argc, char **argv) {
         }
     }
 
-    pthread_join(wtid, NULL);
+    pthread_join(ctid, NULL);
+    pthread_join(dtid, NULL);
+    for (int i = 0; i < MAX_TASKS; i++) task_free_files(&g_tasks[i]);
     close(g_ctrl_fd);
     unlink(g_cfg.sock_path);
     dhttp_global_cleanup();
