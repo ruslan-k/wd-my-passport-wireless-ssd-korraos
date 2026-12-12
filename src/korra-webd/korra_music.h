@@ -124,7 +124,7 @@ void korra_music_format_relpath(const korra_track_t *t, const char *dir_fmt, con
    Returns true on success, writing old_rel and new_rel. */
 bool korra_music_rename_track(const char *root0, const char *root1, const char *cache_dir,
                               const char *track_id, const char *dir_fmt, const char *file_fmt,
-                              bool move_to_music_root, bool preview_only,
+                              bool preview_only,
                               char *old_rel_out, size_t osz, char *new_rel_out, size_t nsz,
                               char *err_out, size_t esz);
 

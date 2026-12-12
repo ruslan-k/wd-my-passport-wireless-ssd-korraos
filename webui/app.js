@@ -76,7 +76,6 @@
       debrid_logs_title: 'Debrid Daemon Logs (korra-debridd)',
       btn_books_upload: 'Upload Book', btn_books_rescan: 'Rescan', btn_books_settings: 'OPDS & Settings',
       btn_music_shuf_t: 'Shuffle Tracks', btn_music_shuf_f: 'Shuffle Folders',
-      music_shuf_opt_track: 'Random Track', music_shuf_opt_folder: 'Random Folder',
       music_nothing: 'Select a track or shuffle your library', btn_music_edit_tags: 'Edit Tags',
       music_tab_folders: 'Albums & Folders', music_tab_tracks: 'All Tracks', music_tab_tags: 'Tag Editor & Rename',
       btn_back: '← Back', btn_play_folder: '▶ Play Folder', btn_tag_album: '✎ Tag / Rename Album',
@@ -90,7 +89,6 @@
       music_f_genre: 'Genre', music_f_year: 'Year', music_f_track: 'Track #', music_f_disc: 'Disc #',
       music_f_cover: 'Cover Art URL (optional — fetches & embeds into file)', btn_music_save_tags: 'Save Tags to File',
       music_ren_hdr: 'Rename Files & Folders by Tags', music_dir_fmt: 'Folder Format', music_file_fmt: 'File Format',
-      music_move_to_music: 'Move Soulseek downloads into /mnt/data/Music',
       btn_music_preview: 'Preview Rename', btn_music_rename: 'Rename Now',
       music_cfg_title: 'Music Library Folders & Rename Format',
       music_cfg_hint: 'Hidden files and folders (.*) are always excluded. Placeholders: {artist}, {album_artist}, {album}, {title}, {year}, {track}, {track:02d}, {disc}, {genre}.',
@@ -182,7 +180,6 @@
       debrid_logs_title: 'Логи демона (korra-debridd)',
       btn_books_upload: 'Загрузить книгу', btn_books_rescan: 'Пересканировать', btn_books_settings: 'OPDS и настройки',
       btn_music_shuf_t: 'Шафл по трекам', btn_music_shuf_f: 'Шафл по папкам',
-      music_shuf_opt_track: 'Рандомный трек', music_shuf_opt_folder: 'Рандомная папка',
       music_nothing: 'Выберите трек или включите шафл по библиотеке', btn_music_edit_tags: 'Теги',
       music_tab_folders: 'Папки и альбомы', music_tab_tracks: 'Все треки', music_tab_tags: 'Теги и переименование',
       btn_back: '← Назад', btn_play_folder: '▶ Играть папку', btn_tag_album: '✎ Теги / Переименовать альбом',
@@ -196,7 +193,6 @@
       music_f_genre: 'Жанр', music_f_year: 'Год', music_f_track: 'Трек №', music_f_disc: 'Диск №',
       music_f_cover: 'URL обложки (опционально — скачает и вошьёт в файл)', btn_music_save_tags: 'Сохранить теги',
       music_ren_hdr: 'Переименование файлов и папок по тегам', music_dir_fmt: 'Формат папок', music_file_fmt: 'Формат файла',
-      music_move_to_music: 'Перенести треки из Soulseek в /mnt/data/Music',
       btn_music_preview: 'Предпросмотр', btn_music_rename: 'Переименовать',
       music_cfg_title: 'Папки музыкальной библиотеки и шаблон имён',
       music_cfg_hint: 'Скрытые файлы и папки (.*) всегда исключаются. Плейсхолдеры: {artist}, {album_artist}, {album}, {title}, {year}, {track}, {track:02d}, {disc}, {genre}.',
@@ -2087,16 +2083,22 @@
     b.onclick = () => switchMusicTab(b.dataset.musicTab);
   });
 
+  const SHUF_SVG_BASE = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 3 21 3 21 8"></polyline><line x1="4" y1="20" x2="21" y2="3"></line><polyline points="21 16 21 21 16 21"></polyline><line x1="15" y1="15" x2="21" y2="21"></line><line x1="4" y1="4" x2="9" y2="9"></line></svg>';
+  const SHUF_SVG_TRACK = `${SHUF_SVG_BASE}<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>`;
+  const SHUF_SVG_FOLDER = `${SHUF_SVG_BASE}<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>`;
+
   function updateShuffleButtons() {
     $('btn-music-shuf-tracks').classList.toggle('active-toggle', musicShuffleMode === 'tracks');
     $('btn-music-shuf-folders').classList.toggle('active-toggle', musicShuffleMode === 'folders');
     const shufBtn = $('btn-music-shuffle');
     shufBtn.classList.toggle('active-toggle', musicShuffleMode !== 'off');
+    shufBtn.innerHTML = musicShuffleMode === 'tracks' ? SHUF_SVG_TRACK
+      : (musicShuffleMode === 'folders' ? SHUF_SVG_FOLDER : SHUF_SVG_BASE);
     shufBtn.title = musicShuffleMode === 'tracks'
-      ? tr('Shuffle: Random Track (click to turn off)', 'Шафл: рандомный трек (нажмите для отключения)')
+      ? tr('Shuffle: Tracks (click for Folders)', 'Шафл: треки (нажмите для папок)')
       : (musicShuffleMode === 'folders'
-        ? tr('Shuffle: Random Folder (click to turn off)', 'Шафл: рандомная папка (нажмите для отключения)')
-        : tr('Shuffle', 'Шафл'));
+        ? tr('Shuffle: Folders (click to turn off)', 'Шафл: папки (нажмите для отключения)')
+        : tr('Shuffle: Off (click for Tracks)', 'Шафл: выкл (нажмите для треков)'));
     const qPill = $('music-pill-q');
     if (musicQueue.length > 0 && musicIdx >= 0) {
       qPill.classList.remove('hidden');
@@ -2199,12 +2201,7 @@
   };
   $('btn-music-repeat').classList.add('active-toggle');
 
-  function closeMusicShuffleMenu() {
-    $('music-shuf-menu').classList.add('hidden');
-    $('btn-music-shuffle').setAttribute('aria-expanded', 'false');
-  }
   async function stopMusicShuffle() {
-    closeMusicShuffleMenu();
     const cur = musicQueue[musicIdx];
     musicShuffleMode = 'off';
     if (cur && musicSavedQueue.length) {
@@ -2245,34 +2242,13 @@
       playMusicAt(0);
     }
   }
-  $('btn-music-shuffle').onclick = (ev) => {
-    ev.stopPropagation();
-    if (musicShuffleMode !== 'off') {
-      stopMusicShuffle();
-      return;
-    }
-    const menu = $('music-shuf-menu');
-    const willOpen = menu.classList.contains('hidden');
-    menu.classList.toggle('hidden', !willOpen);
-    $('btn-music-shuffle').setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+  $('btn-music-shuffle').onclick = () => {
+    if (musicShuffleMode === 'off') startMusicShuffle('tracks');
+    else if (musicShuffleMode === 'tracks') startMusicShuffle('folders');
+    else stopMusicShuffle();
   };
-  document.querySelectorAll('#music-shuf-menu .music-shuf-opt').forEach((btn) => {
-    btn.onclick = (ev) => {
-      ev.stopPropagation();
-      const mode = btn.dataset.shufMode;
-      closeMusicShuffleMenu();
-      startMusicShuffle(mode);
-    };
-  });
-  document.addEventListener('click', (ev) => {
-    const wrap = $('music-shuf-wrap');
-    if (wrap && !wrap.contains(ev.target)) closeMusicShuffleMenu();
-  });
-  document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape') closeMusicShuffleMenu();
-  });
-  $('btn-music-shuf-tracks').onclick = () => { closeMusicShuffleMenu(); startMusicShuffle('tracks'); };
-  $('btn-music-shuf-folders').onclick = () => { closeMusicShuffleMenu(); startMusicShuffle('folders'); };
+  $('btn-music-shuf-tracks').onclick = () => startMusicShuffle('tracks');
+  $('btn-music-shuf-folders').onclick = () => startMusicShuffle('folders');
   updateShuffleButtons();
 
   function updateFmtExample() {
@@ -2668,7 +2644,6 @@
     const payload = {
       dir_fmt: $('mr-dir-fmt').value.trim(),
       file_fmt: $('mr-file-fmt').value.trim(),
-      move_to_music: $('mr-move-music').checked ? 1 : 0,
       preview: preview ? 1 : 0,
     };
     if (musicEditTarget.type === 'track') payload.id = musicEditTarget.track.id;

@@ -1647,7 +1647,7 @@ static void prune_empty_parents(const char *dir_path, const char *stop_root) {
 
 bool korra_music_rename_track(const char *root0, const char *root1, const char *cache_dir,
                               const char *track_id, const char *dir_fmt, const char *file_fmt,
-                              bool move_to_music_root, bool preview_only,
+                              bool preview_only,
                               char *old_rel_out, size_t osz, char *new_rel_out, size_t nsz,
                               char *err_out, size_t esz) {
     if (err_out && esz) err_out[0] = '\0';
@@ -1657,8 +1657,8 @@ bool korra_music_rename_track(const char *root0, const char *root1, const char *
         return false;
     }
     const char *src_root = (t.root_idx == 1) ? root1 : root0;
-    uint8_t dst_root_idx = move_to_music_root ? 0 : t.root_idx;
-    const char *dst_root = (dst_root_idx == 1) ? root1 : root0;
+    uint8_t dst_root_idx = t.root_idx;
+    const char *dst_root = src_root;
     if (!src_root || !dst_root) { snprintf(err_out, esz, "root_missing"); return false; }
 
     char new_rel[512];

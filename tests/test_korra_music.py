@@ -644,12 +644,11 @@ def main():
         assert all(t["genre"] == "French House" for t in dp_after)
         print("  [PASS] T5: MP3 ID3v2.4 & FLAC Vorbis tag write, cover embed, batch folder edit, rescan verify")
 
-        # T6: Tag-based rename preview + execute (moving Soulseek FLAC into Music/)
+        # T6: Tag-based rename preview + execute (in-place within Soulseek root)
         st, _, raw = req(web_port, "POST", "/api/music/rename", {
             "id": flac_after["id"],
             "dir_fmt": "{album_artist}/{year} - {album}",
             "file_fmt": "{track:02d} - {title}",
-            "move_to_music": 1,
             "preview": 1,
         })
         assert st == 200
@@ -663,13 +662,12 @@ def main():
             "id": flac_after["id"],
             "dir_fmt": "{album_artist}/{year} - {album}",
             "file_fmt": "{track:02d} - {title}",
-            "move_to_music": 1,
             "preview": 0,
         })
         assert st == 200
         ex = json.loads(raw)
         assert ex["renamed"] == 1 and ex["items"][0]["ok"] is True
-        dst_path = os.path.join(music_dir, expected_rel)
+        dst_path = os.path.join(slsk_dir, expected_rel)
         assert os.path.exists(dst_path) and not os.path.exists(flac_path)
 
         # Rename the remaining MP3 in Soulseek/Incoming -> old empty Incoming dir gets pruned!
@@ -678,19 +676,18 @@ def main():
             "id": slsk_mp3["id"],
             "dir_fmt": "{album_artist}/{year} - {album}",
             "file_fmt": "{track:02d} - {title}",
-            "move_to_music": 1,
             "preview": 0,
         })
         assert st == 200 and json.loads(raw)["renamed"] == 1
         assert not os.path.exists(os.path.join(slsk_dir, "Incoming")), "Empty old dir should be pruned!"
 
-        # Streaming moved FLAC works immediately from updated index
+        # Streaming renamed FLAC works immediately from updated index
         st, _, raw = req(web_port, "GET", "/api/music/tracks?q=Xtal")
         moved = json.loads(raw)["tracks"][0]
-        assert moved["root"] == 0 and moved["rel_path"] == expected_rel
+        assert moved["root"] == 1 and moved["rel_path"] == expected_rel
         st, hdrs, body = req(web_port, "GET", f"/api/music/stream?id={moved['id']}")
         assert st == 200 and hdrs["content-type"] == "audio/flac" and body == new_flac
-        print("  [PASS] T6: Tag-based rename preview, execute, move to Music, empty dir prune, live stream")
+        print("  [PASS] T6: Tag-based rename preview, execute, empty dir prune, live stream")
 
         # T7: Security — music.conf is 0600 and excluded from system backup
         mconf = os.path.join(cfg_dir, "music", "music.conf")

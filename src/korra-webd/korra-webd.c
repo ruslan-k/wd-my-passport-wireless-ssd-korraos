@@ -3590,9 +3590,8 @@ static void handle_music_rename(int fd, const char *body) {
     (void)json_get_str(body, "folder_id", fid, sizeof(fid));
     if (!json_get_str(body, "dir_fmt", dir_fmt, sizeof(dir_fmt))) snprintf(dir_fmt, sizeof(dir_fmt), "%s", c.dir_fmt);
     if (!json_get_str(body, "file_fmt", file_fmt, sizeof(file_fmt)) || !file_fmt[0]) snprintf(file_fmt, sizeof(file_fmt), "%s", c.file_fmt);
-    long preview = 1, move_to_music = 0;
+    long preview = 1;
     (void)json_get_int(body, "preview", &preview);
-    (void)json_get_int(body, "move_to_music", &move_to_music);
 
     if (strlen(id) != 16 && strlen(fid) != 16) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_id_or_folder\"}");
@@ -3622,7 +3621,7 @@ static void handle_music_rename(int fd, const char *body) {
     for (size_t i = 0; i < got; i++) {
         char old_r[512] = "", new_r[512] = "", err[128] = "";
         bool ok = korra_music_rename_track(c.music_dir, c.slsk_dir, cache_dir, tracks[i].id,
-                                           dir_fmt, file_fmt, move_to_music != 0, preview != 0,
+                                           dir_fmt, file_fmt, preview != 0,
                                            old_r, sizeof(old_r), new_r, sizeof(new_r), err, sizeof(err));
         if (ok && !preview) renamed++;
         char eo[1040], en[1040], ee[200], row[2400];
