@@ -42,6 +42,7 @@
 #include <gnutls/x509.h>
 #endif
 #include "korra_books.h"
+#include "korra_music.h"
 
 #define MAX_REQ_HDR   16384
 #define IO_BUF_SZ     65536
@@ -80,6 +81,7 @@ static char g_cfg_dir[512]    = "/config/korraos";
 static char g_hwd_state[512]  = "/run/korra-hwd.json";
 static char g_hwd_sock[104]   = "/run/korra-hwd.sock";
 static char g_debrid_sock[104]= "/run/korra-debridd.sock";
+static char g_music_api_base[256] = "";
 static bool g_no_auth              = false;
 static bool g_tls_ready            = false;
 static bool g_force_https          = false;
@@ -288,7 +290,33 @@ static bool json_get_str(const char *json, const char *key, char *out, size_t os
     p++;
     size_t j = 0;
     while (*p && *p != '"' && j + 1 < osz) {
-        if (*p == '\\' && p[1]) p++;
+        if (*p == '\\' && p[1]) {
+            p++;
+            if (*p == 'u' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2]) &&
+                isxdigit((unsigned char)p[3]) && isxdigit((unsigned char)p[4])) {
+                char hex[5] = { p[1], p[2], p[3], p[4], '\0' };
+                unsigned int cp = (unsigned int)strtoul(hex, NULL, 16);
+                p += 5;
+                if (cp < 0x80) {
+                    if (j + 1 < osz) out[j++] = (char)cp;
+                } else if (cp < 0x800) {
+                    if (j + 2 < osz) {
+                        out[j++] = (char)(0xC0 | (cp >> 6));
+                        out[j++] = (char)(0x80 | (cp & 0x3F));
+                    }
+                } else {
+                    if (j + 3 < osz) {
+                        out[j++] = (char)(0xE0 | (cp >> 12));
+                        out[j++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                        out[j++] = (char)(0x80 | (cp & 0x3F));
+                    }
+                }
+                continue;
+            }
+            if (*p == 'n') { out[j++] = '\n'; p++; continue; }
+            if (*p == 'r') { out[j++] = '\r'; p++; continue; }
+            if (*p == 't') { out[j++] = '\t'; p++; continue; }
+        }
         out[j++] = *p++;
     }
     out[j] = '\0';
@@ -1356,10 +1384,10 @@ static void handle_system_backup(int fd) {
     fchmod(tfd, 0600);
     close(tfd);
 
-    /* Exclude private host keys, TLS private keys, Soulseek & Debrid credentials, password hashes, Samba secret DB, and OTA staging */
+    /* Exclude private host keys, TLS private keys, Soulseek/Debrid/Music credentials, password hashes, Samba secret DB, and OTA staging */
     char *argv[] = {
         "/bin/sh", "-c",
-        "umask 077; tar -cf - -C \"$1\" --exclude=ota --exclude=tls --exclude=slsk --exclude=debrid --exclude=books/kosync_users.conf --exclude=dropbear --exclude=samba --exclude=auth.hash --exclude=.auth.hash.tmp --exclude=msg.sock . 2>/dev/null | gzip -c > \"$2\"",
+        "umask 077; tar -cf - -C \"$1\" --exclude=ota --exclude=tls --exclude=slsk --exclude=debrid --exclude=music --exclude=books/kosync_users.conf --exclude=dropbear --exclude=samba --exclude=auth.hash --exclude=.auth.hash.tmp --exclude=msg.sock . 2>/dev/null | gzip -c > \"$2\"",
         "_", g_cfg_dir, tmp, NULL
     };
     char dummy[64];
@@ -2939,6 +2967,631 @@ static void handle_books_delete(int fd, const char *body) {
     send_json(fd, 200, "OK", "{\"ok\":true}");
 }
 
+/* ---- Music Player, Tag Editor, Online Lookup & Renamer (/api/music/...) ---- */
+
+typedef struct {
+    char music_dir[256];
+    char slsk_dir[256];
+    char dir_fmt[192];
+    char file_fmt[128];
+    char discogs_token[192];
+} web_music_cfg_t;
+
+static pid_t g_music_scan_pid = -1;
+
+static void web_music_cache_dir(char *out, size_t osz) {
+    snprintf(out, osz, "%.480s/.korraos/music", g_data_root);
+}
+
+static void web_music_cfg_load(web_music_cfg_t *c) {
+    memset(c, 0, sizeof(*c));
+    snprintf(c->music_dir, sizeof(c->music_dir), "%.220s/Music", g_data_root);
+    snprintf(c->slsk_dir, sizeof(c->slsk_dir), "%.220s/Downloads/Soulseek", g_data_root);
+    snprintf(c->dir_fmt, sizeof(c->dir_fmt), "{album_artist}/{year} - {album}");
+    snprintf(c->file_fmt, sizeof(c->file_fmt), "{track:02d} - {title}");
+
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/music/music.conf", g_cfg_dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        size_t n = strlen(line);
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char *k = line, *v = eq + 1;
+        if (strcmp(k, "MUSIC_DIR") == 0 && v[0] == '/')          snprintf(c->music_dir, sizeof(c->music_dir), "%.255s", v);
+        else if (strcmp(k, "MUSIC_SLSK_DIR") == 0 && v[0] == '/') snprintf(c->slsk_dir, sizeof(c->slsk_dir), "%.255s", v);
+        else if (strcmp(k, "MUSIC_DIR_FMT") == 0)                 snprintf(c->dir_fmt, sizeof(c->dir_fmt), "%.191s", v);
+        else if (strcmp(k, "MUSIC_FILE_FMT") == 0 && v[0])        snprintf(c->file_fmt, sizeof(c->file_fmt), "%.127s", v);
+        else if (strcmp(k, "MUSIC_DISCOGS_TOKEN") == 0)           snprintf(c->discogs_token, sizeof(c->discogs_token), "%.191s", v);
+    }
+    fclose(f);
+}
+
+static bool music_is_scanning(void) {
+    if (g_music_scan_pid <= 0) return false;
+    int st = 0;
+    pid_t r = waitpid(g_music_scan_pid, &st, WNOHANG);
+    if (r == g_music_scan_pid || (r < 0 && errno == ECHILD)) {
+        g_music_scan_pid = -1;
+        return false;
+    }
+    return true;
+}
+
+static void music_trigger_scan(void) {
+    if (music_is_scanning()) return;
+    web_music_cfg_t c;
+    web_music_cfg_load(&c);
+    char cache_dir[540];
+    web_music_cache_dir(cache_dir, sizeof(cache_dir));
+    pid_t pid = fork();
+    if (pid == 0) {
+        close_extra_fds();
+        bool ok = korra_music_scan_build(c.music_dir, c.slsk_dir, cache_dir);
+        _exit(ok ? 0 : 1);
+    } else if (pid > 0) {
+        g_music_scan_pid = pid;
+    }
+}
+
+static void append_track_json(char **buf, size_t *len, size_t *cap, const korra_track_t *t, bool first) {
+    char et[400], ea[270], eaa[270], eal[340], eg[140], ef[800], er[1060];
+    json_escape(t->title, et, sizeof(et));
+    json_escape(t->artist, ea, sizeof(ea));
+    json_escape(t->album_artist, eaa, sizeof(eaa));
+    json_escape(t->album, eal, sizeof(eal));
+    json_escape(t->genre, eg, sizeof(eg));
+    json_escape(t->folder, ef, sizeof(ef));
+    json_escape(t->rel_path, er, sizeof(er));
+    char row[4096];
+    int n = snprintf(row, sizeof(row),
+        "%s{\"id\":\"%s\",\"root\":%u,\"root_name\":\"%s\",\"folder_id\":\"%s\","
+        "\"folder\":\"%s\",\"rel_path\":\"%s\",\"title\":\"%s\",\"artist\":\"%s\","
+        "\"album_artist\":\"%s\",\"album\":\"%s\",\"genre\":\"%s\",\"year\":\"%s\","
+        "\"track_no\":%u,\"disc_no\":%u,\"duration\":%u,\"bitrate\":%u,\"sample_rate\":%u,"
+        "\"fmt\":\"%s\",\"cover_id\":\"%s\",\"has_cover\":%s,\"size\":%llu}",
+        first ? "" : ",", t->id, (unsigned)t->root_idx, t->root_idx == 1 ? "Soulseek" : "Music",
+        t->folder_id, ef, er, et, ea, eaa, eal, eg, t->year,
+        (unsigned)t->track_no, (unsigned)t->disc_no, (unsigned)t->duration_s,
+        (unsigned)t->bitrate_kbps, (unsigned)t->sample_rate, t->fmt,
+        t->cover_ext[0] ? t->cover_id : "", t->cover_ext[0] ? "true" : "false",
+        (unsigned long long)t->size);
+    if (n <= 0) return;
+    if (*len + (size_t)n + 16 >= *cap) {
+        size_t nc = *cap ? *cap * 2 : 16384;
+        while (nc < *len + (size_t)n + 16) nc *= 2;
+        char *nb = realloc(*buf, nc);
+        if (!nb) return;
+        *buf = nb; *cap = nc;
+    }
+    memcpy(*buf + *len, row, (size_t)n);
+    *len += (size_t)n;
+    (*buf)[*len] = '\0';
+}
+
+static void handle_music_status(int fd) {
+    web_music_cfg_t c;
+    web_music_cfg_load(&c);
+    char cache_dir[540];
+    web_music_cache_dir(cache_dir, sizeof(cache_dir));
+    korra_music_stats_t st;
+    (void)korra_music_get_stats(cache_dir, &st);
+    char em[540], es[540], edf[400], eff[280], out[2400];
+    json_escape(c.music_dir, em, sizeof(em));
+    json_escape(c.slsk_dir, es, sizeof(es));
+    json_escape(c.dir_fmt, edf, sizeof(edf));
+    json_escape(c.file_fmt, eff, sizeof(eff));
+    snprintf(out, sizeof(out),
+        "{\"ok\":true,\"scanning\":%s,\"music_dir\":\"%s\",\"slsk_dir\":\"%s\","
+        "\"dir_fmt\":\"%s\",\"file_fmt\":\"%s\",\"has_discogs_token\":%s,"
+        "\"total_tracks\":%u,\"total_folders\":%u,\"total_bytes\":%llu,"
+        "\"total_duration\":%llu,\"built_at\":%lld,"
+        "\"fmt_mp3\":%u,\"fmt_flac\":%u,\"fmt_other\":%u}",
+        music_is_scanning() ? "true" : "false", em, es, edf, eff,
+        c.discogs_token[0] ? "true" : "false",
+        st.total_tracks, st.total_folders, (unsigned long long)st.total_bytes,
+        (unsigned long long)st.total_duration_s, (long long)st.built_at,
+        st.fmt_mp3, st.fmt_flac, st.fmt_other);
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_music_config(int fd, const char *body) {
+    web_music_cfg_t c;
+    web_music_cfg_load(&c);
+    char old_m[256], old_s[256], tmp_s[300];
+    snprintf(old_m, sizeof(old_m), "%s", c.music_dir);
+    snprintf(old_s, sizeof(old_s), "%s", c.slsk_dir);
+
+    if (json_get_str(body, "music_dir", tmp_s, sizeof(tmp_s)) && tmp_s[0])
+        snprintf(c.music_dir, sizeof(c.music_dir), "%.255s", tmp_s);
+    if (json_get_str(body, "slsk_dir", tmp_s, sizeof(tmp_s)) && tmp_s[0])
+        snprintf(c.slsk_dir, sizeof(c.slsk_dir), "%.255s", tmp_s);
+    if (json_get_str(body, "dir_fmt", tmp_s, sizeof(tmp_s)))
+        snprintf(c.dir_fmt, sizeof(c.dir_fmt), "%.191s", tmp_s);
+    if (json_get_str(body, "file_fmt", tmp_s, sizeof(tmp_s)) && tmp_s[0])
+        snprintf(c.file_fmt, sizeof(c.file_fmt), "%.127s", tmp_s);
+    if (json_get_str(body, "discogs_token", tmp_s, sizeof(tmp_s)) && tmp_s[0]) {
+        if (!slsk_str_safe(tmp_s, false)) { send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_token\"}"); return; }
+        snprintf(c.discogs_token, sizeof(c.discogs_token), "%.191s", tmp_s);
+    }
+
+    if (!debrid_dest_allowed(c.music_dir) || !debrid_dest_allowed(c.slsk_dir) ||
+        !slsk_str_safe(c.dir_fmt, true) || !slsk_str_safe(c.file_fmt, true)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_music_config\"}");
+        return;
+    }
+
+    char dir[544], path[600], tmp[620];
+    snprintf(dir, sizeof(dir), "%s/music", g_cfg_dir);
+    mkdir(dir, 0700); chmod(dir, 0700);
+    snprintf(path, sizeof(path), "%s/music.conf", dir);
+    snprintf(tmp, sizeof(tmp), "%s/.music.conf.tmp", dir);
+    int cfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (cfd < 0) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}"); return; }
+
+    char buf[1600];
+    int blen = snprintf(buf, sizeof(buf),
+        "MUSIC_DIR=%s\nMUSIC_SLSK_DIR=%s\nMUSIC_DIR_FMT=%s\nMUSIC_FILE_FMT=%s\n%s%s%s",
+        c.music_dir, c.slsk_dir, c.dir_fmt, c.file_fmt,
+        c.discogs_token[0] ? "MUSIC_DISCOGS_TOKEN=" : "",
+        c.discogs_token[0] ? c.discogs_token : "",
+        c.discogs_token[0] ? "\n" : "");
+    bool wok = (blen > 0 && write_all(cfd, buf, (size_t)blen) == blen);
+    secure_zero(buf, sizeof(buf));
+    (void)fsync(cfd); close(cfd);
+    if (!wok || rename(tmp, path) != 0) { unlink(tmp); send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}"); return; }
+    chmod(path, 0600);
+
+    if (strcmp(old_m, c.music_dir) != 0 || strcmp(old_s, c.slsk_dir) != 0) music_trigger_scan();
+    handle_music_status(fd);
+}
+
+static void handle_music_folders(int fd, const char *qs) {
+    char q[128] = "", root_s[16] = "", off_s[16] = "0", lim_s[16] = "60";
+    (void)query_param(qs, "q", q, sizeof(q));
+    (void)query_param(qs, "root", root_s, sizeof(root_s));
+    (void)query_param(qs, "offset", off_s, sizeof(off_s));
+    (void)query_param(qs, "limit", lim_s, sizeof(lim_s));
+    int root_f = -1;
+    if (strcmp(root_s, "0") == 0 || strcasecmp(root_s, "music") == 0) root_f = 0;
+    else if (strcmp(root_s, "1") == 0 || strcasecmp(root_s, "soulseek") == 0) root_f = 1;
+    long off = atol(off_s); if (off < 0) off = 0;
+    long lim = atol(lim_s); if (lim <= 0 || lim > 200) lim = 60;
+
+    char cache_dir[540];
+    web_music_cache_dir(cache_dir, sizeof(cache_dir));
+    korra_music_folder_t *items = calloc((size_t)lim, sizeof(korra_music_folder_t));
+    if (!items) { send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    size_t total = 0;
+    size_t got = korra_music_list_folders(cache_dir, root_f, q, (size_t)off, (size_t)lim, items, &total);
+
+    size_t cap = 16384, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) { free(items); send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    len = (size_t)snprintf(buf, cap, "{\"ok\":true,\"total\":%zu,\"offset\":%ld,\"folders\":[", total, off);
+    for (size_t i = 0; i < got; i++) {
+        char et[340], ea[270], ef[800], row[2048];
+        json_escape(items[i].title, et, sizeof(et));
+        json_escape(items[i].artist, ea, sizeof(ea));
+        json_escape(items[i].folder, ef, sizeof(ef));
+        int n = snprintf(row, sizeof(row),
+            "%s{\"folder_id\":\"%s\",\"root\":%u,\"root_name\":\"%s\",\"folder\":\"%s\","
+            "\"title\":\"%s\",\"artist\":\"%s\",\"year\":\"%s\",\"cover_id\":\"%s\","
+            "\"has_cover\":%s,\"track_count\":%u,\"duration\":%u}",
+            i ? "," : "", items[i].folder_id, (unsigned)items[i].root_idx,
+            items[i].root_idx == 1 ? "Soulseek" : "Music", ef, et, ea, items[i].year,
+            items[i].cover_ext[0] ? items[i].cover_id : "",
+            items[i].cover_ext[0] ? "true" : "false",
+            items[i].track_count, items[i].duration_s);
+        if (n > 0) {
+            if (len + (size_t)n + 16 >= cap) { cap *= 2; char *nb = realloc(buf, cap); if (!nb) break; buf = nb; }
+            memcpy(buf + len, row, (size_t)n); len += (size_t)n; buf[len] = '\0';
+        }
+    }
+    memcpy(buf + len, "]}", 3); len += 2;
+    send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, buf, len);
+    free(buf); free(items);
+}
+
+static void handle_music_tracks(int fd, const char *qs) {
+    char q[128] = "", root_s[16] = "", fid[32] = "", off_s[16] = "0", lim_s[16] = "100";
+    (void)query_param(qs, "q", q, sizeof(q));
+    (void)query_param(qs, "root", root_s, sizeof(root_s));
+    (void)query_param(qs, "folder", fid, sizeof(fid));
+    (void)query_param(qs, "offset", off_s, sizeof(off_s));
+    (void)query_param(qs, "limit", lim_s, sizeof(lim_s));
+    int root_f = -1;
+    if (strcmp(root_s, "0") == 0 || strcasecmp(root_s, "music") == 0) root_f = 0;
+    else if (strcmp(root_s, "1") == 0 || strcasecmp(root_s, "soulseek") == 0) root_f = 1;
+    long off = atol(off_s); if (off < 0) off = 0;
+    long lim = atol(lim_s); if (lim <= 0 || lim > 300) lim = 100;
+
+    char cache_dir[540];
+    web_music_cache_dir(cache_dir, sizeof(cache_dir));
+    korra_track_t *items = calloc((size_t)lim, sizeof(korra_track_t));
+    if (!items) { send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    size_t total = 0;
+    size_t got = korra_music_query(cache_dir, root_f, fid, q, (size_t)off, (size_t)lim, items, &total);
+
+    size_t cap = 16384, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) { free(items); send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    len = (size_t)snprintf(buf, cap, "{\"ok\":true,\"total\":%zu,\"offset\":%ld,\"tracks\":[", total, off);
+    for (size_t i = 0; i < got; i++) append_track_json(&buf, &len, &cap, &items[i], i == 0);
+    memcpy(buf + len, "]}", 3); len += 2;
+    send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, buf, len);
+    free(buf); free(items);
+}
+
+static void handle_music_shuffle(int fd, const char *qs) {
+    char mode[16] = "tracks", root_s[16] = "", fid[32] = "", lim_s[16] = "200";
+    (void)query_param(qs, "mode", mode, sizeof(mode));
+    (void)query_param(qs, "root", root_s, sizeof(root_s));
+    (void)query_param(qs, "folder", fid, sizeof(fid));
+    (void)query_param(qs, "limit", lim_s, sizeof(lim_s));
+    bool by_folders = (strcasecmp(mode, "folders") == 0);
+    int root_f = -1;
+    if (strcmp(root_s, "0") == 0 || strcasecmp(root_s, "music") == 0) root_f = 0;
+    else if (strcmp(root_s, "1") == 0 || strcasecmp(root_s, "soulseek") == 0) root_f = 1;
+    long lim = atol(lim_s); if (lim <= 0 || lim > 300) lim = 200;
+
+    char cache_dir[540];
+    web_music_cache_dir(cache_dir, sizeof(cache_dir));
+    korra_track_t *items = calloc((size_t)lim, sizeof(korra_track_t));
+    if (!items) { send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    size_t got = korra_music_shuffle(cache_dir, by_folders, root_f, fid, (size_t)lim, items);
+
+    size_t cap = 16384, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) { free(items); send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    len = (size_t)snprintf(buf, cap, "{\"ok\":true,\"mode\":\"%s\",\"tracks\":[", by_folders ? "folders" : "tracks");
+    for (size_t i = 0; i < got; i++) append_track_json(&buf, &len, &cap, &items[i], i == 0);
+    memcpy(buf + len, "]}", 3); len += 2;
+    send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, buf, len);
+    free(buf); free(items);
+}
+
+static void handle_music_cover(int fd, const char *qs) {
+    char id[32] = "";
+    if (!query_param(qs, "id", id, sizeof(id)) || strlen(id) != 16) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found", 9);
+        return;
+    }
+    for (int i = 0; i < 16; i++) {
+        if (!isxdigit((unsigned char)id[i])) {
+            send_http(fd, 400, "Bad Request", "text/plain", NULL, "Bad ID", 6);
+            return;
+        }
+    }
+    char cache_dir[540], path[640];
+    web_music_cache_dir(cache_dir, sizeof(cache_dir));
+    const char *ctype = "image/jpeg";
+    snprintf(path, sizeof(path), "%s/covers/%s.jpg", cache_dir, id);
+    int cfd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (cfd < 0) {
+        snprintf(path, sizeof(path), "%s/covers/%s.png", cache_dir, id);
+        cfd = open(path, O_RDONLY | O_NOFOLLOW);
+        ctype = "image/png";
+    }
+    struct stat st;
+    if (cfd < 0 || fstat(cfd, &st) != 0 || st.st_size <= 0 || st.st_size > 2 * 1024 * 1024) {
+        if (cfd >= 0) close(cfd);
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "No Cover", 8);
+        return;
+    }
+    uint8_t *buf = malloc((size_t)st.st_size);
+    if (!buf) { close(cfd); send_http(fd, 500, "Error", "text/plain", NULL, "OOM", 3); return; }
+    ssize_t got = read(cfd, buf, (size_t)st.st_size);
+    close(cfd);
+    if (got > 0) send_http(fd, 200, "OK", ctype, "Cache-Control: public, max-age=3600\r\n", buf, (size_t)got);
+    else send_http(fd, 404, "Not Found", "text/plain", NULL, "No Cover", 8);
+    free(buf);
+}
+
+static void handle_music_stream(int fd, const char *qs, const char *hdrs) {
+    char id[32] = "";
+    if (!query_param(qs, "id", id, sizeof(id)) || strlen(id) != 16) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_id\"}");
+        return;
+    }
+    char cache_dir[540];
+    web_music_cache_dir(cache_dir, sizeof(cache_dir));
+    korra_track_t t;
+    if (!korra_music_get_by_id(cache_dir, id, &t)) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"track_not_found\"}");
+        return;
+    }
+    web_music_cfg_t c;
+    web_music_cfg_load(&c);
+    const char *root = (t.root_idx == 1) ? c.slsk_dir : c.music_dir;
+    char full[PATH_MAX];
+    if (!resolve_jailed_path(root, t.rel_path, full, sizeof(full), false)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+    int afd = open(full, O_RDONLY | O_NOFOLLOW);
+    struct stat st;
+    if (afd < 0 || fstat(afd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (afd >= 0) close(afd);
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"file_missing\"}");
+        return;
+    }
+
+    int64_t total = (int64_t)st.st_size;
+    int64_t start = 0, end = total > 0 ? total - 1 : 0;
+    bool is_range = false;
+    char rng[128] = "";
+    if (extract_header_val(hdrs, "Range", rng, sizeof(rng)) && strncasecmp(rng, "bytes=", 6) == 0) {
+        const char *p = rng + 6;
+        const char *dash = strchr(p, '-');
+        if (dash) {
+            if (dash > p) start = strtoll(p, NULL, 10);
+            if (dash[1] != '\0') end = strtoll(dash + 1, NULL, 10);
+            if (start < 0) start = 0;
+            if (end >= total) end = total - 1;
+            if (start <= end && total > 0) is_range = true;
+            else {
+                close(afd);
+                send_http(fd, 416, "Range Not Satisfiable", "text/plain", NULL, "Bad Range", 9);
+                return;
+            }
+        }
+    }
+    int64_t send_len = (total > 0) ? (end - start + 1) : 0;
+
+    char rhdr[768];
+    int hn = is_range
+        ? snprintf(rhdr, sizeof(rhdr),
+            "HTTP/1.1 206 Partial Content\r\n"
+            "Content-Type: %s\r\n"
+            "Accept-Ranges: bytes\r\n"
+            "Content-Range: bytes %lld-%lld/%lld\r\n"
+            "Content-Length: %lld\r\n"
+            "Cache-Control: no-store\r\n"
+            "Connection: close\r\n\r\n",
+            korra_music_mime(t.fmt), (long long)start, (long long)end, (long long)total, (long long)send_len)
+        : snprintf(rhdr, sizeof(rhdr),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: %s\r\n"
+            "Accept-Ranges: bytes\r\n"
+            "Content-Length: %lld\r\n"
+            "Cache-Control: no-store\r\n"
+            "Connection: close\r\n\r\n",
+            korra_music_mime(t.fmt), (long long)send_len);
+
+    /* Offload audio streaming to a forked child so Web UI stays 100% responsive */
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (g_http_sfd >= 0) close(g_http_sfd);
+        if (g_tls_sfd >= 0) close(g_tls_sfd);
+        struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (hn > 0 && net_write_all(fd, rhdr, (size_t)hn) == hn && lseek(afd, (off_t)start, SEEK_SET) == (off_t)start) {
+            uint8_t *io = malloc(IO_BUF_SZ);
+            int64_t rem = send_len;
+            while (io && rem > 0) {
+                size_t want = rem > IO_BUF_SZ ? IO_BUF_SZ : (size_t)rem;
+                ssize_t n = read(afd, io, want);
+                if (n <= 0) break;
+                if (net_write_all(fd, io, (size_t)n) < 0) break;
+                rem -= n;
+            }
+            free(io);
+        }
+        close(afd);
+#ifdef KORRA_TLS
+        if (g_client_conn.is_tls) {
+            (void)gnutls_bye(g_client_conn.tls, GNUTLS_SHUT_WR);
+            gnutls_deinit(g_client_conn.tls);
+        }
+#endif
+        graceful_close_fd(fd);
+        _exit(0);
+    } else if (pid > 0) {
+        close(afd);
+        g_client_conn.handed_off = true;
+        return;
+    }
+
+    /* Fallback inline if fork fails */
+    if (hn > 0 && net_write_all(fd, rhdr, (size_t)hn) == hn && lseek(afd, (off_t)start, SEEK_SET) == (off_t)start) {
+        uint8_t *io = malloc(IO_BUF_SZ);
+        int64_t rem = send_len;
+        while (io && rem > 0) {
+            size_t want = rem > IO_BUF_SZ ? IO_BUF_SZ : (size_t)rem;
+            ssize_t n = read(afd, io, want);
+            if (n <= 0) break;
+            if (net_write_all(fd, io, (size_t)n) < 0) break;
+            rem -= n;
+        }
+        free(io);
+    }
+    close(afd);
+}
+
+static void handle_music_tags(int fd, const char *body) {
+    char id[32] = "", fid[32] = "", cov_url[512] = "";
+    (void)json_get_str(body, "id", id, sizeof(id));
+    (void)json_get_str(body, "folder_id", fid, sizeof(fid));
+    (void)json_get_str(body, "cover_url", cov_url, sizeof(cov_url));
+    if (strlen(id) != 16 && strlen(fid) != 16) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_id_or_folder\"}");
+        return;
+    }
+
+    korra_tag_edit_t ed;
+    memset(&ed, 0, sizeof(ed));
+    ed.track_no = -1; ed.disc_no = -1;
+    if (json_get_str(body, "title", ed.title, sizeof(ed.title)))               ed.set_title = true;
+    if (json_get_str(body, "artist", ed.artist, sizeof(ed.artist)))            ed.set_artist = true;
+    if (json_get_str(body, "album_artist", ed.album_artist, sizeof(ed.album_artist))) ed.set_album_artist = true;
+    if (json_get_str(body, "album", ed.album, sizeof(ed.album)))               ed.set_album = true;
+    if (json_get_str(body, "genre", ed.genre, sizeof(ed.genre)))               ed.set_genre = true;
+    if (json_get_str(body, "year", ed.year, sizeof(ed.year)))                  ed.set_year = true;
+    long lv = 0;
+    if (json_get_int(body, "track_no", &lv) && lv >= 0 && lv < 65535) ed.track_no = (int)lv;
+    if (json_get_int(body, "disc_no", &lv) && lv >= 0 && lv < 65535)  ed.disc_no = (int)lv;
+
+    uint8_t *cov = NULL;
+    size_t cov_len = 0;
+    char cov_mime[64] = "";
+    if (cov_url[0] && (strncasecmp(cov_url, "https://", 8) == 0 || strncasecmp(cov_url, "http://", 7) == 0)) {
+        cov = korra_music_fetch_url(cov_url, 2 * 1024 * 1024, &cov_len, cov_mime, sizeof(cov_mime));
+    }
+
+    web_music_cfg_t c;
+    web_music_cfg_load(&c);
+    char cache_dir[540];
+    web_music_cache_dir(cache_dir, sizeof(cache_dir));
+
+    char err[128] = "";
+    if (strlen(id) == 16) {
+        bool ok = korra_music_write_tags(c.music_dir, c.slsk_dir, cache_dir, id, &ed, cov, cov_len, cov_mime, err, sizeof(err));
+        free(cov);
+        if (!ok) {
+            char ee[200], out[280];
+            json_escape(err, ee, sizeof(ee));
+            snprintf(out, sizeof(out), "{\"ok\":false,\"error\":\"%s\"}", ee);
+            send_json(fd, 400, "Bad Request", out);
+            return;
+        }
+        send_json(fd, 200, "OK", "{\"ok\":true,\"updated\":1}");
+        return;
+    }
+
+    /* Batch album folder update (never overwrite individual track titles or track numbers) */
+    ed.set_title = false;
+    ed.track_no = -1;
+    korra_track_t *tracks = calloc(200, sizeof(korra_track_t));
+    size_t total = 0, got = tracks ? korra_music_query(cache_dir, -1, fid, NULL, 0, 200, tracks, &total) : 0;
+    int updated = 0, failed = 0;
+    for (size_t i = 0; i < got; i++) {
+        if (korra_music_write_tags(c.music_dir, c.slsk_dir, cache_dir, tracks[i].id, &ed, cov, cov_len, cov_mime, err, sizeof(err)))
+            updated++;
+        else
+            failed++;
+    }
+    free(tracks);
+    free(cov);
+    char out[128];
+    snprintf(out, sizeof(out), "{\"ok\":true,\"updated\":%d,\"failed\":%d}", updated, failed);
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_music_lookup(int fd, const char *body) {
+    char source[32] = "musicbrainz", query[256] = "", artist[128] = "", album[160] = "", title[192] = "";
+    (void)json_get_str(body, "source", source, sizeof(source));
+    (void)json_get_str(body, "query", query, sizeof(query));
+    (void)json_get_str(body, "artist", artist, sizeof(artist));
+    (void)json_get_str(body, "album", album, sizeof(album));
+    (void)json_get_str(body, "title", title, sizeof(title));
+
+    web_music_cfg_t c;
+    web_music_cfg_load(&c);
+    korra_meta_match_t matches[8];
+    char err[160] = "";
+    size_t cnt = korra_music_lookup(source, query, artist, album, title,
+                                    c.discogs_token, g_music_api_base[0] ? g_music_api_base : NULL,
+                                    matches, 8, err, sizeof(err));
+    if (cnt == 0 && err[0]) {
+        char ee[240], out[320];
+        json_escape(err, ee, sizeof(ee));
+        snprintf(out, sizeof(out), "{\"ok\":false,\"error\":\"%s\",\"matches\":[]}", ee);
+        send_json(fd, 200, "OK", out);
+        return;
+    }
+
+    size_t cap = 8192, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) { send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    len = (size_t)snprintf(buf, cap, "{\"ok\":true,\"matches\":[");
+    for (size_t i = 0; i < cnt; i++) {
+        char et[380], ea[270], eaa[270], eal[340], eg[140], ec[1040], row[2600];
+        json_escape(matches[i].title, et, sizeof(et));
+        json_escape(matches[i].artist, ea, sizeof(ea));
+        json_escape(matches[i].album_artist, eaa, sizeof(eaa));
+        json_escape(matches[i].album, eal, sizeof(eal));
+        json_escape(matches[i].genre, eg, sizeof(eg));
+        json_escape(matches[i].cover_url, ec, sizeof(ec));
+        int n = snprintf(row, sizeof(row),
+            "%s{\"source\":\"%s\",\"title\":\"%s\",\"artist\":\"%s\",\"album_artist\":\"%s\","
+            "\"album\":\"%s\",\"genre\":\"%s\",\"year\":\"%s\",\"track_no\":%d,\"cover_url\":\"%s\"}",
+            i ? "," : "", matches[i].source, et, ea, eaa, eal, eg, matches[i].year, matches[i].track_no, ec);
+        if (n > 0) {
+            if (len + (size_t)n + 16 >= cap) { cap *= 2; char *nb = realloc(buf, cap); if (!nb) break; buf = nb; }
+            memcpy(buf + len, row, (size_t)n); len += (size_t)n; buf[len] = '\0';
+        }
+    }
+    memcpy(buf + len, "]}", 3); len += 2;
+    send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, buf, len);
+    free(buf);
+}
+
+static void handle_music_rename(int fd, const char *body) {
+    web_music_cfg_t c;
+    web_music_cfg_load(&c);
+    char id[32] = "", fid[32] = "", dir_fmt[192] = "", file_fmt[128] = "";
+    (void)json_get_str(body, "id", id, sizeof(id));
+    (void)json_get_str(body, "folder_id", fid, sizeof(fid));
+    if (!json_get_str(body, "dir_fmt", dir_fmt, sizeof(dir_fmt))) snprintf(dir_fmt, sizeof(dir_fmt), "%s", c.dir_fmt);
+    if (!json_get_str(body, "file_fmt", file_fmt, sizeof(file_fmt)) || !file_fmt[0]) snprintf(file_fmt, sizeof(file_fmt), "%s", c.file_fmt);
+    long preview = 1, move_to_music = 0;
+    (void)json_get_int(body, "preview", &preview);
+    (void)json_get_int(body, "move_to_music", &move_to_music);
+
+    if (strlen(id) != 16 && strlen(fid) != 16) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_id_or_folder\"}");
+        return;
+    }
+
+    char cache_dir[540];
+    web_music_cache_dir(cache_dir, sizeof(cache_dir));
+
+    korra_track_t *tracks = calloc(200, sizeof(korra_track_t));
+    size_t got = 0;
+    if (tracks) {
+        if (strlen(id) == 16) {
+            if (korra_music_get_by_id(cache_dir, id, &tracks[0])) got = 1;
+        } else {
+            size_t tot = 0;
+            got = korra_music_query(cache_dir, -1, fid, NULL, 0, 200, tracks, &tot);
+        }
+    }
+
+    size_t cap = 8192, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) { free(tracks); send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    len = (size_t)snprintf(buf, cap, "{\"ok\":true,\"preview\":%s,\"items\":[", preview ? "true" : "false");
+
+    int renamed = 0;
+    for (size_t i = 0; i < got; i++) {
+        char old_r[512] = "", new_r[512] = "", err[128] = "";
+        bool ok = korra_music_rename_track(c.music_dir, c.slsk_dir, cache_dir, tracks[i].id,
+                                           dir_fmt, file_fmt, move_to_music != 0, preview != 0,
+                                           old_r, sizeof(old_r), new_r, sizeof(new_r), err, sizeof(err));
+        if (ok && !preview) renamed++;
+        char eo[1040], en[1040], ee[200], row[2400];
+        json_escape(old_r, eo, sizeof(eo));
+        json_escape(new_r, en, sizeof(en));
+        json_escape(err, ee, sizeof(ee));
+        int n = snprintf(row, sizeof(row), "%s{\"id\":\"%s\",\"ok\":%s,\"old\":\"%s\",\"new\":\"%s\",\"error\":\"%s\"}",
+                         i ? "," : "", tracks[i].id, ok ? "true" : "false", eo, en, ee);
+        if (n > 0) {
+            if (len + (size_t)n + 32 >= cap) { cap *= 2; char *nb = realloc(buf, cap); if (!nb) break; buf = nb; }
+            memcpy(buf + len, row, (size_t)n); len += (size_t)n; buf[len] = '\0';
+        }
+    }
+    int tail = snprintf(buf + len, cap - len, "],\"renamed\":%d}", renamed);
+    if (tail > 0) len += (size_t)tail;
+    send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, buf, len);
+    free(buf); free(tracks);
+    if (!preview && renamed > 0) music_trigger_scan();
+}
+
 /* ---- OPDS 1.2 Atom Feed Generator (/opds*) ---- */
 
 static void iso8601_utc(int64_t ts, char *out, size_t osz) {
@@ -3820,6 +4473,29 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_books_list(cfd, qs);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/books/delete") == 0) {
         handle_books_delete(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/status") == 0) {
+        handle_music_status(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/config") == 0) {
+        handle_music_config(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/rescan") == 0) {
+        music_trigger_scan();
+        send_json(cfd, 200, "OK", "{\"ok\":true,\"scanning\":true}");
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/folders") == 0) {
+        handle_music_folders(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/tracks") == 0) {
+        handle_music_tracks(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/shuffle") == 0) {
+        handle_music_shuffle(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/cover") == 0) {
+        handle_music_cover(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/stream") == 0) {
+        handle_music_stream(cfd, qs, hdrs);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/tags") == 0) {
+        handle_music_tags(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/lookup") == 0) {
+        handle_music_lookup(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/rename") == 0) {
+        handle_music_rename(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/backup") == 0) {
         handle_system_backup(cfd);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/ssh") == 0) {
@@ -3906,6 +4582,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--cfg-dir") == 0 && i + 1 < argc) snprintf(g_cfg_dir, sizeof(g_cfg_dir), "%s", argv[++i]);
         else if (strcmp(argv[i], "--hwd-state") == 0 && i + 1 < argc) snprintf(g_hwd_state, sizeof(g_hwd_state), "%s", argv[++i]);
         else if (strcmp(argv[i], "--debrid-sock") == 0 && i + 1 < argc) snprintf(g_debrid_sock, sizeof(g_debrid_sock), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--music-api-base") == 0 && i + 1 < argc) snprintf(g_music_api_base, sizeof(g_music_api_base), "%s", argv[++i]);
         else if (strcmp(argv[i], "--redirect-http") == 0) g_force_https = true;
         else if (strcmp(argv[i], "--no-auth") == 0) g_no_auth = true;
     }
@@ -3960,9 +4637,21 @@ int main(int argc, char **argv) {
             books_trigger_scan();
         }
     }
+    /* Initial Music index check on startup (only if index missing and music/slsk dir exists) */
+    {
+        web_music_cfg_t mc;
+        web_music_cfg_load(&mc);
+        char mcache[540], midx[600];
+        web_music_cache_dir(mcache, sizeof(mcache));
+        snprintf(midx, sizeof(midx), "%s/music.idx", mcache);
+        if ((access(mc.music_dir, R_OK) == 0 || access(mc.slsk_dir, R_OK) == 0) && access(midx, R_OK) != 0) {
+            music_trigger_scan();
+        }
+    }
 
     while (g_running) {
         (void)books_is_scanning();
+        (void)music_is_scanning();
         while (waitpid(-1, NULL, WNOHANG) > 0) {}
         struct pollfd pfds[2];
         int nfds = 0;

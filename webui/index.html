@@ -35,6 +35,7 @@
       <button data-tab="import" data-i18n="nav_import">SD / USB Import</button>
       <button data-tab="slsk" data-i18n="nav_slsk">Soulseek P2P</button>
       <button data-tab="debrid" data-i18n="nav_debrid">Debrid</button>
+      <button data-tab="music" data-i18n="nav_music">Music</button>
       <button data-tab="books" data-i18n="nav_books">Books &amp; OPDS</button>
       <button data-tab="system" data-i18n="nav_system">System &amp; ZRAM</button>
     </nav>
@@ -483,6 +484,200 @@
           </div>
           <pre id="debrid-logs-pre" class="mono" style="max-height:420px;overflow:auto;background:var(--panel-2);padding:10px;border-radius:10px"></pre>
         </div>
+      </div>
+    </section>
+
+    <section id="tab-music" class="tab">
+      <audio id="music-audio" preload="metadata"></audio>
+
+      <div class="slsk-bar">
+        <div class="top-pills">
+          <span id="music-pill-cnt" class="pill">0 tracks</span>
+          <span id="music-pill-fld" class="pill">0 folders</span>
+          <span id="music-pill-sz" class="pill">0 MiB</span>
+          <span id="music-pill-q" class="pill hidden"></span>
+        </div>
+        <div class="actions">
+          <button id="btn-music-shuf-tracks" type="button" class="btn sm" data-i18n="btn_music_shuf_t">Shuffle Tracks</button>
+          <button id="btn-music-shuf-folders" type="button" class="btn sm" data-i18n="btn_music_shuf_f">Shuffle Folders</button>
+          <button id="btn-music-rescan" type="button" class="btn sm ghost" data-i18n="btn_books_rescan">Rescan</button>
+        </div>
+      </div>
+
+      <div class="music-hero">
+        <div id="music-art" class="music-art">
+          <svg viewBox="0 0 24 24" class="music-art-svg"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="12" cy="12" r="2.6" fill="currentColor"/></svg>
+        </div>
+        <div class="music-hero-mid">
+          <div class="music-now-top">
+            <div>
+              <div id="music-now-title" class="music-now-title" data-i18n="music_nothing">Select a track or shuffle your library</div>
+              <div id="music-now-sub" class="muted">Music · Downloads/Soulseek</div>
+            </div>
+            <div class="music-now-tags">
+              <span id="music-now-fmt" class="tag-pill hidden"></span>
+              <span id="music-now-src" class="tag-pill hidden"></span>
+              <button id="btn-music-now-tag" type="button" class="btn ghost sm hidden" data-i18n="btn_music_edit_tags">Edit Tags</button>
+            </div>
+          </div>
+          <div class="music-seek-row">
+            <span id="music-t-cur" class="music-time">0:00</span>
+            <input id="music-seek" class="music-seek" type="range" min="0" max="1000" value="0">
+            <span id="music-t-dur" class="music-time">0:00</span>
+          </div>
+          <div class="music-ctrl-row">
+            <div class="music-transport">
+              <button id="btn-music-prev" type="button" class="btn sm ghost" title="Previous">⏮</button>
+              <button id="btn-music-play" type="button" class="btn primary music-play-btn" title="Play / Pause">▶</button>
+              <button id="btn-music-next" type="button" class="btn sm ghost" title="Next">⏭</button>
+              <button id="btn-music-repeat" type="button" class="btn sm ghost" title="Repeat">↻</button>
+            </div>
+            <div class="music-vol-wrap">
+              <span class="muted">🔊</span>
+              <input id="music-vol" type="range" min="0" max="100" value="85" style="width:90px">
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="music-subtabs" class="subtabs">
+        <button type="button" class="subtab active" data-music-tab="folders"><span data-i18n="music_tab_folders">Albums &amp; Folders</span></button>
+        <button type="button" class="subtab" data-music-tab="tracks"><span data-i18n="music_tab_tracks">All Tracks</span></button>
+        <button type="button" class="subtab" data-music-tab="tags"><span data-i18n="music_tab_tags">Tag Editor &amp; Rename</span></button>
+        <button type="button" class="subtab" data-music-tab="settings"><span data-i18n="slsk_tab_cfg">Settings</span></button>
+      </div>
+
+      <div id="music-pane-folders" class="subpanel active">
+        <div id="music-folder-detail" class="card hidden" style="margin-bottom:12px">
+          <div class="music-fld-head">
+            <div id="music-fld-cov" class="music-fld-cov"></div>
+            <div style="flex:1;min-width:180px">
+              <div id="music-fld-title" style="font-size:17px;font-weight:700"></div>
+              <div id="music-fld-sub" class="muted"></div>
+              <div class="actions" style="margin-top:8px">
+                <button id="btn-music-fld-back" type="button" class="btn sm ghost" data-i18n="btn_back">← Back</button>
+                <button id="btn-music-fld-play" type="button" class="btn primary sm" data-i18n="btn_play_folder">▶ Play Folder</button>
+                <button id="btn-music-fld-tag" type="button" class="btn sm" data-i18n="btn_tag_album">✎ Tag / Rename Album</button>
+              </div>
+            </div>
+          </div>
+          <div class="table-wrap" style="margin-top:8px">
+            <table class="tbl">
+              <thead><tr><th>#</th><th data-i18n="col_name">Track</th><th data-i18n="slsk_col_qual">Quality</th><th data-i18n="music_col_dur">Time</th><th data-i18n="col_actions">Actions</th></tr></thead>
+              <tbody id="music-fld-tracks"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="actions" style="margin-bottom:10px;align-items:center">
+            <select id="music-fld-root" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+              <option value="" data-i18n="music_src_all">All (Music + Soulseek)</option>
+              <option value="0">Music</option>
+              <option value="1">Downloads/Soulseek</option>
+            </select>
+            <input id="music-fld-q" type="text" placeholder="Search albums, artists, folders..." style="flex:1;min-width:180px">
+            <span id="music-fld-msg" class="muted"></span>
+          </div>
+          <div id="music-folders-grid" class="music-grid"></div>
+          <div id="music-fld-pager" class="actions" style="margin-top:12px;justify-content:center"></div>
+        </div>
+      </div>
+
+      <div id="music-pane-tracks" class="subpanel">
+        <div class="card">
+          <div class="actions" style="margin-bottom:10px;align-items:center">
+            <select id="music-trk-root" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+              <option value="" data-i18n="music_src_all">All (Music + Soulseek)</option>
+              <option value="0">Music</option>
+              <option value="1">Downloads/Soulseek</option>
+            </select>
+            <input id="music-trk-q" type="text" placeholder="Search title, artist, album, genre..." style="flex:1;min-width:180px">
+            <span id="music-trk-msg" class="muted"></span>
+          </div>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead><tr><th>#</th><th data-i18n="col_name">Track</th><th data-i18n="music_col_album">Album / Folder</th><th data-i18n="slsk_col_qual">Quality</th><th data-i18n="music_col_dur">Time</th><th data-i18n="col_actions">Actions</th></tr></thead>
+              <tbody id="music-trk-body"></tbody>
+            </table>
+          </div>
+          <div id="music-trk-pager" class="actions" style="margin-top:12px;justify-content:center"></div>
+        </div>
+      </div>
+
+      <div id="music-pane-tags" class="subpanel">
+        <div class="card" style="margin-bottom:12px">
+          <div class="card-h" data-i18n="music_lookup_title">Online Metadata Lookup (MusicBrainz · Discogs · iTunes)</div>
+          <div id="music-tag-target" class="muted" style="margin-bottom:6px" data-i18n="music_tag_pick">Click ✎ on any track or album folder to edit its tags and rename files.</div>
+          <form id="music-lookup-form" class="actions" style="align-items:center">
+            <select id="music-lookup-src" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+              <option value="itunes">iTunes (Fast + 600px Cover)</option>
+              <option value="musicbrainz">MusicBrainz + Cover Art Archive</option>
+              <option value="discogs">Discogs</option>
+            </select>
+            <input id="music-lookup-q" type="text" placeholder="Artist Track or Album..." style="flex:1;min-width:200px" required>
+            <button type="submit" class="btn primary sm" data-i18n="btn_music_lookup">Search Metadata</button>
+          </form>
+          <div id="music-lookup-msg" class="muted"></div>
+          <div id="music-lookup-res" class="music-lookup-list"></div>
+        </div>
+
+        <form id="music-tag-form" class="card" style="margin-bottom:12px">
+          <div class="card-h" data-i18n="music_tag_edit_hdr">Audio Tags (MP3 ID3v2.4 / FLAC Vorbis Comments)</div>
+          <div class="debrid-form-row">
+            <label class="field" style="flex:1;min-width:200px"><span data-i18n="music_f_title">Title</span><input id="mt-title" type="text"></label>
+            <label class="field" style="flex:1;min-width:200px"><span data-i18n="music_f_artist">Artist</span><input id="mt-artist" type="text"></label>
+            <label class="field" style="flex:1;min-width:200px"><span data-i18n="music_f_aa">Album Artist</span><input id="mt-aa" type="text"></label>
+          </div>
+          <div class="debrid-form-row">
+            <label class="field" style="flex:2;min-width:200px"><span data-i18n="music_f_album">Album</span><input id="mt-album" type="text"></label>
+            <label class="field" style="flex:1;min-width:130px"><span data-i18n="music_f_genre">Genre</span><input id="mt-genre" type="text"></label>
+            <label class="field" style="width:95px"><span data-i18n="music_f_year">Year</span><input id="mt-year" type="text" maxlength="4" placeholder="2024"></label>
+            <label class="field" style="width:80px"><span data-i18n="music_f_track">Track #</span><input id="mt-track" type="number" min="0" max="999"></label>
+            <label class="field" style="width:75px"><span data-i18n="music_f_disc">Disc #</span><input id="mt-disc" type="number" min="0" max="99"></label>
+          </div>
+          <label class="field"><span data-i18n="music_f_cover">Cover Art URL (optional — fetches &amp; embeds into file)</span><input id="mt-cover" type="text" placeholder="https://..."></label>
+          <div class="actions">
+            <button type="submit" class="btn primary sm" data-i18n="btn_music_save_tags">Save Tags to File</button>
+            <span id="music-tag-msg" class="muted"></span>
+          </div>
+        </form>
+
+        <div class="card">
+          <div class="card-h" data-i18n="music_ren_hdr">Rename Files &amp; Folders by Tags</div>
+          <div class="debrid-form-row">
+            <label class="field" style="flex:1;min-width:200px"><span data-i18n="music_dir_fmt">Folder Format</span><input id="mr-dir-fmt" type="text" value="{album_artist}/{year} - {album}"></label>
+            <label class="field" style="flex:1;min-width:200px"><span data-i18n="music_file_fmt">File Format</span><input id="mr-file-fmt" type="text" value="{track:02d} - {title}"></label>
+          </div>
+          <label class="row"><input id="mr-move-music" type="checkbox"> <span data-i18n="music_move_to_music">Move Soulseek downloads into /mnt/data/Music</span></label>
+          <div class="actions">
+            <button id="btn-music-ren-prev" type="button" class="btn sm" data-i18n="btn_music_preview">Preview Rename</button>
+            <button id="btn-music-ren-apply" type="button" class="btn primary sm" data-i18n="btn_music_rename">Rename Now</button>
+            <span id="music-ren-msg" class="muted"></span>
+          </div>
+          <div id="music-ren-list" class="kv"></div>
+        </div>
+      </div>
+
+      <div id="music-pane-settings" class="subpanel">
+        <form id="music-cfg-form" class="card">
+          <div class="card-h" data-i18n="music_cfg_title">Music Library Folders &amp; Rename Format</div>
+          <p class="muted" data-i18n="music_cfg_hint">Hidden files and folders (.*) are always excluded. Placeholders: {artist}, {album_artist}, {album}, {title}, {year}, {track}, {track:02d}, {disc}, {genre}.</p>
+          <div class="debrid-form-row">
+            <label class="field" style="flex:1;min-width:220px"><span data-i18n="music_dir_lbl">Primary Music Folder</span><input id="mc-music-dir" type="text" value="/mnt/data/Music" required></label>
+            <label class="field" style="flex:1;min-width:220px"><span data-i18n="music_slsk_lbl">Soulseek Downloads Folder</span><input id="mc-slsk-dir" type="text" value="/mnt/data/Downloads/Soulseek" required></label>
+          </div>
+          <div class="debrid-form-row">
+            <label class="field" style="flex:1;min-width:220px"><span data-i18n="music_dir_fmt">Folder Format</span><input id="mc-dir-fmt" type="text" value="{album_artist}/{year} - {album}"></label>
+            <label class="field" style="flex:1;min-width:220px"><span data-i18n="music_file_fmt">File Format</span><input id="mc-file-fmt" type="text" value="{track:02d} - {title}" required></label>
+          </div>
+          <div id="mc-fmt-example" class="mono muted" style="background:var(--panel-2);padding:8px 10px;border-radius:8px"></div>
+          <label class="field"><span data-i18n="music_discogs_lbl">Discogs Personal Access Token (optional, 0600, excluded from backups)</span><input id="mc-discogs" type="password" autocomplete="off" placeholder="Optional Discogs token"></label>
+          <div class="actions">
+            <button type="submit" class="btn primary sm" data-i18n="btn_slsk_save">Save &amp; Apply</button>
+            <span id="music-cfg-msg" class="muted"></span>
+          </div>
+        </form>
       </div>
     </section>
 

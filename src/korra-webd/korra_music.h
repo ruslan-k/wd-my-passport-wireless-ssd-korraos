@@ -1,0 +1,145 @@
+#ifndef KORRA_MUSIC_H
+#define KORRA_MUSIC_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <time.h>
+
+typedef struct {
+    char     id[17];          /* 16-hex FNV-1a of "<root_idx>:<rel_path>" */
+    uint8_t  root_idx;        /* 0 = Music, 1 = Downloads/Soulseek */
+    char     rel_path[512];   /* path relative to root dir */
+    char     folder[384];     /* parent dir relative to root dir ("" for root) */
+    char     folder_id[17];   /* 16-hex FNV-1a of "<root_idx>:<folder>" */
+    char     title[192];
+    char     artist[128];
+    char     album_artist[128];
+    char     album[160];
+    char     genre[64];
+    char     year[8];
+    uint16_t track_no;
+    uint16_t disc_no;
+    uint32_t duration_s;
+    uint16_t bitrate_kbps;
+    uint32_t sample_rate;
+    char     fmt[8];          /* mp3, flac, m4a, ogg, opus, wav */
+    char     cover_id[17];    /* cached cover filename stem (folder_id or track id) */
+    char     cover_ext[8];    /* "", "jpg", "png" */
+    uint64_t size;
+    int64_t  mtime;
+} korra_track_t;
+
+typedef struct {
+    uint32_t total_tracks;
+    uint32_t total_folders;
+    uint64_t total_bytes;
+    uint64_t total_duration_s;
+    int64_t  built_at;
+    uint32_t fmt_mp3;
+    uint32_t fmt_flac;
+    uint32_t fmt_other;
+} korra_music_stats_t;
+
+typedef struct {
+    char     folder_id[17];
+    uint8_t  root_idx;
+    char     folder[384];
+    char     title[160];      /* display album or folder leaf */
+    char     artist[128];
+    char     year[8];
+    char     cover_id[17];
+    char     cover_ext[8];
+    uint32_t track_count;
+    uint32_t duration_s;
+} korra_music_folder_t;
+
+typedef struct {
+    char     title[192];
+    char     artist[128];
+    char     album_artist[128];
+    char     album[160];
+    char     genre[64];
+    char     year[8];
+    int      track_no;        /* -1 = keep unchanged */
+    int      disc_no;         /* -1 = keep unchanged */
+    bool     set_title;
+    bool     set_artist;
+    bool     set_album_artist;
+    bool     set_album;
+    bool     set_genre;
+    bool     set_year;
+} korra_tag_edit_t;
+
+typedef struct {
+    char source[16];          /* musicbrainz, discogs, itunes */
+    char title[192];
+    char artist[128];
+    char album_artist[128];
+    char album[160];
+    char genre[64];
+    char year[8];
+    int  track_no;
+    char cover_url[512];
+} korra_meta_match_t;
+
+/* Scan root0 (Music) and root1 (Downloads/Soulseek), skip all hidden files/folders,
+   and atomically write cache_dir/music.idx + extracted album covers. */
+bool korra_music_scan_build(const char *root0, const char *root1, const char *cache_dir);
+
+/* Read summary stats from cache_dir/music.idx */
+bool korra_music_get_stats(const char *cache_dir, korra_music_stats_t *st);
+
+/* Query tracks: root_filter (-1=all, 0=Music, 1=Soulseek), optional folder_id exact match,
+   optional case-insensitive substring q. */
+size_t korra_music_query(const char *cache_dir, int root_filter, const char *folder_id,
+                         const char *q, size_t offset, size_t limit,
+                         korra_track_t *out, size_t *total_matched);
+
+/* List distinct folders/albums with optional root_filter and substring q. */
+size_t korra_music_list_folders(const char *cache_dir, int root_filter, const char *q,
+                                size_t offset, size_t limit,
+                                korra_music_folder_t *out, size_t *total_matched);
+
+/* Lookup single track by 16-hex id */
+bool korra_music_get_by_id(const char *cache_dir, const char *id, korra_track_t *out);
+
+/* Build Fisher-Yates shuffled playlist (mode_folders=false -> shuffle tracks;
+   mode_folders=true -> shuffle folders keeping each folder's tracks in track order). */
+size_t korra_music_shuffle(const char *cache_dir, bool mode_folders, int root_filter,
+                           const char *folder_id, size_t limit, korra_track_t *out);
+
+/* Edit tags in an audio file (MP3 ID3v2.4 UTF-8 or FLAC Vorbis Comments) atomically,
+   optionally embedding cover_data (JPEG/PNG). Updates cache_dir/music.idx in-place. */
+bool korra_music_write_tags(const char *root0, const char *root1, const char *cache_dir,
+                            const char *track_id, const korra_tag_edit_t *edit,
+                            const uint8_t *cover_data, size_t cover_len, const char *cover_mime,
+                            char *err_out, size_t esz);
+
+/* Format relative destination path from tags + templates (dir_fmt, file_fmt). */
+void korra_music_format_relpath(const korra_track_t *t, const char *dir_fmt, const char *file_fmt,
+                                char *out_rel, size_t osz);
+
+/* Rename a track file & parent folders according to templates (preview_only=true skips disk move).
+   Returns true on success, writing old_rel and new_rel. */
+bool korra_music_rename_track(const char *root0, const char *root1, const char *cache_dir,
+                              const char *track_id, const char *dir_fmt, const char *file_fmt,
+                              bool move_to_music_root, bool preview_only,
+                              char *old_rel_out, size_t osz, char *new_rel_out, size_t nsz,
+                              char *err_out, size_t esz);
+
+/* HTTPS metadata lookup against MusicBrainz, Discogs, or iTunes (uses GnuTLS).
+   api_base_override is optional (NULL for real production APIs, mock URL in host tests). */
+size_t korra_music_lookup(const char *source, const char *query,
+                          const char *artist, const char *album, const char *title,
+                          const char *discogs_token, const char *api_base_override,
+                          korra_meta_match_t *out, size_t max_out,
+                          char *err_out, size_t esz);
+
+/* Download cover art bytes over HTTP/HTTPS (capped at 2 MiB) for embedding */
+uint8_t *korra_music_fetch_url(const char *url, size_t max_bytes, size_t *out_len, char *mime_out, size_t msz);
+
+/* Return MIME type for audio format */
+const char *korra_music_mime(const char *fmt);
+
+#endif

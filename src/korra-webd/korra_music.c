@@ -1,0 +1,2185 @@
+/*
+ * korra_music.c — Ultra-lightweight native C Music Library, Tag Reader/Writer,
+ * Online Metadata Lookup (MusicBrainz / Discogs / iTunes) & Tag-Based Renamer
+ *
+ * - Zero new Buildroot runtime dependencies (uses existing libgnutls + libc)
+ * - Streaming on-disk binary index (/mnt/data/.korraos/music/music.idx)
+ *   so 20,000+ track libraries run inside ~2-3 MiB RAM
+ * - Strictly excludes all hidden files and folders (.*) and symlinks
+ * - Native read/write tags for MP3 (ID3v2.4 UTF-8 + APIC) and FLAC (Vorbis Comments + PICTURE)
+ *   plus tag reading for M4A/MP4 and OGG/OPUS
+ */
+
+#define _GNU_SOURCE
+#include "korra_music.h"
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#ifdef KORRA_TLS
+#include <gnutls/gnutls.h>
+#include <gnutls/x509.h>
+#endif
+#include <limits.h>
+#include <netdb.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MUSIC_IDX_MAGIC   0x4B4D5553U /* "KMUS" */
+#define MUSIC_IDX_VERSION 1U
+#define MAX_COVER_BYTES   (2 * 1024 * 1024)
+
+typedef struct {
+    uint32_t            magic;
+    uint32_t            version;
+    korra_music_stats_t stats;
+} music_idx_hdr_t;
+
+/* ---- Utility Helpers ---- */
+
+static uint64_t fnv1a_64(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void make_hash_id(uint8_t root_idx, const char *path, char out[17]) {
+    char key[600];
+    int n = snprintf(key, sizeof(key), "%u:%s", (unsigned)root_idx, path ? path : "");
+    if (n < 0) n = 0;
+    uint64_t h = fnv1a_64(key, (size_t)n);
+    snprintf(out, 17, "%016llx", (unsigned long long)h);
+}
+
+static uint32_t be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+static uint32_t be24(const uint8_t *p) {
+    return ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
+}
+static uint32_t le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint32_t synchsafe32(const uint8_t *p) {
+    return (((uint32_t)(p[0] & 0x7F)) << 21) | (((uint32_t)(p[1] & 0x7F)) << 14) |
+           (((uint32_t)(p[2] & 0x7F)) << 7)  |  ((uint32_t)(p[3] & 0x7F));
+}
+static void put_synchsafe32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)((v >> 21) & 0x7F);
+    p[1] = (uint8_t)((v >> 14) & 0x7F);
+    p[2] = (uint8_t)((v >> 7)  & 0x7F);
+    p[3] = (uint8_t)(v & 0x7F);
+}
+static void put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)v;
+}
+static void put_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static void trim_inplace(char *s) {
+    if (!s) return;
+    size_t n = strlen(s);
+    while (n > 0 && ((unsigned char)s[n - 1] <= ' ')) s[--n] = '\0';
+    size_t st = 0;
+    while (s[st] && (unsigned char)s[st] <= ' ') st++;
+    if (st > 0) memmove(s, s + st, n - st + 1);
+}
+
+static void mkdir_p(const char *path, mode_t mode) {
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') { *p = '\0'; mkdir(tmp, mode); *p = '/'; }
+    }
+    mkdir(tmp, mode);
+}
+
+static bool str_icontains(const char *hay, const char *needle) {
+    if (!needle || !needle[0]) return true;
+    if (!hay || !hay[0]) return false;
+    return strcasestr(hay, needle) != NULL;
+}
+
+static bool is_skipped_entry(const char *name) {
+    if (!name || !name[0] || name[0] == '.') return true;
+    if (strcmp(name, "lost+found") == 0 || strcmp(name, "@eaDir") == 0 ||
+        strcmp(name, "$RECYCLE.BIN") == 0 || strcmp(name, "System Volume Information") == 0 ||
+        strcasecmp(name, "Thumbs.db") == 0 || strcasecmp(name, "desktop.ini") == 0)
+        return true;
+    return false;
+}
+
+static bool detect_audio_fmt(const char *name, char out[8]) {
+    const char *dot = strrchr(name, '.');
+    if (!dot || dot == name) return false;
+    if (strcasecmp(dot, ".mp3") == 0)  { strcpy(out, "mp3");  return true; }
+    if (strcasecmp(dot, ".flac") == 0) { strcpy(out, "flac"); return true; }
+    if (strcasecmp(dot, ".m4a") == 0 || strcasecmp(dot, ".aac") == 0 || strcasecmp(dot, ".mp4") == 0)
+                                       { strcpy(out, "m4a");  return true; }
+    if (strcasecmp(dot, ".ogg") == 0)  { strcpy(out, "ogg");  return true; }
+    if (strcasecmp(dot, ".opus") == 0) { strcpy(out, "opus"); return true; }
+    if (strcasecmp(dot, ".wav") == 0)  { strcpy(out, "wav");  return true; }
+    return false;
+}
+
+const char *korra_music_mime(const char *fmt) {
+    if (!fmt) return "application/octet-stream";
+    if (strcmp(fmt, "mp3") == 0)  return "audio/mpeg";
+    if (strcmp(fmt, "flac") == 0) return "audio/flac";
+    if (strcmp(fmt, "m4a") == 0)  return "audio/mp4";
+    if (strcmp(fmt, "ogg") == 0)  return "audio/ogg";
+    if (strcmp(fmt, "opus") == 0) return "audio/ogg";
+    if (strcmp(fmt, "wav") == 0)  return "audio/wav";
+    return "application/octet-stream";
+}
+
+/* ---- UTF-16 & CP1251/Latin-1 -> UTF-8 Decoding ---- */
+
+static size_t utf8_append_cp(uint32_t cp, char *out, size_t pos, size_t osz) {
+    if (cp == 0) return pos;
+    if (cp < 0x80) {
+        if (pos + 1 < osz) out[pos++] = (char)cp;
+    } else if (cp < 0x800) {
+        if (pos + 2 < osz) {
+            out[pos++] = (char)(0xC0 | (cp >> 6));
+            out[pos++] = (char)(0x80 | (cp & 0x3F));
+        }
+    } else if (cp < 0x10000) {
+        if (pos + 3 < osz) {
+            out[pos++] = (char)(0xE0 | (cp >> 12));
+            out[pos++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[pos++] = (char)(0x80 | (cp & 0x3F));
+        }
+    } else if (cp <= 0x10FFFF) {
+        if (pos + 4 < osz) {
+            out[pos++] = (char)(0xF0 | (cp >> 18));
+            out[pos++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            out[pos++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[pos++] = (char)(0x80 | (cp & 0x3F));
+        }
+    }
+    return pos;
+}
+
+static bool is_valid_utf8(const uint8_t *s, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        if (s[i] < 0x80) { i++; continue; }
+        if ((s[i] & 0xE0) == 0xC0 && i + 1 < n && (s[i+1] & 0xC0) == 0x80) { i += 2; continue; }
+        if ((s[i] & 0xF0) == 0xE0 && i + 2 < n && (s[i+1] & 0xC0) == 0x80 && (s[i+2] & 0xC0) == 0x80) { i += 3; continue; }
+        if ((s[i] & 0xF8) == 0xF0 && i + 3 < n && (s[i+1] & 0xC0) == 0x80 && (s[i+2] & 0xC0) == 0x80 && (s[i+3] & 0xC0) == 0x80) { i += 4; continue; }
+        return false;
+    }
+    return true;
+}
+
+/* Decode 8-bit text: valid UTF-8 passes through; high-byte Russian MP3 tags (0xC0..0xFF) decode via CP1251 */
+static void decode_8bit_smart(const uint8_t *src, size_t len, char *out, size_t osz) {
+    while (len > 0 && src[len - 1] == 0) len--;
+    if (len == 0) { out[0] = '\0'; return; }
+    if (is_valid_utf8(src, len)) {
+        size_t cp = len < osz - 1 ? len : osz - 1;
+        memcpy(out, src, cp);
+        out[cp] = '\0';
+        trim_inplace(out);
+        return;
+    }
+    size_t hi = 0, cyr = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (src[i] >= 0x80) { hi++; if (src[i] >= 0xC0 || src[i] == 0xA8 || src[i] == 0xB8) cyr++; }
+    }
+    bool use_cp1251 = (hi > 0 && cyr * 2 >= hi);
+    size_t pos = 0;
+    for (size_t i = 0; i < len && pos + 4 < osz; i++) {
+        uint8_t b = src[i];
+        uint32_t cp = b;
+        if (use_cp1251 && b >= 0xC0) cp = 0x0410U + (uint32_t)(b - 0xC0);
+        else if (use_cp1251 && b == 0xA8) cp = 0x0401U;
+        else if (use_cp1251 && b == 0xB8) cp = 0x0451U;
+        pos = utf8_append_cp(cp, out, pos, osz);
+    }
+    out[pos] = '\0';
+    trim_inplace(out);
+}
+
+static void decode_id3_text(const uint8_t *buf, size_t len, char *out, size_t osz) {
+    out[0] = '\0';
+    if (!buf || len == 0 || osz < 2) return;
+    uint8_t enc = buf[0];
+    const uint8_t *p = buf + 1;
+    size_t n = len - 1;
+    if (enc == 0) {
+        decode_8bit_smart(p, n, out, osz);
+    } else if (enc == 3) {
+        while (n > 0 && p[n - 1] == 0) n--;
+        size_t cp = n < osz - 1 ? n : osz - 1;
+        memcpy(out, p, cp);
+        out[cp] = '\0';
+        trim_inplace(out);
+    } else if (enc == 1 || enc == 2) {
+        bool le = (enc == 1);
+        if (enc == 1 && n >= 2) {
+            if (p[0] == 0xFF && p[1] == 0xFE) { le = true; p += 2; n -= 2; }
+            else if (p[0] == 0xFE && p[1] == 0xFF) { le = false; p += 2; n -= 2; }
+        }
+        size_t pos = 0;
+        for (size_t i = 0; i + 1 < n && pos + 4 < osz; i += 2) {
+            uint16_t u = le ? (uint16_t)(p[i] | ((uint16_t)p[i+1] << 8))
+                            : (uint16_t)(((uint16_t)p[i] << 8) | p[i+1]);
+            if (u == 0) break;
+            uint32_t cp = u;
+            if (u >= 0xD800 && u <= 0xDBFF && i + 3 < n) {
+                uint16_t u2 = le ? (uint16_t)(p[i+2] | ((uint16_t)p[i+3] << 8))
+                                 : (uint16_t)(((uint16_t)p[i+2] << 8) | p[i+3]);
+                if (u2 >= 0xDC00 && u2 <= 0xDFFF) {
+                    cp = 0x10000U + (((uint32_t)(u - 0xD800) << 10) | (uint32_t)(u2 - 0xDC00));
+                    i += 2;
+                }
+            }
+            pos = utf8_append_cp(cp, out, pos, osz);
+        }
+        out[pos] = '\0';
+        trim_inplace(out);
+    }
+}
+
+static const char *id3v1_genre_name(int idx) {
+    static const char *genres[] = {
+        "Blues","Classic Rock","Country","Dance","Disco","Funk","Grunge","Hip-Hop","Jazz","Metal",
+        "New Age","Oldies","Other","Pop","R&B","Rap","Reggae","Rock","Techno","Industrial",
+        "Alternative","Ska","Death Metal","Pranks","Soundtrack","Euro-Techno","Ambient","Trip-Hop",
+        "Vocal","Jazz+Funk","Fusion","Trance","Classical","Instrumental","Acid","House","Game",
+        "Sound Clip","Gospel","Noise","Alt. Rock","Bass","Soul","Punk","Space","Meditative",
+        "Instrumental Pop","Instrumental Rock","Ethnic","Gothic","Darkwave","Techno-Industrial",
+        "Electronic","Pop-Folk","Eurodance","Dream","Southern Rock","Comedy","Cult","Gangsta",
+        "Top 40","Christian Rap","Pop/Funk","Jungle","Native American","Cabaret","New Wave",
+        "Psychedelic","Rave","Showtunes","Trailer","Lo-Fi","Tribal","Acid Punk","Acid Jazz",
+        "Polka","Retro","Musical","Rock & Roll","Hard Rock"
+    };
+    if (idx >= 0 && (size_t)idx < sizeof(genres) / sizeof(genres[0])) return genres[idx];
+    return "";
+}
+
+static void clean_genre(char *g, size_t gsz) {
+    trim_inplace(g);
+    if (g[0] == '(' && isdigit((unsigned char)g[1])) {
+        int id = atoi(g + 1);
+        const char *rp = strchr(g, ')');
+        if (rp && rp[1] != '\0') {
+            memmove(g, rp + 1, strlen(rp + 1) + 1);
+            trim_inplace(g);
+        } else {
+            const char *nm = id3v1_genre_name(id);
+            if (nm[0]) snprintf(g, gsz, "%s", nm);
+        }
+    }
+}
+
+static void extract_year(const char *in, char out[8]) {
+    out[0] = '\0';
+    for (const char *p = in; p && *p; p++) {
+        if (isdigit((unsigned char)p[0]) && isdigit((unsigned char)p[1]) &&
+            isdigit((unsigned char)p[2]) && isdigit((unsigned char)p[3])) {
+            memcpy(out, p, 4);
+            out[4] = '\0';
+            return;
+        }
+    }
+}
+
+static void save_cover_file(const char *cache_dir, const char *cover_id,
+                            const uint8_t *data, size_t len,
+                            char cover_id_out[17], char cover_ext_out[8]) {
+    if (!cache_dir || !cover_id || !data || len < 64 || len > MAX_COVER_BYTES) return;
+    const char *ext = NULL;
+    if (data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) ext = "jpg";
+    else if (data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G') ext = "png";
+    else return;
+
+    char cdir[PATH_MAX], path[PATH_MAX];
+    snprintf(cdir, sizeof(cdir), "%s/covers", cache_dir);
+    mkdir_p(cdir, 0755);
+    snprintf(path, sizeof(path), "%.3900s/%.16s.%.7s", cdir, cover_id, ext);
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+        if (fd >= 0) {
+            size_t w = 0;
+            while (w < len) {
+                ssize_t n = write(fd, data + w, len - w);
+                if (n <= 0) break;
+                w += (size_t)n;
+            }
+            close(fd);
+        }
+    }
+    snprintf(cover_id_out, 17, "%s", cover_id);
+    snprintf(cover_ext_out, 8, "%s", ext);
+}
+
+/* ---- MP3 Parser (ID3v2 + ID3v1 + MPEG Frame Header) ---- */
+
+static void parse_mp3_meta(const char *full_path, korra_track_t *t, const char *cache_dir, bool want_cover) {
+    int fd = open(full_path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return;
+
+    uint8_t hdr[10];
+    off_t audio_off = 0;
+    if (read(fd, hdr, 10) == 10 && memcmp(hdr, "ID3", 3) == 0) {
+        uint8_t ver = hdr[3];
+        uint32_t tag_sz = synchsafe32(hdr + 6);
+        audio_off = 10 + (off_t)tag_sz;
+        size_t to_read = tag_sz > (3 * 1024 * 1024) ? (3 * 1024 * 1024) : tag_sz;
+        uint8_t *buf = malloc(to_read + 4);
+        if (buf) {
+            ssize_t got = read(fd, buf, to_read);
+            if (got > 0) {
+                size_t pos = 0, lim = (size_t)got;
+                if ((hdr[5] & 0x40) && lim >= 4) { /* extended header */
+                    uint32_t eh = (ver == 4) ? synchsafe32(buf) : (be32(buf) + 4);
+                    if (eh < lim) pos += eh;
+                }
+                while (pos + (ver == 2 ? 6 : 10) <= lim) {
+                    if (buf[pos] == 0) break;
+                    char fid[5] = {0};
+                    uint32_t fsz = 0;
+                    size_t fhdr = (ver == 2) ? 6 : 10;
+                    if (ver == 2) {
+                        memcpy(fid, buf + pos, 3);
+                        fsz = be24(buf + pos + 3);
+                    } else {
+                        memcpy(fid, buf + pos, 4);
+                        fsz = (ver == 4) ? synchsafe32(buf + pos + 4) : be32(buf + pos + 4);
+                    }
+                    pos += fhdr;
+                    if (fsz == 0 || pos + fsz > lim) break;
+                    const uint8_t *fp = buf + pos;
+                    char tmp[256];
+                    if (strcmp(fid, "TIT2") == 0 || strcmp(fid, "TT2") == 0) {
+                        decode_id3_text(fp, fsz, t->title, sizeof(t->title));
+                    } else if (strcmp(fid, "TPE1") == 0 || strcmp(fid, "TP1") == 0) {
+                        decode_id3_text(fp, fsz, t->artist, sizeof(t->artist));
+                    } else if (strcmp(fid, "TPE2") == 0 || strcmp(fid, "TP2") == 0) {
+                        decode_id3_text(fp, fsz, t->album_artist, sizeof(t->album_artist));
+                    } else if (strcmp(fid, "TALB") == 0 || strcmp(fid, "TAL") == 0) {
+                        decode_id3_text(fp, fsz, t->album, sizeof(t->album));
+                    } else if (strcmp(fid, "TYER") == 0 || strcmp(fid, "TDRC") == 0 || strcmp(fid, "TYE") == 0) {
+                        decode_id3_text(fp, fsz, tmp, sizeof(tmp));
+                        if (!t->year[0]) extract_year(tmp, t->year);
+                    } else if (strcmp(fid, "TRCK") == 0 || strcmp(fid, "TRK") == 0) {
+                        decode_id3_text(fp, fsz, tmp, sizeof(tmp));
+                        int tn = atoi(tmp);
+                        if (tn > 0 && tn < 65535) t->track_no = (uint16_t)tn;
+                    } else if (strcmp(fid, "TPOS") == 0 || strcmp(fid, "TPA") == 0) {
+                        decode_id3_text(fp, fsz, tmp, sizeof(tmp));
+                        int dn = atoi(tmp);
+                        if (dn > 0 && dn < 65535) t->disc_no = (uint16_t)dn;
+                    } else if (strcmp(fid, "TCON") == 0 || strcmp(fid, "TCO") == 0) {
+                        decode_id3_text(fp, fsz, t->genre, sizeof(t->genre));
+                        clean_genre(t->genre, sizeof(t->genre));
+                    } else if (want_cover && !t->cover_ext[0] && (strcmp(fid, "APIC") == 0 || strcmp(fid, "PIC") == 0) && fsz > 16) {
+                        uint8_t enc = fp[0];
+                        size_t k = 1;
+                        if (strcmp(fid, "PIC") == 0) { k += 3; }
+                        else { while (k < fsz && fp[k] != 0) k++; k++; }
+                        if (k < fsz) k++; /* picture type */
+                        if (enc == 1 || enc == 2) {
+                            while (k + 1 < fsz && !(fp[k] == 0 && fp[k+1] == 0)) k += 2;
+                            k += 2;
+                        } else {
+                            while (k < fsz && fp[k] != 0) k++;
+                            k++;
+                        }
+                        if (k < fsz) {
+                            save_cover_file(cache_dir, t->folder_id, fp + k, fsz - k, t->cover_id, t->cover_ext);
+                        }
+                    }
+                    pos += fsz;
+                }
+            }
+            free(buf);
+        }
+    }
+
+    /* ID3v1 fallback if title/artist still empty */
+    if ((!t->title[0] || !t->artist[0]) && t->size > 128) {
+        uint8_t v1[128];
+        if (pread(fd, v1, 128, (off_t)(t->size - 128)) == 128 && memcmp(v1, "TAG", 3) == 0) {
+            if (!t->title[0])  decode_8bit_smart(v1 + 3,  30, t->title,  sizeof(t->title));
+            if (!t->artist[0]) decode_8bit_smart(v1 + 33, 30, t->artist, sizeof(t->artist));
+            if (!t->album[0])  decode_8bit_smart(v1 + 63, 30, t->album,  sizeof(t->album));
+            if (!t->year[0]) {
+                char y[8] = {0}; memcpy(y, v1 + 93, 4); extract_year(y, t->year);
+            }
+            if (t->track_no == 0 && v1[125] == 0 && v1[126] > 0) t->track_no = v1[126];
+            if (!t->genre[0]) {
+                const char *gn = id3v1_genre_name(v1[127]);
+                if (gn[0]) snprintf(t->genre, sizeof(t->genre), "%s", gn);
+            }
+        }
+    }
+
+    /* Scan first MPEG frame header for bitrate, sample_rate, duration */
+    uint8_t mpeg[4096];
+    ssize_t mg = pread(fd, mpeg, sizeof(mpeg), audio_off);
+    if (mg >= 4) {
+        static const uint16_t br_v1_l3[16] = {0,32,40,48,56,64,80,96,112,128,160,192,224,256,320,0};
+        static const uint16_t br_v2_l3[16] = {0,8,16,24,32,40,48,56,64,80,96,112,128,144,160,0};
+        static const uint32_t sr_v1[4]     = {44100,48000,32000,0};
+        static const uint32_t sr_v2[4]     = {22050,24000,16000,0};
+        static const uint32_t sr_v25[4]    = {11025,12000,8000,0};
+        for (ssize_t i = 0; i + 4 <= mg; i++) {
+            if (mpeg[i] == 0xFF && (mpeg[i+1] & 0xE0) == 0xE0) {
+                int ver_id = (mpeg[i+1] >> 3) & 3;
+                int layer  = (mpeg[i+1] >> 1) & 3;
+                int br_idx = (mpeg[i+2] >> 4) & 0xF;
+                int sr_idx = (mpeg[i+2] >> 2) & 3;
+                int ch_mod = (mpeg[i+3] >> 6) & 3;
+                if (ver_id == 1 || layer == 0 || br_idx == 0 || br_idx == 15 || sr_idx == 3) continue;
+                uint16_t br = (ver_id == 3) ? br_v1_l3[br_idx] : br_v2_l3[br_idx];
+                uint32_t sr = (ver_id == 3) ? sr_v1[sr_idx] : (ver_id == 2 ? sr_v2[sr_idx] : sr_v25[sr_idx]);
+                if (br == 0 || sr == 0) continue;
+                t->bitrate_kbps = br;
+                t->sample_rate = sr;
+                /* Check Xing/Info VBR header */
+                size_t xoff = (size_t)i + 4 + ((ver_id == 3) ? (ch_mod == 3 ? 17 : 32) : (ch_mod == 3 ? 9 : 17));
+                if (xoff + 12 <= (size_t)mg && (memcmp(mpeg + xoff, "Xing", 4) == 0 || memcmp(mpeg + xoff, "Info", 4) == 0)) {
+                    uint32_t flg = be32(mpeg + xoff + 4);
+                    if (flg & 1) {
+                        uint32_t frames = be32(mpeg + xoff + 8);
+                        uint32_t spf = (ver_id == 3) ? 1152 : 576;
+                        if (frames > 0 && sr > 0) {
+                            t->duration_s = (uint32_t)(((uint64_t)frames * spf) / sr);
+                            if (t->duration_s > 0 && t->size > (uint64_t)audio_off)
+                                t->bitrate_kbps = (uint16_t)(((t->size - (uint64_t)audio_off) * 8ULL) / ((uint64_t)t->duration_s * 1000ULL));
+                        }
+                    }
+                }
+                if (t->duration_s == 0 && t->size > (uint64_t)audio_off && br > 0) {
+                    t->duration_s = (uint32_t)(((t->size - (uint64_t)audio_off) * 8ULL) / ((uint64_t)br * 1000ULL));
+                }
+                break;
+            }
+        }
+    }
+    close(fd);
+}
+
+/* ---- FLAC Parser (STREAMINFO + VORBIS_COMMENT + PICTURE) ---- */
+
+static void apply_vorbis_kv(const char *k, const char *v, korra_track_t *t) {
+    if (strcasecmp(k, "TITLE") == 0)        snprintf(t->title, sizeof(t->title), "%s", v);
+    else if (strcasecmp(k, "ARTIST") == 0)  snprintf(t->artist, sizeof(t->artist), "%s", v);
+    else if (strcasecmp(k, "ALBUMARTIST") == 0 || strcasecmp(k, "ALBUM_ARTIST") == 0 || strcasecmp(k, "ALBUM ARTIST") == 0)
+                                            snprintf(t->album_artist, sizeof(t->album_artist), "%s", v);
+    else if (strcasecmp(k, "ALBUM") == 0)   snprintf(t->album, sizeof(t->album), "%s", v);
+    else if (strcasecmp(k, "GENRE") == 0)   snprintf(t->genre, sizeof(t->genre), "%s", v);
+    else if (strcasecmp(k, "DATE") == 0 || strcasecmp(k, "YEAR") == 0) {
+        if (!t->year[0]) extract_year(v, t->year);
+    } else if (strcasecmp(k, "TRACKNUMBER") == 0) {
+        int tn = atoi(v); if (tn > 0 && tn < 65535) t->track_no = (uint16_t)tn;
+    } else if (strcasecmp(k, "DISCNUMBER") == 0) {
+        int dn = atoi(v); if (dn > 0 && dn < 65535) t->disc_no = (uint16_t)dn;
+    }
+}
+
+static void parse_vorbis_comments_buf(const uint8_t *buf, size_t len, korra_track_t *t) {
+    if (len < 8) return;
+    size_t pos = 0;
+    uint32_t vlen = le32(buf + pos); pos += 4;
+    if (pos + vlen + 4 > len) return;
+    pos += vlen;
+    uint32_t cnt = le32(buf + pos); pos += 4;
+    for (uint32_t i = 0; i < cnt && i < 256 && pos + 4 <= len; i++) {
+        uint32_t clen = le32(buf + pos); pos += 4;
+        if (pos + clen > len) break;
+        if (clen > 0 && clen < 4096) {
+            char *kv = malloc(clen + 1);
+            if (kv) {
+                memcpy(kv, buf + pos, clen); kv[clen] = '\0';
+                char *eq = strchr(kv, '=');
+                if (eq) {
+                    *eq = '\0';
+                    trim_inplace(eq + 1);
+                    apply_vorbis_kv(kv, eq + 1, t);
+                }
+                free(kv);
+            }
+        }
+        pos += clen;
+    }
+}
+
+static void parse_flac_meta(const char *full_path, korra_track_t *t, const char *cache_dir, bool want_cover) {
+    int fd = open(full_path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return;
+    uint8_t magic[4];
+    if (read(fd, magic, 4) != 4 || memcmp(magic, "fLaC", 4) != 0) { close(fd); return; }
+
+    for (int blk = 0; blk < 64; blk++) {
+        uint8_t bh[4];
+        if (read(fd, bh, 4) != 4) break;
+        bool is_last = (bh[0] & 0x80) != 0;
+        uint8_t btype = bh[0] & 0x7F;
+        uint32_t blen = be24(bh + 1);
+
+        if (btype == 0 && blen >= 34) { /* STREAMINFO */
+            uint8_t si[34];
+            if (read(fd, si, 34) == 34) {
+                uint32_t sr = ((uint32_t)si[10] << 12) | ((uint32_t)si[11] << 4) | ((uint32_t)si[12] >> 4);
+                uint64_t samples = (((uint64_t)(si[13] & 0x0F)) << 32) | ((uint64_t)si[14] << 24) |
+                                   ((uint64_t)si[15] << 16) | ((uint64_t)si[16] << 8) | si[17];
+                t->sample_rate = sr;
+                if (sr > 0 && samples > 0) {
+                    t->duration_s = (uint32_t)(samples / sr);
+                    if (t->duration_s > 0)
+                        t->bitrate_kbps = (uint16_t)((t->size * 8ULL) / ((uint64_t)t->duration_s * 1000ULL));
+                }
+            }
+            if (blen > 34) lseek(fd, (off_t)(blen - 34), SEEK_CUR);
+        } else if (btype == 4 && blen > 0 && blen <= 512 * 1024) { /* VORBIS_COMMENT */
+            uint8_t *vc = malloc(blen);
+            if (vc) {
+                if (read(fd, vc, blen) == (ssize_t)blen) parse_vorbis_comments_buf(vc, blen, t);
+                free(vc);
+            }
+        } else if (btype == 6 && want_cover && !t->cover_ext[0] && blen > 32 && blen <= MAX_COVER_BYTES + 4096) {
+            uint8_t *pic = malloc(blen);
+            if (pic) {
+                if (read(fd, pic, blen) == (ssize_t)blen) {
+                    size_t p = 4; /* picture type */
+                    if (p + 4 <= blen) { uint32_t ml = be32(pic + p); p += 4 + ml; }
+                    if (p + 4 <= blen) { uint32_t dl = be32(pic + p); p += 4 + dl; }
+                    p += 16; /* width, height, depth, colors */
+                    if (p + 4 <= blen) {
+                        uint32_t ilen = be32(pic + p); p += 4;
+                        if (p + ilen <= blen)
+                            save_cover_file(cache_dir, t->folder_id, pic + p, ilen, t->cover_id, t->cover_ext);
+                    }
+                }
+                free(pic);
+            }
+        } else {
+            lseek(fd, (off_t)blen, SEEK_CUR);
+        }
+        if (is_last) break;
+    }
+    close(fd);
+}
+
+/* ---- M4A/MP4 & OGG/OPUS Read-Only Parsers ---- */
+
+static void parse_m4a_ilst(const uint8_t *buf, size_t len, korra_track_t *t, const char *cache_dir, bool want_cover) {
+    size_t pos = 0;
+    while (pos + 8 <= len) {
+        uint32_t asz = be32(buf + pos);
+        if (asz < 8 || pos + asz > len) break;
+        const uint8_t *nm = buf + pos + 4;
+        /* Look for child 'data' atom */
+        size_t dp = pos + 8;
+        while (dp + 16 <= pos + asz) {
+            uint32_t dsz = be32(buf + dp);
+            if (dsz < 16 || dp + dsz > pos + asz) break;
+            if (memcmp(buf + dp + 4, "data", 4) == 0) {
+                const uint8_t *val = buf + dp + 16;
+                size_t vlen = dsz - 16;
+                if (memcmp(nm, "\xA9" "nam", 4) == 0) decode_8bit_smart(val, vlen, t->title, sizeof(t->title));
+                else if (memcmp(nm, "\xA9" "ART", 4) == 0) decode_8bit_smart(val, vlen, t->artist, sizeof(t->artist));
+                else if (memcmp(nm, "aART", 4) == 0) decode_8bit_smart(val, vlen, t->album_artist, sizeof(t->album_artist));
+                else if (memcmp(nm, "\xA9" "alb", 4) == 0) decode_8bit_smart(val, vlen, t->album, sizeof(t->album));
+                else if (memcmp(nm, "\xA9" "day", 4) == 0) {
+                    char tmp[32]; decode_8bit_smart(val, vlen, tmp, sizeof(tmp)); extract_year(tmp, t->year);
+                } else if (memcmp(nm, "\xA9" "gen", 4) == 0) decode_8bit_smart(val, vlen, t->genre, sizeof(t->genre));
+                else if (memcmp(nm, "trkn", 4) == 0 && vlen >= 4) t->track_no = (uint16_t)((val[2] << 8) | val[3]);
+                else if (memcmp(nm, "disk", 4) == 0 && vlen >= 4) t->disc_no = (uint16_t)((val[2] << 8) | val[3]);
+                else if (want_cover && !t->cover_ext[0] && memcmp(nm, "covr", 4) == 0)
+                    save_cover_file(cache_dir, t->folder_id, val, vlen, t->cover_id, t->cover_ext);
+                break;
+            }
+            dp += dsz;
+        }
+        pos += asz;
+    }
+}
+
+static void walk_mp4_atoms(const uint8_t *buf, size_t len, korra_track_t *t, const char *cache_dir, bool want_cover, int depth) {
+    if (depth > 6) return;
+    size_t pos = 0;
+    while (pos + 8 <= len) {
+        uint32_t asz = be32(buf + pos);
+        if (asz < 8 || pos + asz > len) break;
+        const uint8_t *tp = buf + pos + 4;
+        if (memcmp(tp, "mvhd", 4) == 0 && asz >= 28) {
+            uint8_t ver = buf[pos + 8];
+            if (ver == 0 && asz >= 28) {
+                uint32_t ts = be32(buf + pos + 20), dur = be32(buf + pos + 24);
+                if (ts > 0) t->duration_s = dur / ts;
+            }
+        } else if (memcmp(tp, "moov", 4) == 0 || memcmp(tp, "udta", 4) == 0) {
+            walk_mp4_atoms(buf + pos + 8, asz - 8, t, cache_dir, want_cover, depth + 1);
+        } else if (memcmp(tp, "meta", 4) == 0 && asz > 12) {
+            walk_mp4_atoms(buf + pos + 12, asz - 12, t, cache_dir, want_cover, depth + 1);
+        } else if (memcmp(tp, "ilst", 4) == 0) {
+            parse_m4a_ilst(buf + pos + 8, asz - 8, t, cache_dir, want_cover);
+        }
+        pos += asz;
+    }
+}
+
+static void parse_m4a_meta(const char *full_path, korra_track_t *t, const char *cache_dir, bool want_cover) {
+    int fd = open(full_path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return;
+    /* Read top-level atoms to locate moov (can be at start or end of file) */
+    off_t off = 0;
+    for (int i = 0; i < 32 && (uint64_t)off + 8 <= t->size; i++) {
+        uint8_t ah[8];
+        if (pread(fd, ah, 8, off) != 8) break;
+        uint32_t asz = be32(ah);
+        if (asz < 8) break;
+        if (memcmp(ah + 4, "moov", 4) == 0 && asz <= 4 * 1024 * 1024) {
+            uint8_t *mb = malloc(asz);
+            if (mb) {
+                if (pread(fd, mb, asz, off) == (ssize_t)asz)
+                    walk_mp4_atoms(mb, asz, t, cache_dir, want_cover, 0);
+                free(mb);
+            }
+            break;
+        }
+        off += (off_t)asz;
+    }
+    if (t->duration_s > 0 && t->bitrate_kbps == 0)
+        t->bitrate_kbps = (uint16_t)((t->size * 8ULL) / ((uint64_t)t->duration_s * 1000ULL));
+    close(fd);
+}
+
+static void parse_ogg_meta(const char *full_path, korra_track_t *t) {
+    int fd = open(full_path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return;
+    uint8_t buf[32768];
+    ssize_t got = read(fd, buf, sizeof(buf));
+    close(fd);
+    if (got < 64) return;
+    const uint8_t *vc = memmem(buf, (size_t)got, "\x03vorbis", 7);
+    if (vc) {
+        size_t rem = (size_t)got - (size_t)(vc - buf) - 7;
+        parse_vorbis_comments_buf(vc + 7, rem, t);
+    } else {
+        const uint8_t *ot = memmem(buf, (size_t)got, "OpusTags", 8);
+        if (ot) {
+            size_t rem = (size_t)got - (size_t)(ot - buf) - 8;
+            parse_vorbis_comments_buf(ot + 8, rem, t);
+        }
+    }
+}
+
+static void fallback_filename_tags(korra_track_t *t) {
+    const char *base = strrchr(t->rel_path, '/');
+    base = base ? (base + 1) : t->rel_path;
+    char stem[192];
+    snprintf(stem, sizeof(stem), "%.191s", base);
+    char *dot = strrchr(stem, '.');
+    if (dot && dot > stem) *dot = '\0';
+
+    if (!t->title[0]) {
+        /* Try "01 - Title" or "01. Title" */
+        const char *p = stem;
+        if (isdigit((unsigned char)p[0])) {
+            int tn = atoi(p);
+            while (isdigit((unsigned char)*p)) p++;
+            while (*p == ' ' || *p == '.' || *p == '-' || *p == '_') p++;
+            if (tn > 0 && tn < 1000 && t->track_no == 0) t->track_no = (uint16_t)tn;
+            if (*p) snprintf(t->title, sizeof(t->title), "%s", p);
+        }
+        if (!t->title[0]) snprintf(t->title, sizeof(t->title), "%s", stem);
+    }
+    if (!t->album[0] && t->folder[0]) {
+        const char *leaf = strrchr(t->folder, '/');
+        snprintf(t->album, sizeof(t->album), "%.159s", leaf ? (leaf + 1) : t->folder);
+    }
+    if (!t->artist[0] && t->album_artist[0]) {
+        snprintf(t->artist, sizeof(t->artist), "%s", t->album_artist);
+    }
+    if (!t->album_artist[0] && t->artist[0]) {
+        snprintf(t->album_artist, sizeof(t->album_artist), "%s", t->artist);
+    }
+}
+
+static void try_folder_cover_file(const char *dir_full, const char *folder_id,
+                                  const char *cache_dir, char cover_id_out[17], char cover_ext_out[8]) {
+    static const char *cands[] = { "cover.jpg", "folder.jpg", "front.jpg", "Cover.jpg", "Folder.jpg",
+                                   "cover.png", "folder.png", "front.png", "album.jpg", NULL };
+    for (int i = 0; cands[i]; i++) {
+        char p[PATH_MAX];
+        snprintf(p, sizeof(p), "%.3900s/%s", dir_full, cands[i]);
+        struct stat st;
+        if (stat(p, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 64 && st.st_size <= MAX_COVER_BYTES) {
+            int fd = open(p, O_RDONLY | O_NOFOLLOW);
+            if (fd >= 0) {
+                uint8_t *buf = malloc((size_t)st.st_size);
+                if (buf) {
+                    if (read(fd, buf, (size_t)st.st_size) == st.st_size)
+                        save_cover_file(cache_dir, folder_id, buf, (size_t)st.st_size, cover_id_out, cover_ext_out);
+                    free(buf);
+                }
+                close(fd);
+            }
+            if (cover_ext_out[0]) return;
+        }
+    }
+}
+
+/* ---- Background Library Scanner ---- */
+
+typedef struct {
+    korra_track_t *arr;
+    size_t         len;
+    size_t         cap;
+} track_vec_t;
+
+static void scan_dir_rec(uint8_t root_idx, const char *root_dir, const char *rel_dir,
+                         const char *cache_dir, track_vec_t *vec, int depth) {
+    if (depth > 12) return;
+    char full_dir[PATH_MAX];
+    if (rel_dir[0]) snprintf(full_dir, sizeof(full_dir), "%s/%s", root_dir, rel_dir);
+    else snprintf(full_dir, sizeof(full_dir), "%s", root_dir);
+
+    DIR *d = opendir(full_dir);
+    if (!d) return;
+
+    char folder_id[17];
+    make_hash_id(root_idx, rel_dir, folder_id);
+    char folder_cov_id[17] = "", folder_cov_ext[8] = "";
+    bool checked_folder_cov = false;
+
+    size_t start_idx = vec->len;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (is_skipped_entry(de->d_name)) continue;
+        char full[PATH_MAX], rel[512];
+        snprintf(full, sizeof(full), "%.3800s/%.255s", full_dir, de->d_name);
+        if (rel_dir[0]) snprintf(rel, sizeof(rel), "%.380s/%.128s", rel_dir, de->d_name);
+        else snprintf(rel, sizeof(rel), "%.510s", de->d_name);
+
+        struct stat st;
+        if (lstat(full, &st) != 0 || S_ISLNK(st.st_mode)) continue;
+        if (S_ISDIR(st.st_mode)) {
+            scan_dir_rec(root_idx, root_dir, rel, cache_dir, vec, depth + 1);
+            continue;
+        }
+        if (!S_ISREG(st.st_mode) || st.st_size < 1024) continue;
+
+        char fmt[8];
+        if (!detect_audio_fmt(de->d_name, fmt)) continue;
+
+        if (vec->len >= vec->cap) {
+            size_t nc = vec->cap ? vec->cap * 2 : 512;
+            korra_track_t *na = realloc(vec->arr, nc * sizeof(korra_track_t));
+            if (!na) break;
+            vec->arr = na;
+            vec->cap = nc;
+        }
+        korra_track_t *t = &vec->arr[vec->len++];
+        memset(t, 0, sizeof(*t));
+        t->root_idx = root_idx;
+        snprintf(t->rel_path, sizeof(t->rel_path), "%s", rel);
+        snprintf(t->folder, sizeof(t->folder), "%s", rel_dir);
+        snprintf(t->folder_id, sizeof(t->folder_id), "%s", folder_id);
+        make_hash_id(root_idx, rel, t->id);
+        snprintf(t->fmt, sizeof(t->fmt), "%s", fmt);
+        t->size = (uint64_t)st.st_size;
+        t->mtime = (int64_t)st.st_mtime;
+
+        bool want_cov = !folder_cov_ext[0];
+        if (strcmp(fmt, "mp3") == 0) parse_mp3_meta(full, t, cache_dir, want_cov);
+        else if (strcmp(fmt, "flac") == 0) parse_flac_meta(full, t, cache_dir, want_cov);
+        else if (strcmp(fmt, "m4a") == 0) parse_m4a_meta(full, t, cache_dir, want_cov);
+        else if (strcmp(fmt, "ogg") == 0 || strcmp(fmt, "opus") == 0) parse_ogg_meta(full, t);
+
+        if (t->cover_ext[0] && !folder_cov_ext[0]) {
+            snprintf(folder_cov_id, sizeof(folder_cov_id), "%s", t->cover_id);
+            snprintf(folder_cov_ext, sizeof(folder_cov_ext), "%s", t->cover_ext);
+        }
+        fallback_filename_tags(t);
+    }
+    closedir(d);
+
+    /* Fallback to cover.jpg/folder.jpg in album directory if no embedded cover found */
+    if (vec->len > start_idx && !folder_cov_ext[0] && !checked_folder_cov) {
+        checked_folder_cov = true;
+        try_folder_cover_file(full_dir, folder_id, cache_dir, folder_cov_id, folder_cov_ext);
+    }
+    if (folder_cov_ext[0]) {
+        for (size_t i = start_idx; i < vec->len; i++) {
+            if (!vec->arr[i].cover_ext[0]) {
+                snprintf(vec->arr[i].cover_id, sizeof(vec->arr[i].cover_id), "%s", folder_cov_id);
+                snprintf(vec->arr[i].cover_ext, sizeof(vec->arr[i].cover_ext), "%s", folder_cov_ext);
+            }
+        }
+    }
+}
+
+static int cmp_tracks(const void *va, const void *vb) {
+    const korra_track_t *a = (const korra_track_t *)va;
+    const korra_track_t *b = (const korra_track_t *)vb;
+    if (a->root_idx != b->root_idx) return (int)a->root_idx - (int)b->root_idx;
+    int fc = strcasecmp(a->folder, b->folder);
+    if (fc != 0) return fc;
+    if (a->disc_no != b->disc_no) return (int)a->disc_no - (int)b->disc_no;
+    if (a->track_no != b->track_no) {
+        if (a->track_no == 0) return 1;
+        if (b->track_no == 0) return -1;
+        return (int)a->track_no - (int)b->track_no;
+    }
+    return strcasecmp(a->title, b->title);
+}
+
+bool korra_music_scan_build(const char *root0, const char *root1, const char *cache_dir) {
+    mkdir_p(cache_dir, 0755);
+    char cdir[PATH_MAX];
+    snprintf(cdir, sizeof(cdir), "%s/covers", cache_dir);
+    mkdir_p(cdir, 0755);
+
+    track_vec_t vec = {0};
+    if (root0 && root0[0] == '/' && access(root0, R_OK) == 0)
+        scan_dir_rec(0, root0, "", cache_dir, &vec, 0);
+    if (root1 && root1[0] == '/' && access(root1, R_OK) == 0 &&
+        (!root0 || strcmp(root0, root1) != 0))
+        scan_dir_rec(1, root1, "", cache_dir, &vec, 0);
+
+    if (vec.len > 1) qsort(vec.arr, vec.len, sizeof(korra_track_t), cmp_tracks);
+
+    music_idx_hdr_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = MUSIC_IDX_MAGIC;
+    hdr.version = MUSIC_IDX_VERSION;
+    hdr.stats.total_tracks = (uint32_t)vec.len;
+    hdr.stats.built_at = (int64_t)time(NULL);
+
+    char prev_fid[17] = "";
+    for (size_t i = 0; i < vec.len; i++) {
+        const korra_track_t *t = &vec.arr[i];
+        hdr.stats.total_bytes += t->size;
+        hdr.stats.total_duration_s += t->duration_s;
+        if (strcmp(t->fmt, "mp3") == 0) hdr.stats.fmt_mp3++;
+        else if (strcmp(t->fmt, "flac") == 0) hdr.stats.fmt_flac++;
+        else hdr.stats.fmt_other++;
+        if (strcmp(prev_fid, t->folder_id) != 0) {
+            hdr.stats.total_folders++;
+            snprintf(prev_fid, sizeof(prev_fid), "%s", t->folder_id);
+        }
+    }
+
+    char idx_path[PATH_MAX], tmp_path[PATH_MAX];
+    snprintf(idx_path, sizeof(idx_path), "%s/music.idx", cache_dir);
+    snprintf(tmp_path, sizeof(tmp_path), "%s/.music.idx.tmp.%d", cache_dir, (int)getpid());
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (fd < 0) { free(vec.arr); return false; }
+
+    bool ok = (write(fd, &hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr));
+    if (ok && vec.len > 0) {
+        size_t total_b = vec.len * sizeof(korra_track_t), sent = 0;
+        const uint8_t *p = (const uint8_t *)vec.arr;
+        while (sent < total_b) {
+            ssize_t w = write(fd, p + sent, total_b - sent);
+            if (w <= 0) { ok = false; break; }
+            sent += (size_t)w;
+        }
+    }
+    (void)fsync(fd);
+    close(fd);
+    free(vec.arr);
+
+    if (!ok || rename(tmp_path, idx_path) != 0) {
+        unlink(tmp_path);
+        return false;
+    }
+    return true;
+}
+
+/* ---- Index Querying & Shuffle ---- */
+
+static FILE *open_music_idx(const char *cache_dir, music_idx_hdr_t *hdr) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/music.idx", cache_dir);
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fread(hdr, sizeof(*hdr), 1, f) != 1 || hdr->magic != MUSIC_IDX_MAGIC || hdr->version != MUSIC_IDX_VERSION) {
+        fclose(f);
+        return NULL;
+    }
+    return f;
+}
+
+bool korra_music_get_stats(const char *cache_dir, korra_music_stats_t *st) {
+    memset(st, 0, sizeof(*st));
+    music_idx_hdr_t hdr;
+    FILE *f = open_music_idx(cache_dir, &hdr);
+    if (!f) return false;
+    *st = hdr.stats;
+    fclose(f);
+    return true;
+}
+
+bool korra_music_get_by_id(const char *cache_dir, const char *id, korra_track_t *out) {
+    if (!id || strlen(id) != 16) return false;
+    music_idx_hdr_t hdr;
+    FILE *f = open_music_idx(cache_dir, &hdr);
+    if (!f) return false;
+    korra_track_t t;
+    bool found = false;
+    while (fread(&t, sizeof(t), 1, f) == 1) {
+        if (strcmp(t.id, id) == 0) { *out = t; found = true; break; }
+    }
+    fclose(f);
+    return found;
+}
+
+static bool track_matches_q(const korra_track_t *t, const char *q) {
+    if (!q || !q[0]) return true;
+    return str_icontains(t->title, q) || str_icontains(t->artist, q) ||
+           str_icontains(t->album_artist, q) || str_icontains(t->album, q) ||
+           str_icontains(t->folder, q) || str_icontains(t->genre, q);
+}
+
+size_t korra_music_query(const char *cache_dir, int root_filter, const char *folder_id,
+                         const char *q, size_t offset, size_t limit,
+                         korra_track_t *out, size_t *total_matched) {
+    if (total_matched) *total_matched = 0;
+    music_idx_hdr_t hdr;
+    FILE *f = open_music_idx(cache_dir, &hdr);
+    if (!f) return 0;
+
+    korra_track_t t;
+    size_t matched = 0, written = 0;
+    while (fread(&t, sizeof(t), 1, f) == 1) {
+        if (root_filter >= 0 && (int)t.root_idx != root_filter) continue;
+        if (folder_id && folder_id[0] && strcmp(t.folder_id, folder_id) != 0) continue;
+        if (!track_matches_q(&t, q)) continue;
+        if (matched >= offset && written < limit) out[written++] = t;
+        matched++;
+    }
+    fclose(f);
+    if (total_matched) *total_matched = matched;
+    return written;
+}
+
+size_t korra_music_list_folders(const char *cache_dir, int root_filter, const char *q,
+                                size_t offset, size_t limit,
+                                korra_music_folder_t *out, size_t *total_matched) {
+    if (total_matched) *total_matched = 0;
+    music_idx_hdr_t hdr;
+    FILE *f = open_music_idx(cache_dir, &hdr);
+    if (!f) return 0;
+
+    korra_track_t t;
+    korra_music_folder_t cur;
+    bool has_cur = false;
+    size_t matched = 0, written = 0;
+
+    while (fread(&t, sizeof(t), 1, f) == 1) {
+        if (root_filter >= 0 && (int)t.root_idx != root_filter) continue;
+        if (has_cur && strcmp(cur.folder_id, t.folder_id) == 0) {
+            cur.track_count++;
+            cur.duration_s += t.duration_s;
+            if (!cur.cover_ext[0] && t.cover_ext[0]) {
+                snprintf(cur.cover_id, sizeof(cur.cover_id), "%s", t.cover_id);
+                snprintf(cur.cover_ext, sizeof(cur.cover_ext), "%s", t.cover_ext);
+            }
+            continue;
+        }
+        if (has_cur) {
+            bool ok_q = (!q || !q[0] || str_icontains(cur.title, q) || str_icontains(cur.artist, q) || str_icontains(cur.folder, q));
+            if (ok_q) {
+                if (matched >= offset && written < limit) out[written++] = cur;
+                matched++;
+            }
+        }
+        memset(&cur, 0, sizeof(cur));
+        snprintf(cur.folder_id, sizeof(cur.folder_id), "%s", t.folder_id);
+        cur.root_idx = t.root_idx;
+        snprintf(cur.folder, sizeof(cur.folder), "%s", t.folder);
+        if (t.album[0]) snprintf(cur.title, sizeof(cur.title), "%s", t.album);
+        else if (t.folder[0]) {
+            const char *leaf = strrchr(t.folder, '/');
+            snprintf(cur.title, sizeof(cur.title), "%.159s", leaf ? (leaf + 1) : t.folder);
+        } else {
+            snprintf(cur.title, sizeof(cur.title), "%s", t.root_idx == 1 ? "Soulseek Root" : "Music Root");
+        }
+        snprintf(cur.artist, sizeof(cur.artist), "%s", t.album_artist[0] ? t.album_artist : t.artist);
+        snprintf(cur.year, sizeof(cur.year), "%s", t.year);
+        snprintf(cur.cover_id, sizeof(cur.cover_id), "%s", t.cover_id);
+        snprintf(cur.cover_ext, sizeof(cur.cover_ext), "%s", t.cover_ext);
+        cur.track_count = 1;
+        cur.duration_s = t.duration_s;
+        has_cur = true;
+    }
+    if (has_cur) {
+        bool ok_q = (!q || !q[0] || str_icontains(cur.title, q) || str_icontains(cur.artist, q) || str_icontains(cur.folder, q));
+        if (ok_q) {
+            if (matched >= offset && written < limit) out[written++] = cur;
+            matched++;
+        }
+    }
+    fclose(f);
+    if (total_matched) *total_matched = matched;
+    return written;
+}
+
+static uint32_t rng_next(uint32_t *state) {
+    uint32_t x = *state;
+    if (x == 0) x = 0x9E3779B9U;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+size_t korra_music_shuffle(const char *cache_dir, bool mode_folders, int root_filter,
+                           const char *folder_id, size_t limit, korra_track_t *out) {
+    if (limit == 0) return 0;
+    music_idx_hdr_t hdr;
+    FILE *f = open_music_idx(cache_dir, &hdr);
+    if (!f) return 0;
+
+    uint32_t seed = (uint32_t)time(NULL) ^ ((uint32_t)getpid() << 16);
+    {
+        int ufd = open("/dev/urandom", O_RDONLY);
+        if (ufd >= 0) { if (read(ufd, &seed, sizeof(seed)) != (ssize_t)sizeof(seed)) seed ^= (uint64_t)getpid(); close(ufd); }
+    }
+
+    if (!mode_folders) {
+        /* Reservoir sampling + Fisher-Yates shuffle across entire library in O(limit) RAM */
+        korra_track_t t;
+        size_t seen = 0, got = 0;
+        while (fread(&t, sizeof(t), 1, f) == 1) {
+            if (root_filter >= 0 && (int)t.root_idx != root_filter) continue;
+            if (folder_id && folder_id[0] && strcmp(t.folder_id, folder_id) != 0) continue;
+            if (got < limit) {
+                out[got++] = t;
+            } else {
+                size_t j = (size_t)(rng_next(&seed) % (uint32_t)(seen + 1));
+                if (j < limit) out[j] = t;
+            }
+            seen++;
+        }
+        fclose(f);
+        for (size_t i = got; i > 1; i--) {
+            size_t j = (size_t)(rng_next(&seed) % (uint32_t)i);
+            korra_track_t tmp = out[i - 1];
+            out[i - 1] = out[j];
+            out[j] = tmp;
+        }
+        return got;
+    }
+
+    /* Folder/Album shuffle: record (start_rec_idx, count) for every folder, shuffle folders,
+       then emit each shuffled folder's tracks in track-number order up to limit! */
+    typedef struct { uint32_t start; uint32_t count; } fspan_t;
+    size_t fcap = 256, flen = 0;
+    fspan_t *spans = malloc(fcap * sizeof(fspan_t));
+    if (!spans) { fclose(f); return 0; }
+
+    korra_track_t t;
+    char prev_fid[17] = "";
+    uint32_t rec_idx = 0;
+    while (fread(&t, sizeof(t), 1, f) == 1) {
+        bool match = (root_filter < 0 || (int)t.root_idx == root_filter) &&
+                     (!folder_id || !folder_id[0] || strcmp(t.folder_id, folder_id) == 0);
+        if (match) {
+            if (flen > 0 && strcmp(prev_fid, t.folder_id) == 0 &&
+                spans[flen - 1].start + spans[flen - 1].count == rec_idx) {
+                spans[flen - 1].count++;
+            } else {
+                if (flen >= fcap) {
+                    fcap *= 2;
+                    fspan_t *ns = realloc(spans, fcap * sizeof(fspan_t));
+                    if (!ns) break;
+                    spans = ns;
+                }
+                spans[flen].start = rec_idx;
+                spans[flen].count = 1;
+                flen++;
+                snprintf(prev_fid, sizeof(prev_fid), "%s", t.folder_id);
+            }
+        }
+        rec_idx++;
+    }
+
+    for (size_t i = flen; i > 1; i--) {
+        size_t j = (size_t)(rng_next(&seed) % (uint32_t)i);
+        fspan_t tmp = spans[i - 1];
+        spans[i - 1] = spans[j];
+        spans[j] = tmp;
+    }
+
+    size_t written = 0;
+    for (size_t i = 0; i < flen && written < limit; i++) {
+        long off = (long)sizeof(music_idx_hdr_t) + (long)spans[i].start * (long)sizeof(korra_track_t);
+        if (fseek(f, off, SEEK_SET) != 0) continue;
+        for (uint32_t k = 0; k < spans[i].count && written < limit; k++) {
+            if (fread(&out[written], sizeof(korra_track_t), 1, f) == 1) written++;
+        }
+    }
+    free(spans);
+    fclose(f);
+    return written;
+}
+
+/* ---- In-Place Index Patch Helper ---- */
+
+static void patch_index_entry(const char *cache_dir, const char *old_id, const korra_track_t *updated) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/music.idx", cache_dir);
+    FILE *f = fopen(path, "r+b");
+    if (!f) return;
+    music_idx_hdr_t hdr;
+    if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != MUSIC_IDX_MAGIC) { fclose(f); return; }
+    korra_track_t t;
+    long pos = (long)sizeof(hdr);
+    while (fread(&t, sizeof(t), 1, f) == 1) {
+        if (strcmp(t.id, old_id) == 0) {
+            if (fseek(f, pos, SEEK_SET) == 0) {
+                (void)fwrite(updated, sizeof(*updated), 1, f);
+                fflush(f);
+            }
+            break;
+        }
+        pos += (long)sizeof(t);
+    }
+    fclose(f);
+}
+
+/* ---- Atomic Native Tag Writers (MP3 ID3v2.4 UTF-8 & FLAC Vorbis Comments) ---- */
+
+static bool copy_fd_range(int src_fd, int dst_fd) {
+    uint8_t *io = malloc(65536);
+    if (!io) return false;
+    bool ok = true;
+    ssize_t n;
+    while ((n = read(src_fd, io, 65536)) > 0) {
+        size_t w = 0;
+        while (w < (size_t)n) {
+            ssize_t wn = write(dst_fd, io + w, (size_t)n - w);
+            if (wn <= 0) { ok = false; break; }
+            w += (size_t)wn;
+        }
+        if (!ok) break;
+    }
+    free(io);
+    return ok && n == 0;
+}
+
+static void id3_append_text_frame(uint8_t **buf, size_t *len, size_t *cap, const char fid[4], const char *val) {
+    if (!val || !val[0]) return;
+    size_t vlen = strlen(val);
+    size_t fsz = 1 + vlen; /* 0x03 (UTF-8) + text */
+    size_t need = 10 + fsz;
+    if (*len + need > *cap) {
+        size_t nc = (*cap ? *cap * 2 : 4096);
+        while (nc < *len + need) nc *= 2;
+        uint8_t *nb = realloc(*buf, nc);
+        if (!nb) return;
+        *buf = nb; *cap = nc;
+    }
+    uint8_t *p = *buf + *len;
+    memcpy(p, fid, 4);
+    put_synchsafe32(p + 4, (uint32_t)fsz);
+    p[8] = 0; p[9] = 0;
+    p[10] = 3; /* UTF-8 */
+    memcpy(p + 11, val, vlen);
+    *len += need;
+}
+
+static void id3_append_apic_frame(uint8_t **buf, size_t *len, size_t *cap,
+                                  const uint8_t *img, size_t img_len, const char *mime) {
+    if (!img || img_len == 0) return;
+    const char *m = (mime && mime[0]) ? mime : ((img[0] == 0x89) ? "image/png" : "image/jpeg");
+    size_t mlen = strlen(m);
+    size_t fsz = 1 + mlen + 1 + 1 + 1 + img_len; /* enc + mime\0 + type(3) + desc\0 + data */
+    size_t need = 10 + fsz;
+    if (*len + need > *cap) {
+        size_t nc = (*cap ? *cap * 2 : 8192);
+        while (nc < *len + need) nc *= 2;
+        uint8_t *nb = realloc(*buf, nc);
+        if (!nb) return;
+        *buf = nb; *cap = nc;
+    }
+    uint8_t *p = *buf + *len;
+    memcpy(p, "APIC", 4);
+    put_synchsafe32(p + 4, (uint32_t)fsz);
+    p[8] = 0; p[9] = 0;
+    size_t k = 10;
+    p[k++] = 0; /* ISO-8859-1 for ASCII mime/desc */
+    memcpy(p + k, m, mlen); k += mlen;
+    p[k++] = 0;
+    p[k++] = 3; /* Front Cover */
+    p[k++] = 0; /* empty description */
+    memcpy(p + k, img, img_len);
+    *len += need;
+}
+
+static bool write_mp3_tags(const char *full_path, const korra_track_t *t,
+                           const uint8_t *new_cov, size_t new_cov_len, const char *new_cov_mime,
+                           char *err, size_t esz) {
+    struct stat st;
+    if (stat(full_path, &st) != 0) { snprintf(err, esz, "stat_failed"); return false; }
+    int sfd = open(full_path, O_RDONLY | O_NOFOLLOW);
+    if (sfd < 0) { snprintf(err, esz, "open_failed"); return false; }
+
+    /* Locate old ID3v2 size and extract existing APIC if no replacement cover given */
+    uint8_t hdr[10];
+    off_t audio_off = 0;
+    uint8_t *kept_apic = NULL;
+    size_t kept_apic_len = 0;
+    char kept_mime[32] = "image/jpeg";
+
+    if (read(sfd, hdr, 10) == 10 && memcmp(hdr, "ID3", 3) == 0) {
+        uint8_t ver = hdr[3];
+        uint32_t tag_sz = synchsafe32(hdr + 6);
+        audio_off = 10 + (off_t)tag_sz;
+        if (!new_cov && tag_sz > 16 && tag_sz <= 4 * 1024 * 1024) {
+            uint8_t *old = malloc(tag_sz);
+            if (old) {
+                if (read(sfd, old, tag_sz) == (ssize_t)tag_sz) {
+                    size_t pos = 0;
+                    if ((hdr[5] & 0x40) && tag_sz >= 4) {
+                        uint32_t eh = (ver == 4) ? synchsafe32(old) : (be32(old) + 4);
+                        if (eh < tag_sz) pos += eh;
+                    }
+                    while (pos + (ver == 2 ? 6 : 10) <= tag_sz) {
+                        if (old[pos] == 0) break;
+                        char fid[5] = {0};
+                        uint32_t fsz = 0;
+                        size_t fhdr = (ver == 2) ? 6 : 10;
+                        if (ver == 2) { memcpy(fid, old + pos, 3); fsz = be24(old + pos + 3); }
+                        else { memcpy(fid, old + pos, 4); fsz = (ver == 4) ? synchsafe32(old + pos + 4) : be32(old + pos + 4); }
+                        pos += fhdr;
+                        if (fsz == 0 || pos + fsz > tag_sz) break;
+                        if (strcmp(fid, "APIC") == 0 && fsz > 16) {
+                            const uint8_t *fp = old + pos;
+                            uint8_t enc = fp[0];
+                            size_t k = 1, mstart = 1;
+                            while (k < fsz && fp[k] != 0) k++;
+                            if (k > mstart && k - mstart < sizeof(kept_mime)) {
+                                memcpy(kept_mime, fp + mstart, k - mstart);
+                                kept_mime[k - mstart] = '\0';
+                            }
+                            k++;
+                            if (k < fsz) k++; /* pic type */
+                            if (enc == 1 || enc == 2) { while (k + 1 < fsz && !(fp[k] == 0 && fp[k+1] == 0)) k += 2; k += 2; }
+                            else { while (k < fsz && fp[k] != 0) k++; k++; }
+                            if (k < fsz && fsz - k <= MAX_COVER_BYTES) {
+                                kept_apic = malloc(fsz - k);
+                                if (kept_apic) { memcpy(kept_apic, fp + k, fsz - k); kept_apic_len = fsz - k; }
+                            }
+                            break;
+                        }
+                        pos += fsz;
+                    }
+                }
+                free(old);
+            }
+        }
+    }
+
+    uint8_t *frames = NULL;
+    size_t flen = 0, fcap = 0;
+    id3_append_text_frame(&frames, &flen, &fcap, "TIT2", t->title);
+    id3_append_text_frame(&frames, &flen, &fcap, "TPE1", t->artist);
+    id3_append_text_frame(&frames, &flen, &fcap, "TPE2", t->album_artist);
+    id3_append_text_frame(&frames, &flen, &fcap, "TALB", t->album);
+    id3_append_text_frame(&frames, &flen, &fcap, "TDRC", t->year);
+    id3_append_text_frame(&frames, &flen, &fcap, "TCON", t->genre);
+    if (t->track_no > 0) { char nb[16]; snprintf(nb, sizeof(nb), "%u", t->track_no); id3_append_text_frame(&frames, &flen, &fcap, "TRCK", nb); }
+    if (t->disc_no > 0)  { char nb[16]; snprintf(nb, sizeof(nb), "%u", t->disc_no);  id3_append_text_frame(&frames, &flen, &fcap, "TPOS", nb); }
+
+    if (new_cov && new_cov_len > 0) id3_append_apic_frame(&frames, &flen, &fcap, new_cov, new_cov_len, new_cov_mime);
+    else if (kept_apic && kept_apic_len > 0) id3_append_apic_frame(&frames, &flen, &fcap, kept_apic, kept_apic_len, kept_mime);
+    free(kept_apic);
+
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%.3900s.korratag.%d", full_path, (int)getpid());
+    int dfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, st.st_mode & 0777);
+    if (dfd < 0) { free(frames); close(sfd); snprintf(err, esz, "tmp_open_failed"); return false; }
+
+    uint8_t nhdr[10] = { 'I', 'D', '3', 4, 0, 0, 0, 0, 0, 0 };
+    put_synchsafe32(nhdr + 6, (uint32_t)flen);
+    bool ok = (write(dfd, nhdr, 10) == 10);
+    if (ok && flen > 0) {
+        size_t w = 0;
+        while (w < flen) {
+            ssize_t wn = write(dfd, frames + w, flen - w);
+            if (wn <= 0) { ok = false; break; }
+            w += (size_t)wn;
+        }
+    }
+    free(frames);
+
+    if (ok) ok = (lseek(sfd, audio_off, SEEK_SET) == audio_off) && copy_fd_range(sfd, dfd);
+    (void)fsync(dfd);
+    close(dfd);
+    close(sfd);
+    if (!ok || rename(tmp, full_path) != 0) {
+        unlink(tmp);
+        snprintf(err, esz, "write_failed");
+        return false;
+    }
+    return true;
+}
+
+static void vc_add(uint8_t **buf, size_t *len, size_t *cap, uint32_t *cnt, const char *k, const char *v) {
+    if (!v || !v[0]) return;
+    size_t kl = strlen(k), vl = strlen(v);
+    size_t sl = kl + 1 + vl;
+    if (*len + 4 + sl > *cap) {
+        size_t nc = (*cap ? *cap * 2 : 1024);
+        while (nc < *len + 4 + sl) nc *= 2;
+        uint8_t *nb = realloc(*buf, nc);
+        if (!nb) return;
+        *buf = nb; *cap = nc;
+    }
+    put_le32(*buf + *len, (uint32_t)sl); *len += 4;
+    memcpy(*buf + *len, k, kl); *len += kl;
+    (*buf)[(*len)++] = '=';
+    memcpy(*buf + *len, v, vl); *len += vl;
+    (*cnt)++;
+}
+
+static bool write_flac_tags(const char *full_path, const korra_track_t *t,
+                            const uint8_t *new_cov, size_t new_cov_len, const char *new_cov_mime,
+                            char *err, size_t esz) {
+    struct stat st;
+    if (stat(full_path, &st) != 0) { snprintf(err, esz, "stat_failed"); return false; }
+    int sfd = open(full_path, O_RDONLY | O_NOFOLLOW);
+    if (sfd < 0) { snprintf(err, esz, "open_failed"); return false; }
+    uint8_t magic[4];
+    if (read(sfd, magic, 4) != 4 || memcmp(magic, "fLaC", 4) != 0) {
+        close(sfd); snprintf(err, esz, "not_flac"); return false;
+    }
+
+    /* Collect all preserved non-comment metadata blocks */
+    typedef struct { uint8_t type; uint8_t *data; uint32_t len; } fblk_t;
+    fblk_t kept[32];
+    int nkept = 0;
+    for (int i = 0; i < 64; i++) {
+        uint8_t bh[4];
+        if (read(sfd, bh, 4) != 4) { close(sfd); snprintf(err, esz, "bad_flac_hdr"); return false; }
+        bool is_last = (bh[0] & 0x80) != 0;
+        uint8_t btype = bh[0] & 0x7F;
+        uint32_t blen = be24(bh + 1);
+        bool keep = (btype != 4 && btype != 1 && !(btype == 6 && new_cov && new_cov_len > 0));
+        if (keep && nkept < 32 && blen <= 4 * 1024 * 1024) {
+            uint8_t *bd = malloc(blen ? blen : 1);
+            if (!bd || (blen > 0 && read(sfd, bd, blen) != (ssize_t)blen)) {
+                free(bd);
+                for (int k = 0; k < nkept; k++) free(kept[k].data);
+                close(sfd); snprintf(err, esz, "read_flac_failed"); return false;
+            }
+            kept[nkept].type = btype; kept[nkept].data = bd; kept[nkept].len = blen;
+            nkept++;
+        } else {
+            lseek(sfd, (off_t)blen, SEEK_CUR);
+        }
+        if (is_last) break;
+    }
+
+    /* Build fresh VORBIS_COMMENT block */
+    const char *vendor = "KorraOS-Music/1.0";
+    uint32_t vlen = (uint32_t)strlen(vendor);
+    uint8_t *vc = malloc(1024);
+    size_t vclen = 0, vccap = 1024;
+    if (!vc) { for (int k = 0; k < nkept; k++) free(kept[k].data); close(sfd); snprintf(err, esz, "oom"); return false; }
+    put_le32(vc, vlen); memcpy(vc + 4, vendor, vlen);
+    size_t cnt_off = 4 + vlen;
+    put_le32(vc + cnt_off, 0);
+    vclen = cnt_off + 4;
+    uint32_t vcnt = 0;
+    vc_add(&vc, &vclen, &vccap, &vcnt, "TITLE", t->title);
+    vc_add(&vc, &vclen, &vccap, &vcnt, "ARTIST", t->artist);
+    vc_add(&vc, &vclen, &vccap, &vcnt, "ALBUMARTIST", t->album_artist);
+    vc_add(&vc, &vclen, &vccap, &vcnt, "ALBUM", t->album);
+    vc_add(&vc, &vclen, &vccap, &vcnt, "DATE", t->year);
+    vc_add(&vc, &vclen, &vccap, &vcnt, "GENRE", t->genre);
+    if (t->track_no > 0) { char nb[16]; snprintf(nb, sizeof(nb), "%u", t->track_no); vc_add(&vc, &vclen, &vccap, &vcnt, "TRACKNUMBER", nb); }
+    if (t->disc_no > 0)  { char nb[16]; snprintf(nb, sizeof(nb), "%u", t->disc_no);  vc_add(&vc, &vclen, &vccap, &vcnt, "DISCNUMBER", nb); }
+    put_le32(vc + cnt_off, vcnt);
+
+    /* Optional new PICTURE block */
+    uint8_t *pic = NULL;
+    size_t pic_len = 0;
+    if (new_cov && new_cov_len > 0) {
+        const char *m = (new_cov_mime && new_cov_mime[0]) ? new_cov_mime : ((new_cov[0] == 0x89) ? "image/png" : "image/jpeg");
+        uint32_t ml = (uint32_t)strlen(m);
+        pic_len = 4 + 4 + ml + 4 + 16 + 4 + new_cov_len;
+        pic = calloc(1, pic_len);
+        if (pic) {
+            size_t p = 0;
+            put_be32(pic + p, 3); p += 4; /* Front cover */
+            put_be32(pic + p, ml); p += 4;
+            memcpy(pic + p, m, ml); p += ml;
+            put_be32(pic + p, 0); p += 4; /* desc len */
+            p += 16; /* w,h,d,c */
+            put_be32(pic + p, (uint32_t)new_cov_len); p += 4;
+            memcpy(pic + p, new_cov, new_cov_len);
+        }
+    }
+
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%.3900s.korratag.%d", full_path, (int)getpid());
+    int dfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, st.st_mode & 0777);
+    if (dfd < 0) {
+        free(vc); free(pic);
+        for (int k = 0; k < nkept; k++) free(kept[k].data);
+        close(sfd); snprintf(err, esz, "tmp_open_failed"); return false;
+    }
+
+    bool ok = (write(dfd, "fLaC", 4) == 4);
+    for (int k = 0; k < nkept && ok; k++) {
+        uint8_t bh[4] = { kept[k].type, (uint8_t)(kept[k].len >> 16), (uint8_t)(kept[k].len >> 8), (uint8_t)kept[k].len };
+        ok = (write(dfd, bh, 4) == 4) && (kept[k].len == 0 || write(dfd, kept[k].data, kept[k].len) == (ssize_t)kept[k].len);
+    }
+    if (ok) {
+        uint8_t bh[4] = { (uint8_t)(4 | (pic ? 0 : 0x80)), (uint8_t)(vclen >> 16), (uint8_t)(vclen >> 8), (uint8_t)vclen };
+        ok = (write(dfd, bh, 4) == 4) && (write(dfd, vc, vclen) == (ssize_t)vclen);
+    }
+    if (ok && pic) {
+        uint8_t bh[4] = { (uint8_t)(6 | 0x80), (uint8_t)(pic_len >> 16), (uint8_t)(pic_len >> 8), (uint8_t)pic_len };
+        ok = (write(dfd, bh, 4) == 4);
+        size_t w = 0;
+        while (ok && w < pic_len) {
+            ssize_t wn = write(dfd, pic + w, pic_len - w);
+            if (wn <= 0) { ok = false; break; }
+            w += (size_t)wn;
+        }
+    }
+    if (ok) ok = copy_fd_range(sfd, dfd);
+
+    free(vc); free(pic);
+    for (int k = 0; k < nkept; k++) free(kept[k].data);
+    (void)fsync(dfd);
+    close(dfd);
+    close(sfd);
+    if (!ok || rename(tmp, full_path) != 0) {
+        unlink(tmp);
+        snprintf(err, esz, "write_failed");
+        return false;
+    }
+    return true;
+}
+
+bool korra_music_write_tags(const char *root0, const char *root1, const char *cache_dir,
+                            const char *track_id, const korra_tag_edit_t *edit,
+                            const uint8_t *cover_data, size_t cover_len, const char *cover_mime,
+                            char *err_out, size_t esz) {
+    if (err_out && esz) err_out[0] = '\0';
+    korra_track_t t;
+    if (!korra_music_get_by_id(cache_dir, track_id, &t)) {
+        snprintf(err_out, esz, "track_not_found");
+        return false;
+    }
+    const char *root = (t.root_idx == 1) ? root1 : root0;
+    if (!root || !root[0]) { snprintf(err_out, esz, "root_missing"); return false; }
+
+    char full[PATH_MAX];
+    snprintf(full, sizeof(full), "%s/%s", root, t.rel_path);
+
+    if (edit->set_title)        snprintf(t.title, sizeof(t.title), "%s", edit->title);
+    if (edit->set_artist)       snprintf(t.artist, sizeof(t.artist), "%s", edit->artist);
+    if (edit->set_album_artist) snprintf(t.album_artist, sizeof(t.album_artist), "%s", edit->album_artist);
+    if (edit->set_album)        snprintf(t.album, sizeof(t.album), "%s", edit->album);
+    if (edit->set_genre)        snprintf(t.genre, sizeof(t.genre), "%s", edit->genre);
+    if (edit->set_year)         extract_year(edit->year, t.year);
+    if (edit->track_no >= 0)    t.track_no = (uint16_t)edit->track_no;
+    if (edit->disc_no >= 0)     t.disc_no  = (uint16_t)edit->disc_no;
+
+    bool ok = false;
+    if (strcmp(t.fmt, "mp3") == 0)
+        ok = write_mp3_tags(full, &t, cover_data, cover_len, cover_mime, err_out, esz);
+    else if (strcmp(t.fmt, "flac") == 0)
+        ok = write_flac_tags(full, &t, cover_data, cover_len, cover_mime, err_out, esz);
+    else {
+        snprintf(err_out, esz, "tag_write_unsupported_for_%s", t.fmt);
+        return false;
+    }
+    if (!ok) return false;
+
+    if (cover_data && cover_len > 0) {
+        /* Overwrite cached cover art for this folder so UI updates immediately */
+        char cpath[PATH_MAX];
+        snprintf(cpath, sizeof(cpath), "%s/covers/%s.jpg", cache_dir, t.folder_id); unlink(cpath);
+        snprintf(cpath, sizeof(cpath), "%s/covers/%s.png", cache_dir, t.folder_id); unlink(cpath);
+        save_cover_file(cache_dir, t.folder_id, cover_data, cover_len, t.cover_id, t.cover_ext);
+    }
+    struct stat st;
+    if (stat(full, &st) == 0) { t.size = (uint64_t)st.st_size; t.mtime = (int64_t)st.st_mtime; }
+    patch_index_entry(cache_dir, track_id, &t);
+    return true;
+}
+
+/* ---- Tag-Based File & Folder Renamer ---- */
+
+static void sanitize_fs_segment(const char *in, char *out, size_t osz) {
+    size_t w = 0;
+    for (const char *p = in; p && *p && w + 1 < osz; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20 || c == 0x7F || c == '/' || c == '\\' || c == ':' || c == '*' ||
+            c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
+            if (w > 0 && out[w - 1] != ' ') out[w++] = ' ';
+        } else {
+            out[w++] = (char)c;
+        }
+    }
+    out[w] = '\0';
+    trim_inplace(out);
+    while (out[0] == '.') memmove(out, out + 1, strlen(out));
+    trim_inplace(out);
+    /* Collapse empty leading/trailing " - " artifacts when e.g. {year} is blank */
+    while (strncmp(out, "- ", 2) == 0) { memmove(out, out + 2, strlen(out + 2) + 1); trim_inplace(out); }
+    size_t n = strlen(out);
+    while (n >= 2 && strcmp(out + n - 2, " -") == 0) { out[n - 2] = '\0'; trim_inplace(out); n = strlen(out); }
+}
+
+static void expand_template(const korra_track_t *t, const char *tpl, bool allow_slash, char *out, size_t osz) {
+    char raw[512];
+    size_t w = 0;
+    const char *aa = t->album_artist[0] ? t->album_artist : (t->artist[0] ? t->artist : "Unknown Artist");
+    const char *ar = t->artist[0] ? t->artist : aa;
+    const char *al = t->album[0] ? t->album : "Unknown Album";
+    const char *ti = t->title[0] ? t->title : "Untitled";
+    const char *ge = t->genre[0] ? t->genre : "Music";
+
+    for (const char *p = tpl; p && *p && w + 1 < sizeof(raw); ) {
+        if (*p == '{') {
+            const char *end = strchr(p, '}');
+            if (end) {
+                char key[32];
+                size_t kl = (size_t)(end - p - 1);
+                if (kl < sizeof(key)) {
+                    memcpy(key, p + 1, kl); key[kl] = '\0';
+                    char val[192] = "";
+                    if (strcmp(key, "artist") == 0)            snprintf(val, sizeof(val), "%s", ar);
+                    else if (strcmp(key, "album_artist") == 0) snprintf(val, sizeof(val), "%s", aa);
+                    else if (strcmp(key, "album") == 0)        snprintf(val, sizeof(val), "%s", al);
+                    else if (strcmp(key, "title") == 0)        snprintf(val, sizeof(val), "%s", ti);
+                    else if (strcmp(key, "year") == 0)         snprintf(val, sizeof(val), "%s", t->year);
+                    else if (strcmp(key, "genre") == 0)        snprintf(val, sizeof(val), "%s", ge);
+                    else if (strcmp(key, "track:02d") == 0) {
+                        if (t->track_no > 0) snprintf(val, sizeof(val), "%02u", t->track_no);
+                    } else if (strcmp(key, "track") == 0) {
+                        if (t->track_no > 0) snprintf(val, sizeof(val), "%u", t->track_no);
+                    } else if (strcmp(key, "disc") == 0) {
+                        if (t->disc_no > 0) snprintf(val, sizeof(val), "%u", t->disc_no);
+                    }
+                    char sval[192];
+                    sanitize_fs_segment(val, sval, sizeof(sval));
+                    size_t vl = strlen(sval);
+                    if (w + vl >= sizeof(raw)) vl = sizeof(raw) - 1 - w;
+                    memcpy(raw + w, sval, vl);
+                    w += vl;
+                    p = end + 1;
+                    continue;
+                }
+            }
+        }
+        raw[w++] = *p++;
+    }
+    raw[w] = '\0';
+
+    if (!allow_slash) {
+        sanitize_fs_segment(raw, out, osz);
+        return;
+    }
+    out[0] = '\0';
+    size_t ow = 0;
+    char *save = NULL;
+    for (char *seg = strtok_r(raw, "/\\", &save); seg; seg = strtok_r(NULL, "/\\", &save)) {
+        char clean[192];
+        sanitize_fs_segment(seg, clean, sizeof(clean));
+        if (!clean[0] || strcmp(clean, ".") == 0 || strcmp(clean, "..") == 0) continue;
+        size_t cl = strlen(clean);
+        if (ow + cl + 2 >= osz) break;
+        if (ow > 0) out[ow++] = '/';
+        memcpy(out + ow, clean, cl);
+        ow += cl;
+        out[ow] = '\0';
+    }
+}
+
+void korra_music_format_relpath(const korra_track_t *t, const char *dir_fmt, const char *file_fmt,
+                                char *out_rel, size_t osz) {
+    char dir[340] = "", fn[180] = "";
+    if (dir_fmt && dir_fmt[0]) expand_template(t, dir_fmt, true, dir, sizeof(dir));
+    expand_template(t, (file_fmt && file_fmt[0]) ? file_fmt : "{track:02d} - {title}", false, fn, sizeof(fn));
+    if (!fn[0]) snprintf(fn, sizeof(fn), "track");
+    if (dir[0]) snprintf(out_rel, osz, "%.330s/%.160s.%.6s", dir, fn, t->fmt[0] ? t->fmt : "mp3");
+    else snprintf(out_rel, osz, "%.160s.%.6s", fn, t->fmt[0] ? t->fmt : "mp3");
+}
+
+static void prune_empty_parents(const char *dir_path, const char *stop_root) {
+    char cur[PATH_MAX];
+    snprintf(cur, sizeof(cur), "%s", dir_path);
+    size_t rlen = strlen(stop_root);
+    while (rlen > 1 && stop_root[rlen - 1] == '/') rlen--;
+    for (int i = 0; i < 8; i++) {
+        if (strlen(cur) <= rlen || strncmp(cur, stop_root, rlen) != 0) break;
+        if (rmdir(cur) != 0) break;
+        char *sl = strrchr(cur, '/');
+        if (!sl || sl == cur) break;
+        *sl = '\0';
+    }
+}
+
+bool korra_music_rename_track(const char *root0, const char *root1, const char *cache_dir,
+                              const char *track_id, const char *dir_fmt, const char *file_fmt,
+                              bool move_to_music_root, bool preview_only,
+                              char *old_rel_out, size_t osz, char *new_rel_out, size_t nsz,
+                              char *err_out, size_t esz) {
+    if (err_out && esz) err_out[0] = '\0';
+    korra_track_t t;
+    if (!korra_music_get_by_id(cache_dir, track_id, &t)) {
+        snprintf(err_out, esz, "track_not_found");
+        return false;
+    }
+    const char *src_root = (t.root_idx == 1) ? root1 : root0;
+    uint8_t dst_root_idx = move_to_music_root ? 0 : t.root_idx;
+    const char *dst_root = (dst_root_idx == 1) ? root1 : root0;
+    if (!src_root || !dst_root) { snprintf(err_out, esz, "root_missing"); return false; }
+
+    char new_rel[512];
+    korra_music_format_relpath(&t, dir_fmt, file_fmt, new_rel, sizeof(new_rel));
+    if (old_rel_out && osz) snprintf(old_rel_out, osz, "%s", t.rel_path);
+    if (new_rel_out && nsz) snprintf(new_rel_out, nsz, "%s", new_rel);
+
+    if (preview_only) return true;
+    if (dst_root_idx == t.root_idx && strcmp(t.rel_path, new_rel) == 0) return true;
+
+    char src_full[PATH_MAX], dst_full[PATH_MAX], dst_dir[PATH_MAX], src_dir[PATH_MAX];
+    snprintf(src_full, sizeof(src_full), "%s/%s", src_root, t.rel_path);
+    snprintf(dst_full, sizeof(dst_full), "%s/%s", dst_root, new_rel);
+
+    /* Avoid overwriting a different existing track */
+    struct stat st;
+    if (stat(dst_full, &st) == 0) {
+        snprintf(err_out, esz, "target_exists");
+        return false;
+    }
+    snprintf(dst_dir, sizeof(dst_dir), "%s", dst_full);
+    char *sl = strrchr(dst_dir, '/');
+    if (sl && sl > dst_dir) { *sl = '\0'; mkdir_p(dst_dir, 0755); }
+
+    if (rename(src_full, dst_full) != 0) {
+        /* Cross-device fallback */
+        int sfd = open(src_full, O_RDONLY | O_NOFOLLOW);
+        int dfd = open(dst_full, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+        if (sfd < 0 || dfd < 0) {
+            if (sfd >= 0) close(sfd);
+            if (dfd >= 0) { close(dfd); unlink(dst_full); }
+            snprintf(err_out, esz, "move_failed");
+            return false;
+        }
+        bool cok = copy_fd_range(sfd, dfd);
+        (void)fsync(dfd);
+        close(sfd); close(dfd);
+        if (!cok) { unlink(dst_full); snprintf(err_out, esz, "copy_failed"); return false; }
+        unlink(src_full);
+    }
+
+    snprintf(src_dir, sizeof(src_dir), "%s", src_full);
+    sl = strrchr(src_dir, '/');
+    if (sl && sl > src_dir) { *sl = '\0'; prune_empty_parents(src_dir, src_root); }
+
+    /* Patch index entry with new id, root_idx, rel_path, folder, folder_id */
+    char old_id[17];
+    snprintf(old_id, sizeof(old_id), "%s", t.id);
+    t.root_idx = dst_root_idx;
+    snprintf(t.rel_path, sizeof(t.rel_path), "%s", new_rel);
+    char *fsl = strrchr(new_rel, '/');
+    if (fsl) { *fsl = '\0'; snprintf(t.folder, sizeof(t.folder), "%.383s", new_rel); }
+    else t.folder[0] = '\0';
+    make_hash_id(t.root_idx, t.rel_path, t.id);
+    make_hash_id(t.root_idx, t.folder, t.folder_id);
+    patch_index_entry(cache_dir, old_id, &t);
+    return true;
+}
+
+/* ---- Lightweight Native GnuTLS HTTP/HTTPS Client for Metadata Lookup ---- */
+
+static void url_encode_s(const char *in, char *out, size_t osz) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t w = 0;
+    for (const unsigned char *p = (const unsigned char *)in; p && *p && w + 4 < osz; p++) {
+        if (isalnum(*p) || *p == '-' || *p == '_' || *p == '.' || *p == '~') out[w++] = (char)*p;
+        else { out[w++] = '%'; out[w++] = hex[*p >> 4]; out[w++] = hex[*p & 0xF]; }
+    }
+    if (osz) out[w] = '\0';
+}
+
+static uint8_t *http_get_raw(const char *url, const char *extra_hdr, size_t max_bytes,
+                             size_t *out_len, char *ctype_out, size_t csz, char *err, size_t esz) {
+    *out_len = 0;
+    if (ctype_out && csz) ctype_out[0] = '\0';
+    char cur[1024];
+    snprintf(cur, sizeof(cur), "%s", url);
+
+#ifdef KORRA_TLS
+    static bool s_tls_inited = false;
+    static gnutls_certificate_credentials_t s_cred = NULL;
+    if (!s_tls_inited) {
+        (void)gnutls_global_init();
+        s_tls_inited = true;
+    }
+    if (!s_cred) {
+        if (gnutls_certificate_allocate_credentials(&s_cred) == GNUTLS_E_SUCCESS) {
+            int n = 0;
+            if (access("/etc/ssl/certs/ca-certificates.crt", R_OK) == 0)
+                n = gnutls_certificate_set_x509_trust_file(s_cred, "/etc/ssl/certs/ca-certificates.crt", GNUTLS_X509_FMT_PEM);
+            if (n <= 0) (void)gnutls_certificate_set_x509_system_trust(s_cred);
+        }
+    }
+#endif
+
+    for (int hop = 0; hop < 5; hop++) {
+        bool is_https = false;
+        const char *p = cur;
+        if (strncasecmp(p, "https://", 8) == 0) { is_https = true; p += 8; }
+        else if (strncasecmp(p, "http://", 7) == 0) { p += 7; }
+        else { snprintf(err, esz, "bad_url"); return NULL; }
+
+        char host[256] = "", path[768] = "/";
+        uint16_t port = is_https ? 443 : 80;
+        const char *sl = strchr(p, '/');
+        const char *hp_end = sl ? sl : p + strlen(p);
+        if (sl) snprintf(path, sizeof(path), "%s", sl);
+        const char *col = memchr(p, ':', (size_t)(hp_end - p));
+        if (col) {
+            size_t hl = (size_t)(col - p);
+            if (hl >= sizeof(host)) hl = sizeof(host) - 1;
+            memcpy(host, p, hl); host[hl] = '\0';
+            port = (uint16_t)atoi(col + 1);
+        } else {
+            size_t hl = (size_t)(hp_end - p);
+            if (hl >= sizeof(host)) hl = sizeof(host) - 1;
+            memcpy(host, p, hl); host[hl] = '\0';
+        }
+
+        if (is_https && time(NULL) < 1735689600 && access("/usr/sbin/korra-timesync", X_OK) == 0) {
+            pid_t pid = fork();
+            if (pid == 0) { execl("/usr/sbin/korra-timesync", "korra-timesync", (char *)NULL); _exit(127); }
+            else if (pid > 0) (void)waitpid(pid, NULL, 0);
+        }
+
+        struct addrinfo hints, *res = NULL;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM;
+        char ps[16]; snprintf(ps, sizeof(ps), "%u", port);
+        if (getaddrinfo(host, ps, &hints, &res) != 0 || !res) { snprintf(err, esz, "dns_failed"); return NULL; }
+        int fd = -1;
+        for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+            fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+            if (fd < 0) continue;
+            struct timeval tv = { 12, 0 };
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
+            close(fd); fd = -1;
+        }
+        freeaddrinfo(res);
+        if (fd < 0) { snprintf(err, esz, "connect_failed"); return NULL; }
+
+#ifdef KORRA_TLS
+        gnutls_session_t tls = NULL;
+        if (is_https) {
+            if (!s_cred || gnutls_init(&tls, GNUTLS_CLIENT) != GNUTLS_E_SUCCESS) {
+                close(fd); snprintf(err, esz, "tls_init_failed"); return NULL;
+            }
+            gnutls_set_default_priority(tls);
+            gnutls_credentials_set(tls, GNUTLS_CRD_CERTIFICATE, s_cred);
+            gnutls_server_name_set(tls, GNUTLS_NAME_DNS, host, strlen(host));
+            gnutls_session_set_verify_cert(tls, host, 0);
+            gnutls_transport_set_int(tls, fd);
+            gnutls_handshake_set_timeout(tls, 12000);
+            gnutls_record_set_timeout(tls, 12000);
+            int rc;
+            do { rc = gnutls_handshake(tls); } while (rc < 0 && gnutls_error_is_fatal(rc) == 0);
+            if (rc < 0) {
+                snprintf(err, esz, "tls_handshake: %.80s", gnutls_strerror(rc));
+                gnutls_deinit(tls); close(fd); return NULL;
+            }
+        }
+#else
+        if (is_https) { close(fd); snprintf(err, esz, "tls_not_compiled"); return NULL; }
+#endif
+
+        char host_hdr[300];
+        if ((is_https && port == 443) || (!is_https && port == 80)) snprintf(host_hdr, sizeof(host_hdr), "%s", host);
+        else snprintf(host_hdr, sizeof(host_hdr), "%s:%u", host, port);
+
+        char req[1600];
+        int rlen = snprintf(req, sizeof(req),
+            "GET %s HTTP/1.1\r\n"
+            "Host: %s\r\n"
+            "User-Agent: KorraOS-Music/1.0 (https://github.com/ruslan-k/wd-my-passport-wireless-ssd-korraos)\r\n"
+            "Accept: application/json, */*\r\n"
+            "Accept-Encoding: identity\r\n"
+            "Connection: close\r\n"
+            "%s\r\n", path, host_hdr, extra_hdr ? extra_hdr : "");
+        bool wok = true;
+        size_t sent = 0;
+#ifdef KORRA_TLS
+        time_t t0 = time(NULL);
+#endif
+        while (sent < (size_t)rlen) {
+            ssize_t w;
+#ifdef KORRA_TLS
+            if (is_https) {
+                w = gnutls_record_send(tls, req + sent, (size_t)rlen - sent);
+                if ((w == GNUTLS_E_INTERRUPTED || w == GNUTLS_E_AGAIN) && time(NULL) - t0 < 15) continue;
+            } else
+#endif
+                w = write(fd, req + sent, (size_t)rlen - sent);
+            if (w <= 0) { wok = false; break; }
+            sent += (size_t)w;
+        }
+
+        size_t cap = 16384, got = 0, hard = max_bytes + 16384;
+        uint8_t *raw = wok ? malloc(cap) : NULL;
+#ifdef KORRA_TLS
+        int again_cnt = 0;
+#endif
+        while (raw) {
+            if (got + 4096 > cap) {
+                if (cap >= hard) break;
+                size_t nc = cap * 2; if (nc > hard) nc = hard;
+                uint8_t *nr = realloc(raw, nc); if (!nr) break;
+                raw = nr; cap = nc;
+            }
+            ssize_t r;
+#ifdef KORRA_TLS
+            if (is_https) {
+                r = gnutls_record_recv(tls, raw + got, cap - got - 1);
+                if (r == GNUTLS_E_INTERRUPTED || r == GNUTLS_E_REHANDSHAKE) continue;
+                if (r == GNUTLS_E_AGAIN && ++again_cnt < 16 && time(NULL) - t0 < 15) continue;
+            } else
+#endif
+                r = read(fd, raw + got, cap - got - 1);
+            if (r <= 0) break;
+#ifdef KORRA_TLS
+            again_cnt = 0;
+#endif
+            got += (size_t)r;
+        }
+#ifdef KORRA_TLS
+        if (is_https) { (void)gnutls_bye(tls, GNUTLS_SHUT_WR); gnutls_deinit(tls); }
+#endif
+        close(fd);
+        if (!raw) { snprintf(err, esz, "net_write_failed"); return NULL; }
+        raw[got] = '\0';
+
+        uint8_t *sep = memmem(raw, got, "\r\n\r\n", 4);
+        if (!sep) { free(raw); snprintf(err, esz, "bad_http"); return NULL; }
+        *sep = '\0';
+        const char *rh = (const char *)raw;
+        int code = 0; (void)sscanf(rh, "HTTP/%*d.%*d %d", &code);
+
+        if ((code == 301 || code == 302 || code == 303 || code == 307 || code == 308)) {
+            const char *lp = strcasestr(rh, "\r\nLocation:");
+            if (lp) {
+                lp += 11; while (*lp == ' ' || *lp == '\t') lp++;
+                const char *eol = strstr(lp, "\r\n");
+                size_t ll = eol ? (size_t)(eol - lp) : strlen(lp);
+                if (ll > 0 && ll < sizeof(cur) - 32) {
+                    char loc[1024];
+                    memcpy(loc, lp, ll); loc[ll] = '\0';
+                    if (strncmp(loc, "//", 2) == 0) {
+                        snprintf(cur, sizeof(cur), "%s:%.960s", is_https ? "https" : "http", loc);
+                    } else if (loc[0] == '/') {
+                        if ((is_https && port == 443) || (!is_https && port == 80))
+                            snprintf(cur, sizeof(cur), "%s://%.255s%.700s", is_https ? "https" : "http", host, loc);
+                        else
+                            snprintf(cur, sizeof(cur), "%s://%.255s:%u%.700s", is_https ? "https" : "http", host, port, loc);
+                    } else {
+                        snprintf(cur, sizeof(cur), "%s", loc);
+                    }
+                    extra_hdr = NULL; /* strip auth across redirects */
+                    free(raw);
+                    continue;
+                }
+            }
+        }
+        if (code < 200 || code >= 300) {
+            snprintf(err, esz, "http_%d", code);
+            free(raw);
+            return NULL;
+        }
+        if (ctype_out && csz) {
+            const char *cp = strcasestr(rh, "\r\nContent-Type:");
+            if (cp) {
+                cp += 15; while (*cp == ' ' || *cp == '\t') cp++;
+                const char *eol = strstr(cp, "\r\n");
+                size_t cl = eol ? (size_t)(eol - cp) : strlen(cp);
+                if (cl >= csz) cl = csz - 1;
+                memcpy(ctype_out, cp, cl); ctype_out[cl] = '\0';
+            }
+        }
+        bool chunked = (strcasestr(rh, "Transfer-Encoding:") && strcasestr(rh, "chunked"));
+        uint8_t *bp = sep + 4;
+        size_t blen = got - (size_t)(bp - raw);
+        uint8_t *out = malloc(blen + 1);
+        if (!out) { free(raw); snprintf(err, esz, "oom"); return NULL; }
+        if (chunked) {
+            size_t pos = 0, w = 0;
+            while (pos < blen) {
+                uint8_t *eol = memmem(bp + pos, blen - pos, "\r\n", 2);
+                if (!eol) break;
+                char hb[24]; size_t hl = (size_t)(eol - (bp + pos));
+                if (hl >= sizeof(hb)) hl = sizeof(hb) - 1;
+                memcpy(hb, bp + pos, hl); hb[hl] = '\0';
+                size_t csz2 = (size_t)strtoull(hb, NULL, 16);
+                pos = (size_t)((eol - bp) + 2);
+                if (csz2 == 0) break;
+                if (pos + csz2 > blen) csz2 = blen - pos;
+                memcpy(out + w, bp + pos, csz2); w += csz2; pos += csz2;
+                if (pos + 2 <= blen && bp[pos] == '\r' && bp[pos+1] == '\n') pos += 2;
+            }
+            out[w] = '\0';
+            *out_len = w;
+        } else {
+            memcpy(out, bp, blen);
+            out[blen] = '\0';
+            *out_len = blen;
+        }
+        free(raw);
+        return out;
+    }
+    snprintf(err, esz, "too_many_redirects");
+    return NULL;
+}
+
+uint8_t *korra_music_fetch_url(const char *url, size_t max_bytes, size_t *out_len, char *mime_out, size_t msz) {
+    char err[64] = "";
+    return http_get_raw(url, NULL, max_bytes, out_len, mime_out, msz, err, sizeof(err));
+}
+
+/* ---- Lightweight JSON Extraction for MusicBrainz / Discogs / iTunes ---- */
+
+static bool j_str_in(const char *start, const char *end, const char *key, char *out, size_t osz) {
+    out[0] = '\0';
+    char pat[80];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    size_t plen = strlen(pat);
+    const char *p = start;
+    while (p < end) {
+        p = strstr(p, pat);
+        if (!p || p >= end) return false;
+        p += plen;
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+        if (p >= end || *p != ':') continue;
+        p++;
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+        if (p >= end || *p != '"') return false;
+        p++;
+        size_t w = 0;
+        while (p < end && *p && *p != '"' && w + 4 < osz) {
+            if (*p == '\\' && p + 1 < end) {
+                p++;
+                if (*p == 'u' && p + 4 < end) {
+                    char hx[5] = { p[1], p[2], p[3], p[4], 0 };
+                    uint32_t cp = (uint32_t)strtoul(hx, NULL, 16);
+                    w = utf8_append_cp(cp, out, w, osz);
+                    p += 5;
+                    continue;
+                } else if (*p == 'n') out[w++] = ' ';
+                else out[w++] = *p;
+                p++;
+            } else {
+                out[w++] = *p++;
+            }
+        }
+        out[w] = '\0';
+        return true;
+    }
+    return false;
+}
+
+static bool j_int_in(const char *start, const char *end, const char *key, int *out) {
+    char pat[80];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    size_t plen = strlen(pat);
+    const char *p = start;
+    while (p < end) {
+        p = strstr(p, pat);
+        if (!p || p >= end) return false;
+        p += plen;
+        while (p < end && (*p == ' ' || *p == '\t')) p++;
+        if (p >= end || *p != ':') continue;
+        p++;
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '"')) p++;
+        if (p >= end || (!isdigit((unsigned char)*p) && *p != '-')) return false;
+        *out = atoi(p);
+        return true;
+    }
+    return false;
+}
+
+static const char *find_matching_brace(const char *open) {
+    int depth = 0;
+    bool in_str = false;
+    for (const char *p = open; *p; p++) {
+        if (*p == '"' && (p == open || p[-1] != '\\')) in_str = !in_str;
+        else if (!in_str) {
+            if (*p == '{') depth++;
+            else if (*p == '}') { depth--; if (depth == 0) return p; }
+        }
+    }
+    return NULL;
+}
+
+size_t korra_music_lookup(const char *source, const char *query,
+                          const char *artist, const char *album, const char *title,
+                          const char *discogs_token, const char *api_base_override,
+                          korra_meta_match_t *out, size_t max_out,
+                          char *err_out, size_t esz) {
+    if (err_out && esz) err_out[0] = '\0';
+    if (!source || !max_out) return 0;
+
+    char qbuf[384] = "";
+    if (query && query[0]) snprintf(qbuf, sizeof(qbuf), "%s", query);
+    else {
+        snprintf(qbuf, sizeof(qbuf), "%s%s%s%s%s",
+                 artist ? artist : "", (artist && artist[0] && (title && title[0])) ? " " : "",
+                 title ? title : "", ((artist && artist[0]) || (title && title[0])) && (album && album[0]) ? " " : "",
+                 album ? album : "");
+        trim_inplace(qbuf);
+    }
+    if (!qbuf[0]) { snprintf(err_out, esz, "empty_query"); return 0; }
+
+    char eq[768], url[1200], hdr[320] = "";
+    url_encode_s(qbuf, eq, sizeof(eq));
+
+    if (strcasecmp(source, "musicbrainz") == 0) {
+        const char *base = (api_base_override && api_base_override[0]) ? api_base_override : "https://musicbrainz.org";
+        snprintf(url, sizeof(url), "%s/ws/2/recording?query=%s&fmt=json&limit=%zu", base, eq, max_out);
+    } else if (strcasecmp(source, "discogs") == 0) {
+        const char *base = (api_base_override && api_base_override[0]) ? api_base_override : "https://api.discogs.com";
+        snprintf(url, sizeof(url), "%s/database/search?q=%s&type=release&per_page=%zu", base, eq, max_out);
+        if (discogs_token && discogs_token[0])
+            snprintf(hdr, sizeof(hdr), "Authorization: Discogs token=%s\r\n", discogs_token);
+    } else if (strcasecmp(source, "itunes") == 0) {
+        const char *base = (api_base_override && api_base_override[0]) ? api_base_override : "https://itunes.apple.com";
+        snprintf(url, sizeof(url), "%s/search?term=%s&media=music&entity=song&limit=%zu", base, eq, max_out);
+    } else {
+        snprintf(err_out, esz, "unknown_source");
+        return 0;
+    }
+
+    size_t rlen = 0;
+    uint8_t *raw = http_get_raw(url, hdr[0] ? hdr : NULL, 512 * 1024, &rlen, NULL, 0, err_out, esz);
+    if (!raw) return 0;
+
+    const char *json = (const char *)raw;
+    const char *arr_key = (strcasecmp(source, "musicbrainz") == 0) ? "\"recordings\"" : "\"results\"";
+    const char *ap = strstr(json, arr_key);
+    if (ap) ap = strchr(ap, '[');
+    size_t cnt = 0;
+
+    if (ap) {
+        const char *p = ap + 1;
+        while (*p && *p != ']' && cnt < max_out) {
+            while (*p && *p != '{' && *p != ']') p++;
+            if (*p != '{') break;
+            const char *end = find_matching_brace(p);
+            if (!end) break;
+
+            korra_meta_match_t *m = &out[cnt];
+            memset(m, 0, sizeof(*m));
+            snprintf(m->source, sizeof(m->source), "%.15s", source);
+
+            if (strcasecmp(source, "itunes") == 0) {
+                j_str_in(p, end, "trackName", m->title, sizeof(m->title));
+                j_str_in(p, end, "artistName", m->artist, sizeof(m->artist));
+                snprintf(m->album_artist, sizeof(m->album_artist), "%s", m->artist);
+                j_str_in(p, end, "collectionName", m->album, sizeof(m->album));
+                j_str_in(p, end, "primaryGenreName", m->genre, sizeof(m->genre));
+                char rd[32] = "";
+                if (j_str_in(p, end, "releaseDate", rd, sizeof(rd))) extract_year(rd, m->year);
+                j_int_in(p, end, "trackNumber", &m->track_no);
+                char aw[512] = "";
+                if (j_str_in(p, end, "artworkUrl100", aw, sizeof(aw))) {
+                    char *s100 = strstr(aw, "100x100");
+                    if (s100) { memcpy(s100, "600x600", 7); }
+                    snprintf(m->cover_url, sizeof(m->cover_url), "%s", aw);
+                }
+            } else if (strcasecmp(source, "musicbrainz") == 0) {
+                j_str_in(p, end, "title", m->title, sizeof(m->title));
+                const char *ac = strstr(p, "\"artist-credit\"");
+                if (ac && ac < end) j_str_in(ac, end, "name", m->artist, sizeof(m->artist));
+                snprintf(m->album_artist, sizeof(m->album_artist), "%s", m->artist);
+                const char *rel = strstr(p, "\"releases\"");
+                if (rel && rel < end) {
+                    const char *ro = strchr(rel, '{');
+                    const char *re = ro ? find_matching_brace(ro) : NULL;
+                    if (ro && re && re < end) {
+                        j_str_in(ro, re, "title", m->album, sizeof(m->album));
+                        char rd[32] = "";
+                        if (j_str_in(ro, re, "date", rd, sizeof(rd))) extract_year(rd, m->year);
+                        char rid[64] = "";
+                        if (j_str_in(ro, re, "id", rid, sizeof(rid)) && rid[0])
+                            snprintf(m->cover_url, sizeof(m->cover_url), "https://coverartarchive.org/release/%s/front-500", rid);
+                        j_int_in(ro, re, "number", &m->track_no);
+                    }
+                }
+                const char *tgp = strstr(p, "\"tags\"");
+                if (tgp && tgp < end) j_str_in(tgp, end, "name", m->genre, sizeof(m->genre));
+            } else if (strcasecmp(source, "discogs") == 0) {
+                char full_t[256] = "";
+                j_str_in(p, end, "title", full_t, sizeof(full_t));
+                char *sep = strstr(full_t, " - ");
+                if (sep) {
+                    *sep = '\0';
+                    snprintf(m->artist, sizeof(m->artist), "%s", full_t);
+                    snprintf(m->album_artist, sizeof(m->album_artist), "%s", full_t);
+                    snprintf(m->album, sizeof(m->album), "%s", sep + 3);
+                } else {
+                    snprintf(m->album, sizeof(m->album), "%s", full_t);
+                }
+                char yr[16] = "";
+                if (j_str_in(p, end, "year", yr, sizeof(yr))) extract_year(yr, m->year);
+                else {
+                    int yi = 0; if (j_int_in(p, end, "year", &yi) && yi > 1900 && yi < 2100) snprintf(m->year, sizeof(m->year), "%d", yi);
+                }
+                const char *gp = strstr(p, "\"genre\"");
+                if (gp && gp < end) {
+                    const char *q1 = strchr(gp + 7, '"');
+                    const char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
+                    if (q1 && q2 && q2 < end) {
+                        size_t gl = (size_t)(q2 - q1 - 1);
+                        if (gl >= sizeof(m->genre)) gl = sizeof(m->genre) - 1;
+                        memcpy(m->genre, q1 + 1, gl); m->genre[gl] = '\0';
+                    }
+                }
+                j_str_in(p, end, "cover_image", m->cover_url, sizeof(m->cover_url));
+            }
+            if (m->title[0] || m->album[0]) cnt++;
+            p = end + 1;
+        }
+    }
+
+    free(raw);
+    return cnt;
+}

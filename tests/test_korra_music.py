@@ -1,0 +1,605 @@
+#!/usr/bin/env python3
+"""
+End-to-end automated test suite for KorraOS Native Music Player,
+Tag Editor (ID3v2 + FLAC Vorbis Comments), Online Metadata Lookup
+(MusicBrainz / Discogs / iTunes), Shuffle (Tracks & Folders),
+Range Streaming, and Tag-Based File/Folder Renaming.
+"""
+
+import http.client
+import http.server
+import io
+import json
+import os
+import socket
+import struct
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+import urllib.parse
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WEBD = os.path.join(REPO, "src", "korra-webd", "korra-webd")
+WEBUI = os.path.join(REPO, "webui")
+
+# Valid minimal JPEG & PNG (>= 64 bytes so cover validators accept them)
+FAKE_JPG = (
+    b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    + b"\xAB" * 120
+    + b"\xFF\xD9"
+)
+FAKE_PNG = (
+    b"\x89PNG\r\n\x1a\n"
+    + b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00"
+    + b"\x90wS\xDE"
+    + b"\x00" * 96
+)
+
+
+def encode_syncsafe(n: int) -> bytes:
+    return bytes([
+        (n >> 21) & 0x7F,
+        (n >> 14) & 0x7F,
+        (n >> 7) & 0x7F,
+        n & 0x7F,
+    ])
+
+
+def id3v23_text_frame(fid: str, text: str) -> bytes:
+    # UTF-16 with BOM (encoding=1) to exercise UTF-16 + Cyrillic decoding too
+    payload = b"\x01" + text.encode("utf-16")
+    return fid.encode("ascii") + struct.pack(">IH", len(payload), 0) + payload
+
+
+def id3v23_apic_frame(mime: str, img: bytes) -> bytes:
+    payload = b"\x00" + mime.encode("ascii") + b"\x00\x03\x00" + img
+    return b"APIC" + struct.pack(">IH", len(payload), 0) + payload
+
+
+def make_mp3_audio_frames(num_frames: int = 40, seed_byte: int = 0x55) -> bytes:
+    # Valid MPEG1 Layer3 128 kbps 44100 Hz stereo frame:
+    # Header: 0xFF 0xFB 0x90 0x00 -> frame size = floor(144 * 128000 / 44100) = 417 bytes
+    hdr = b"\xFF\xFB\x90\x00"
+    frame = hdr + bytes([seed_byte]) * (417 - 4)
+    return frame * num_frames
+
+
+def make_mp3(path: str, title: str, artist: str, album: str, year: str,
+             track_no: int, genre: str = "Electronic", album_artist: str = "",
+             cover_jpg: bytes = None, seed_byte: int = 0x55) -> bytes:
+    frames = [
+        id3v23_text_frame("TIT2", title),
+        id3v23_text_frame("TPE1", artist),
+        id3v23_text_frame("TALB", album),
+        id3v23_text_frame("TYER", year),
+        id3v23_text_frame("TRCK", str(track_no)),
+        id3v23_text_frame("TCON", genre),
+    ]
+    if album_artist:
+        frames.append(id3v23_text_frame("TPE2", album_artist))
+    if cover_jpg:
+        frames.append(id3v23_apic_frame("image/jpeg", cover_jpg))
+    tag_body = b"".join(frames)
+    id3_hdr = b"ID3\x03\x00\x00" + encode_syncsafe(len(tag_body)) + tag_body
+    audio = make_mp3_audio_frames(40, seed_byte=seed_byte)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(id3_hdr + audio)
+    return audio
+
+
+def make_flac(path: str, title: str, artist: str, album: str, year: str,
+              track_no: int, genre: str = "Ambient", album_artist: str = "") -> bytes:
+    # STREAMINFO: 34 bytes; sample_rate=44100 (20 bits), channels=2 (3 bits -> ch-1=1),
+    # bps=16 (5 bits -> bps-1=15), total_samples=44100*120 (36 bits -> 120s)
+    sr = 44100
+    ch_m1 = 1
+    bps_m1 = 15
+    total_samples = sr * 120
+    # Pack 8 bytes at offset 10..17 of STREAMINFO:
+    # 20b sr | 3b ch_m1 | 5b bps_m1 | 36b total_samples = 64 bits
+    packed64 = (sr << 44) | (ch_m1 << 41) | (bps_m1 << 36) | total_samples
+    streaminfo = (
+        struct.pack(">HH", 4096, 4096)
+        + b"\x00\x00\x00"
+        + b"\x00\x00\x00"
+        + struct.pack(">Q", packed64)
+        + b"\x00" * 16
+    )
+    assert len(streaminfo) == 34
+
+    vendor = b"KorraTest"
+    comments = [
+        f"TITLE={title}",
+        f"ARTIST={artist}",
+        f"ALBUM={album}",
+        f"DATE={year}",
+        f"TRACKNUMBER={track_no}",
+        f"GENRE={genre}",
+    ]
+    if album_artist:
+        comments.append(f"ALBUMARTIST={album_artist}")
+    vc = struct.pack("<I", len(vendor)) + vendor + struct.pack("<I", len(comments))
+    for c in comments:
+        cb = c.encode("utf-8")
+        vc += struct.pack("<I", len(cb)) + cb
+
+    b0 = bytes([0x00]) + struct.pack(">I", len(streaminfo))[1:] + streaminfo
+    b1 = bytes([0x84]) + struct.pack(">I", len(vc))[1:] + vc  # last-metadata-block + VORBIS_COMMENT(4)
+    audio = b"\xFF\xF8\x69\x0C" + b"\x33" * 4096
+
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(b"fLaC" + b0 + b1 + audio)
+    return audio
+
+
+def free_port() -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def req(port: int, method: str, path: str, body=None, headers=None):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    hdrs = dict(headers or {})
+    data = None
+    if body is not None:
+        if isinstance(body, (dict, list)):
+            data = json.dumps(body).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        elif isinstance(body, str):
+            data = body.encode("utf-8")
+        else:
+            data = body
+    c.request(method, path, body=data, headers=hdrs)
+    r = c.getresponse()
+    raw = r.read()
+    resp_hdrs = {k.lower(): v for k, v in r.getheaders()}
+    c.close()
+    return r.status, resp_hdrs, raw
+
+
+class MockMetaHandler(http.server.BaseHTTPRequestHandler):
+    seen_discogs_auth = None
+
+    def log_message(self, format, *args):
+        pass
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        host = f"127.0.0.1:{self.server.server_port}"
+        if parsed.path == "/search":
+            body = json.dumps({
+                "resultCount": 1,
+                "results": [{
+                    "trackName": "Paranoid Android",
+                    "artistName": "Radiohead",
+                    "collectionName": "OK Computer",
+                    "primaryGenreName": "Alternative",
+                    "releaseDate": "1997-05-21T07:00:00Z",
+                    "trackNumber": 2,
+                    "artworkUrl100": f"http://{host}/cover.png",
+                }],
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif parsed.path == "/ws/2/recording":
+            body = json.dumps({
+                "recordings": [{
+                    "title": "Xtal",
+                    "artist-credit": [{"name": "Aphex Twin"}],
+                    "releases": [{
+                        "id": "11111111-2222-3333-4444-555555555555",
+                        "title": "Selected Ambient Works 85-92",
+                        "date": "1992-11-09",
+                    }],
+                    "tags": [{"name": "ambient"}],
+                }],
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif parsed.path == "/database/search":
+            MockMetaHandler.seen_discogs_auth = self.headers.get("Authorization")
+            body = json.dumps({
+                "results": [{
+                    "title": "Boards of Canada - Music Has the Right to Children",
+                    "year": "1998",
+                    "genre": ["Electronic"],
+                    "cover_image": f"http://{host}/cover.jpg",
+                }],
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif parsed.path == "/cover.png":
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(FAKE_PNG)))
+            self.end_headers()
+            self.wfile.write(FAKE_PNG)
+        elif parsed.path == "/cover.jpg":
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(FAKE_JPG)))
+            self.end_headers()
+            self.wfile.write(FAKE_JPG)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+
+def wait_scan_done(port: int, timeout: float = 15.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        st, _, raw = req(port, "GET", "/api/music/status")
+        assert st == 200, f"status failed: {st} {raw}"
+        j = json.loads(raw)
+        if not j["scanning"] and j["built_at"] > 0:
+            return j
+        time.sleep(0.1)
+    raise AssertionError("Music scan did not complete in time")
+
+
+def main():
+    assert os.path.exists(WEBD), f"Missing binary: {WEBD}"
+
+    mock_port = free_port()
+    mock_srv = http.server.ThreadingHTTPServer(("127.0.0.1", mock_port), MockMetaHandler)
+    mock_thr = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+    mock_thr.start()
+
+    tmp = tempfile.mkdtemp(prefix="korra-music-test-")
+    proc = None
+    try:
+        data_root = os.path.join(tmp, "data")
+        cfg_dir = os.path.join(tmp, "cfg")
+        music_dir = os.path.join(data_root, "Music")
+        slsk_dir = os.path.join(data_root, "Downloads", "Soulseek")
+        os.makedirs(music_dir, exist_ok=True)
+        os.makedirs(slsk_dir, exist_ok=True)
+        os.makedirs(cfg_dir, exist_ok=True)
+
+        # Album 1 in Music (2 MP3s, Cyrillic tags + embedded JPEG cover)
+        mp3_a1_path = os.path.join(music_dir, "Kino", "Gruppa Krovi", "01 - Gruppa Krovi.mp3")
+        mp3_a1_audio = make_mp3(
+            mp3_a1_path, "Группа крови", "Кино", "Группа крови", "1988", 1,
+            genre="Post-Punk", album_artist="Кино", cover_jpg=FAKE_JPG, seed_byte=0x41,
+        )
+        make_mp3(
+            os.path.join(music_dir, "Kino", "Gruppa Krovi", "02 - Zakroy.mp3"),
+            "Закрой за мной дверь", "Кино", "Группа крови", "1988", 2,
+            genre="Post-Punk", album_artist="Кино", cover_jpg=FAKE_JPG, seed_byte=0x42,
+        )
+
+        # Album 2 in Music (2 MP3s)
+        make_mp3(
+            os.path.join(music_dir, "Daft Punk", "Discovery", "01 - One More Time.mp3"),
+            "One More Time", "Daft Punk", "Discovery", "2001", 1,
+            genre="House", album_artist="Daft Punk", seed_byte=0x43,
+        )
+        make_mp3(
+            os.path.join(music_dir, "Daft Punk", "Discovery", "02 - Aerodynamic.mp3"),
+            "Aerodynamic", "Daft Punk", "Discovery", "2001", 2,
+            genre="House", album_artist="Daft Punk", seed_byte=0x44,
+        )
+
+        # Album 3 in Downloads/Soulseek (FLAC + MP3)
+        flac_path = os.path.join(slsk_dir, "Incoming", "raw_track.flac")
+        flac_audio = make_flac(
+            flac_path, "Untitled Track", "Unknown Artist", "Raw Album", "1992", 1,
+            genre="Ambient", album_artist="Unknown Artist",
+        )
+        make_mp3(
+            os.path.join(slsk_dir, "Incoming", "raw_track2.mp3"),
+            "Track Two", "Unknown Artist", "Raw Album", "1992", 2,
+            genre="Ambient", album_artist="Unknown Artist", seed_byte=0x45,
+        )
+
+        # Hidden files, hidden folders, .incomplete, and symlinks — MUST ALL BE EXCLUDED!
+        make_mp3(os.path.join(music_dir, ".secret.mp3"), "Secret", "Hidden", "Hidden", "2020", 1)
+        make_mp3(os.path.join(music_dir, ".hidden_album", "01.mp3"), "Sneaky", "Hidden", "Hidden", "2020", 1)
+        make_mp3(os.path.join(slsk_dir, ".incomplete", "partial.mp3"), "Partial", "Slsk", "Inc", "2020", 1)
+        os.symlink(mp3_a1_path, os.path.join(music_dir, "symlink_track.mp3"))
+
+        web_port = free_port()
+        proc = subprocess.Popen(
+            [
+                WEBD,
+                "--port", str(web_port),
+                "--tls-port", "0",
+                "--webroot", WEBUI,
+                "--data-root", data_root,
+                "--cfg-dir", cfg_dir,
+                "--no-auth",
+                "--music-api-base", f"http://127.0.0.1:{mock_port}",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+        # Wait for korra-webd HTTP listener
+        for _ in range(50):
+            try:
+                st, _, _ = req(web_port, "GET", "/api/music/status")
+                if st == 200:
+                    break
+            except Exception:
+                time.sleep(0.1)
+
+        # T1: Scan indexes both Music & Downloads/Soulseek, excludes hidden/symlink, extracts cover
+        status = wait_scan_done(web_port)
+        assert status["total_tracks"] == 6, f"Expected 6 tracks, got {status}"
+        assert status["total_folders"] == 3, f"Expected 3 folders, got {status}"
+        assert status["fmt_mp3"] == 5 and status["fmt_flac"] == 1, f"Unexpected formats: {status}"
+
+        st, _, raw = req(web_port, "GET", "/api/music/tracks?limit=50")
+        assert st == 200
+        tracks = json.loads(raw)["tracks"]
+        assert len(tracks) == 6
+        names = [t["title"] for t in tracks]
+        assert "Secret" not in names and "Sneaky" not in names and "Partial" not in names
+        assert "Группа крови" in names, f"Cyrillic ID3v2 decode failed: {names}"
+
+        kino_t1 = [t for t in tracks if t["title"] == "Группа крови"][0]
+        assert kino_t1["root"] == 0 and kino_t1["root_name"] == "Music"
+        assert kino_t1["artist"] == "Кино" and kino_t1["year"] == "1988"
+        assert kino_t1["bitrate"] == 128 and kino_t1["sample_rate"] == 44100
+        assert kino_t1["has_cover"] is True and len(kino_t1["cover_id"]) == 16
+
+        # Cover endpoint serves extracted embedded JPEG
+        st, hdrs, cov_bytes = req(web_port, "GET", f"/api/music/cover?id={kino_t1['cover_id']}")
+        assert st == 200 and hdrs["content-type"] == "image/jpeg"
+        assert cov_bytes == FAKE_JPG
+
+        # Folders listing & root filter
+        st, _, raw = req(web_port, "GET", "/api/music/folders?root=1")
+        assert st == 200
+        slsk_folders = json.loads(raw)["folders"]
+        assert len(slsk_folders) == 1 and slsk_folders[0]["root_name"] == "Soulseek"
+        assert slsk_folders[0]["track_count"] == 2
+        print("  [PASS] T1: Scan (Music + Soulseek, hidden/symlink exclusion, MP3/FLAC tags, cover)")
+
+        # T2: Streaming full + Range 206 + 416
+        with open(mp3_a1_path, "rb") as f:
+            mp3_full = f.read()
+        st, hdrs, body = req(web_port, "GET", f"/api/music/stream?id={kino_t1['id']}")
+        assert st == 200 and hdrs["accept-ranges"] == "bytes"
+        assert hdrs["content-type"] == "audio/mpeg"
+        assert body == mp3_full
+
+        st, hdrs, slice_body = req(
+            web_port, "GET", f"/api/music/stream?id={kino_t1['id']}",
+            headers={"Range": "bytes=100-599"},
+        )
+        assert st == 206
+        assert hdrs["content-range"] == f"bytes 100-599/{len(mp3_full)}"
+        assert slice_body == mp3_full[100:600]
+
+        st, _, _ = req(
+            web_port, "GET", f"/api/music/stream?id={kino_t1['id']}",
+            headers={"Range": f"bytes={len(mp3_full) + 100}-{len(mp3_full) + 200}"},
+        )
+        assert st == 416
+        print("  [PASS] T2: Forked HTTP Range streaming (200, 206 Partial Content, 416)")
+
+        # T3: Shuffle Tracks & Shuffle Folders
+        st, _, raw = req(web_port, "GET", "/api/music/shuffle?mode=tracks&limit=50")
+        assert st == 200
+        sh_t = json.loads(raw)["tracks"]
+        assert len(sh_t) == 6 and len({t["id"] for t in sh_t}) == 6
+
+        st, _, raw = req(web_port, "GET", "/api/music/shuffle?mode=folders&limit=50")
+        assert st == 200
+        sh_f = json.loads(raw)["tracks"]
+        assert len(sh_f) == 6
+        # Verify folders are contiguous and each folder's track_no is ascending
+        seen_folders = []
+        last_fid = None
+        last_tn = 0
+        for t in sh_f:
+            if t["folder_id"] != last_fid:
+                assert t["folder_id"] not in seen_folders, "Folder tracks were split!"
+                seen_folders.append(t["folder_id"])
+                last_fid = t["folder_id"]
+                last_tn = t["track_no"]
+            else:
+                assert t["track_no"] >= last_tn, "Folder tracks out of track_no order!"
+                last_tn = t["track_no"]
+        print("  [PASS] T3: Shuffle Tracks & Shuffle Folders (contiguous album order)")
+
+        # T4: Online metadata lookup (iTunes, MusicBrainz, Discogs with token)
+        st, _, raw = req(web_port, "POST", "/api/music/config", {
+            "discogs_token": "test_discogs_secret_tok_12345",
+        })
+        assert st == 200
+        cfg_st = json.loads(raw)
+        assert cfg_st["has_discogs_token"] is True
+        assert "test_discogs_secret_tok_12345" not in raw.decode("utf-8")
+
+        st, _, raw = req(web_port, "POST", "/api/music/lookup", {
+            "source": "itunes", "artist": "Radiohead", "title": "Paranoid Android",
+        })
+        assert st == 200
+        m = json.loads(raw)["matches"]
+        assert len(m) == 1 and m[0]["title"] == "Paranoid Android" and m[0]["year"] == "1997"
+        assert m[0]["cover_url"].endswith("/cover.png")
+
+        st, _, raw = req(web_port, "POST", "/api/music/lookup", {
+            "source": "musicbrainz", "artist": "Aphex Twin", "title": "Xtal",
+        })
+        assert st == 200
+        m = json.loads(raw)["matches"]
+        assert len(m) == 1 and m[0]["title"] == "Xtal" and m[0]["album"] == "Selected Ambient Works 85-92"
+        assert m[0]["year"] == "1992"
+
+        st, _, raw = req(web_port, "POST", "/api/music/lookup", {
+            "source": "discogs", "query": "Boards of Canada",
+        })
+        assert st == 200
+        m = json.loads(raw)["matches"]
+        assert len(m) == 1 and m[0]["artist"] == "Boards of Canada" and m[0]["year"] == "1998"
+        assert MockMetaHandler.seen_discogs_auth == "Discogs token=test_discogs_secret_tok_12345"
+        print("  [PASS] T4: Online metadata lookup (iTunes, MusicBrainz, Discogs + auth header)")
+
+        # T5: Tag writing (MP3 ID3v2.4 + FLAC Vorbis Comments + cover embedding + batch folder edit)
+        st, _, raw = req(web_port, "POST", "/api/music/tags", {
+            "id": kino_t1["id"],
+            "title": "Группа крови (Remastered)",
+            "artist": "Кино",
+            "album_artist": "Кино",
+            "album": "Группа крови",
+            "year": "1988",
+            "genre": "Russian Rock",
+            "track_no": 1,
+            "disc_no": 1,
+            "cover_url": f"http://127.0.0.1:{mock_port}/cover.png",
+        })
+        assert st == 200 and json.loads(raw)["ok"] is True
+
+        # Verify MP3 audio frames remain byte-for-byte intact after ID3v2.4 rewrite!
+        with open(mp3_a1_path, "rb") as f:
+            new_mp3 = f.read()
+        assert new_mp3.startswith(b"ID3\x04\x00"), "Expected ID3v2.4 header"
+        assert new_mp3.endswith(mp3_a1_audio), "MP3 audio payload was altered!"
+
+        # Edit FLAC track from Soulseek + embed JPEG cover
+        flac_t = [t for t in tracks if t["fmt"] == "flac"][0]
+        st, _, raw = req(web_port, "POST", "/api/music/tags", {
+            "id": flac_t["id"],
+            "title": "Xtal",
+            "artist": "Aphex Twin",
+            "album_artist": "Aphex Twin",
+            "album": "Selected Ambient Works 85-92",
+            "year": "1992",
+            "genre": "Ambient",
+            "track_no": 1,
+            "cover_url": f"http://127.0.0.1:{mock_port}/cover.jpg",
+        })
+        assert st == 200 and json.loads(raw)["ok"] is True
+        with open(flac_path, "rb") as f:
+            new_flac = f.read()
+        assert new_flac.startswith(b"fLaC")
+        assert new_flac.endswith(flac_audio), "FLAC audio payload was altered!"
+
+        # Batch folder edit on Daft Punk Discovery: updates year/genre without clobbering titles/tracks
+        dp_t = [t for t in tracks if t["artist"] == "Daft Punk"][0]
+        st, _, raw = req(web_port, "POST", "/api/music/tags", {
+            "folder_id": dp_t["folder_id"],
+            "genre": "French House",
+            "year": "2001",
+            "title": "SHOULD_NOT_OVERWRITE",
+        })
+        assert st == 200 and json.loads(raw)["updated"] == 2
+
+        # Trigger full rescan to prove tags & embedded covers persisted ON DISK inside audio files!
+        st, _, _ = req(web_port, "POST", "/api/music/rescan")
+        assert st == 200
+        time.sleep(0.2)
+        wait_scan_done(web_port)
+
+        st, _, raw = req(web_port, "GET", "/api/music/tracks?limit=50")
+        tracks2 = json.loads(raw)["tracks"]
+        kino_after = [t for t in tracks2 if t["id"] == kino_t1["id"]][0]
+        assert kino_after["title"] == "Группа крови (Remastered)"
+        assert kino_after["genre"] == "Russian Rock"
+
+        flac_after = [t for t in tracks2 if t["fmt"] == "flac"][0]
+        assert flac_after["title"] == "Xtal" and flac_after["artist"] == "Aphex Twin"
+        assert flac_after["album"] == "Selected Ambient Works 85-92"
+        assert flac_after["has_cover"] is True
+        st, hdrs, fc = req(web_port, "GET", f"/api/music/cover?id={flac_after['cover_id']}")
+        assert st == 200 and fc == FAKE_JPG
+
+        dp_after = [t for t in tracks2 if t["artist"] == "Daft Punk"]
+        assert {t["title"] for t in dp_after} == {"One More Time", "Aerodynamic"}
+        assert all(t["genre"] == "French House" for t in dp_after)
+        print("  [PASS] T5: MP3 ID3v2.4 & FLAC Vorbis tag write, cover embed, batch folder edit, rescan verify")
+
+        # T6: Tag-based rename preview + execute (moving Soulseek FLAC into Music/)
+        st, _, raw = req(web_port, "POST", "/api/music/rename", {
+            "id": flac_after["id"],
+            "dir_fmt": "{album_artist}/{year} - {album}",
+            "file_fmt": "{track:02d} - {title}",
+            "move_to_music": 1,
+            "preview": 1,
+        })
+        assert st == 200
+        pv = json.loads(raw)
+        assert pv["preview"] is True and pv["items"][0]["ok"] is True
+        expected_rel = "Aphex Twin/1992 - Selected Ambient Works 85-92/01 - Xtal.flac"
+        assert pv["items"][0]["new"] == expected_rel, f"Got {pv}"
+        assert os.path.exists(flac_path), "Preview must not move files!"
+
+        st, _, raw = req(web_port, "POST", "/api/music/rename", {
+            "id": flac_after["id"],
+            "dir_fmt": "{album_artist}/{year} - {album}",
+            "file_fmt": "{track:02d} - {title}",
+            "move_to_music": 1,
+            "preview": 0,
+        })
+        assert st == 200
+        ex = json.loads(raw)
+        assert ex["renamed"] == 1 and ex["items"][0]["ok"] is True
+        dst_path = os.path.join(music_dir, expected_rel)
+        assert os.path.exists(dst_path) and not os.path.exists(flac_path)
+
+        # Rename the remaining MP3 in Soulseek/Incoming -> old empty Incoming dir gets pruned!
+        slsk_mp3 = [t for t in tracks2 if t["root"] == 1 and t["fmt"] == "mp3"][0]
+        st, _, raw = req(web_port, "POST", "/api/music/rename", {
+            "id": slsk_mp3["id"],
+            "dir_fmt": "{album_artist}/{year} - {album}",
+            "file_fmt": "{track:02d} - {title}",
+            "move_to_music": 1,
+            "preview": 0,
+        })
+        assert st == 200 and json.loads(raw)["renamed"] == 1
+        assert not os.path.exists(os.path.join(slsk_dir, "Incoming")), "Empty old dir should be pruned!"
+
+        # Streaming moved FLAC works immediately from updated index
+        st, _, raw = req(web_port, "GET", "/api/music/tracks?q=Xtal")
+        moved = json.loads(raw)["tracks"][0]
+        assert moved["root"] == 0 and moved["rel_path"] == expected_rel
+        st, hdrs, body = req(web_port, "GET", f"/api/music/stream?id={moved['id']}")
+        assert st == 200 and hdrs["content-type"] == "audio/flac" and body == new_flac
+        print("  [PASS] T6: Tag-based rename preview, execute, move to Music, empty dir prune, live stream")
+
+        # T7: Security — music.conf is 0600 and excluded from system backup
+        mconf = os.path.join(cfg_dir, "music", "music.conf")
+        mode = os.stat(mconf).st_mode & 0o777
+        assert mode == 0o600, f"Expected 0600 on music.conf, got {oct(mode)}"
+
+        st, _, bkup_raw = req(web_port, "GET", "/api/system/backup")
+        assert st == 200
+        with tarfile.open(fileobj=io.BytesIO(bkup_raw), mode="r:gz") as tf:
+            members = tf.getnames()
+            assert not any("music" in m for m in members), f"music.conf leaked into backup: {members}"
+        print("  [PASS] T7: Security (0600 music.conf, excluded from backup, no token leak)")
+
+        print("ALL MUSIC PLAYER TESTS PASSED (7/7)!")
+    finally:
+        if proc:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        mock_srv.shutdown()
+        mock_srv.server_close()
+        subprocess.run(["rm", "-rf", tmp], check=False)
+
+
+if __name__ == "__main__":
+    main()
