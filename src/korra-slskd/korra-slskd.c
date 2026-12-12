@@ -74,6 +74,7 @@ typedef struct {
     char     hwd_state[256];
     int      upload_slots;
     bool     pause_on_battery;
+    bool     upnp;
 } slsk_cfg_t;
 
 typedef enum {
@@ -219,6 +220,14 @@ static pid_t         g_pchk_pid = -1;
 static int           g_pchk_fd = -1;
 static char          g_port_status[16] = "unchecked";
 static time_t        g_port_checked_at = 0;
+static pid_t         g_upnp_pid = -1;
+static int           g_upnp_fd = -1;
+static char          g_upnp_status[16] = "disabled";
+static char          g_upnp_gw[64] = "";
+static time_t        g_upnp_last_at = 0;
+
+void trigger_port_check(void);
+void trigger_upnp_map(void);
 
 typedef struct {
     bool         used;
@@ -336,6 +345,7 @@ static void cfg_defaults(void) {
     snprintf(g_cfg.hwd_state, sizeof(g_cfg.hwd_state), "/run/korra-hwd.json");
     g_cfg.upload_slots = 2;
     g_cfg.pause_on_battery = true;
+    g_cfg.upnp = true;
 }
 
 static void cfg_load(void) {
@@ -373,6 +383,8 @@ static void cfg_load(void) {
             g_cfg.upload_slots = sl;
         } else if (strcmp(k, "SLSK_PAUSE_ON_BATTERY") == 0) {
             g_cfg.pause_on_battery = (atoi(v) != 0);
+        } else if (strcmp(k, "SLSK_UPNP") == 0) {
+            g_cfg.upnp = (atoi(v) != 0);
         }
     }
     fclose(f);
@@ -1935,10 +1947,14 @@ static void handle_srv_msg(uint32_t code, const uint8_t *payload, size_t len) {
             if (g_idx.file_count > 0) srv_send_have_no_parent(true);
             slsk_log("Logged in as %s (ip=%s, shares=%u files in %u dirs)",
                      g_cfg.username, g_own_ip, g_idx.file_count, g_idx.dir_count);
-            if (g_listen_fd >= 0 && g_cfg.listen_port > 0 &&
-                strcmp(g_cfg.server, "127.0.0.1") != 0 && strcmp(g_port_status, "unchecked") == 0) {
+            if (g_listen_fd >= 0 && g_cfg.listen_port > 0 && strcmp(g_cfg.server, "127.0.0.1") != 0) {
+                extern void trigger_upnp_map(void);
                 extern void trigger_port_check(void);
-                trigger_port_check();
+                if (g_cfg.upnp) {
+                    trigger_upnp_map();
+                } else if (strcmp(g_port_status, "unchecked") == 0) {
+                    trigger_port_check();
+                }
             }
         } else {
             char reason[96] = "login_rejected";
@@ -2122,6 +2138,281 @@ static void open_listen_port(void) {
         g_listen_fd = fd;
     } else {
         close(fd);
+    }
+}
+
+/* ---- Non-Blocking Native C UPnP IGD Port Mapping Worker ---- */
+
+static bool parse_http_url(const char *url, char *host, size_t hsz, uint16_t *port, char *path, size_t psz) {
+    if (strncasecmp(url, "http://", 7) != 0) return false;
+    const char *p = url + 7;
+    const char *slash = strchr(p, '/');
+    const char *colon = strchr(p, ':');
+    if (colon && (!slash || colon < slash)) {
+        size_t hl = (size_t)(colon - p);
+        if (hl == 0 || hl >= hsz) return false;
+        memcpy(host, p, hl); host[hl] = '\0';
+        int prt = atoi(colon + 1);
+        *port = (prt > 0 && prt <= 65535) ? (uint16_t)prt : 80;
+    } else {
+        size_t hl = slash ? (size_t)(slash - p) : strlen(p);
+        if (hl == 0 || hl >= hsz) return false;
+        memcpy(host, p, hl); host[hl] = '\0';
+        *port = 80;
+    }
+    snprintf(path, psz, "%s", slash ? slash : "/");
+    return true;
+}
+
+static bool upnp_http_req(const char *host, uint16_t port, const char *req, size_t req_len, char *resp, size_t rsz) {
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) return false;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    struct timeval tv = { 4, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    bool ok = false;
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
+        size_t sent = 0;
+        while (sent < req_len) {
+            ssize_t w = write(fd, req + sent, req_len - sent);
+            if (w <= 0) break;
+            sent += (size_t)w;
+        }
+        if (sent == req_len) {
+            size_t tot = 0;
+            while (tot + 1 < rsz) {
+                ssize_t r = read(fd, resp + tot, rsz - 1 - tot);
+                if (r <= 0) break;
+                tot += (size_t)r;
+            }
+            resp[tot] = '\0';
+            ok = (tot > 0);
+        }
+    }
+    close(fd);
+    return ok;
+}
+
+static bool upnp_extract_tag(const char *xml, const char *tag, char *out, size_t osz) {
+    char open_t[64], close_t[64];
+    snprintf(open_t, sizeof(open_t), "<%s>", tag);
+    snprintf(close_t, sizeof(close_t), "</%s>", tag);
+    const char *a = strstr(xml, open_t);
+    if (!a) return false;
+    a += strlen(open_t);
+    const char *b = strstr(a, close_t);
+    if (!b || b <= a) return false;
+    size_t n = (size_t)(b - a);
+    if (n >= osz) n = osz - 1;
+    memcpy(out, a, n);
+    out[n] = '\0';
+    return true;
+}
+
+static bool upnp_post_add_mapping(const char *host, uint16_t port, const char *ctrl_path,
+                                  const char *stype, const char *lan_ip, uint16_t lport, int lease) {
+    char body[1024], req[1536], resp[2048];
+    int blen = snprintf(body, sizeof(body),
+        "<?xml version=\"1.0\"?>"
+        "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+        "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">"
+        "<s:Body><u:AddPortMapping xmlns:u=\"%s\">"
+        "<NewRemoteHost></NewRemoteHost>"
+        "<NewExternalPort>%u</NewExternalPort>"
+        "<NewProtocol>TCP</NewProtocol>"
+        "<NewInternalPort>%u</NewInternalPort>"
+        "<NewInternalClient>%s</NewInternalClient>"
+        "<NewEnabled>1</NewEnabled>"
+        "<NewPortMappingDescription>KorraOS-Soulseek</NewPortMappingDescription>"
+        "<NewLeaseDuration>%d</NewLeaseDuration>"
+        "</u:AddPortMapping></s:Body></s:Envelope>",
+        stype, lport, lport, lan_ip, lease);
+    if (blen <= 0 || (size_t)blen >= sizeof(body)) return false;
+    int rlen = snprintf(req, sizeof(req),
+        "POST %s HTTP/1.1\r\n"
+        "Host: %s:%u\r\n"
+        "Content-Type: text/xml; charset=\"utf-8\"\r\n"
+        "Content-Length: %d\r\n"
+        "SOAPACTION: \"%s#AddPortMapping\"\r\n"
+        "Connection: close\r\n\r\n%s",
+        ctrl_path, host, port, blen, stype, body);
+    if (rlen <= 0 || (size_t)rlen >= sizeof(req)) return false;
+    if (!upnp_http_req(host, port, req, (size_t)rlen, resp, sizeof(resp))) return false;
+    return (strstr(resp, " 200 OK") != NULL);
+}
+
+void trigger_upnp_map(void) {
+    if (!g_cfg.upnp) {
+        snprintf(g_upnp_status, sizeof(g_upnp_status), "disabled");
+        g_upnp_gw[0] = '\0';
+        return;
+    }
+    if (g_listen_fd < 0 || g_cfg.listen_port == 0 || g_upnp_pid > 0) return;
+    int pfd[2];
+    if (pipe(pfd) != 0) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pfd[0]);
+        if (g_ctrl_fd >= 0) close(g_ctrl_fd);
+        if (g_listen_fd >= 0) close(g_listen_fd);
+        if (g_srv_fd >= 0) close(g_srv_fd);
+        for (int i = 0; i < MAX_PEERS; i++) {
+            if (g_peers[i].used && g_peers[i].fd >= 0) close(g_peers[i].fd);
+            if (g_peers[i].used && g_peers[i].stream_fd >= 0) close(g_peers[i].stream_fd);
+        }
+        char result[96] = "unavailable";
+        int ufd = socket(AF_INET, SOCK_DGRAM, 0);
+        if (ufd >= 0) {
+            struct sockaddr_in mcast;
+            memset(&mcast, 0, sizeof(mcast));
+            mcast.sin_family = AF_INET;
+            mcast.sin_port = htons(1900);
+            inet_pton(AF_INET, "239.255.255.250", &mcast.sin_addr);
+
+            static const char *targets[3] = {
+                "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
+                "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
+                "urn:schemas-upnp-org:service:WANIPConnection:1"
+            };
+            for (int t = 0; t < 3; t++) {
+                char probe[256];
+                int plen = snprintf(probe, sizeof(probe),
+                    "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
+                    "MAN: \"ssdp:discover\"\r\nMX: 2\r\nST: %s\r\n\r\n", targets[t]);
+                if (plen > 0) (void)sendto(ufd, probe, (size_t)plen, 0, (struct sockaddr *)&mcast, sizeof(mcast));
+            }
+
+            char loc[256] = "";
+            struct pollfd pf = { .fd = ufd, .events = POLLIN };
+            time_t end_t = time(NULL) + 3;
+            while (time(NULL) <= end_t && !loc[0]) {
+                if (poll(&pf, 1, 600) <= 0) continue;
+                char pkt[2048];
+                ssize_t n = recv(ufd, pkt, sizeof(pkt) - 1, 0);
+                if (n <= 0) continue;
+                pkt[n] = '\0';
+                for (char *ln = pkt; ln && *ln; ) {
+                    char *nl = strstr(ln, "\r\n");
+                    if (nl) *nl = '\0';
+                    if (strncasecmp(ln, "LOCATION:", 9) == 0) {
+                        const char *v = ln + 9;
+                        while (*v == ' ' || *v == '\t') v++;
+                        if (strncasecmp(v, "http://", 7) == 0) {
+                            snprintf(loc, sizeof(loc), "%.255s", v);
+                            break;
+                        }
+                    }
+                    ln = nl ? nl + 2 : NULL;
+                }
+            }
+            close(ufd);
+
+            char host[64] = "", desc_path[192] = "";
+            uint16_t port = 0;
+            if (loc[0] && parse_http_url(loc, host, sizeof(host), &port, desc_path, sizeof(desc_path))) {
+                char get_req[384], xml[16384];
+                int glen = snprintf(get_req, sizeof(get_req),
+                    "GET %s HTTP/1.0\r\nHost: %s:%u\r\nConnection: close\r\n\r\n", desc_path, host, port);
+                if (glen > 0 && upnp_http_req(host, port, get_req, (size_t)glen, xml, sizeof(xml))) {
+                    const char *svcs[3] = {
+                        "urn:schemas-upnp-org:service:WANIPConnection:2",
+                        "urn:schemas-upnp-org:service:WANIPConnection:1",
+                        "urn:schemas-upnp-org:service:WANPPPConnection:1"
+                    };
+                    const char *hit = NULL, *matched_st = NULL;
+                    for (int s = 0; s < 3; s++) {
+                        hit = strstr(xml, svcs[s]);
+                        if (hit) { matched_st = svcs[s]; break; }
+                    }
+                    char ctrl[192] = "";
+                    if (hit && upnp_extract_tag(hit, "controlURL", ctrl, sizeof(ctrl))) {
+                        char chost[64], cpath[192];
+                        uint16_t cport = port;
+                        snprintf(chost, sizeof(chost), "%s", host);
+                        if (strncasecmp(ctrl, "http://", 7) == 0) {
+                            (void)parse_http_url(ctrl, chost, sizeof(chost), &cport, cpath, sizeof(cpath));
+                        } else if (ctrl[0] == '/') {
+                            snprintf(cpath, sizeof(cpath), "%s", ctrl);
+                        } else {
+                            snprintf(cpath, sizeof(cpath), "/%s", ctrl);
+                        }
+                        /* Discover our own LAN IP toward the router */
+                        char lan_ip[32] = "";
+                        int ipfd = socket(AF_INET, SOCK_DGRAM, 0);
+                        if (ipfd >= 0) {
+                            struct sockaddr_in dst, src;
+                            socklen_t slen = sizeof(src);
+                            memset(&dst, 0, sizeof(dst));
+                            dst.sin_family = AF_INET;
+                            dst.sin_port = htons(cport);
+                            inet_pton(AF_INET, chost, &dst.sin_addr);
+                            if (connect(ipfd, (struct sockaddr *)&dst, sizeof(dst)) == 0 &&
+                                getsockname(ipfd, (struct sockaddr *)&src, &slen) == 0) {
+                                inet_ntop(AF_INET, &src.sin_addr, lan_ip, sizeof(lan_ip));
+                            }
+                            close(ipfd);
+                        }
+                        if (lan_ip[0]) {
+                            bool ok = upnp_post_add_mapping(chost, cport, cpath, matched_st, lan_ip, g_cfg.listen_port, 3600);
+                            if (!ok) ok = upnp_post_add_mapping(chost, cport, cpath, matched_st, lan_ip, g_cfg.listen_port, 0);
+                            snprintf(result, sizeof(result), "%s %s", ok ? "mapped" : "failed", chost);
+                        } else {
+                            snprintf(result, sizeof(result), "failed %s", chost);
+                        }
+                    }
+                }
+            }
+        }
+        if (write(pfd[1], result, strlen(result)) < 0) { /* ignore */ }
+        close(pfd[1]);
+        _exit(0);
+    } else if (pid > 0) {
+        close(pfd[1]);
+        set_nonblock(pfd[0]);
+        g_upnp_pid = pid;
+        g_upnp_fd = pfd[0];
+        snprintf(g_upnp_status, sizeof(g_upnp_status), "mapping");
+    } else {
+        close(pfd[0]);
+        close(pfd[1]);
+    }
+}
+
+static void check_upnp_child(void) {
+    if (g_upnp_pid <= 0) return;
+    int st = 0;
+    pid_t r = waitpid(g_upnp_pid, &st, WNOHANG);
+    if (r == g_upnp_pid) {
+        char buf[96] = "unavailable";
+        if (g_upnp_fd >= 0) {
+            ssize_t n = read(g_upnp_fd, buf, sizeof(buf) - 1);
+            if (n > 0) buf[n] = '\0';
+            close(g_upnp_fd);
+            g_upnp_fd = -1;
+        }
+        g_upnp_pid = -1;
+        g_upnp_last_at = time(NULL);
+        if (strncmp(buf, "mapped ", 7) == 0) {
+            snprintf(g_upnp_status, sizeof(g_upnp_status), "mapped");
+            snprintf(g_upnp_gw, sizeof(g_upnp_gw), "%.63s", buf + 7);
+            slsk_log("UPnP mapped TCP %u on router %s", g_cfg.listen_port, g_upnp_gw);
+        } else if (strncmp(buf, "failed ", 7) == 0) {
+            snprintf(g_upnp_status, sizeof(g_upnp_status), "failed");
+            snprintf(g_upnp_gw, sizeof(g_upnp_gw), "%.63s", buf + 7);
+            slsk_log("UPnP mapping failed for TCP %u on router %s", g_cfg.listen_port, g_upnp_gw);
+        } else {
+            snprintf(g_upnp_status, sizeof(g_upnp_status), "unavailable");
+            g_upnp_gw[0] = '\0';
+            slsk_log("UPnP IGD not found on LAN");
+        }
+        if (g_logged_in && g_listen_fd >= 0 && strcmp(g_cfg.server, "127.0.0.1") != 0) {
+            trigger_port_check();
+        }
     }
 }
 
@@ -2327,10 +2618,12 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
         snprintf(buf, sizeof(buf), ",\"has_password\":%s", g_cfg.password[0] ? "true" : "false");
         json_append_fmt(&out, buf);
         json_append_fmt(&out, ",\"server\":"); json_append_esc(&out, g_cfg.server);
-        snprintf(buf, sizeof(buf), ",\"port\":%u,\"listen_port\":%u,\"listen_open\":%s,\"port_status\":\"%s\",\"inbound_peers\":%llu",
+        snprintf(buf, sizeof(buf), ",\"port\":%u,\"listen_port\":%u,\"listen_open\":%s,\"port_status\":\"%s\",\"inbound_peers\":%llu,\"upnp\":%s,\"upnp_status\":\"%s\",\"upnp_gw\":",
                  g_cfg.port, g_cfg.listen_port, (g_listen_fd >= 0) ? "true" : "false",
-                 g_port_status, (unsigned long long)g_inbound_peers);
+                 g_port_status, (unsigned long long)g_inbound_peers,
+                 g_cfg.upnp ? "true" : "false", g_upnp_status);
         json_append_fmt(&out, buf);
+        json_append_esc(&out, g_upnp_gw);
         json_append_fmt(&out, ",\"own_ip\":"); json_append_esc(&out, g_own_ip);
         json_append_fmt(&out, ",\"share_dir\":"); json_append_esc(&out, g_cfg.share_dir);
         json_append_fmt(&out, ",\"download_dir\":"); json_append_esc(&out, g_cfg.download_dir);
@@ -2356,10 +2649,14 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
         trigger_rescan();
         json_append_fmt(&out, "{\"ok\":true,\"scanning\":true}\n");
     } else if (strcmp(cmd, "port_check") == 0) {
-        trigger_port_check();
-        char buf[96];
-        snprintf(buf, sizeof(buf), "{\"ok\":true,\"listen_open\":%s,\"port_status\":\"%s\"}\n",
-                 (g_listen_fd >= 0) ? "true" : "false", g_port_status);
+        if (g_cfg.upnp && strcmp(g_cfg.server, "127.0.0.1") != 0 && strcmp(g_upnp_status, "mapped") != 0) {
+            trigger_upnp_map();
+        } else {
+            trigger_port_check();
+        }
+        char buf[128];
+        snprintf(buf, sizeof(buf), "{\"ok\":true,\"listen_open\":%s,\"port_status\":\"%s\",\"upnp_status\":\"%s\"}\n",
+                 (g_listen_fd >= 0) ? "true" : "false", g_port_status, g_upnp_status);
         json_append_fmt(&out, buf);
     } else if (strncmp(cmd, "search ", 7) == 0) {
         const char *q = cmd + 7;
@@ -2899,12 +3196,20 @@ int main(int argc, char **argv) {
     while (!g_stop) {
         time_t now = time(NULL);
         check_scan_child();
+        check_upnp_child();
         check_port_child();
         check_battery_state(now);
+
+        if (g_cfg.upnp && g_logged_in && g_listen_fd >= 0 && g_upnp_pid <= 0 &&
+            strcmp(g_cfg.server, "127.0.0.1") != 0 &&
+            g_upnp_last_at > 0 && now - g_upnp_last_at >= 2700) {
+            trigger_upnp_map();
+        }
 
         if (g_reload) {
             g_reload = 0;
             bool was_en = g_cfg.enabled;
+            bool was_upnp = g_cfg.upnp;
             uint16_t old_lp = g_cfg.listen_port;
             char old_share[512];
             snprintf(old_share, sizeof(old_share), "%s", g_cfg.share_dir);
@@ -2912,8 +3217,17 @@ int main(int argc, char **argv) {
             if (g_cfg.listen_port != old_lp) {
                 open_listen_port();
                 snprintf(g_port_status, sizeof(g_port_status), "unchecked");
-                if (g_logged_in && g_listen_fd >= 0 && strcmp(g_cfg.server, "127.0.0.1") != 0)
-                    trigger_port_check();
+                if (g_logged_in && g_listen_fd >= 0 && strcmp(g_cfg.server, "127.0.0.1") != 0) {
+                    if (g_cfg.upnp) trigger_upnp_map();
+                    else trigger_port_check();
+                }
+            } else if (g_cfg.upnp != was_upnp) {
+                if (!g_cfg.upnp) {
+                    snprintf(g_upnp_status, sizeof(g_upnp_status), "disabled");
+                    g_upnp_gw[0] = '\0';
+                } else if (g_logged_in && g_listen_fd >= 0 && strcmp(g_cfg.server, "127.0.0.1") != 0) {
+                    trigger_upnp_map();
+                }
             }
             if (strcmp(old_share, g_cfg.share_dir) != 0) trigger_rescan();
             if (!g_cfg.enabled && g_srv_fd >= 0) srv_disconnect("disabled");

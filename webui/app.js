@@ -37,7 +37,7 @@
       btn_slsk_rescan: 'Rescan Library', btn_slsk_portchk: 'Check Port', slsk_cfg_title: 'Soulseek Connection & Sharing',
       slsk_enable: 'Enable Soulseek Daemon (korra-slskd)', slsk_user: 'Username', slsk_pass: 'Password',
       slsk_srv: 'Server', slsk_srv_port: 'Port',
-      slsk_share: 'Shared Folder', slsk_dl: 'Download Folder', slsk_inc: 'Incomplete Folder', slsk_port: 'Listen Port (forward on router for sharing)',
+      slsk_share: 'Shared Folder', slsk_dl: 'Download Folder', slsk_inc: 'Incomplete Folder', slsk_port: 'Listen Port (forward on router for sharing)', slsk_upnp: 'Auto port forwarding (UPnP IGD)',
       slsk_slots: 'Upload Slots (0–8)', slsk_pause_bat: 'Pause uploads on battery', btn_slsk_save: 'Save & Apply',
       slsk_search_title: 'Search Soulseek Network', btn_slsk_search: 'Search',
       slsk_col_user: 'Peer', slsk_col_qual: 'Quality', slsk_xfer_title: 'Downloads & Uploads',
@@ -93,7 +93,7 @@
       btn_slsk_rescan: 'Пересканировать', btn_slsk_portchk: 'Проверить порт', slsk_cfg_title: 'Подключение и настройки Soulseek',
       slsk_enable: 'Включить демон Soulseek (korra-slskd)', slsk_user: 'Логин Soulseek', slsk_pass: 'Пароль',
       slsk_srv: 'Сервер', slsk_srv_port: 'Порт',
-      slsk_share: 'Папка для раздачи (Share)', slsk_dl: 'Папка загрузок', slsk_inc: 'Папка незавершённых (.incomplete)', slsk_port: 'Порт прослушивания (пробросьте на роутере)',
+      slsk_share: 'Папка для раздачи (Share)', slsk_dl: 'Папка загрузок', slsk_inc: 'Папка незавершённых (.incomplete)', slsk_port: 'Порт прослушивания (пробросьте на роутере)', slsk_upnp: 'Автопроброс порта на роутере (UPnP)',
       slsk_slots: 'Слоты отдачи (0–8)', slsk_pause_bat: 'Паузить раздачу от батареи', btn_slsk_save: 'Сохранить и применить',
       slsk_search_title: 'Поиск в сети Soulseek', btn_slsk_search: 'Искать',
       slsk_col_user: 'Пир', slsk_col_qual: 'Качество', slsk_xfer_title: 'Загрузки и раздачи',
@@ -478,6 +478,7 @@
     if (d.download_dir) $('slsk-dl').value = d.download_dir;
     if (d.incomplete_dir) $('slsk-inc').value = d.incomplete_dir;
     if (d.listen_port) $('slsk-port').value = d.listen_port;
+    if ($('slsk-upnp')) $('slsk-upnp').checked = d.upnp !== false;
     if (d.upload_slots !== undefined) $('slsk-slots').value = d.upload_slots;
     $('slsk-bat').checked = d.pause_on_battery !== false;
     const connTxt = d.logged_in
@@ -529,10 +530,21 @@
     $('slsk-badge-wish').textContent = d.wishlist_count ? String(d.wishlist_count) : '';
     $('slsk-badge-pm').textContent = d.pm_count ? String(d.pm_count) : '';
     if (!slskSubtabPicked && !d.enabled) selectSlskTab('settings');
+    const ust = d.upnp_status || (d.upnp === false ? 'disabled' : 'unavailable');
+    const upnpTxt = ust === 'mapped'
+      ? `${tr('Mapped TCP', 'Проброшен TCP')} :${lp}${d.upnp_gw ? ' (' + d.upnp_gw + ')' : ''}`
+      : ust === 'mapping'
+        ? tr('Discovering router...', 'Поиск роутера...')
+        : ust === 'disabled'
+          ? tr('Disabled', 'Выключен')
+          : ust === 'failed'
+            ? `${tr('Failed', 'Ошибка')}${d.upnp_gw ? ' (' + d.upnp_gw + ')' : ''}`
+            : tr('Router UPnP not found', 'UPnP-роутер не найден');
     fillKv($('slsk-status-detail'), [
       [tr('Connection', 'Подключение'), connTxt, d.logged_in ? 'ok-txt' : (d.last_error ? 'err-txt' : '')],
       [tr('Listen Port', 'Порт прослушивания'), listenTxt, pOpen ? 'ok-txt' : 'err-txt'],
-      [tr('Port Forwarding', 'Проброс порта (NAT)'), fwdTxt, fwdOk ? 'ok-txt' : (pst === 'closed' || !pOpen ? 'err-txt' : '')],
+      [tr('UPnP Router Mapping', 'Проброс через UPnP'), upnpTxt, ust === 'mapped' ? 'ok-txt' : (ust === 'failed' ? 'err-txt' : '')],
+      [tr('Port Forwarding', 'Доступность снаружи'), fwdTxt, fwdOk ? 'ok-txt' : (pst === 'closed' || !pOpen ? 'err-txt' : '')],
       [tr('Shared Index', 'Индекс шары'), idxTxt, ''],
       [tr('Pre-compressed Shares', 'Сжатый список шар'), fmtBytes(d.shares_zlib_bytes || 0), ''],
       [tr('Daemon RAM', 'Память демона'), d.rss_kb ? `${(d.rss_kb / 1024).toFixed(1)} MiB` : '0 MiB', ''],
@@ -1066,6 +1078,7 @@
       download_dir: $('slsk-dl').value.trim(),
       incomplete_dir: $('slsk-inc').value.trim(),
       listen_port: Number($('slsk-port').value),
+      upnp: $('slsk-upnp').checked ? 1 : 0,
       upload_slots: Number($('slsk-slots').value),
       pause_on_battery: $('slsk-bat').checked ? 1 : 0,
     };

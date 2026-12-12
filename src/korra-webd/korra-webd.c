@@ -1494,6 +1494,7 @@ typedef struct {
     int  incomplete_explicit;
     long upload_slots;
     int  pause_on_battery;
+    int  upnp;
 } web_slsk_cfg_t;
 
 static void web_slsk_cfg_load(web_slsk_cfg_t *c) {
@@ -1506,6 +1507,7 @@ static void web_slsk_cfg_load(web_slsk_cfg_t *c) {
     snprintf(c->incomplete_dir, sizeof(c->incomplete_dir), "/mnt/data/Downloads/Soulseek/.incomplete");
     c->upload_slots = 2;
     c->pause_on_battery = 1;
+    c->upnp = 1;
 
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/slsk/slsk.conf", g_cfg_dir);
@@ -1533,6 +1535,7 @@ static void web_slsk_cfg_load(web_slsk_cfg_t *c) {
         }
         else if (strcmp(k, "SLSK_UPLOAD_SLOTS") == 0)     c->upload_slots = atoi(v);
         else if (strcmp(k, "SLSK_PAUSE_ON_BATTERY") == 0) c->pause_on_battery = atoi(v) ? 1 : 0;
+        else if (strcmp(k, "SLSK_UPNP") == 0)             c->upnp = atoi(v) ? 1 : 0;
     }
     fclose(f);
     if (!c->incomplete_explicit)
@@ -1600,15 +1603,18 @@ static void handle_slsk_status(int fd) {
     json_escape(c.share_dir, esh, sizeof(esh));
     json_escape(c.download_dir, edl, sizeof(edl));
     json_escape(c.incomplete_dir, einc, sizeof(einc));
-    char out[2600];
+    char out[3072];
     snprintf(out, sizeof(out),
         "{\"ok\":true,\"enabled\":%s,\"connected\":false,\"logged_in\":false,\"scanning\":false,"
         "\"username\":\"%s\",\"has_password\":%s,\"server\":\"%s\",\"port\":%ld,\"listen_port\":%ld,"
+        "\"listen_open\":false,\"port_status\":\"unchecked\",\"inbound_peers\":0,"
+        "\"upnp\":%s,\"upnp_status\":\"disabled\",\"upnp_gw\":\"\","
         "\"own_ip\":\"\",\"share_dir\":\"%s\",\"download_dir\":\"%s\",\"incomplete_dir\":\"%s\","
         "\"upload_slots\":%ld,\"pause_on_battery\":%s,\"battery_paused\":false,"
         "\"shared_dirs\":0,\"shared_files\":0,\"shared_bytes\":0,\"shares_zlib_bytes\":0,"
         "\"wishlist_count\":0,\"wishlist_interval\":720,\"pm_count\":0,\"rss_kb\":0,\"last_error\":\"\"}",
         c.enabled ? "true" : "false", eu, c.password[0] ? "true" : "false", es, c.port, c.listen_port,
+        c.upnp ? "true" : "false",
         esh, edl, einc, c.upload_slots, c.pause_on_battery ? "true" : "false");
     send_json(fd, 200, "OK", out);
 }
@@ -1623,6 +1629,7 @@ static void handle_slsk_config(int fd, const char *body) {
     if (json_get_int(body, "listen_port", &iv))      c.listen_port = iv;
     if (json_get_int(body, "upload_slots", &iv))     c.upload_slots = iv;
     if (json_get_int(body, "pause_on_battery", &iv)) c.pause_on_battery = iv ? 1 : 0;
+    if (json_get_int(body, "upnp", &iv))             c.upnp = iv ? 1 : 0;
 
     char tmp_s[300];
     if (json_get_str(body, "username", tmp_s, sizeof(tmp_s)))
@@ -1668,9 +1675,9 @@ static void handle_slsk_config(int fd, const char *body) {
         "SLSK_ENABLED=%d\nSLSK_USERNAME=%s\nSLSK_PASSWORD=%s\n"
         "SLSK_SERVER=%s\nSLSK_PORT=%ld\nSLSK_LISTEN_PORT=%ld\n"
         "SLSK_SHARE_DIR=%s\nSLSK_DOWNLOAD_DIR=%s\nSLSK_INCOMPLETE_DIR=%s\n"
-        "SLSK_UPLOAD_SLOTS=%ld\nSLSK_PAUSE_ON_BATTERY=%d\n",
+        "SLSK_UPLOAD_SLOTS=%ld\nSLSK_PAUSE_ON_BATTERY=%d\nSLSK_UPNP=%d\n",
         c.enabled, c.username, c.password, c.server, c.port, c.listen_port,
-        c.share_dir, c.download_dir, c.incomplete_dir, c.upload_slots, c.pause_on_battery);
+        c.share_dir, c.download_dir, c.incomplete_dir, c.upload_slots, c.pause_on_battery, c.upnp);
     bool wok = (blen > 0 && write_all(cfd, buf, (size_t)blen) == blen);
     (void)fsync(cfd);
     close(cfd);
