@@ -6,7 +6,7 @@
       nav_network: 'Network', nav_import: 'SD / USB Import', nav_slsk: 'Soulseek P2P', nav_debrid: 'Debrid', nav_music: 'Music', nav_books: 'Books & OPDS', nav_system: 'System & ZRAM',
       theme_toggle: 'Theme', card_cpu: 'CPU & Load', card_ram: 'Memory (RAM)',
       card_storage: 'SSD Storage', card_power: 'Battery & Thermal', card_zram: 'ZRAM & Swap',
-      card_net: 'Network I/O', btn_up: 'Up', btn_mkdir: 'New Folder', btn_upload: 'Upload', fm_show_hidden: 'Show hidden files',
+      card_net: 'Network I/O', btn_up: 'Up', btn_mkdir: 'New Folder', btn_upload: 'Upload', fm_show_hidden: 'Show hidden files', btn_cut: 'Cut', btn_paste: 'Paste',
       col_name: 'Name', col_size: 'Size', col_actions: 'Actions',
       storage_title: 'Internal SSD & Filesystem', smart_title: 'SMART Health & Endurance',
       disks_title: 'Block Devices & Multi-LUN Layout', col_dev: 'Device', col_role: 'Role', col_model: 'Model', col_sectors: 'Sectors',
@@ -109,7 +109,7 @@
       nav_network: 'Сеть', nav_import: 'Импорт SD / USB', nav_slsk: 'Soulseek P2P', nav_debrid: 'Debrid', nav_music: 'Музыка', nav_books: 'Книги и OPDS', nav_system: 'Система и ZRAM',
       theme_toggle: 'Тема', card_cpu: 'Процессор и нагрузка', card_ram: 'Оперативная память',
       card_storage: 'SSD Накопитель', card_power: 'Батарея и температура', card_zram: 'ZRAM и Swap',
-      card_net: 'Сетевой трафик', btn_up: 'Наверх', btn_mkdir: 'Новая папка', btn_upload: 'Загрузить', fm_show_hidden: 'Скрытые файлы',
+      card_net: 'Сетевой трафик', btn_up: 'Наверх', btn_mkdir: 'Новая папка', btn_upload: 'Загрузить', fm_show_hidden: 'Скрытые файлы', btn_cut: 'Вырезать', btn_paste: 'Вставить',
       col_name: 'Имя', col_size: 'Размер', col_actions: 'Действия',
       storage_title: 'Внутренний SSD и ФС', smart_title: 'Здоровье SMART и ресурс SSD',
       disks_title: 'Блочные устройства и Multi-LUN', col_dev: 'Устройство', col_role: 'Назначение', col_model: 'Модель', col_sectors: 'Секторы',
@@ -326,17 +326,70 @@
 
   let showHiddenFiles = localStorage.getItem('korra_show_hidden') === '1';
   if ($('fm-hidden')) $('fm-hidden').checked = showHiddenFiles;
+  let fmCutItem = null; // { path, name, type }
+  let fmLastEntries = [];
 
-  async function loadFiles(path) {
-    curPath = path || '/';
-    $('fm-crumb').textContent = curPath;
-    const d = await api(`/api/files/list?path=${encodeURIComponent(curPath)}&offset=0&limit=500`);
+  function fmCanPasteInto(dstDir) {
+    if (!fmCutItem) return false;
+    if (fmCutItem.type === 'dir' && (dstDir === fmCutItem.path || dstDir.startsWith(fmCutItem.path + '/'))) return false;
+    return true;
+  }
+
+  function updateFmPasteBar() {
+    const pBtn = $('fm-paste');
+    const cBtn = $('fm-paste-cancel');
+    if (!pBtn || !cBtn) return;
+    if (!fmCutItem) {
+      pBtn.classList.add('hidden');
+      cBtn.classList.add('hidden');
+      return;
+    }
+    const shortName = fmCutItem.name.length > 24 ? `${fmCutItem.name.slice(0, 21)}...` : fmCutItem.name;
+    pBtn.textContent = `📋 ${tr('Paste', 'Вставить')}: ${shortName}`;
+    pBtn.title = `${tr('Move here', 'Переместить сюда')}: ${fmCutItem.path} → ${curPath}`;
+    pBtn.disabled = !fmCanPasteInto(curPath);
+    pBtn.classList.remove('hidden');
+    cBtn.classList.remove('hidden');
+  }
+
+  async function pasteFmInto(dstDir) {
+    if (!fmCutItem) return;
+    if (!fmCanPasteInto(dstDir)) {
+      alert(tr('Cannot move a folder into itself.', 'Нельзя переместить папку саму в себя.'));
+      return;
+    }
+    const dstPath = dstDir === '/' ? `/${fmCutItem.name}` : `${dstDir}/${fmCutItem.name}`;
+    if (dstPath === fmCutItem.path) {
+      fmCutItem = null;
+      renderFilesTable();
+      return;
+    }
+    const r = await api('/api/files/move', {
+      method: 'POST',
+      body: JSON.stringify({ from: fmCutItem.path, to: dstPath }),
+    });
+    if (r && r.ok) {
+      fmCutItem = null;
+      loadFiles(curPath);
+    } else {
+      const err = (r && r.error) === 'target_exists'
+        ? tr('Target file or folder already exists.', 'Файл или папка с таким именем уже существует.')
+        : `${tr('Move failed', 'Ошибка перемещения')}: ${(r && r.error) || 'error'}`;
+      alert(err);
+    }
+  }
+
+  function renderFilesTable() {
+    updateFmPasteBar();
     const tb = $('fm-body');
     tb.textContent = '';
-    const entries = (d.entries || []).filter((e) => showHiddenFiles || !e.name.startsWith('.'));
+    const entries = fmLastEntries.filter((e) => showHiddenFiles || !e.name.startsWith('.'));
     entries.sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === 'dir' ? -1 : 1)).forEach((e) => {
-      const tr = document.createElement('tr');
+      const trEl = document.createElement('tr');
       const full = curPath === '/' ? `/${e.name}` : `${curPath}/${e.name}`;
+      const isCut = !!(fmCutItem && fmCutItem.path === full);
+      if (isCut) trEl.classList.add('fm-row-cut');
+
       const tdN = document.createElement('td');
       const a = document.createElement('a');
       a.textContent = (e.type === 'dir' ? '📁 ' : '📄 ') + e.name;
@@ -345,21 +398,64 @@
         else window.location = `/api/files/download?path=${encodeURIComponent(full)}`;
       };
       tdN.appendChild(a);
+
       const tdS = document.createElement('td');
       tdS.textContent = e.type === 'dir' ? '—' : fmtBytes(e.size);
+
       const tdA = document.createElement('td');
+      const acts = document.createElement('div');
+      acts.className = 'actions';
+
+      const cutBtn = document.createElement('button');
+      cutBtn.type = 'button';
+      cutBtn.className = 'btn ghost sm' + (isCut ? ' active-toggle' : '');
+      cutBtn.textContent = '✂';
+      cutBtn.title = isCut ? tr('Cancel cut', 'Отменить вырезание') : tr('Cut', 'Вырезать');
+      cutBtn.onclick = () => {
+        fmCutItem = isCut ? null : { path: full, name: e.name, type: e.type };
+        renderFilesTable();
+      };
+      acts.appendChild(cutBtn);
+
+      if (e.type === 'dir') {
+        const pasteBtn = document.createElement('button');
+        pasteBtn.type = 'button';
+        const canPaste = fmCanPasteInto(full);
+        pasteBtn.className = 'btn ghost sm' + (canPaste ? ' active-toggle' : '');
+        pasteBtn.textContent = '📋';
+        pasteBtn.disabled = !canPaste;
+        pasteBtn.title = canPaste
+          ? `${tr('Paste into', 'Вставить в')} ${e.name}: ${fmCutItem.name}`
+          : tr('Paste (cut a file or folder first)', 'Вставить (сначала вырежьте файл или папку)');
+        pasteBtn.onclick = () => pasteFmInto(full);
+        acts.appendChild(pasteBtn);
+      }
+
       const del = document.createElement('button');
+      del.type = 'button';
       del.className = 'btn ghost sm';
       del.textContent = '×';
+      del.title = tr('Delete', 'Удалить');
       del.onclick = async () => {
-        if (!confirm(`Delete ${e.name}?`)) return;
+        if (!confirm(`${tr('Delete', 'Удалить')} ${e.name}?`)) return;
         await api('/api/files/delete', { method: 'POST', body: JSON.stringify({ path: full }) });
+        if (fmCutItem && (fmCutItem.path === full || fmCutItem.path.startsWith(full + '/'))) fmCutItem = null;
         loadFiles(curPath);
       };
-      tdA.appendChild(del);
-      tr.append(tdN, tdS, tdA);
-      tb.appendChild(tr);
+      acts.appendChild(del);
+
+      tdA.appendChild(acts);
+      trEl.append(tdN, tdS, tdA);
+      tb.appendChild(trEl);
     });
+  }
+
+  async function loadFiles(path) {
+    curPath = path || '/';
+    $('fm-crumb').textContent = curPath;
+    const d = await api(`/api/files/list?path=${encodeURIComponent(curPath)}&offset=0&limit=500`);
+    fmLastEntries = d.entries || [];
+    renderFilesTable();
   }
 
   // Navigation & controls
@@ -2737,6 +2833,8 @@
     loadFiles(curPath);
   };
   $('fm-refresh').onclick = () => loadFiles(curPath);
+  $('fm-paste').onclick = () => pasteFmInto(curPath);
+  $('fm-paste-cancel').onclick = () => { fmCutItem = null; renderFilesTable(); };
   $('fm-up').onclick = () => {
     if (curPath === '/') return;
     const p = curPath.replace(/\/[^/]+$/, '') || '/';

@@ -1309,6 +1309,11 @@ static void handle_files_move(int fd, const char *body) {
         send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
         return;
     }
+    struct stat dst_st;
+    if (lstat(dst_full, &dst_st) == 0) {
+        send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"target_exists\"}");
+        return;
+    }
     int rc = rename(src_full, dst_full);
     send_json(fd, rc == 0 ? 200 : 409, rc == 0 ? "OK" : "Conflict",
               rc == 0 ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"rename_failed\"}");
