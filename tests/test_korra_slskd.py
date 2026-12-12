@@ -521,7 +521,7 @@ def run_tests():
             chat = None
             for _ in range(30):
                 chat = ipc_cmd(sock_path, "chat_list")
-                if len(chat.get("pm", [])) >= 2:
+                if len(chat.get("pm", [])) >= 2 and 991 in srv.acked_pms and ("remote_peer", "reply from korra") in srv.sent_pms:
                     break
                 time.sleep(0.1)
             assert chat and len(chat["pm"]) >= 2 and "rooms" not in chat and 991 in srv.acked_pms, (chat, srv.acked_pms)
