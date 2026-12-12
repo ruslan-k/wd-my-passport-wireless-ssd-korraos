@@ -2,6 +2,18 @@
 
 All notable changes to KorraOS are documented here.
 
+## [1.0.9] — 2026-12-12 (Automatic Unclean-Shutdown & Manual EXT4 Filesystem Check)
+
+### Added
+- **Automatic Unclean-Shutdown Detection & Pre-Mount EXT4 Filesystem Check (`korra-fsck` + `e2fsck.conf` + Init Hooks):**
+  - Added `/etc/e2fsck.conf` with `broken_system_clock = true` and `accept_time_fudge = true` (prevents `e2fsck -p` aborts on cold-boot 2017 RTC before `korra-timesync`) and `[scratch_files]` (`/config/korraos/fsck-scratch`, `numdirs_threshold = 2000`) so full 8 TB+ (`244M` inodes) checks stay safely within 512 MiB RAM.
+  - Added `/usr/sbin/korra-fsck` supporting pre-mount recovery, online manual check, boot-time scheduling, persistent configuration (`0600` `/config/korraos/fsck.conf`), and JSON status reporting across all 3 EXT4 partitions (`/mnt/data`, `/config`, `/`).
+  - Wired graceful-shutdown marker tracking (`/config/korraos/unclean-shutdown` → `/run/korra-unclean-boot`) and pre-mount dirty-superblock checking into `S10korra-config` (`/dev/sdb1`) and `S20korra-storage` (`/dev/sda2`, running after `S12korra-zram`). Automatically runs `e2fsck -p` (with safe `-y` fallback on exit code `>= 4`) after any unclean power loss or when scheduled on reboot.
+  - Safe manual check without rebooting (`run-data quick` / `run-data full`): cleanly stops `korra-debridd`, `korra-slskd`, and `smbd`, unmounts `/mnt/data` (refusing to check if busy), runs `e2fsck`, remounts `/mnt/data`, and restarts services while keeping `korra-webd` and SSH online continuously.
+- **Storage Filesystem Check API & Web UI:**
+  - Added `GET /api/storage/fsck` and `POST /api/storage/fsck` (`run_quick`, `run_full`, `schedule`, `unschedule`, `config`) to `korra-webd`.
+  - Added **Filesystem Check & Unclean Shutdown Recovery (EXT4)** card in the **Storage** tab (EN/RU) with unclean-shutdown alert banner, 3-partition health table, auto-check toggle, **Quick Check Now**, **Full Deep Check**, **Schedule Check on Next Reboot**, and live 2-second auto-refreshing log viewer.
+
 ## [1.0.8] — 2026-12-12 (Hardware STM32F0 Battery Protection via TI BQ2419x NVDC Power Path)
 
 ### Added
