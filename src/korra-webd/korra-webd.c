@@ -2248,8 +2248,9 @@ static void handle_debrid_add(int fd, const char *body) {
         if (strncasecmp(source, "magnet:", 7) == 0) {
             snprintf(kind, sizeof(kind), "magnet");
         } else {
-            size_t sl = strlen(source);
-            if (sl > 4 && strcasecmp(source + sl - 4, ".nzb") == 0)
+            const char *q = strchr(source, '?');
+            size_t plen = q ? (size_t)(q - source) : strlen(source);
+            if (plen > 4 && strncasecmp(source + plen - 4, ".nzb", 4) == 0)
                 snprintf(kind, sizeof(kind), "nzb");
             else
                 snprintf(kind, sizeof(kind), "url");

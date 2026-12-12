@@ -522,6 +522,7 @@ static bool submit_task_to_cloud(debrid_task_t *t, const char *key, char *err, s
     const char *base = prov_base_url(t->prov);
     char url[640], hdr[384] = "";
     bool is_nzb = (strcmp(t->kind, "nzb") == 0);
+    bool is_web = (strcmp(t->kind, "url") == 0);
     bool is_file = (strcmp(t->kind, "torrent") == 0 || (is_nzb && t->source[0] == '/'));
 
     if (is_nzb && !g_provs[t->prov].nzb) {
@@ -553,6 +554,12 @@ static bool submit_task_to_cloud(debrid_task_t *t, const char *key, char *err, s
                 ? dhttp_build_multipart(bnd, flds, 1, "file", t->orig_file[0] ? t->orig_file : "upload.nzb", fdata, flen, &mlen)
                 : dhttp_build_multipart(bnd, flds, 2, NULL, NULL, NULL, 0, &mlen);
             if (mp) { req_ok = dhttp_request("POST", url, hdr, mp_ct, mp, mlen, 65536, &r); free(mp); }
+        } else if (is_web) {
+            snprintf(url, sizeof(url), "%s/webdl/createwebdownload", base);
+            dhttp_form_field_t flds[1] = { { "link", t->source } };
+            size_t mlen = 0;
+            uint8_t *mp = dhttp_build_multipart(bnd, flds, 1, NULL, NULL, NULL, 0, &mlen);
+            if (mp) { req_ok = dhttp_request("POST", url, hdr, mp_ct, mp, mlen, 65536, &r); free(mp); }
         } else {
             snprintf(url, sizeof(url), "%s/torrents/createtorrent", base);
             dhttp_form_field_t flds[3] = { { "seed", "1" }, { "allow_zip", "false" }, { "magnet", t->source } };
@@ -566,12 +573,19 @@ static bool submit_task_to_cloud(debrid_task_t *t, const char *key, char *err, s
             bool succ = false;
             if (json_get_bool(r.body, "success", &succ) && succ) {
                 if (is_nzb) json_get_id_str(r.body, "usenetdownload_id", t->cloud_id, sizeof(t->cloud_id));
+                if (is_web) json_get_id_str(r.body, "webdownload_id", t->cloud_id, sizeof(t->cloud_id));
+                if (is_web && !t->cloud_id[0]) json_get_id_str(r.body, "webdl_id", t->cloud_id, sizeof(t->cloud_id));
                 if (!t->cloud_id[0]) json_get_id_str(r.body, "torrent_id", t->cloud_id, sizeof(t->cloud_id));
                 if (!t->cloud_id[0]) json_get_id_str(r.body, "id", t->cloud_id, sizeof(t->cloud_id));
             }
         }
     } else if (t->prov == PROV_REALDEBRID) {
         snprintf(hdr, sizeof(hdr), "Authorization: Bearer %s\r\n", key);
+        if (is_web) {
+            snprintf(t->cloud_id, sizeof(t->cloud_id), "instant_url");
+            free(fdata);
+            return true;
+        }
         if (is_file) {
             snprintf(url, sizeof(url), "%s/torrents/addTorrent", base);
             req_ok = dhttp_request("PUT", url, hdr, "application/octet-stream", fdata, flen, 65536, &r);
@@ -594,6 +608,11 @@ static bool submit_task_to_cloud(debrid_task_t *t, const char *key, char *err, s
         }
     } else if (t->prov == PROV_ALLDEBRID) {
         snprintf(hdr, sizeof(hdr), "Authorization: Bearer %s\r\n", key);
+        if (is_web) {
+            snprintf(t->cloud_id, sizeof(t->cloud_id), "instant_url");
+            free(fdata);
+            return true;
+        }
         if (is_file) {
             snprintf(url, sizeof(url), "%s/magnet/upload/file?agent=KorraOS", base);
             size_t mlen = 0;
@@ -627,6 +646,11 @@ static bool submit_task_to_cloud(debrid_task_t *t, const char *key, char *err, s
         }
     } else if (t->prov == PROV_DEBRIDLINK) {
         snprintf(hdr, sizeof(hdr), "Authorization: Bearer %s\r\n", key);
+        if (is_web) {
+            snprintf(t->cloud_id, sizeof(t->cloud_id), "instant_url");
+            free(fdata);
+            return true;
+        }
         snprintf(url, sizeof(url), "%s/seedbox/add", base);
         if (is_file) {
             size_t mlen = 0;
@@ -771,12 +795,14 @@ static int poll_cloud_task(debrid_task_t *t, const char *key, cloud_file_t *file
     const char *base = prov_base_url(t->prov);
     char url[640], hdr[384] = "";
     bool is_nzb = (strcmp(t->kind, "nzb") == 0);
+    bool is_web = (strcmp(t->kind, "url") == 0);
     dhttp_resp_t r;
 
     if (t->prov == PROV_TORBOX) {
         snprintf(hdr, sizeof(hdr), "Authorization: Bearer %s\r\n", key);
+        const char *tb_ep = is_nzb ? "usenet" : (is_web ? "webdl" : "torrents");
         snprintf(url, sizeof(url), "%s/%s/mylist?id=%s&bypass_cache=true",
-                 base, is_nzb ? "usenet" : "torrents", t->cloud_id);
+                 base, tb_ep, t->cloud_id);
         if (!dhttp_request("GET", url, hdr, NULL, NULL, 0, 2 * 1024 * 1024, &r)) {
             snprintf(err, esz, "%s", r.error); dhttp_resp_free(&r); return 0; /* transient */
         }
@@ -820,6 +846,31 @@ static int poll_cloud_task(debrid_task_t *t, const char *key, cloud_file_t *file
 
     if (t->prov == PROV_REALDEBRID) {
         snprintf(hdr, sizeof(hdr), "Authorization: Bearer %s\r\n", key);
+        if (strcmp(t->cloud_id, "instant_url") == 0) {
+            char enc[2048], form[2100];
+            dhttp_url_encode(t->source, enc, sizeof(enc));
+            int fl = snprintf(form, sizeof(form), "link=%s", enc);
+            snprintf(url, sizeof(url), "%s/unrestrict/link", base);
+            if (fl <= 0 || !dhttp_request("POST", url, hdr, "application/x-www-form-urlencoded", form, (size_t)fl, 32768, &r)) {
+                snprintf(err, esz, "rd_unrestrict_net_err"); dhttp_resp_free(&r); return -1;
+            }
+            bool ok = (r.status >= 200 && r.status < 300 && r.body &&
+                       json_get_str(r.body, "download", files[0].dl_url, sizeof(files[0].dl_url)) &&
+                       files[0].dl_url[0]);
+            if (ok) {
+                (void)json_get_str(r.body, "filename", files[0].name, sizeof(files[0].name));
+                if (files[0].name[0]) snprintf(t->name, sizeof(t->name), "%.255s", files[0].name);
+                double fsz = 0;
+                if (json_get_num(r.body, "filesize", &fsz) && fsz > 0) files[0].size = (uint64_t)fsz;
+                if (!files[0].name[0]) snprintf(files[0].name, sizeof(files[0].name), "file_1.bin");
+                dhttp_resp_free(&r);
+                *nfiles = 1;
+                return 1;
+            }
+            snprintf(err, esz, "rd_unrestrict_http_%d", r.status);
+            dhttp_resp_free(&r);
+            return -1;
+        }
         snprintf(url, sizeof(url), "%s/torrents/info/%s", base, t->cloud_id);
         if (!dhttp_request("GET", url, hdr, NULL, NULL, 0, 262144, &r)) { dhttp_resp_free(&r); return 0; }
         if (r.status < 200 || r.status >= 300 || !r.body) { dhttp_resp_free(&r); return 0; }
@@ -867,6 +918,31 @@ static int poll_cloud_task(debrid_task_t *t, const char *key, cloud_file_t *file
 
     if (t->prov == PROV_ALLDEBRID) {
         snprintf(hdr, sizeof(hdr), "Authorization: Bearer %s\r\n", key);
+        if (strcmp(t->cloud_id, "instant_url") == 0) {
+            char enc[2048], form[2100];
+            dhttp_url_encode(t->source, enc, sizeof(enc));
+            int fl = snprintf(form, sizeof(form), "link=%s", enc);
+            snprintf(url, sizeof(url), "%s/link/unlock?agent=KorraOS", base);
+            if (fl <= 0 || !dhttp_request("POST", url, hdr, "application/x-www-form-urlencoded", form, (size_t)fl, 32768, &r)) {
+                snprintf(err, esz, "ad_unlock_net_err"); dhttp_resp_free(&r); return -1;
+            }
+            bool ok = (r.status >= 200 && r.status < 300 && r.body &&
+                       json_get_str(r.body, "link", files[0].dl_url, sizeof(files[0].dl_url)) &&
+                       files[0].dl_url[0]);
+            if (ok) {
+                (void)json_get_str(r.body, "filename", files[0].name, sizeof(files[0].name));
+                if (files[0].name[0]) snprintf(t->name, sizeof(t->name), "%.255s", files[0].name);
+                double fsz = 0;
+                if (json_get_num(r.body, "filesize", &fsz) && fsz > 0) files[0].size = (uint64_t)fsz;
+                if (!files[0].name[0]) snprintf(files[0].name, sizeof(files[0].name), "file_1.bin");
+                dhttp_resp_free(&r);
+                *nfiles = 1;
+                return 1;
+            }
+            snprintf(err, esz, "ad_unlock_http_%d", r.status);
+            dhttp_resp_free(&r);
+            return -1;
+        }
         snprintf(url, sizeof(url), "%s/magnet/status?agent=KorraOS&id=%s", base, t->cloud_id);
         if (!dhttp_request("GET", url, hdr, NULL, NULL, 0, 262144, &r)) { dhttp_resp_free(&r); return 0; }
         if (r.status < 200 || r.status >= 300 || !r.body) { dhttp_resp_free(&r); return 0; }
@@ -995,6 +1071,31 @@ static int poll_cloud_task(debrid_task_t *t, const char *key, cloud_file_t *file
 
     if (t->prov == PROV_DEBRIDLINK) {
         snprintf(hdr, sizeof(hdr), "Authorization: Bearer %s\r\n", key);
+        if (strcmp(t->cloud_id, "instant_url") == 0) {
+            char enc[2048], form[2100];
+            dhttp_url_encode(t->source, enc, sizeof(enc));
+            int fl = snprintf(form, sizeof(form), "url=%s", enc);
+            snprintf(url, sizeof(url), "%s/downloader/add", base);
+            if (fl <= 0 || !dhttp_request("POST", url, hdr, "application/x-www-form-urlencoded", form, (size_t)fl, 32768, &r)) {
+                snprintf(err, esz, "dl_unrestrict_net_err"); dhttp_resp_free(&r); return -1;
+            }
+            bool ok = (r.status >= 200 && r.status < 300 && r.body &&
+                       json_get_str(r.body, "downloadUrl", files[0].dl_url, sizeof(files[0].dl_url)) &&
+                       files[0].dl_url[0]);
+            if (ok) {
+                (void)json_get_str(r.body, "name", files[0].name, sizeof(files[0].name));
+                if (files[0].name[0]) snprintf(t->name, sizeof(t->name), "%.255s", files[0].name);
+                double fsz = 0;
+                if (json_get_num(r.body, "size", &fsz) && fsz > 0) files[0].size = (uint64_t)fsz;
+                if (!files[0].name[0]) snprintf(files[0].name, sizeof(files[0].name), "file_1.bin");
+                dhttp_resp_free(&r);
+                *nfiles = 1;
+                return 1;
+            }
+            snprintf(err, esz, "dl_unrestrict_http_%d", r.status);
+            dhttp_resp_free(&r);
+            return -1;
+        }
         snprintf(url, sizeof(url), "%s/seedbox/list?ids=%s", base, t->cloud_id);
         if (!dhttp_request("GET", url, hdr, NULL, NULL, 0, 262144, &r)) { dhttp_resp_free(&r); return 0; }
         if (r.status < 200 || r.status >= 300 || !r.body) { dhttp_resp_free(&r); return 0; }
@@ -1186,11 +1287,13 @@ static bool resolve_torbox_dl_url(prov_id_t prov, const char *kind, const char *
     url_out[0] = '\0';
     const char *base = prov_base_url(prov);
     bool is_nzb = (strcmp(kind, "nzb") == 0);
+    bool is_web = (strcmp(kind, "url") == 0);
+    const char *tb_ep = is_nzb ? "usenet" : (is_web ? "webdl" : "torrents");
+    const char *id_k  = is_nzb ? "usenet_id" : (is_web ? "web_id" : "torrent_id");
     char ek[320], rurl[768];
     dhttp_url_encode(key, ek, sizeof(ek));
     snprintf(rurl, sizeof(rurl), "%s/%s/requestdl?token=%s&%s=%s&file_id=%s&zip_link=false",
-             base, is_nzb ? "usenet" : "torrents", ek,
-             is_nzb ? "usenet_id" : "torrent_id", cloud_id, file_id);
+             base, tb_ep, ek, id_k, cloud_id, file_id);
     dhttp_resp_t dr;
     if (!dhttp_request("GET", rurl, NULL, NULL, NULL, 0, 16384, &dr)) {
         snprintf(err, esz, "%s", dr.error[0] ? dr.error : "requestdl_net_err");

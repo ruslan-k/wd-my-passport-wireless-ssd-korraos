@@ -33,6 +33,7 @@ API_KEY = "test-tb-secret-key-987654"
 PAYLOAD_MAGNET = bytes([(i * 31 + 7) & 0xFF for i in range(96 * 1024)])
 PAYLOAD_TORRENT = bytes([(i * 17 + 3) & 0xFF for i in range(48 * 1024)])
 PAYLOAD_NZB = bytes([(i * 13 + 11) & 0xFF for i in range(40 * 1024)])
+PAYLOAD_WEBDL = bytes([(i * 23 + 5) & 0xFF for i in range(56 * 1024)])
 
 
 def free_port() -> int:
@@ -47,6 +48,7 @@ class MockDebridState:
         self.torrent_uploads = 0
         self.nzb_uploads = 0
         self.magnet_submits = 0
+        self.webdl_submits = 0
         self.items = {
             "101": {"kind": "torrents", "name": "Demo.Movie.2026", "file_id": "1",
                     "fname": "Demo.Movie.2026.mkv", "data": PAYLOAD_MAGNET},
@@ -54,6 +56,8 @@ class MockDebridState:
                     "fname": "01-Track.flac", "data": PAYLOAD_TORRENT},
             "201": {"kind": "usenet", "name": "Sample.Usenet.Book", "file_id": "3",
                     "fname": "Guide.epub", "data": PAYLOAD_NZB},
+            "301": {"kind": "webdl", "name": "Hoster.Archive", "file_id": "4",
+                    "fname": "Archive.zip", "data": PAYLOAD_WEBDL},
         }
 
 
@@ -87,7 +91,7 @@ def make_mock_handler(state: MockDebridState, port: int):
                         "premium_expires_at": "2027-01-01T00:00:00Z",
                     },
                 })
-            if u.path in ("/torrents/mylist", "/usenet/mylist"):
+            if u.path in ("/torrents/mylist", "/usenet/mylist", "/webdl/mylist"):
                 if not self._auth_ok():
                     return self._send_json(401, {"success": False})
                 cid = (qs.get("id") or [""])[0]
@@ -112,11 +116,11 @@ def make_mock_handler(state: MockDebridState, port: int):
                         }],
                     },
                 })
-            if u.path in ("/torrents/requestdl", "/usenet/requestdl"):
+            if u.path in ("/torrents/requestdl", "/usenet/requestdl", "/webdl/requestdl"):
                 tok = (qs.get("token") or [""])[0]
                 if tok != API_KEY:
                     return self._send_json(401, {"success": False})
-                cid = (qs.get("torrent_id") or qs.get("usenet_id") or [""])[0]
+                cid = (qs.get("torrent_id") or qs.get("usenet_id") or qs.get("web_id") or [""])[0]
                 if cid not in state.items:
                     return self._send_json(404, {"success": False})
                 return self._send_json(200, {
@@ -169,6 +173,11 @@ def make_mock_handler(state: MockDebridState, port: int):
                     state.nzb_uploads += 1
                     return self._send_json(200, {"success": True, "data": {"usenetdownload_id": 201}})
                 return self._send_json(400, {"success": False, "detail": "bad_nzb"})
+            if u.path == "/webdl/createwebdownload":
+                if b"https://gofile.io/" in body:
+                    state.webdl_submits += 1
+                    return self._send_json(200, {"success": True, "data": {"webdownload_id": 301}})
+                return self._send_json(400, {"success": False, "detail": "bad_webdl"})
             self.send_error(404)
 
     return Handler
@@ -383,6 +392,20 @@ def main():
         logs = json.loads(raw)["lines"]
         assert len(logs) >= 3, logs
         print("[PASS] T6: Traversal rejected, scoped clear (completed vs failed), and logs OK")
+
+        # T7: Arbitrary web / file-hoster link via TorBox webdl API
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": dl_default,
+            "source": "https://gofile.io/d/DemoArchive",
+        }).encode())
+        assert st == 200, raw
+        t5_id = json.loads(raw)["id"]
+        t5 = wait_task_done(web_port, t5_id)
+        assert t5["state"] == "completed" and t5["kind"] == "url", t5
+        assert state.webdl_submits == 1
+        out_web = Path(dl_default) / "Archive.zip"
+        assert out_web.exists() and hashlib.sha256(out_web.read_bytes()).hexdigest() == hashlib.sha256(PAYLOAD_WEBDL).hexdigest()
+        print("[PASS] T7: Web / file-hoster URL download via TorBox webdl API + SHA-256")
         print("ALL DEBRID TESTS PASSED")
     finally:
         for p in (webd_proc, debrid_proc):

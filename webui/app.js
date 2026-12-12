@@ -50,8 +50,8 @@
       slsk_browse_title: 'Browse User Shares', btn_slsk_browse: 'Browse Shares',
       slsk_pm_title: 'Private Messages (User-to-User)', slsk_pm_user: 'Recipient Username', btn_send: 'Send',
       debrid_tab_dl: 'Downloads', debrid_tab_cfg: 'Settings', debrid_tab_logs: 'Logs',
-      debrid_add_title: 'Add Torrent, Magnet or NZB', debrid_service: 'Debrid Service',
-      debrid_dest_dir: 'Download Folder', debrid_magnet_lbl: 'Magnet Link or Torrent / NZB URL',
+      debrid_add_title: 'Add Download', debrid_service: 'Debrid Service',
+      debrid_dest_dir: 'Download Folder', debrid_magnet_lbl: 'Link (Magnet, File Hoster, Direct URL, NZB)',
       debrid_file_lbl: 'Or Attach File (.torrent / .nzb)', btn_debrid_add: 'Download via Debrid',
       debrid_queue_title: 'Debrid Downloads', debrid_col_svc: 'Service',
       debrid_cfg_title: 'Debrid Providers & Download Paths',
@@ -121,8 +121,8 @@
       slsk_browse_title: 'Просмотр шары пользователя', btn_slsk_browse: 'Открыть шару',
       slsk_pm_title: 'Личные сообщения (между пользователями)', slsk_pm_user: 'Получатель (логин)', btn_send: 'Отправить',
       debrid_tab_dl: 'Загрузки', debrid_tab_cfg: 'Настройки', debrid_tab_logs: 'Логи',
-      debrid_add_title: 'Добавить Torrent, Magnet или NZB', debrid_service: 'Сервис Debrid',
-      debrid_dest_dir: 'Папка сохранения', debrid_magnet_lbl: 'Magnet-ссылка или URL (.torrent / .nzb)',
+      debrid_add_title: 'Добавить загрузку', debrid_service: 'Сервис Debrid',
+      debrid_dest_dir: 'Папка сохранения', debrid_magnet_lbl: 'Ссылка (Magnet, файлообменник, прямая ссылка, NZB)',
       debrid_file_lbl: 'Или прикрепите файл (.torrent / .nzb)', btn_debrid_add: 'Скачать через Debrid',
       debrid_queue_title: 'Загрузки Debrid', debrid_col_svc: 'Сервис',
       debrid_cfg_title: 'Сервисы Debrid и папки загрузок',
@@ -1463,6 +1463,7 @@
       nm.textContent = p.name;
       if (p.torrent) { const t = document.createElement('span'); t.className = 'tag-pill'; t.textContent = 'Torrent'; nm.appendChild(t); }
       if (p.magnet) { const t = document.createElement('span'); t.className = 'tag-pill'; t.textContent = 'Magnet'; nm.appendChild(t); }
+      { const t = document.createElement('span'); t.className = 'tag-pill'; t.textContent = 'Web'; nm.appendChild(t); }
       if (p.nzb) { const t = document.createElement('span'); t.className = 'tag-pill nzb'; t.textContent = 'NZB'; nm.appendChild(t); }
       if (p.has_key) {
         const t = document.createElement('span');
@@ -1565,7 +1566,7 @@
       const td = document.createElement('td');
       td.colSpan = 4;
       td.className = 'muted';
-      td.textContent = tr('Download queue is empty. Paste a magnet link or attach a .torrent / .nzb file above.', 'Очередь загрузок пуста. Вставьте magnet-ссылку или прикрепите .torrent / .nzb файл выше.');
+      td.textContent = tr('Download queue is empty. Paste any link (hoster, direct URL, magnet) or attach a .torrent / .nzb file above.', 'Очередь загрузок пуста. Вставьте любую ссылку (файлообменник, прямой URL, magnet) или прикрепите .torrent / .nzb файл выше.');
       trEl.appendChild(td);
       tb.appendChild(trEl);
       return;
@@ -1591,7 +1592,7 @@
       pSpan.textContent = t.provider_name || t.provider;
       const kSpan = document.createElement('span');
       kSpan.className = 'tag-pill' + (t.kind === 'nzb' ? ' nzb' : '');
-      kSpan.textContent = (t.kind || 'magnet').toUpperCase();
+      kSpan.textContent = t.kind === 'url' ? 'WEB' : (t.kind || 'magnet').toUpperCase();
       tdS.append(pSpan, kSpan);
 
       const tdP = document.createElement('td');
@@ -1712,7 +1713,7 @@
 
     if (!file && !src) {
       msg.className = 'err-txt';
-      msg.textContent = tr('Paste a magnet/URL link or attach a .torrent / .nzb file.', 'Вставьте magnet/URL ссылку или прикрепите .torrent / .nzb файл.');
+      msg.textContent = tr('Paste a link or attach a .torrent / .nzb file.', 'Вставьте ссылку или прикрепите .torrent / .nzb файл.');
       return;
     }
 
