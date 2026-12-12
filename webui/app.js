@@ -36,11 +36,14 @@
       slsk_hint: 'Ultra-lightweight native C daemon (~2 MiB RAM) with on-disk index for 250–500 GB libraries.',
       btn_slsk_rescan: 'Rescan Library', slsk_cfg_title: 'Soulseek Connection & Sharing',
       slsk_enable: 'Enable Soulseek Daemon (korra-slskd)', slsk_user: 'Username', slsk_pass: 'Password',
-      slsk_share: 'Shared Folder', slsk_dl: 'Download Folder', slsk_port: 'Listen Port (forward on router for sharing)',
+      slsk_share: 'Shared Folder', slsk_dl: 'Download Folder', slsk_inc: 'Incomplete Folder', slsk_port: 'Listen Port (forward on router for sharing)',
       slsk_slots: 'Upload Slots (0–8)', slsk_pause_bat: 'Pause uploads on battery', btn_slsk_save: 'Save & Apply',
       slsk_search_title: 'Search Soulseek Network', btn_slsk_search: 'Search',
       slsk_col_user: 'Peer', slsk_col_qual: 'Quality', slsk_xfer_title: 'Downloads & Uploads',
       btn_slsk_clear: 'Clear Finished', slsk_col_dir: 'Dir', slsk_col_prog: 'Progress',
+      slsk_wish_title: 'Wishlist Search (Auto-Polling)', btn_slsk_wish_add: 'Add to Wishlist',
+      slsk_browse_title: 'Browse User Shares', btn_slsk_browse: 'Browse Shares',
+      slsk_pm_title: 'Private Messages (User-to-User)', slsk_pm_user: 'Recipient Username', btn_send: 'Send',
       ota_title: 'Backup & Firmware Update (OTA)',
       ota_hint: 'Download /config/korraos backup or stage a verified rootfs.tar.gz for transactional Slot-B update.',
       btn_backup: 'Download Config Backup (.tar.gz)', ota_file: 'Firmware Image (rootfs.tar.gz)',
@@ -84,11 +87,14 @@
       slsk_hint: 'Сверхлёгкий нативный C-демон (~2 МиБ RAM) с дисковым индексом для библиотек 250–500 ГБ.',
       btn_slsk_rescan: 'Пересканировать', slsk_cfg_title: 'Подключение и настройки Soulseek',
       slsk_enable: 'Включить демон Soulseek (korra-slskd)', slsk_user: 'Логин Soulseek', slsk_pass: 'Пароль',
-      slsk_share: 'Папка для раздачи (Share)', slsk_dl: 'Папка загрузок', slsk_port: 'Порт прослушивания (пробросьте на роутере)',
+      slsk_share: 'Папка для раздачи (Share)', slsk_dl: 'Папка загрузок', slsk_inc: 'Папка незавершённых (.incomplete)', slsk_port: 'Порт прослушивания (пробросьте на роутере)',
       slsk_slots: 'Слоты отдачи (0–8)', slsk_pause_bat: 'Паузить раздачу от батареи', btn_slsk_save: 'Сохранить и применить',
       slsk_search_title: 'Поиск в сети Soulseek', btn_slsk_search: 'Искать',
       slsk_col_user: 'Пир', slsk_col_qual: 'Качество', slsk_xfer_title: 'Загрузки и раздачи',
       btn_slsk_clear: 'Очистить завершённые', slsk_col_dir: 'Тип', slsk_col_prog: 'Прогресс',
+      slsk_wish_title: 'Список желаний (Wishlist Search)', btn_slsk_wish_add: 'Добавить в Wishlist',
+      slsk_browse_title: 'Просмотр шары пользователя', btn_slsk_browse: 'Открыть шару',
+      slsk_pm_title: 'Личные сообщения (между пользователями)', slsk_pm_user: 'Получатель (логин)', btn_send: 'Отправить',
       ota_title: 'Бэкап и обновление прошивки (OTA)',
       ota_hint: 'Скачайте бэкап /config/korraos или загрузите rootfs.tar.gz для транзакционного обновления слота B.',
       btn_backup: 'Скачать бэкап конфига (.tar.gz)', ota_file: 'Образ прошивки (rootfs.tar.gz)',
@@ -237,7 +243,7 @@
       if (tab === 'storage') refreshStorage();
       if (tab === 'network') refreshNetwork();
       if (tab === 'import') refreshImport();
-      if (tab === 'slsk') { refreshSlsk(); refreshSlskTransfers(); }
+      if (tab === 'slsk') { refreshSlsk(); refreshSlskTransfers(); refreshSlskWishlist(); refreshSlskChat(); }
       if (tab === 'system') { refreshMemory(); refreshServices(); refreshSsh(); refreshTls(); refreshSmb(); }
     };
   });
@@ -421,6 +427,7 @@
     $('slsk-pass').placeholder = d.has_password ? tr('(saved — leave blank to keep)', '(сохранён — оставьте пустым)') : tr('Soulseek password', 'Пароль Soulseek');
     if (d.share_dir) $('slsk-share').value = d.share_dir;
     if (d.download_dir) $('slsk-dl').value = d.download_dir;
+    if (d.incomplete_dir) $('slsk-inc').value = d.incomplete_dir;
     if (d.listen_port) $('slsk-port').value = d.listen_port;
     if (d.upload_slots !== undefined) $('slsk-slots').value = d.upload_slots;
     $('slsk-bat').checked = d.pause_on_battery !== false;
@@ -445,28 +452,9 @@
     if (!slskSearchToken) return;
     try {
       const d = await api(`/api/slsk/results?token=${slskSearchToken}`);
-      const tb = $('slsk-res-body');
-      tb.textContent = '';
       const list = d.results || [];
       $('slsk-search-msg').textContent = `${list.length} ${tr('results', 'результатов')}`;
-      list.forEach((r) => {
-        const row = document.createElement('tr');
-        const fname = (r.path || '').split('\\').slice(-2).join(' / ');
-        const qual = [r.bitrate ? `${r.bitrate}k` : '', r.sample_rate ? `${(r.sample_rate / 1000).toFixed(1)}kHz` : '', r.bit_depth ? `${r.bit_depth}b` : '', r.slot_free ? 'slot' : `q:${r.queue || 0}`].filter(Boolean).join(' · ');
-        [fname, r.user, fmtBytes(r.size), qual].forEach((val) => {
-          const td = document.createElement('td'); td.textContent = val; row.appendChild(td);
-        });
-        const tdA = document.createElement('td');
-        const btn = document.createElement('button');
-        btn.className = 'btn primary sm'; btn.textContent = tr('Download', 'Скачать');
-        btn.onclick = async () => {
-          btn.disabled = true;
-          const res = await api('/api/slsk/download', { method: 'POST', body: JSON.stringify({ user: r.user, size: r.size, path: r.path }) });
-          btn.textContent = res.ok ? tr('Queued', 'В очереди') : tr('Err', 'Ош.');
-          refreshSlskTransfers();
-        };
-        tdA.appendChild(btn); row.appendChild(tdA); tb.appendChild(row);
-      });
+      renderSlskResultRows($('slsk-res-body'), list);
     } catch (_) {}
   }
   async function refreshSlskTransfers() {
@@ -504,6 +492,167 @@
         }
         trEl.appendChild(tdA); tb.appendChild(trEl);
       });
+    } catch (_) {}
+  }
+
+  let activeWishId = 0;
+  let browseTimer = null;
+  function startBrowseUser(user) {
+    if (!user) return;
+    $('slsk-browse-user').value = user;
+    $('slsk-browse-meta').textContent = `${tr('Requesting shares from', 'Запрос шары у')} ${user}...`;
+    $('slsk-browse-body').textContent = '';
+    api('/api/slsk/browse', { method: 'POST', body: JSON.stringify({ user }) }).then((res) => {
+      if (!res.ok) { $('slsk-browse-meta').textContent = `${tr('Error', 'Ошибка')}: ${res.error || 'offline'}`; return; }
+      if (browseTimer) clearInterval(browseTimer);
+      setTimeout(refreshSlskBrowse, 800);
+      browseTimer = setInterval(refreshSlskBrowse, 2000);
+    }).catch(() => {});
+  }
+  async function refreshSlskBrowse() {
+    try {
+      const flt = ($('slsk-browse-filter').value || '').trim();
+      const qs = flt ? `?filter=${encodeURIComponent(flt)}` : '';
+      const d = await api(`/api/slsk/browse${qs}`);
+      if (!d.user) return;
+      if (d.ready && browseTimer) { clearInterval(browseTimer); browseTimer = null; }
+      $('slsk-browse-meta').textContent = d.loading
+        ? `${tr('Loading shares from', 'Загрузка шары')} ${d.user}...`
+        : `${d.user}: ${d.total_files || 0} ${tr('files', 'файлов')} / ${d.total_dirs || 0} ${tr('folders', 'папок')}`;
+      const tb = $('slsk-browse-body');
+      tb.textContent = '';
+      let lastDir = null;
+      (d.files || []).forEach((f) => {
+        if (f.dir !== lastDir) {
+          lastDir = f.dir;
+          const dtr = document.createElement('tr');
+          const dtd = document.createElement('td'); dtd.colSpan = 3;
+          dtd.style.fontWeight = '600';
+          dtd.textContent = `📁 ${f.dir}`;
+          const dact = document.createElement('td');
+          const dlDir = document.createElement('button');
+          dlDir.className = 'btn sm'; dlDir.textContent = tr('Download Folder', 'Скачать папку');
+          dlDir.onclick = async () => {
+            dlDir.disabled = true;
+            const res = await api('/api/slsk/download/dir', { method: 'POST', body: JSON.stringify({ user: d.user, dir: f.dir }) });
+            dlDir.textContent = res.ok ? `${tr('Queued', 'В очереди')} (${res.queued})` : tr('Err', 'Ош.');
+            refreshSlskTransfers();
+          };
+          dact.appendChild(dlDir); dtr.append(dtd, dact); tb.appendChild(dtr);
+        }
+        const trEl = document.createElement('tr');
+        const qual = [f.bitrate ? `${f.bitrate}k` : '', f.duration ? `${Math.floor(f.duration / 60)}:${String(f.duration % 60).padStart(2, '0')}` : ''].filter(Boolean).join(' · ');
+        [`  🎵 ${f.name}`, fmtBytes(f.size), qual].forEach((val) => {
+          const td = document.createElement('td'); td.textContent = val; trEl.appendChild(td);
+        });
+        const tdA = document.createElement('td');
+        const btn = document.createElement('button');
+        btn.className = 'btn primary sm'; btn.textContent = tr('Download', 'Скачать');
+        btn.onclick = async () => {
+          btn.disabled = true;
+          const res = await api('/api/slsk/download', { method: 'POST', body: JSON.stringify({ user: d.user, size: f.size, path: f.path }) });
+          btn.textContent = res.ok ? tr('Queued', 'В очереди') : tr('Err', 'Ош.');
+          refreshSlskTransfers();
+        };
+        tdA.appendChild(btn); trEl.appendChild(tdA); tb.appendChild(trEl);
+      });
+    } catch (_) {}
+  }
+  function renderSlskResultRows(tb, list) {
+    tb.textContent = '';
+    (list || []).forEach((r) => {
+      const row = document.createElement('tr');
+      const fname = (r.path || '').split('\\').slice(-2).join(' / ');
+      const qual = [r.bitrate ? `${r.bitrate}k` : '', r.sample_rate ? `${(r.sample_rate / 1000).toFixed(1)}kHz` : '', r.bit_depth ? `${r.bit_depth}b` : '', r.slot_free ? 'slot' : `q:${r.queue || 0}`].filter(Boolean).join(' · ');
+      [fname, r.user, fmtBytes(r.size), qual].forEach((val) => {
+        const td = document.createElement('td'); td.textContent = val; row.appendChild(td);
+      });
+      const tdA = document.createElement('td');
+      tdA.style.cssText = 'display:flex;gap:4px;flex-wrap:wrap';
+      const btn = document.createElement('button');
+      btn.className = 'btn primary sm'; btn.textContent = tr('Download', 'Скачать');
+      btn.onclick = async () => {
+        btn.disabled = true;
+        const res = await api('/api/slsk/download', { method: 'POST', body: JSON.stringify({ user: r.user, size: r.size, path: r.path }) });
+        btn.textContent = res.ok ? tr('Queued', 'В очереди') : tr('Err', 'Ош.');
+        refreshSlskTransfers();
+      };
+      const brw = document.createElement('button');
+      brw.className = 'btn sm'; brw.textContent = tr('Shares', 'Шара');
+      brw.onclick = () => {
+        startBrowseUser(r.user);
+        $('slsk-browse-form').scrollIntoView({ behavior: 'smooth', block: 'center' });
+      };
+      const pm = document.createElement('button');
+      pm.className = 'btn ghost sm'; pm.textContent = tr('PM', 'Чат');
+      pm.onclick = () => {
+        $('slsk-pm-user').value = r.user;
+        $('slsk-pm-msg').focus();
+        $('slsk-pm-form').scrollIntoView({ behavior: 'smooth', block: 'center' });
+      };
+      tdA.append(btn, brw, pm); row.appendChild(tdA); tb.appendChild(row);
+    });
+  }
+  async function loadWishHits(id, query) {
+    activeWishId = id;
+    try {
+      const d = await api(`/api/slsk/wishlist/results?id=${id}`);
+      $('slsk-wish-hits-wrap').classList.remove('hidden');
+      $('slsk-wish-hits-hdr').textContent = `${tr('Wishlist hits for', 'Найдено по запросу')} "${query}" (${(d.results || []).length})`;
+      renderSlskResultRows($('slsk-wish-hits-body'), d.results || []);
+    } catch (_) {}
+  }
+  async function refreshSlskWishlist() {
+    try {
+      const d = await api('/api/slsk/wishlist');
+      $('slsk-wish-meta').textContent = `${tr('Interval', 'Интервал')}: ${Math.round((d.interval || 720) / 60)}m${d.next_in ? ` · ${tr('next in', 'след. через')} ${d.next_in}s` : ''}`;
+      const box = $('slsk-wish-list');
+      box.textContent = '';
+      const items = d.items || [];
+      if (!items.length) { box.textContent = tr('No wishlist queries yet.', 'Список желаний пуст.'); return; }
+      items.forEach((it) => {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0';
+        const lbl = document.createElement('span');
+        lbl.textContent = `${it.query} — ${it.hits || 0} ${tr('hits', 'найдено')}`;
+        const acts = document.createElement('span');
+        acts.style.cssText = 'display:flex;gap:6px';
+        const view = document.createElement('button');
+        view.type = 'button'; view.className = 'btn sm'; view.textContent = tr('Results', 'Результаты');
+        view.onclick = () => loadWishHits(it.id, it.query);
+        const del = document.createElement('button');
+        del.type = 'button'; del.className = 'btn sm danger'; del.textContent = '×';
+        del.onclick = async () => {
+          await api('/api/slsk/wishlist', { method: 'POST', body: JSON.stringify({ delete_id: it.id }) });
+          if (activeWishId === it.id) { activeWishId = 0; $('slsk-wish-hits-wrap').classList.add('hidden'); }
+          refreshSlskWishlist();
+        };
+        acts.append(view, del); row.append(lbl, acts); box.appendChild(row);
+      });
+    } catch (_) {}
+  }
+  async function refreshSlskChat() {
+    try {
+      const d = await api('/api/slsk/chat');
+      const pmBox = $('slsk-pm-log');
+      pmBox.textContent = '';
+      const pms = d.pm || [];
+      if (!pms.length) {
+        pmBox.textContent = tr('No private messages yet.', 'Личных сообщений пока нет.');
+      } else {
+        pms.forEach((m) => {
+          const row = document.createElement('div');
+          row.style.cssText = 'padding:3px 0;border-bottom:1px solid var(--border)';
+          const who = m.from_me ? `${tr('You', 'Вы')} → ${m.peer}` : m.peer;
+          row.textContent = `[${who}] ${m.text}`;
+          if (!m.from_me) {
+            row.style.cursor = 'pointer';
+            row.onclick = () => { $('slsk-pm-user').value = m.peer; $('slsk-pm-msg').focus(); };
+          }
+          pmBox.appendChild(row);
+        });
+        pmBox.scrollTop = pmBox.scrollHeight;
+      }
     } catch (_) {}
   }
 
@@ -613,6 +762,7 @@
       username: $('slsk-user').value.trim(),
       share_dir: $('slsk-share').value.trim(),
       download_dir: $('slsk-dl').value.trim(),
+      incomplete_dir: $('slsk-inc').value.trim(),
       listen_port: Number($('slsk-port').value),
       upload_slots: Number($('slsk-slots').value),
       pause_on_battery: $('slsk-bat').checked ? 1 : 0,
@@ -626,7 +776,29 @@
     await api('/api/slsk/rescan', { method: 'POST' });
     setTimeout(refreshSlsk, 500);
   };
-  $('btn-slsk-refresh').onclick = () => { refreshSlsk(); refreshSlskTransfers(); if (slskSearchToken) pollSlskResults(); };
+  $('btn-slsk-refresh').onclick = () => { refreshSlsk(); refreshSlskTransfers(); refreshSlskWishlist(); refreshSlskChat(); if (slskSearchToken) pollSlskResults(); };
+  $('slsk-wish-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const q = $('slsk-wish-in').value.trim();
+    if (!q) return;
+    await api('/api/slsk/wishlist', { method: 'POST', body: JSON.stringify({ query: q }) });
+    $('slsk-wish-in').value = '';
+    refreshSlskWishlist();
+  };
+  $('slsk-pm-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const res = await api('/api/slsk/chat/pm', {
+      method: 'POST',
+      body: JSON.stringify({ user: $('slsk-pm-user').value.trim(), message: $('slsk-pm-msg').value.trim() })
+    });
+    $('slsk-pm-status').textContent = res.ok ? tr('Sent.', 'Отправлено.') : `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
+    if (res.ok) { $('slsk-pm-msg').value = ''; refreshSlskChat(); }
+  };
+  $('slsk-browse-form').onsubmit = (ev) => {
+    ev.preventDefault();
+    startBrowseUser($('slsk-browse-user').value.trim());
+  };
+  $('slsk-browse-filter').oninput = () => { refreshSlskBrowse(); };
   $('btn-slsk-clear').onclick = async () => {
     await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ clear: 1 }) });
     refreshSlskTransfers();

@@ -328,9 +328,24 @@ def main():
             method="POST",
         )).read())
         assert slsk_cfg["ok"] is True and slsk_cfg["username"] == "testuser" and slsk_cfg["has_password"] is True, slsk_cfg
+        assert slsk_cfg["incomplete_dir"] == "/mnt/data/Downloads/Soulseek/.incomplete", slsk_cfg
         assert "topsecret" not in json.dumps(slsk_cfg), slsk_cfg
         slsk_conf_p = os.path.join(tmpd, "cfg", "slsk", "slsk.conf")
         assert (os.stat(slsk_conf_p).st_mode & 0o777) == 0o600
+        # Verify offline Wishlist API persistence (0600) & Chat API
+        w_add = json.loads(op2.open(urllib.request.Request(
+            f"{base}/api/slsk/wishlist", data=b'{"query":"aphex twin flac"}', method="POST"
+        )).read())
+        assert w_add["ok"] is True and len(w_add["items"]) == 1 and w_add["items"][0]["query"] == "aphex twin flac", w_add
+        assert (os.stat(os.path.join(tmpd, "cfg", "slsk", "wishlist.conf")).st_mode & 0o777) == 0o600
+        w_del = json.loads(op2.open(urllib.request.Request(
+            f"{base}/api/slsk/wishlist", data=b'{"delete_id":1}', method="POST"
+        )).read())
+        assert w_del["ok"] is True and len(w_del["items"]) == 0, w_del
+        chat0 = json.loads(op2.open(f"{base}/api/slsk/chat").read())
+        assert chat0["ok"] is True and "pm" in chat0 and "rooms" not in chat0, chat0
+        br0 = json.loads(op2.open(f"{base}/api/slsk/browse").read())
+        assert br0["ok"] is True and "files" in br0, br0
         # Verify backup excludes slsk/ credentials
         bak3 = op2.open(f"{base}/api/system/backup").read()
         with tarfile.open(fileobj=io.BytesIO(bak3), mode="r:gz") as tf:

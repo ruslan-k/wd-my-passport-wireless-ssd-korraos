@@ -127,7 +127,18 @@ class MockSlskPeer:
                     f2 = recv_frame(c)
                     code = struct.unpack_from("<I", f2, 0)[0]
                     pl = f2[4:]
-                    if code == 43:  # QueueUpload from daemon -> reply TransferRequest(dir=1)
+                    if code == 4:  # SharesRequest from daemon -> send compressed SharesResponse (Peer Code 5)
+                        dpath = "@@remote\\Boards of Canada\\Music Has the Right"
+                        raw = (
+                            struct.pack("<I", 1)
+                            + pack_str(dpath)
+                            + struct.pack("<I", 2)
+                            + b"\x01" + pack_str("01 Wildlife Analysis.flac") + struct.pack("<Q", 12345) + pack_str("") + struct.pack("<III", 1, 0, 920)
+                            + b"\x01" + pack_str("02 Roygbiv.flac") + struct.pack("<Q", len(self.file_data)) + pack_str("") + struct.pack("<III", 1, 0, 950)
+                            + struct.pack("<II", 0, 0)
+                        )
+                        c.sendall(pack_peer(5, zlib.compress(raw)))
+                    elif code == 43:  # QueueUpload from daemon -> reply TransferRequest(dir=1)
                         vpath, _ = read_str(pl, 0)
                         if vpath == self.file_vpath:
                             tok = 7777
@@ -262,6 +273,9 @@ class MockSlskServer:
         self.shared_counts = (0, 0)
         self.accept_children = None
         self.last_search = None
+        self.last_wishlist = None
+        self.acked_pms = []
+        self.sent_pms = []
         self.client_sock = None
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
@@ -301,6 +315,8 @@ class MockSlskServer:
                 ip_le = (127 << 24) | 1
                 resp = struct.pack("<B", 1) + pack_str("Welcome MockSlsk") + struct.pack("<I", ip_le) + pack_str(hashlib.md5(pw.encode()).hexdigest()) + b"\x00"
                 c.sendall(pack_srv(1, resp))
+                # Send WishlistInterval (104) = 1s for fast automated test
+                c.sendall(pack_srv(104, struct.pack("<I", 1)))
             elif code == 2:  # SetWaitPort
                 self.wait_port = struct.unpack_from("<I", pl, 0)[0]
                 self.peer.daemon_listen_port = self.wait_port
@@ -313,6 +329,18 @@ class MockSlskServer:
                 q, _ = read_str(pl, 4)
                 self.last_search = (tok, q)
                 threading.Thread(target=self.peer.send_search_result_to_daemon, args=(tok,), daemon=True).start()
+            elif code == 103:  # WishlistSearch
+                tok = struct.unpack_from("<I", pl, 0)[0]
+                q, _ = read_str(pl, 4)
+                self.last_wishlist = (tok, q)
+                threading.Thread(target=self.peer.send_search_result_to_daemon, args=(tok,), daemon=True).start()
+            elif code == 22:  # Outgoing MessageUser (PM)
+                u, p = read_str(pl, 0)
+                m, _ = read_str(pl, p)
+                self.sent_pms.append((u, m))
+            elif code == 23:  # MessageAcked
+                mid = struct.unpack_from("<I", pl, 0)[0]
+                self.acked_pms.append(mid)
             elif code == 3:  # GetPeerAddress
                 u, _ = read_str(pl, 0)
                 ip_le = (127 << 24) | 1
@@ -320,6 +348,9 @@ class MockSlskServer:
 
     def trigger_incoming_search(self, requester: str, token: int, query: str):
         self.client_sock.sendall(pack_srv(26, pack_str(requester) + struct.pack("<I", token) + pack_str(query)))
+
+    def send_incoming_pm(self, msg_id: int, sender: str, text: str):
+        self.client_sock.sendall(pack_srv(22, struct.pack("<II", msg_id, int(time.time())) + pack_str(sender) + pack_str(text) + b"\x01"))
 
     def close(self):
         self.stop_ev.set()
@@ -429,10 +460,11 @@ def run_tests():
             assert res and len(res["results"]) == 1 and res["results"][0]["bitrate"] == 950, res
             print("4. Outbound FileSearch + compressed SearchResponse parsing: PASS")
 
-            # 5. Download with RESUME from existing .part file (first 65536 bytes already present!)
-            part_dir = os.path.join(dl_dir, "Music Has the Right")
-            os.makedirs(part_dir, exist_ok=True)
-            part_file = os.path.join(part_dir, "02 Roygbiv.flac.part")
+            # 5. Download with RESUME from existing .part file in .incomplete/ (first 65536 bytes already present!)
+            assert st["incomplete_dir"] == os.path.join(dl_dir, ".incomplete"), st
+            inc_part_dir = os.path.join(dl_dir, ".incomplete", "Music Has the Right")
+            os.makedirs(inc_part_dir, exist_ok=True)
+            part_file = os.path.join(inc_part_dir, "02 Roygbiv.flac.part")
             with open(part_file, "wb") as f:
                 f.write(remote_blob[:65536])
             dl = ipc_cmd(sock_path, f"download remote_peer\t{len(remote_blob)}\t{remote_vpath}")
@@ -445,10 +477,55 @@ def run_tests():
                     break
                 time.sleep(0.1)
             assert done_dl, xf
-            final_file = os.path.join(part_dir, "02 Roygbiv.flac")
+            final_file = os.path.join(dl_dir, "Music Has the Right", "02 Roygbiv.flac")
             assert os.path.exists(final_file) and not os.path.exists(part_file)
             assert hashlib.sha256(open(final_file, "rb").read()).hexdigest() == remote_sha
-            print("5. P2P Download + uint64 FileOffset resume (64 KiB) + SHA-256 match: PASS")
+            print("5. P2P Download into .incomplete + uint64 FileOffset resume (64 KiB) + atomic move + SHA-256: PASS")
+
+            # 5b. Wishlist Search (WishlistInterval 104 + WishlistSearch 103 + persistent wishlist.conf 0600)
+            wa = ipc_cmd(sock_path, "wish_add boards of canada")
+            assert wa["ok"] is True and wa["id"] > 0, wa
+            wconf = os.path.join(tmpd, "wishlist.conf")
+            assert (os.stat(wconf).st_mode & 0o777) == 0o600
+            assert "boards of canada" in open(wconf).read()
+            wres = None
+            for _ in range(40):
+                wres = ipc_cmd(sock_path, f"wish_results {wa['id']}")
+                if wres.get("results"):
+                    break
+                time.sleep(0.1)
+            assert wres and len(wres["results"]) == 1 and srv.last_wishlist and srv.last_wishlist[1] == "boards of canada", (wres, srv.last_wishlist)
+            assert ipc_cmd(sock_path, f"wish_del {wa['id']}")["ok"] is True
+            print("5b. Wishlist Search (WishlistInterval + WishlistSearch 103 + 0600 persistence + hits): PASS")
+
+            # 5c. User-to-user Private Messages (22/23 ack, PM-only — no public chat rooms)
+            srv.send_incoming_pm(991, "remote_peer", "hello from soulseek")
+            assert ipc_cmd(sock_path, "pm_send remote_peer\treply from korra")["ok"] is True
+            chat = None
+            for _ in range(30):
+                chat = ipc_cmd(sock_path, "chat_list")
+                if len(chat.get("pm", [])) >= 2:
+                    break
+                time.sleep(0.1)
+            assert chat and len(chat["pm"]) >= 2 and "rooms" not in chat and 991 in srv.acked_pms, (chat, srv.acked_pms)
+            assert ("remote_peer", "reply from korra") in srv.sent_pms, srv.sent_pms
+            print("5c. User-to-user Private Messages (PM recv/ack/send, no public rooms): PASS")
+
+            # 5d. Browse remote peer shares (SharesRequest 4 -> SharesResponse 5) + filter + Download Folder
+            br_start = ipc_cmd(sock_path, "browse remote_peer")
+            assert br_start["ok"] is True
+            br = None
+            for _ in range(30):
+                br = ipc_cmd(sock_path, "browse_get")
+                if br.get("ready"):
+                    break
+                time.sleep(0.1)
+            assert br and br["ready"] is True and br["total_dirs"] == 1 and br["total_files"] == 2 and len(br["files"]) == 2, br
+            br_flt = ipc_cmd(sock_path, "browse_get wildlife")
+            assert len(br_flt["files"]) == 1 and br_flt["files"][0]["name"] == "01 Wildlife Analysis.flac", br_flt
+            dl_dir_res = ipc_cmd(sock_path, "download_dir remote_peer\t@@remote\\Boards of Canada\\Music Has the Right")
+            assert dl_dir_res["ok"] is True and dl_dir_res["queued"] == 2, dl_dir_res
+            print("5d. Browse User Shares (SharesRequest/Response + filter + Download Folder): PASS")
 
             # 6. Upload from daemon's shared library + SHA-256 match
             vpath_share = "@@korra\\Pink Floyd\\Wish You Were Here\\01 Shine On.flac"

@@ -10,6 +10,8 @@
 #define SLSK_SRV_SET_WAIT_PORT        2
 #define SLSK_SRV_GET_PEER_ADDR        3
 #define SLSK_SRV_CONNECT_TO_PEER      18
+#define SLSK_SRV_MESSAGE_USER         22
+#define SLSK_SRV_MESSAGE_ACKED        23
 #define SLSK_SRV_FILE_SEARCH          26
 #define SLSK_SRV_SET_STATUS           28
 #define SLSK_SRV_PING                 32
@@ -18,6 +20,8 @@
 #define SLSK_SRV_EMBEDDED_MSG         93
 #define SLSK_SRV_ACCEPT_CHILDREN      100
 #define SLSK_SRV_POSSIBLE_PARENTS     102
+#define SLSK_SRV_WISHLIST_SEARCH      103
+#define SLSK_SRV_WISHLIST_INTERVAL    104
 #define SLSK_SRV_SEND_UPLOAD_SPEED    121
 #define SLSK_SRV_BRANCH_LEVEL         126
 #define SLSK_SRV_BRANCH_ROOT          127

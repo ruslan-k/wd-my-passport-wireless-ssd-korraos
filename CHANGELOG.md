@@ -2,6 +2,15 @@
 
 All notable changes to KorraOS are documented here.
 
+## [1.0.5] — 2026-12-12 (Soulseek `.incomplete` Downloads, Wishlist Search, User Share Browsing & Private Messages)
+
+### Added
+- **Incomplete Downloads Directory (`/mnt/data/Downloads/Soulseek/.incomplete`):** Partial `.part` files now download into `<download_dir>/.incomplete` by default (configurable via `SLSK_INCOMPLETE_DIR`), resume via `uint64 FileOffset`, and move atomically into `<download_dir>` on completion (cleaning up empty `.incomplete` subdirectories).
+- **Wishlist Search (`WishlistSearch 103` + `WishlistInterval 104`):** Persistent wishlist queries saved in `0600` `/config/korraos/slsk/wishlist.conf`, automatically polled round-robin respecting the server's interval, with deduplicated per-item hit lists and 1-click downloads in Web UI (`/api/slsk/wishlist`, `/api/slsk/wishlist/results`).
+- **Browse & Download User Shares (`SharesRequest 4` → `SharesResponse 5`):** Click **Shares** on any user in search/wishlist results (or enter any username) to browse their shared folders & files, filter locally, download individual files, or click **Download Folder** to queue an entire album (`/api/slsk/browse`, `/api/slsk/download/dir`).
+- **User-to-User Private Messages (`MessageUser 22` + `MessageAcked 23`):** Direct PM-only chat between users (no public chat rooms) with automatic server ack, click-to-reply, and 1-click **PM** shortcut from search results (`/api/slsk/chat`, `/api/slsk/chat/pm`).
+- **Automated E2E Coverage:** Extended `tests/test_korra_slskd.py` and `tests/test_korra_webd.py` to test `.incomplete` download + 64 KiB resume + atomic move, Wishlist interval/search/persistence, user share browsing + folder download, and PM messaging end-to-end.
+
 ## [1.0.4] — 2026-12-12 (Native Lightweight Soulseek Daemon `korra-slskd` + Web UI)
 
 ### Added

@@ -45,6 +45,11 @@
 #define MAX_PENDING         64
 #define MAX_SEARCHES        6
 #define MAX_SEARCH_RESULTS  250
+#define MAX_WISHLIST        32
+#define MAX_WISH_RESULTS    100
+#define MAX_PM_MSGS         160
+#define MAX_BROWSE_DIRS     1024
+#define MAX_BROWSE_FILES    4000
 #define MAX_TRANSFERS       128
 #define MAX_CTRL_CLIENTS    8
 #define MAX_MSG_SIZE        (4U * 1024U * 1024U)
@@ -59,6 +64,8 @@ typedef struct {
     uint16_t listen_port;
     char     share_dir[512];
     char     download_dir[512];
+    char     incomplete_dir[540];
+    bool     incomplete_explicit;
     char     data_dir[512];
     char     cfg_path[512];
     char     sock_path[104];
@@ -201,9 +208,60 @@ static size_t        g_srv_wlen = 0, g_srv_wpos = 0, g_srv_wcap = 0;
 static int           g_listen_fd = -1;
 static int           g_ctrl_fd = -1;
 
+typedef struct {
+    bool         used;
+    int          id;
+    uint32_t     token;
+    char         query[256];
+    time_t       last_searched;
+    search_res_t *results;
+    size_t       res_cnt;
+    size_t       res_cap;
+} wishlist_item_t;
+
+typedef struct {
+    uint32_t id;
+    time_t   ts;
+    char     peer[64];
+    bool     from_me;
+    char     text[384];
+} pm_msg_t;
+
+typedef struct {
+    uint16_t dir_idx;
+    char     name[200];
+    uint64_t size;
+    uint32_t bitrate;
+    uint32_t duration;
+} browse_file_t;
+
+typedef struct {
+    char           user[64];
+    bool           loading;
+    bool           ready;
+    uint32_t       total_dirs;
+    uint32_t       total_files;
+    char         **dirs;
+    size_t         dir_cnt;
+    browse_file_t *files;
+    size_t         file_cnt;
+} browse_state_t;
+
 static peer_conn_t    g_peers[MAX_PEERS];
 static pending_conn_t g_pending[MAX_PENDING];
 static search_slot_t  g_searches[MAX_SEARCHES];
+static wishlist_item_t g_wishlist[MAX_WISHLIST];
+static int            g_next_wish_id = 1;
+static uint32_t       g_wish_interval = 720; /* Server WishlistInterval (104), default 12 min */
+static time_t         g_next_wish_at = 0;
+static int            g_wish_cursor = 0;
+
+static pm_msg_t       g_pms[MAX_PM_MSGS];
+static size_t         g_pm_head = 0, g_pm_cnt = 0;
+static uint32_t       g_next_pm_local_id = 1;
+
+static browse_state_t g_browse;
+
 static transfer_t     g_xfers[MAX_TRANSFERS];
 
 /* Background scanner child */
@@ -250,6 +308,8 @@ static void cfg_defaults(void) {
     g_cfg.listen_port = 50300;
     snprintf(g_cfg.share_dir, sizeof(g_cfg.share_dir), "/mnt/data/Music");
     snprintf(g_cfg.download_dir, sizeof(g_cfg.download_dir), "/mnt/data/Downloads/Soulseek");
+    snprintf(g_cfg.incomplete_dir, sizeof(g_cfg.incomplete_dir), "/mnt/data/Downloads/Soulseek/.incomplete");
+    g_cfg.incomplete_explicit = false;
     snprintf(g_cfg.data_dir, sizeof(g_cfg.data_dir), "/mnt/data/.korraos/slsk");
     snprintf(g_cfg.cfg_path, sizeof(g_cfg.cfg_path), "/config/korraos/slsk/slsk.conf");
     snprintf(g_cfg.sock_path, sizeof(g_cfg.sock_path), "/run/korra-slskd.sock");
@@ -259,8 +319,12 @@ static void cfg_defaults(void) {
 }
 
 static void cfg_load(void) {
+    g_cfg.incomplete_explicit = false;
     FILE *f = fopen(g_cfg.cfg_path, "r");
-    if (!f) return;
+    if (!f) {
+        snprintf(g_cfg.incomplete_dir, sizeof(g_cfg.incomplete_dir), "%.500s/.incomplete", g_cfg.download_dir);
+        return;
+    }
     char line[768];
     while (fgets(line, sizeof(line), f)) {
         trim_crlf(line);
@@ -278,7 +342,10 @@ static void cfg_load(void) {
         else if (strcmp(k, "SLSK_LISTEN_PORT") == 0 && atoi(v) > 0) g_cfg.listen_port = (uint16_t)atoi(v);
         else if (strcmp(k, "SLSK_SHARE_DIR") == 0 && v[0]) snprintf(g_cfg.share_dir, sizeof(g_cfg.share_dir), "%s", v);
         else if (strcmp(k, "SLSK_DOWNLOAD_DIR") == 0 && v[0]) snprintf(g_cfg.download_dir, sizeof(g_cfg.download_dir), "%s", v);
-        else if (strcmp(k, "SLSK_DATA_DIR") == 0 && v[0]) snprintf(g_cfg.data_dir, sizeof(g_cfg.data_dir), "%s", v);
+        else if (strcmp(k, "SLSK_INCOMPLETE_DIR") == 0 && v[0]) {
+            snprintf(g_cfg.incomplete_dir, sizeof(g_cfg.incomplete_dir), "%.539s", v);
+            g_cfg.incomplete_explicit = true;
+        } else if (strcmp(k, "SLSK_DATA_DIR") == 0 && v[0]) snprintf(g_cfg.data_dir, sizeof(g_cfg.data_dir), "%s", v);
         else if (strcmp(k, "SLSK_UPLOAD_SLOTS") == 0) {
             int sl = atoi(v);
             if (sl < 0) sl = 0;
@@ -289,6 +356,90 @@ static void cfg_load(void) {
         }
     }
     fclose(f);
+    if (!g_cfg.incomplete_explicit) {
+        snprintf(g_cfg.incomplete_dir, sizeof(g_cfg.incomplete_dir), "%.500s/.incomplete", g_cfg.download_dir);
+    }
+}
+
+static void wishlist_path_buf(char *out, size_t sz) {
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s", g_cfg.cfg_path);
+    char *slash = strrchr(dir, '/');
+    if (slash) *slash = '\0';
+    else snprintf(dir, sizeof(dir), "/config/korraos/slsk");
+    snprintf(out, sz, "%.480s/wishlist.conf", dir);
+}
+
+static void wishlist_load(void) {
+    char wpath[540];
+    wishlist_path_buf(wpath, sizeof(wpath));
+    FILE *f = fopen(wpath, "r");
+    if (!f) return;
+    char line[300];
+    while (fgets(line, sizeof(line), f)) {
+        trim_crlf(line);
+        if (!line[0] || line[0] == '#') continue;
+        for (int i = 0; i < MAX_WISHLIST; i++) {
+            if (!g_wishlist[i].used) {
+                memset(&g_wishlist[i], 0, sizeof(wishlist_item_t));
+                g_wishlist[i].used = true;
+                g_wishlist[i].id = g_next_wish_id++;
+                snprintf(g_wishlist[i].query, sizeof(g_wishlist[i].query), "%.255s", line);
+                break;
+            }
+        }
+    }
+    fclose(f);
+}
+
+static void wishlist_save(void) {
+    char wpath[540], tmp[560];
+    wishlist_path_buf(wpath, sizeof(wpath));
+    snprintf(tmp, sizeof(tmp), "%s.tmp", wpath);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+    for (int i = 0; i < MAX_WISHLIST; i++) {
+        if (!g_wishlist[i].used || !g_wishlist[i].query[0]) continue;
+        ssize_t w1 = write(fd, g_wishlist[i].query, strlen(g_wishlist[i].query));
+        ssize_t w2 = write(fd, "\n", 1);
+        (void)w1; (void)w2;
+    }
+    (void)fsync(fd);
+    close(fd);
+    if (rename(tmp, wpath) != 0) unlink(tmp);
+    else chmod(wpath, 0600);
+}
+
+static void pm_push(uint32_t id, time_t ts, const char *peer, bool from_me, const char *text) {
+    size_t idx = (g_pm_head + g_pm_cnt) % MAX_PM_MSGS;
+    if (g_pm_cnt == MAX_PM_MSGS) g_pm_head = (g_pm_head + 1) % MAX_PM_MSGS;
+    else g_pm_cnt++;
+    pm_msg_t *m = &g_pms[idx];
+    m->id = id;
+    m->ts = ts ? ts : time(NULL);
+    snprintf(m->peer, sizeof(m->peer), "%.63s", peer ? peer : "");
+    m->from_me = from_me;
+    snprintf(m->text, sizeof(m->text), "%.383s", text ? text : "");
+}
+
+static void browse_clear(void) {
+    if (g_browse.dirs) {
+        for (size_t i = 0; i < g_browse.dir_cnt; i++) free(g_browse.dirs[i]);
+        free(g_browse.dirs);
+    }
+    free(g_browse.files);
+    memset(&g_browse, 0, sizeof(g_browse));
+}
+
+static bool ci_contains(const char *hay, const char *needle) {
+    if (!needle || !needle[0]) return true;
+    size_t nl = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nl && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) i++;
+        if (i == nl) return true;
+    }
+    return false;
 }
 
 static void check_battery_state(time_t now) {
@@ -498,6 +649,38 @@ static void srv_send_file_search(uint32_t token, const char *query) {
     slsk_wbuf_free(&wb);
 }
 
+static void srv_send_wishlist_search(uint32_t token, const char *query) {
+    slsk_wbuf_t wb;
+    slsk_wbuf_init(&wb, 256);
+    size_t s = slsk_msg_begin_u32(&wb, SLSK_SRV_WISHLIST_SEARCH);
+    slsk_wbuf_put_u32(&wb, token);
+    slsk_wbuf_put_str(&wb, query);
+    slsk_msg_end(&wb, s);
+    srv_queue(wb.data, wb.len);
+    slsk_wbuf_free(&wb);
+}
+
+static void srv_send_message_user(const char *user, const char *msg) {
+    slsk_wbuf_t wb;
+    slsk_wbuf_init(&wb, 512);
+    size_t s = slsk_msg_begin_u32(&wb, SLSK_SRV_MESSAGE_USER);
+    slsk_wbuf_put_str(&wb, user);
+    slsk_wbuf_put_str(&wb, msg);
+    slsk_msg_end(&wb, s);
+    srv_queue(wb.data, wb.len);
+    slsk_wbuf_free(&wb);
+}
+
+static void srv_send_message_acked(uint32_t msg_id) {
+    slsk_wbuf_t wb;
+    slsk_wbuf_init(&wb, 16);
+    size_t s = slsk_msg_begin_u32(&wb, SLSK_SRV_MESSAGE_ACKED);
+    slsk_wbuf_put_u32(&wb, msg_id);
+    slsk_msg_end(&wb, s);
+    srv_queue(wb.data, wb.len);
+    slsk_wbuf_free(&wb);
+}
+
 /* ---- Peer Lifecycle & Helpers ---- */
 
 static peer_conn_t *peer_alloc(int fd, peer_role_t role, bool outbound, const char *username) {
@@ -554,6 +737,48 @@ static peer_conn_t *peer_find_p(const char *username) {
     return NULL;
 }
 
+static bool move_completed_file(const char *src, const char *dst) {
+    if (rename(src, dst) == 0) return true;
+    if (errno != EXDEV) return false;
+    int in_fd = open(src, O_RDONLY | O_NOFOLLOW);
+    if (in_fd < 0) return false;
+    int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (out_fd < 0) { close(in_fd); return false; }
+    uint8_t buf[32768];
+    bool ok = true;
+    for (;;) {
+        ssize_t r = read(in_fd, buf, sizeof(buf));
+        if (r < 0) { if (errno == EINTR) continue; ok = false; break; }
+        if (r == 0) break;
+        ssize_t w = 0;
+        while (w < r) {
+            ssize_t n = write(out_fd, buf + w, (size_t)(r - w));
+            if (n < 0) { if (errno == EINTR) continue; ok = false; break; }
+            w += n;
+        }
+        if (!ok) break;
+    }
+    if (ok) (void)fsync(out_fd);
+    close(in_fd);
+    close(out_fd);
+    if (ok) unlink(src);
+    else unlink(dst);
+    return ok;
+}
+
+static void cleanup_empty_inc_parent(const char *part_path) {
+    char pdir[800];
+    snprintf(pdir, sizeof(pdir), "%s", part_path);
+    char *slash = strrchr(pdir, '/');
+    if (slash && slash > pdir) {
+        *slash = '\0';
+        if (strcmp(pdir, g_cfg.incomplete_dir) != 0 &&
+            strncmp(pdir, g_cfg.incomplete_dir, strlen(g_cfg.incomplete_dir)) == 0) {
+            (void)rmdir(pdir); /* succeeds only if empty */
+        }
+    }
+}
+
 static void peer_close(peer_conn_t *p) {
     if (!p->used) return;
     if (p->role == ROLE_D) g_have_dparent = false;
@@ -562,7 +787,13 @@ static void peer_close(peer_conn_t *p) {
         if (x && x->state == XFER_ACTIVE) {
             if (x->size > 0 && x->done >= x->size) {
                 if (p->stream_fd >= 0) { (void)fsync(p->stream_fd); close(p->stream_fd); p->stream_fd = -1; }
-                if (rename(x->part_path, x->local_path) == 0) {
+                /* Ensure destination parent dir exists right before atomic move */
+                char ddir[768];
+                snprintf(ddir, sizeof(ddir), "%s", x->local_path);
+                char *sl = strrchr(ddir, '/');
+                if (sl && sl > ddir) { *sl = '\0'; mkdir_p(ddir, 0755); }
+                if (move_completed_file(x->part_path, x->local_path)) {
+                    cleanup_empty_inc_parent(x->part_path);
                     x->state = XFER_COMPLETED;
                     x->error[0] = '\0';
                 } else {
@@ -790,17 +1021,20 @@ static void build_download_paths(const char *vpath, char *out_local, size_t lsz,
     if (!file_seg[0]) snprintf(file_seg, sizeof(file_seg), "download_%u.bin", alloc_token());
 
     mkdir_p(g_cfg.download_dir, 0755);
-    char ltmp[768];
+    mkdir_p(g_cfg.incomplete_dir, 0755);
+    char ltmp[768], ptmp[780];
     if (dir_seg[0] && strcmp(dir_seg, "..") != 0 && strcmp(dir_seg, ".") != 0 && strncmp(dir_seg, "@@", 2) != 0) {
-        char subdir[660];
-        snprintf(subdir, sizeof(subdir), "%s/%s", g_cfg.download_dir, dir_seg);
-        mkdir_p(subdir, 0755);
+        char isub[680];
+        snprintf(isub, sizeof(isub), "%.530s/%.120s", g_cfg.incomplete_dir, dir_seg);
+        mkdir_p(isub, 0755);
         snprintf(ltmp, sizeof(ltmp), "%.400s/%.120s/%.180s", g_cfg.download_dir, dir_seg, file_seg);
+        snprintf(ptmp, sizeof(ptmp), "%.420s/%.120s/%.180s.part", g_cfg.incomplete_dir, dir_seg, file_seg);
     } else {
         snprintf(ltmp, sizeof(ltmp), "%.500s/%.180s", g_cfg.download_dir, file_seg);
+        snprintf(ptmp, sizeof(ptmp), "%.520s/%.180s.part", g_cfg.incomplete_dir, file_seg);
     }
     snprintf(out_local, lsz, "%s", ltmp);
-    snprintf(out_part, psz, "%s.part", ltmp);
+    snprintf(out_part, psz, "%s", ptmp);
 }
 
 /* ---- Upload Scheduler ---- */
@@ -948,13 +1182,20 @@ static void handle_peer_search_response(const uint8_t *payload, size_t len) {
     if (r.err || nfiles > 10000) { free(raw); return; }
 
     search_slot_t *slot = NULL;
+    wishlist_item_t *wslot = NULL;
     for (int i = 0; i < MAX_SEARCHES; i++) {
         if (g_searches[i].used && g_searches[i].token == token) { slot = &g_searches[i]; break; }
     }
-    if (!slot) { free(raw); return; }
+    if (!slot) {
+        for (int i = 0; i < MAX_WISHLIST; i++) {
+            if (g_wishlist[i].used && g_wishlist[i].token == token) { wslot = &g_wishlist[i]; break; }
+        }
+    }
+    if (!slot && !wslot) { free(raw); return; }
 
-    /* First parse file records into temp array so we can attach trailing slot/speed/queue */
-    size_t room = (slot->res_cnt < MAX_SEARCH_RESULTS) ? (MAX_SEARCH_RESULTS - slot->res_cnt) : 0;
+    size_t max_lim = slot ? MAX_SEARCH_RESULTS : MAX_WISH_RESULTS;
+    size_t cur_cnt = slot ? slot->res_cnt : wslot->res_cnt;
+    size_t room = (cur_cnt < max_lim) ? (max_lim - cur_cnt) : 0;
     size_t take = nfiles < room ? nfiles : room;
     search_res_t *tmp = take > 0 ? calloc(take, sizeof(search_res_t)) : NULL;
     size_t got = 0;
@@ -994,18 +1235,35 @@ static void handle_peer_search_response(const uint8_t *payload, size_t len) {
     uint32_t qlen = slsk_rbuf_get_u32(&r);
 
     if (!r.err && tmp && got > 0) {
-        if (slot->res_cnt + got > slot->res_cap) {
-            size_t nc = slot->res_cap ? slot->res_cap * 2 : 64;
-            while (nc < slot->res_cnt + got) nc *= 2;
-            if (nc > MAX_SEARCH_RESULTS) nc = MAX_SEARCH_RESULTS;
-            search_res_t *nr = realloc(slot->results, nc * sizeof(search_res_t));
-            if (nr) { slot->results = nr; slot->res_cap = nc; }
+        search_res_t **dst_arr = slot ? &slot->results : &wslot->results;
+        size_t *dst_cnt = slot ? &slot->res_cnt : &wslot->res_cnt;
+        size_t *dst_cap = slot ? &slot->res_cap : &wslot->res_cap;
+        if (*dst_cnt + got > *dst_cap) {
+            size_t nc = *dst_cap ? *dst_cap * 2 : 32;
+            while (nc < *dst_cnt + got) nc *= 2;
+            if (nc > max_lim) nc = max_lim;
+            search_res_t *nr = realloc(*dst_arr, nc * sizeof(search_res_t));
+            if (nr) { *dst_arr = nr; *dst_cap = nc; }
         }
-        for (size_t i = 0; i < got && slot->res_cnt < slot->res_cap; i++) {
-            tmp[i].slot_free = (slot_free != 0);
-            tmp[i].speed = speed;
-            tmp[i].queue_len = qlen;
-            slot->results[slot->res_cnt++] = tmp[i];
+        for (size_t i = 0; i < got && *dst_cnt < *dst_cap; i++) {
+            /* Deduplicate by (user, vpath) */
+            bool dup = false;
+            for (size_t j = 0; j < *dst_cnt; j++) {
+                if (strcmp((*dst_arr)[j].user, tmp[i].user) == 0 &&
+                    strcmp((*dst_arr)[j].vpath, tmp[i].vpath) == 0) {
+                    (*dst_arr)[j].slot_free = (slot_free != 0);
+                    (*dst_arr)[j].speed = speed;
+                    (*dst_arr)[j].queue_len = qlen;
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                tmp[i].slot_free = (slot_free != 0);
+                tmp[i].speed = speed;
+                tmp[i].queue_len = qlen;
+                (*dst_arr)[(*dst_cnt)++] = tmp[i];
+            }
         }
     }
     free(tmp);
@@ -1048,6 +1306,79 @@ static void handle_peer_p_msg(peer_conn_t *p, uint32_t code, const uint8_t *payl
                 free(zd);
             }
         }
+    } else if (code == SLSK_PEER_SHARES_RESP) {
+        if (!g_browse.user[0] || strcmp(p->username, g_browse.user) != 0) return;
+        uint8_t *raw = NULL;
+        size_t raw_len = 0;
+        if (!slsk_zlib_decompress(payload, len, 12U * 1024U * 1024U, &raw, &raw_len)) {
+            g_browse.loading = false;
+            return;
+        }
+        char who[64];
+        snprintf(who, sizeof(who), "%s", g_browse.user);
+        browse_clear();
+        snprintf(g_browse.user, sizeof(g_browse.user), "%s", who);
+
+        slsk_rbuf_t br;
+        slsk_rbuf_init(&br, raw, raw_len);
+        uint32_t ndirs = slsk_rbuf_get_u32(&br);
+        if (!br.err && ndirs <= 200000) {
+            g_browse.total_dirs = ndirs;
+            size_t dcap = ndirs < MAX_BROWSE_DIRS ? ndirs : MAX_BROWSE_DIRS;
+            g_browse.dirs = dcap > 0 ? calloc(dcap, sizeof(char *)) : NULL;
+            size_t fcap = 256;
+            g_browse.files = calloc(fcap, sizeof(browse_file_t));
+
+            for (uint32_t d = 0; d < ndirs && !br.err; d++) {
+                char dpath[512] = "";
+                slsk_rbuf_get_str(&br, dpath, sizeof(dpath));
+                uint32_t nf = slsk_rbuf_get_u32(&br);
+                if (br.err || nf > 200000) break;
+                g_browse.total_files += nf;
+
+                int didx = -1;
+                if (g_browse.dirs && g_browse.dir_cnt < dcap && nf > 0) {
+                    didx = (int)g_browse.dir_cnt;
+                    g_browse.dirs[g_browse.dir_cnt++] = strdup(dpath);
+                }
+
+                for (uint32_t f = 0; f < nf && !br.err; f++) {
+                    uint8_t fcode = slsk_rbuf_get_u8(&br);
+                    char bname[200] = "";
+                    slsk_rbuf_get_str(&br, bname, sizeof(bname));
+                    uint64_t fsz = slsk_rbuf_get_u64(&br);
+                    slsk_rbuf_get_str(&br, NULL, 0);
+                    uint32_t nattr = slsk_rbuf_get_u32(&br);
+                    uint32_t b_br = 0, b_dur = 0;
+                    for (uint32_t a = 0; a < nattr && a < 16 && !br.err; a++) {
+                        uint32_t ac = slsk_rbuf_get_u32(&br);
+                        uint32_t av = slsk_rbuf_get_u32(&br);
+                        if (ac == SLSK_ATTR_BITRATE) b_br = av;
+                        else if (ac == SLSK_ATTR_DURATION) b_dur = av;
+                    }
+                    if (fcode == 0) { br.err = true; break; }
+                    if (didx >= 0 && g_browse.files && g_browse.file_cnt < MAX_BROWSE_FILES) {
+                        if (g_browse.file_cnt >= fcap) {
+                            size_t nc = fcap * 2;
+                            if (nc > MAX_BROWSE_FILES) nc = MAX_BROWSE_FILES;
+                            browse_file_t *nf_arr = realloc(g_browse.files, nc * sizeof(browse_file_t));
+                            if (nf_arr) { g_browse.files = nf_arr; fcap = nc; }
+                        }
+                        if (g_browse.file_cnt < fcap) {
+                            browse_file_t *bf = &g_browse.files[g_browse.file_cnt++];
+                            bf->dir_idx = (uint16_t)didx;
+                            snprintf(bf->name, sizeof(bf->name), "%s", bname);
+                            bf->size = fsz;
+                            bf->bitrate = b_br;
+                            bf->duration = b_dur;
+                        }
+                    }
+                }
+            }
+        }
+        g_browse.loading = false;
+        g_browse.ready = true;
+        free(raw);
     } else if (code == SLSK_PEER_USER_INFO_REQ) {
         slsk_wbuf_t wb;
         slsk_wbuf_init(&wb, 128);
@@ -1503,6 +1834,22 @@ static void handle_srv_msg(uint32_t code, const uint8_t *payload, size_t len) {
         if (!r.err && dcode == SLSK_DIST_SEARCH) {
             handle_peer_d_msg(NULL, dcode, payload + 1, len - 1);
         }
+    } else if (code == SLSK_SRV_WISHLIST_INTERVAL) {
+        uint32_t sec = slsk_rbuf_get_u32(&r);
+        if (!r.err && sec > 0) {
+            g_wish_interval = sec;
+            fprintf(stderr, "[korra-slskd] Wishlist interval set by server: %u s\n", g_wish_interval);
+        }
+    } else if (code == SLSK_SRV_MESSAGE_USER) {
+        uint32_t mid = slsk_rbuf_get_u32(&r);
+        uint32_t ts = slsk_rbuf_get_u32(&r);
+        char user[64] = "", msg[384] = "";
+        slsk_rbuf_get_str(&r, user, sizeof(user));
+        slsk_rbuf_get_str(&r, msg, sizeof(msg));
+        if (!r.err && user[0]) {
+            pm_push(mid, (time_t)ts, user, false, msg);
+            srv_send_message_acked(mid);
+        }
     } else if (code == SLSK_SRV_POSSIBLE_PARENTS) {
         if (g_have_dparent || g_idx.file_count == 0) return;
         uint32_t cnt = slsk_rbuf_get_u32(&r);
@@ -1689,15 +2036,20 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
         json_append_fmt(&out, ",\"own_ip\":"); json_append_esc(&out, g_own_ip);
         json_append_fmt(&out, ",\"share_dir\":"); json_append_esc(&out, g_cfg.share_dir);
         json_append_fmt(&out, ",\"download_dir\":"); json_append_esc(&out, g_cfg.download_dir);
+        json_append_fmt(&out, ",\"incomplete_dir\":"); json_append_esc(&out, g_cfg.incomplete_dir);
+        int wcnt = 0;
+        for (int i = 0; i < MAX_WISHLIST; i++) if (g_wishlist[i].used) wcnt++;
         snprintf(buf, sizeof(buf),
                  ",\"upload_slots\":%d,\"pause_on_battery\":%s,\"battery_paused\":%s,"
                  "\"shared_dirs\":%u,\"shared_files\":%u,\"shared_bytes\":%llu,\"shares_zlib_bytes\":%llu,"
+                 "\"wishlist_count\":%d,\"wishlist_interval\":%u,\"pm_count\":%zu,"
                  "\"rss_kb\":%ld,\"last_error\":",
                  g_cfg.upload_slots,
                  g_cfg.pause_on_battery ? "true" : "false",
                  uploads_paused_battery() ? "true" : "false",
                  g_idx.dir_count, g_idx.file_count,
                  (unsigned long long)g_idx.total_bytes, (unsigned long long)g_idx.zlib_size,
+                 wcnt, g_wish_interval, g_pm_cnt,
                  read_rss_kb());
         json_append_fmt(&out, buf);
         json_append_esc(&out, g_last_error);
@@ -1853,6 +2205,221 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
             }
         }
         json_append_fmt(&out, "{\"ok\":true}\n");
+    } else if (strcmp(cmd, "wish_list") == 0) {
+        time_t now = time(NULL);
+        long next_in = (g_next_wish_at > now) ? (long)(g_next_wish_at - now) : 0;
+        char buf[160];
+        snprintf(buf, sizeof(buf), "{\"ok\":true,\"interval\":%u,\"next_in\":%ld,\"items\":[", g_wish_interval, next_in);
+        json_append_fmt(&out, buf);
+        bool first = true;
+        for (int i = 0; i < MAX_WISHLIST; i++) {
+            if (!g_wishlist[i].used) continue;
+            if (!first) slsk_wbuf_put_u8(&out, ',');
+            first = false;
+            snprintf(buf, sizeof(buf), "{\"id\":%d,\"query\":", g_wishlist[i].id);
+            json_append_fmt(&out, buf);
+            json_append_esc(&out, g_wishlist[i].query);
+            snprintf(buf, sizeof(buf), ",\"token\":%u,\"hits\":%zu,\"last_searched\":%lld}",
+                     g_wishlist[i].token, g_wishlist[i].res_cnt, (long long)g_wishlist[i].last_searched);
+            json_append_fmt(&out, buf);
+        }
+        json_append_fmt(&out, "]}\n");
+    } else if (strncmp(cmd, "wish_add ", 9) == 0) {
+        const char *q = cmd + 9;
+        while (*q == ' ') q++;
+        if (!*q) {
+            json_append_fmt(&out, "{\"ok\":false,\"error\":\"empty_query\"}\n");
+        } else {
+            int slot = -1;
+            for (int i = 0; i < MAX_WISHLIST; i++) {
+                if (g_wishlist[i].used && strcmp(g_wishlist[i].query, q) == 0) { slot = i; break; }
+            }
+            if (slot < 0) {
+                for (int i = 0; i < MAX_WISHLIST; i++) {
+                    if (!g_wishlist[i].used) {
+                        memset(&g_wishlist[i], 0, sizeof(wishlist_item_t));
+                        g_wishlist[i].used = true;
+                        g_wishlist[i].id = g_next_wish_id++;
+                        snprintf(g_wishlist[i].query, sizeof(g_wishlist[i].query), "%.255s", q);
+                        slot = i;
+                        wishlist_save();
+                        break;
+                    }
+                }
+            }
+            if (slot < 0) {
+                json_append_fmt(&out, "{\"ok\":false,\"error\":\"wishlist_full\"}\n");
+            } else {
+                char buf[96];
+                snprintf(buf, sizeof(buf), "{\"ok\":true,\"id\":%d}\n", g_wishlist[slot].id);
+                json_append_fmt(&out, buf);
+            }
+        }
+    } else if (strncmp(cmd, "wish_del ", 9) == 0) {
+        int id = atoi(cmd + 9);
+        bool found = false;
+        for (int i = 0; i < MAX_WISHLIST; i++) {
+            if (g_wishlist[i].used && g_wishlist[i].id == id) {
+                free(g_wishlist[i].results);
+                memset(&g_wishlist[i], 0, sizeof(wishlist_item_t));
+                wishlist_save();
+                found = true;
+                break;
+            }
+        }
+        json_append_fmt(&out, found ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"not_found\"}\n");
+    } else if (strncmp(cmd, "wish_results ", 13) == 0) {
+        int id = atoi(cmd + 13);
+        wishlist_item_t *w = NULL;
+        for (int i = 0; i < MAX_WISHLIST; i++) {
+            if (g_wishlist[i].used && g_wishlist[i].id == id) { w = &g_wishlist[i]; break; }
+        }
+        if (!w) {
+            json_append_fmt(&out, "{\"ok\":true,\"id\":0,\"results\":[]}\n");
+        } else {
+            char buf[256];
+            snprintf(buf, sizeof(buf), "{\"ok\":true,\"id\":%d,\"query\":", w->id);
+            json_append_fmt(&out, buf);
+            json_append_esc(&out, w->query);
+            json_append_fmt(&out, ",\"results\":[");
+            for (size_t i = 0; i < w->res_cnt; i++) {
+                const search_res_t *sr = &w->results[i];
+                if (i > 0) slsk_wbuf_put_u8(&out, ',');
+                json_append_fmt(&out, "{\"user\":"); json_append_esc(&out, sr->user);
+                json_append_fmt(&out, ",\"path\":"); json_append_esc(&out, sr->vpath);
+                snprintf(buf, sizeof(buf),
+                         ",\"size\":%llu,\"bitrate\":%u,\"duration\":%u,\"sample_rate\":%u,"
+                         "\"bit_depth\":%u,\"speed\":%u,\"queue\":%u,\"slot_free\":%s}",
+                         (unsigned long long)sr->size, sr->bitrate, sr->duration,
+                         sr->sample_rate, sr->bit_depth, sr->speed, sr->queue_len,
+                         sr->slot_free ? "true" : "false");
+                json_append_fmt(&out, buf);
+            }
+            json_append_fmt(&out, "]}\n");
+        }
+    } else if (strcmp(cmd, "chat_list") == 0) {
+        char buf[160];
+        json_append_fmt(&out, "{\"ok\":true,\"pm\":[");
+        for (size_t i = 0; i < g_pm_cnt; i++) {
+            const pm_msg_t *m = &g_pms[(g_pm_head + i) % MAX_PM_MSGS];
+            if (i > 0) slsk_wbuf_put_u8(&out, ',');
+            snprintf(buf, sizeof(buf), "{\"id\":%u,\"ts\":%lld,\"from_me\":%s,\"peer\":",
+                     m->id, (long long)m->ts, m->from_me ? "true" : "false");
+            json_append_fmt(&out, buf);
+            json_append_esc(&out, m->peer);
+            json_append_fmt(&out, ",\"text\":");
+            json_append_esc(&out, m->text);
+            slsk_wbuf_put_u8(&out, '}');
+        }
+        json_append_fmt(&out, "]}\n");
+    } else if (strncmp(cmd, "pm_send ", 8) == 0) {
+        char *p1 = cmd + 8;
+        char *tab = strchr(p1, '\t');
+        if (!tab || !g_logged_in) {
+            json_append_fmt(&out, "{\"ok\":false,\"error\":\"bad_args_or_offline\"}\n");
+        } else {
+            *tab = '\0';
+            const char *user = p1, *msg = tab + 1;
+            if (!user[0] || !msg[0]) {
+                json_append_fmt(&out, "{\"ok\":false,\"error\":\"empty_user_or_msg\"}\n");
+            } else {
+                srv_send_message_user(user, msg);
+                pm_push(g_next_pm_local_id++, time(NULL), user, true, msg);
+                json_append_fmt(&out, "{\"ok\":true}\n");
+            }
+        }
+    } else if (strncmp(cmd, "browse ", 7) == 0) {
+        const char *user = cmd + 7;
+        while (*user == ' ') user++;
+        if (!*user || !g_logged_in) {
+            json_append_fmt(&out, "{\"ok\":false,\"error\":\"bad_user_or_offline\"}\n");
+        } else {
+            browse_clear();
+            snprintf(g_browse.user, sizeof(g_browse.user), "%.63s", user);
+            g_browse.loading = true;
+            g_browse.ready = false;
+
+            slsk_wbuf_t req;
+            slsk_wbuf_init(&req, 16);
+            size_t s = slsk_msg_begin_u32(&req, SLSK_PEER_SHARES_REQ);
+            slsk_msg_end(&req, s);
+            peer_conn_t *p = peer_find_p(user);
+            if (p) peer_queue(p, req.data, req.len);
+            else   pending_request(user, 'P', -1, req.data, req.len);
+            slsk_wbuf_free(&req);
+            json_append_fmt(&out, "{\"ok\":true,\"loading\":true}\n");
+        }
+    } else if (strcmp(cmd, "browse_get") == 0 || strncmp(cmd, "browse_get ", 11) == 0) {
+        const char *flt = (strncmp(cmd, "browse_get ", 11) == 0) ? cmd + 11 : "";
+        while (*flt == ' ') flt++;
+        char buf[256];
+        json_append_fmt(&out, "{\"ok\":true,\"user\":");
+        json_append_esc(&out, g_browse.user);
+        snprintf(buf, sizeof(buf), ",\"loading\":%s,\"ready\":%s,\"total_dirs\":%u,\"total_files\":%u,\"files\":[",
+                 g_browse.loading ? "true" : "false", g_browse.ready ? "true" : "false",
+                 g_browse.total_dirs, g_browse.total_files);
+        json_append_fmt(&out, buf);
+        size_t emitted = 0;
+        for (size_t i = 0; i < g_browse.file_cnt && emitted < 250; i++) {
+            const browse_file_t *bf = &g_browse.files[i];
+            if (bf->dir_idx >= g_browse.dir_cnt || !g_browse.dirs[bf->dir_idx]) continue;
+            const char *dpath = g_browse.dirs[bf->dir_idx];
+            if (flt[0] && !ci_contains(dpath, flt) && !ci_contains(bf->name, flt)) continue;
+            char vpath[512];
+            snprintf(vpath, sizeof(vpath), "%.300s\\%.199s", dpath, bf->name);
+            if (emitted > 0) slsk_wbuf_put_u8(&out, ',');
+            emitted++;
+            json_append_fmt(&out, "{\"dir\":"); json_append_esc(&out, dpath);
+            json_append_fmt(&out, ",\"name\":"); json_append_esc(&out, bf->name);
+            json_append_fmt(&out, ",\"path\":"); json_append_esc(&out, vpath);
+            snprintf(buf, sizeof(buf), ",\"size\":%llu,\"bitrate\":%u,\"duration\":%u}",
+                     (unsigned long long)bf->size, bf->bitrate, bf->duration);
+            json_append_fmt(&out, buf);
+        }
+        json_append_fmt(&out, "]}\n");
+    } else if (strncmp(cmd, "download_dir ", 13) == 0) {
+        char *p1 = cmd + 13;
+        char *tab = strchr(p1, '\t');
+        if (!tab || !g_logged_in) {
+            json_append_fmt(&out, "{\"ok\":false,\"error\":\"bad_args_or_offline\"}\n");
+        } else {
+            *tab = '\0';
+            const char *user = p1, *target_dir = tab + 1;
+            int queued = 0;
+            if (strcmp(g_browse.user, user) == 0 && g_browse.ready) {
+                for (size_t i = 0; i < g_browse.file_cnt; i++) {
+                    const browse_file_t *bf = &g_browse.files[i];
+                    if (bf->dir_idx >= g_browse.dir_cnt || !g_browse.dirs[bf->dir_idx]) continue;
+                    if (strcmp(g_browse.dirs[bf->dir_idx], target_dir) != 0) continue;
+                    char vpath[512];
+                    snprintf(vpath, sizeof(vpath), "%.300s\\%.199s", g_browse.dirs[bf->dir_idx], bf->name);
+                    if (xfer_find_match(user, vpath, 0)) continue;
+                    transfer_t *x = NULL;
+                    for (int k = 0; k < MAX_TRANSFERS; k++) {
+                        if (!g_xfers[k].used) { x = &g_xfers[k]; break; }
+                    }
+                    if (!x) break;
+                    memset(x, 0, sizeof(*x));
+                    x->used = true;
+                    x->id = g_next_xfer_id++;
+                    x->direction = 0;
+                    snprintf(x->username, sizeof(x->username), "%.63s", user);
+                    snprintf(x->vpath, sizeof(x->vpath), "%.511s", vpath);
+                    x->size = bf->size;
+                    x->state = XFER_QUEUED;
+                    x->started_at = time(NULL);
+                    x->updated_at = x->started_at;
+                    build_download_paths(vpath, x->local_path, sizeof(x->local_path), x->part_path, sizeof(x->part_path));
+                    peer_conn_t *p = peer_find_p(user);
+                    if (p) { peer_send_queue_upload(p, vpath); x->queue_sent = true; }
+                    else if (queued == 0) { pending_request(user, 'P', x->id, NULL, 0); }
+                    queued++;
+                }
+            }
+            char buf[96];
+            snprintf(buf, sizeof(buf), "{\"ok\":true,\"queued\":%d}\n", queued);
+            json_append_fmt(&out, buf);
+        }
     } else {
         json_append_fmt(&out, "{\"ok\":false,\"error\":\"unknown_command\"}\n");
     }
@@ -1889,6 +2456,20 @@ static int open_ctrl_socket(const char *path) {
     return fd;
 }
 
+static void pump_wishlist(time_t now) {
+    if (!g_logged_in || now < g_next_wish_at) return;
+    for (int step = 0; step < MAX_WISHLIST; step++) {
+        int idx = (g_wish_cursor + step) % MAX_WISHLIST;
+        if (!g_wishlist[idx].used || !g_wishlist[idx].query[0]) continue;
+        if (g_wishlist[idx].token == 0) g_wishlist[idx].token = alloc_token();
+        srv_send_wishlist_search(g_wishlist[idx].token, g_wishlist[idx].query);
+        g_wishlist[idx].last_searched = now;
+        g_wish_cursor = (idx + 1) % MAX_WISHLIST;
+        g_next_wish_at = now + (time_t)(g_wish_interval ? g_wish_interval : 720);
+        return;
+    }
+}
+
 /* ---- Main Event Loop ---- */
 
 int main(int argc, char **argv) {
@@ -1902,6 +2483,7 @@ int main(int argc, char **argv) {
             snprintf(g_cfg.hwd_state, sizeof(g_cfg.hwd_state), "%s", argv[++i]);
     }
     cfg_load();
+    wishlist_load();
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -1953,6 +2535,7 @@ int main(int argc, char **argv) {
             srv_send_ping();
             g_last_ping = now;
         }
+        pump_wishlist(now);
         pump_upload_queue();
 
         /* Expire stale pending connections & idle peers */
@@ -2165,6 +2748,8 @@ int main(int argc, char **argv) {
     for (int i = 0; i < MAX_PEERS; i++) peer_close(&g_peers[i]);
     for (int i = 0; i < MAX_PENDING; i++) pending_clear(&g_pending[i]);
     for (int i = 0; i < MAX_SEARCHES; i++) free(g_searches[i].results);
+    for (int i = 0; i < MAX_WISHLIST; i++) free(g_wishlist[i].results);
+    browse_clear();
     srv_disconnect(NULL);
     free(g_srv_rbuf);
     free(g_srv_wbuf);

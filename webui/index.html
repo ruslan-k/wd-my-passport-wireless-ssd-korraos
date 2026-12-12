@@ -204,6 +204,7 @@
           <label class="field"><span data-i18n="slsk_pass">Password</span><input id="slsk-pass" type="password" placeholder="Leave blank to keep saved"></label>
           <label class="field"><span data-i18n="slsk_share">Shared Folder</span><input id="slsk-share" type="text" value="/mnt/data/Music"></label>
           <label class="field"><span data-i18n="slsk_dl">Download Folder</span><input id="slsk-dl" type="text" value="/mnt/data/Downloads/Soulseek"></label>
+          <label class="field"><span data-i18n="slsk_inc">Incomplete Folder</span><input id="slsk-inc" type="text" value="/mnt/data/Downloads/Soulseek/.incomplete"></label>
           <label class="field"><span data-i18n="slsk_port">Listen Port (forward on router for sharing)</span><input id="slsk-port" type="number" min="1024" max="65535" value="50300"></label>
           <label class="field"><span data-i18n="slsk_slots">Upload Slots (0–8)</span><input id="slsk-slots" type="number" min="0" max="8" value="2"></label>
           <label class="row"><input id="slsk-bat" type="checkbox" checked> <span data-i18n="slsk_pause_bat">Pause uploads on battery</span></label>
@@ -232,6 +233,51 @@
           <thead><tr><th data-i18n="slsk_col_dir">Dir</th><th data-i18n="col_name">File</th><th data-i18n="slsk_col_user">Peer</th><th data-i18n="slsk_col_prog">Progress</th><th data-i18n="col_actions">Action</th></tr></thead>
           <tbody id="slsk-xfer-body"></tbody>
         </table>
+      </div>
+      <div class="card" style="margin-top:12px">
+        <div class="card-h" style="display:flex;justify-content:space-between;align-items:center">
+          <span data-i18n="slsk_wish_title">Wishlist Search (Auto-Polling)</span>
+          <span id="slsk-wish-meta" class="muted"></span>
+        </div>
+        <form id="slsk-wish-form" class="actions" style="margin-bottom:8px">
+          <input id="slsk-wish-in" type="text" placeholder="Rare Album flac" style="flex:1;min-width:180px" required>
+          <button type="submit" class="btn primary sm" data-i18n="btn_slsk_wish_add">Add to Wishlist</button>
+        </form>
+        <div id="slsk-wish-list" class="kv"></div>
+        <div id="slsk-wish-hits-wrap" class="hidden" style="margin-top:10px">
+          <div id="slsk-wish-hits-hdr" class="muted" style="margin-bottom:6px"></div>
+          <table class="tbl">
+            <thead><tr><th data-i18n="col_name">File</th><th data-i18n="slsk_col_user">Peer</th><th data-i18n="col_size">Size</th><th data-i18n="slsk_col_qual">Quality</th><th data-i18n="col_actions">Action</th></tr></thead>
+            <tbody id="slsk-wish-hits-body"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card" style="margin-top:12px">
+        <div class="card-h" style="display:flex;justify-content:space-between;align-items:center">
+          <span data-i18n="slsk_browse_title">Browse User Shares</span>
+          <span id="slsk-browse-meta" class="muted"></span>
+        </div>
+        <form id="slsk-browse-form" class="actions" style="margin-bottom:8px">
+          <input id="slsk-browse-user" type="text" placeholder="Username" style="max-width:220px" required>
+          <button type="submit" class="btn primary sm" data-i18n="btn_slsk_browse">Browse Shares</button>
+          <input id="slsk-browse-filter" type="text" placeholder="Filter files / folders..." style="flex:1;min-width:140px">
+        </form>
+        <table class="tbl">
+          <thead><tr><th data-i18n="col_name">Folder / File</th><th data-i18n="col_size">Size</th><th data-i18n="slsk_col_qual">Quality</th><th data-i18n="col_actions">Action</th></tr></thead>
+          <tbody id="slsk-browse-body"></tbody>
+        </table>
+      </div>
+      <div class="card" style="margin-top:12px">
+        <div class="card-h" data-i18n="slsk_pm_title">Private Messages (User-to-User)</div>
+        <div id="slsk-pm-log" class="kv" style="max-height:240px;overflow:auto;margin-bottom:8px"></div>
+        <form id="slsk-pm-form">
+          <label class="field"><span data-i18n="slsk_pm_user">Recipient Username</span><input id="slsk-pm-user" type="text" placeholder="username" required></label>
+          <div class="actions">
+            <input id="slsk-pm-msg" type="text" placeholder="Message..." style="flex:1" required>
+            <button type="submit" class="btn primary sm" data-i18n="btn_send">Send</button>
+          </div>
+          <div id="slsk-pm-status" class="muted" style="margin-top:4px"></div>
+        </form>
       </div>
     </section>
 
