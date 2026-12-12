@@ -61,6 +61,8 @@ class MockDebridState:
                     "fname": "Archive.zip", "data": PAYLOAD_WEBDL},
             "302": {"kind": "webdl", "name": "Second.Hoster.File", "file_id": "5",
                     "fname": "Second.zip", "data": PAYLOAD_WEBDL},
+            "303": {"kind": "webdl", "name": "Third.Hoster.File", "file_id": "6",
+                    "fname": "Third.zip", "data": PAYLOAD_WEBDL},
         }
 
 
@@ -184,6 +186,9 @@ def make_mock_handler(state: MockDebridState, port: int):
                     return self._send_json(200, {"success": True, "data": {"usenetdownload_id": 201}})
                 return self._send_json(400, {"success": False, "detail": "bad_nzb"})
             if u.path == "/webdl/createwebdownload":
+                if b"https://gofile.io/d/Third" in body:
+                    state.webdl_submits += 1
+                    return self._send_json(200, {"success": True, "data": {"webdownload_id": 303}})
                 if b"https://gofile.io/d/Second" in body:
                     state.webdl_submits += 1
                     return self._send_json(200, {"success": True, "data": {"webdownload_id": 302}})
@@ -457,6 +462,47 @@ def main():
         assert saw_parallel_ready, "Expected second task to submit/cache in cloud while first task downloads to SSD!"
         assert (Path(dl_default) / "Second.zip").exists()
         print("[PASS] T8: 2-thread worker (parallel cloud submit/poll + FIFO SSD download)")
+
+        # T9: Queue reorder (POST /api/debrid/move up/down)
+        for fn in ("Archive.zip", "Second.zip", "Third.zip"):
+            p = Path(dl_default) / fn
+            if p.exists():
+                p.unlink()
+        state.slow_cid = "301"
+        _, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": dl_default, "source": "https://gofile.io/d/SlowBlocker",
+        }).encode())
+        b_id = json.loads(raw)["id"]
+        for _ in range(30):
+            _, rt = http_req(web_port, "GET", "/api/debrid/tasks")
+            cur = [x for x in json.loads(rt)["tasks"] if x["id"] == b_id]
+            if cur and cur[0]["state"] == "downloading":
+                break
+            time.sleep(0.05)
+        _, r2 = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": dl_default, "source": "https://gofile.io/d/Second",
+        }).encode())
+        _, r3 = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": dl_default, "source": "https://gofile.io/d/Third",
+        }).encode())
+        id2, id3 = json.loads(r2)["id"], json.loads(r3)["id"]
+        # Wait until both id2 and id3 are in ready queue
+        for _ in range(30):
+            _, rt = http_req(web_port, "GET", "/api/debrid/tasks")
+            by_id = {x["id"]: x for x in json.loads(rt)["tasks"]}
+            if by_id.get(id2, {}).get("state") == "ready" and by_id.get(id3, {}).get("state") == "ready":
+                break
+            time.sleep(0.05)
+        assert by_id[id2]["queue_pos"] == 1 and by_id[id3]["queue_pos"] == 2, (by_id.get(id2), by_id.get(id3))
+        st, mraw = http_req(web_port, "POST", "/api/debrid/move", json.dumps({"id": id3, "dir": "up"}).encode())
+        assert st == 200 and json.loads(mraw)["ok"] is True, mraw
+        _, rt = http_req(web_port, "GET", "/api/debrid/tasks")
+        by_id = {x["id"]: x for x in json.loads(rt)["tasks"]}
+        assert by_id[id3]["queue_pos"] == 1 and by_id[id2]["queue_pos"] == 2, (by_id.get(id2), by_id.get(id3))
+        wait_task_done(web_port, b_id)
+        wait_task_done(web_port, id2)
+        wait_task_done(web_port, id3)
+        print("[PASS] T9: Queue reorder (POST /api/debrid/move up/down) verified")
         print("ALL DEBRID TESTS PASSED")
     finally:
         for p in (webd_proc, debrid_proc):

@@ -91,6 +91,7 @@ typedef struct {
 typedef struct {
     bool         used;
     int          id;
+    int          priority;
     prov_id_t    prov;
     char         kind[16];      /* magnet, torrent, nzb, url */
     char         name[256];
@@ -147,6 +148,7 @@ static pthread_mutex_t       g_mu = PTHREAD_MUTEX_INITIALIZER;
 static debrid_cfg_t          g_cfg;
 static debrid_task_t         g_tasks[MAX_TASKS];
 static int                   g_next_task_id = 1;
+static int                   g_next_prio = 1000;
 static log_entry_t           g_logs[MAX_LOG_LINES];
 static size_t                g_log_head = 0, g_log_cnt = 0;
 static int                   g_ctrl_fd = -1;
@@ -1482,7 +1484,7 @@ static void *cloud_worker(void *arg) {
         char key[256] = "";
 
         pthread_mutex_lock(&g_mu);
-        int best_id = 0x7fffffff;
+        int best_prio = 0x7fffffff;
         /* Prefer submitting newly queued tasks immediately, then poll cloud tasks whose timer elapsed */
         for (int pass = 0; pass < 2 && work_idx < 0; pass++) {
             for (int i = 0; i < MAX_TASKS; i++) {
@@ -1490,8 +1492,8 @@ static void *cloud_worker(void *arg) {
                 bool match = (pass == 0)
                     ? (g_tasks[i].state == DT_QUEUED)
                     : (g_tasks[i].state == DT_CLOUD && now >= g_tasks[i].next_poll_at);
-                if (match && g_tasks[i].id < best_id) {
-                    best_id = g_tasks[i].id;
+                if (match && g_tasks[i].priority < best_prio) {
+                    best_prio = g_tasks[i].priority;
                     work_idx = i;
                 }
             }
@@ -1612,10 +1614,10 @@ static void *dl_worker(void *arg) {
         char dest_dir[512] = "";
 
         pthread_mutex_lock(&g_mu);
-        int best_id = 0x7fffffff;
+        int best_prio = 0x7fffffff;
         for (int i = 0; i < MAX_TASKS; i++) {
-            if (g_tasks[i].used && g_tasks[i].state == DT_READY && g_tasks[i].ready_files && g_tasks[i].id < best_id) {
-                best_id = g_tasks[i].id;
+            if (g_tasks[i].used && g_tasks[i].state == DT_READY && g_tasks[i].ready_files && g_tasks[i].priority < best_prio) {
+                best_prio = g_tasks[i].priority;
                 work_idx = i;
             }
         }
@@ -1733,7 +1735,7 @@ static void handle_cmd(int cfd, char *cmd) {
             if (t->state == DT_QUEUED || t->state == DT_READY) {
                 qpos = 1;
                 for (int j = 0; j < MAX_TASKS; j++) {
-                    if (g_tasks[j].used && g_tasks[j].state == t->state && g_tasks[j].id < t->id) qpos++;
+                    if (g_tasks[j].used && g_tasks[j].state == t->state && g_tasks[j].priority < t->priority) qpos++;
                 }
             }
             char en[520], ed[600], ec[128], ee[320], ef[520], row[2600];
@@ -1743,11 +1745,11 @@ static void handle_cmd(int cfd, char *cmd) {
             json_esc(t->error, ee, sizeof(ee));
             json_esc(t->current_file, ef, sizeof(ef));
             snprintf(row, sizeof(row),
-                "%s{\"id\":%d,\"provider\":\"%s\",\"provider_name\":\"%s\",\"kind\":\"%s\","
+                "%s{\"id\":%d,\"priority\":%d,\"provider\":\"%s\",\"provider_name\":\"%s\",\"kind\":\"%s\","
                 "\"name\":\"%s\",\"dest_dir\":\"%s\",\"current_file\":\"%s\",\"cloud_id\":\"%s\",\"cloud_state\":\"%s\","
                 "\"cloud_pct\":%d,\"queue_pos\":%d,\"size\":%llu,\"done\":%llu,\"speed\":%u,"
                 "\"files_done\":%d,\"files_total\":%d,\"state\":\"%s\",\"error\":\"%s\"}",
-                first ? "" : ",", t->id, g_provs[t->prov].id, g_provs[t->prov].name, t->kind,
+                first ? "" : ",", t->id, t->priority, g_provs[t->prov].id, g_provs[t->prov].name, t->kind,
                 en, ed, ef, t->cloud_id, ec, t->cloud_pct, qpos,
                 (unsigned long long)t->total_bytes, (unsigned long long)t->done_bytes, t->speed_bps,
                 t->files_done, t->files_total, task_state_str(t->state), ee);
@@ -1788,6 +1790,7 @@ static void handle_cmd(int cfd, char *cmd) {
                     memset(slot, 0, sizeof(*slot));
                     slot->used = true;
                     slot->id = g_next_task_id++;
+                    slot->priority = g_next_prio++;
                     slot->prov = (prov_id_t)pi;
                     snprintf(slot->kind, sizeof(slot->kind), "%.15s", kind[0] ? kind : "magnet");
                     snprintf(slot->source, sizeof(slot->source), "%.4095s", src);
@@ -1847,6 +1850,63 @@ static void handle_cmd(int cfd, char *cmd) {
         }
         pthread_mutex_unlock(&g_mu);
         sb_add(&out, &olen, &ocap, found ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"not_found\"}\n");
+    } else if (strncmp(cmd, "move ", 5) == 0) {
+        int id = 0;
+        char dir[16] = "";
+        if (sscanf(cmd + 5, "%d %15s", &id, dir) != 2 || id <= 0 ||
+            (strcmp(dir, "up") != 0 && strcmp(dir, "down") != 0 && strcmp(dir, "top") != 0)) {
+            sb_add(&out, &olen, &ocap, "{\"ok\":false,\"error\":\"bad_move_args\"}\n");
+        } else {
+            bool ok = false;
+            pthread_mutex_lock(&g_mu);
+            int idx = -1;
+            for (int i = 0; i < MAX_TASKS; i++) {
+                if (g_tasks[i].used && g_tasks[i].id == id) { idx = i; break; }
+            }
+            if (idx >= 0 && (g_tasks[idx].state == DT_QUEUED || g_tasks[idx].state == DT_READY)) {
+                task_state_t st = g_tasks[idx].state;
+                int cur_p = g_tasks[idx].priority;
+                if (strcmp(dir, "top") == 0) {
+                    int min_p = cur_p;
+                    for (int i = 0; i < MAX_TASKS; i++) {
+                        if (g_tasks[i].used && g_tasks[i].state == st && g_tasks[i].priority < min_p)
+                            min_p = g_tasks[i].priority;
+                    }
+                    if (min_p < cur_p) g_tasks[idx].priority = min_p - 1;
+                    ok = true;
+                } else if (strcmp(dir, "up") == 0) {
+                    int swap_idx = -1, best_p = -0x7fffffff;
+                    for (int i = 0; i < MAX_TASKS; i++) {
+                        if (i != idx && g_tasks[i].used && g_tasks[i].state == st &&
+                            g_tasks[i].priority < cur_p && g_tasks[i].priority > best_p) {
+                            best_p = g_tasks[i].priority;
+                            swap_idx = i;
+                        }
+                    }
+                    if (swap_idx >= 0) {
+                        g_tasks[idx].priority = g_tasks[swap_idx].priority;
+                        g_tasks[swap_idx].priority = cur_p;
+                    }
+                    ok = true;
+                } else if (strcmp(dir, "down") == 0) {
+                    int swap_idx = -1, best_p = 0x7fffffff;
+                    for (int i = 0; i < MAX_TASKS; i++) {
+                        if (i != idx && g_tasks[i].used && g_tasks[i].state == st &&
+                            g_tasks[i].priority > cur_p && g_tasks[i].priority < best_p) {
+                            best_p = g_tasks[i].priority;
+                            swap_idx = i;
+                        }
+                    }
+                    if (swap_idx >= 0) {
+                        g_tasks[idx].priority = g_tasks[swap_idx].priority;
+                        g_tasks[swap_idx].priority = cur_p;
+                    }
+                    ok = true;
+                }
+            }
+            pthread_mutex_unlock(&g_mu);
+            sb_add(&out, &olen, &ocap, ok ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"not_movable\"}\n");
+        }
     } else if (strncmp(cmd, "retry ", 6) == 0) {
         int id = atoi(cmd + 6);
         bool found = false;

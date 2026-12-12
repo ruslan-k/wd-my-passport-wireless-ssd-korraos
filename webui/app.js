@@ -1549,7 +1549,12 @@
     const list = (tasks || []).slice().sort((a, b) => {
       const ra = rank[a.state] ?? 9, rb = rank[b.state] ?? 9;
       if (ra !== rb) return ra - rb;
-      return ra <= 4 ? (a.id || 0) - (b.id || 0) : (b.id || 0) - (a.id || 0);
+      if (ra <= 4) {
+        const pa = (a.priority !== undefined) ? a.priority : (a.id || 0);
+        const pb = (b.priority !== undefined) ? b.priority : (b.id || 0);
+        return pa - pb;
+      }
+      return (b.id || 0) - (a.id || 0);
     });
     const runCnt = list.filter((t) => ['submitting', 'cloud', 'downloading'].includes(t.state)).length;
     const qCnt = list.filter((t) => t.state === 'queued' || t.state === 'ready').length;
@@ -1643,6 +1648,33 @@
       const tdA = document.createElement('td');
       const acts = document.createElement('div');
       acts.className = 'actions';
+      if (t.state === 'queued' || t.state === 'ready') {
+        const peers = list.filter((x) => x.state === t.state);
+        if (peers.length > 1) {
+          const idxInPeers = peers.findIndex((x) => x.id === t.id);
+          const btnUp = document.createElement('button');
+          btnUp.type = 'button';
+          btnUp.className = 'btn ghost sm';
+          btnUp.textContent = '↑';
+          btnUp.title = tr('Move up in queue', 'Поднять в очереди');
+          btnUp.disabled = idxInPeers <= 0;
+          btnUp.onclick = async () => {
+            await api('/api/debrid/move', { method: 'POST', body: JSON.stringify({ id: t.id, dir: 'up' }) });
+            refreshDebridTasks();
+          };
+          const btnDn = document.createElement('button');
+          btnDn.type = 'button';
+          btnDn.className = 'btn ghost sm';
+          btnDn.textContent = '↓';
+          btnDn.title = tr('Move down in queue', 'Опустить в очереди');
+          btnDn.disabled = idxInPeers >= peers.length - 1;
+          btnDn.onclick = async () => {
+            await api('/api/debrid/move', { method: 'POST', body: JSON.stringify({ id: t.id, dir: 'down' }) });
+            refreshDebridTasks();
+          };
+          acts.append(btnUp, btnDn);
+        }
+      }
       if (t.state === 'failed' || t.state === 'cancelled') {
         const btnRetry = document.createElement('button');
         btnRetry.type = 'button';
