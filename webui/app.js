@@ -75,7 +75,6 @@
       debrid_provs_hdr: 'Supported Debrid Services',
       debrid_logs_title: 'Debrid Daemon Logs (korra-debridd)',
       btn_books_upload: 'Upload Book', btn_books_rescan: 'Rescan', btn_books_settings: 'OPDS & Settings',
-      btn_music_shuf_t: 'Shuffle Tracks', btn_music_shuf_f: 'Shuffle Folders',
       music_nothing: 'Select a track or shuffle your library', btn_music_edit_tags: 'Edit Tags',
       music_tab_folders: 'Albums & Folders', music_tab_tracks: 'All Tracks', music_tab_tags: 'Tag Editor & Rename',
       btn_back: '← Back', btn_play_folder: '▶ Play Folder', btn_tag_album: '✎ Tag / Rename Album',
@@ -179,7 +178,6 @@
       debrid_provs_hdr: 'Поддерживаемые сервисы Debrid',
       debrid_logs_title: 'Логи демона (korra-debridd)',
       btn_books_upload: 'Загрузить книгу', btn_books_rescan: 'Пересканировать', btn_books_settings: 'OPDS и настройки',
-      btn_music_shuf_t: 'Шафл по трекам', btn_music_shuf_f: 'Шафл по папкам',
       music_nothing: 'Выберите трек или включите шафл по библиотеке', btn_music_edit_tags: 'Теги',
       music_tab_folders: 'Папки и альбомы', music_tab_tracks: 'Все треки', music_tab_tags: 'Теги и переименование',
       btn_back: '← Назад', btn_play_folder: '▶ Играть папку', btn_tag_album: '✎ Теги / Переименовать альбом',
@@ -2088,8 +2086,6 @@
   const SHUF_SVG_FOLDER = `${SHUF_SVG_BASE}<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>`;
 
   function updateShuffleButtons() {
-    $('btn-music-shuf-tracks').classList.toggle('active-toggle', musicShuffleMode === 'tracks');
-    $('btn-music-shuf-folders').classList.toggle('active-toggle', musicShuffleMode === 'folders');
     const shufBtn = $('btn-music-shuffle');
     shufBtn.classList.toggle('active-toggle', musicShuffleMode !== 'off');
     shufBtn.innerHTML = musicShuffleMode === 'tracks' ? SHUF_SVG_TRACK
@@ -2247,8 +2243,6 @@
     else if (musicShuffleMode === 'tracks') startMusicShuffle('folders');
     else stopMusicShuffle();
   };
-  $('btn-music-shuf-tracks').onclick = () => startMusicShuffle('tracks');
-  $('btn-music-shuf-folders').onclick = () => startMusicShuffle('folders');
   updateShuffleButtons();
 
   function updateFmtExample() {
