@@ -9,21 +9,35 @@ instruction & state transition in an exact ARMv6-M Thumb-1 CPU emulator before
 anything is ever written to hardware.
 """
 
+import argparse
 import hashlib
 import os
+import shutil
 import struct
 import subprocess
 import tempfile
 
-HOST_BIN = "/home/ruslan/.hermes/cache/scratch/korraos-build/output/host/bin"
-AS = os.path.join(HOST_BIN, "arm-buildroot-linux-gnueabihf-as")
-LD = os.path.join(HOST_BIN, "arm-buildroot-linux-gnueabihf-ld")
-OBJCOPY = os.path.join(HOST_BIN, "arm-buildroot-linux-gnueabihf-objcopy")
-OBJDUMP = os.path.join(HOST_BIN, "arm-buildroot-linux-gnueabihf-objdump")
+HOST_BIN = os.environ.get("KORRA_HOST_BIN", "")
+AS = ""
+LD = ""
+OBJCOPY = ""
+OBJDUMP = ""
 
-STOCK_BIN = "/home/ruslan/.hermes/cache/scratch/wd-rescue/fw/mcufw/MCU_STM32F0_Korra_D5_v5.19_20171116.bin"
+STOCK_BIN = os.environ.get("KORRA_STOCK_MCU", "")
 STOCK_SHA256 = "6ff6e9a5234b0b6096775928e2d4ac6aa58729d0282bbbdf00e8d56597ba13bc"
-OUT_BIN = "/tmp/MCU_STM32F0_Korra_D5_v5.19_BatProt.bin"
+OUT_BIN = os.environ.get("KORRA_OUT_MCU", "/tmp/MCU_STM32F0_Korra_D5_v5.19_BatProt.bin")
+
+
+def resolve_tool(name: str, host_bin: str) -> str:
+    if host_bin:
+        cand = os.path.join(host_bin, f"arm-buildroot-linux-gnueabihf-{name}")
+        if os.path.isfile(cand):
+            return cand
+    for prefix in ("arm-buildroot-linux-gnueabihf-", "arm-none-eabi-", "arm-linux-gnueabihf-"):
+        found = shutil.which(prefix + name)
+        if found:
+            return found
+    raise FileNotFoundError(f"ARM toolchain binary not found for '{name}' (set --toolchain-bin or KORRA_HOST_BIN)")
 
 PATCH_BASE = 0x0800CB00
 FINAL_SIZE = 0x0000CD00  # 52,480 bytes (exact 256-byte multiple; well below 0xFC00 config page)
@@ -689,6 +703,22 @@ def verify_emulation(patched_bin: bytes):
 
 
 def main():
+    global AS, LD, OBJCOPY, OBJDUMP, STOCK_BIN, OUT_BIN
+    ap = argparse.ArgumentParser(description="Build & emulate KorraOS Battery Protection STM32F0 MCU patch")
+    ap.add_argument("--stock", default=STOCK_BIN, help="Path to legally obtained stock MCU_STM32F0_Korra_D5_v5.19_20171116.bin (or KORRA_STOCK_MCU)")
+    ap.add_argument("--out", default=OUT_BIN, help="Output patched binary path (default: %(default)s)")
+    ap.add_argument("--toolchain-bin", default=HOST_BIN, help="Directory containing arm-buildroot-linux-gnueabihf-* tools (or KORRA_HOST_BIN)")
+    args = ap.parse_args()
+
+    if not args.stock:
+        ap.error("Provide --stock /path/to/MCU_STM32F0_Korra_D5_v5.19_20171116.bin or set KORRA_STOCK_MCU")
+    STOCK_BIN = args.stock
+    OUT_BIN = args.out
+    AS = resolve_tool("as", args.toolchain_bin)
+    LD = resolve_tool("ld", args.toolchain_bin)
+    OBJCOPY = resolve_tool("objcopy", args.toolchain_bin)
+    OBJDUMP = resolve_tool("objdump", args.toolchain_bin)
+
     stock = open(STOCK_BIN, "rb").read()
     got_sha = hashlib.sha256(stock).hexdigest()
     assert got_sha == STOCK_SHA256, f"Stock MCU hash mismatch: {got_sha}"

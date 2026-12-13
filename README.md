@@ -52,6 +52,9 @@
 - [`TASKS.md`](TASKS.md) — milestone checklist
 - [`TEST_RESULTS.md`](TEST_RESULTS.md) — physical hardware test evidence
 
-## License
+## License & Disclaimer
 
-MIT License for original KorraOS sources and build scripts. Third-party open-source packages retain their respective licenses. Vendor binary kernel modules are not redistributed in this repository; an extraction helper is provided for legally obtained stock firmware.
+- **KorraOS original sources** (`src/korra-*`, `webui/`, `scripts/`, `buildroot-external/`) are licensed under the **MIT License** ([`LICENSE`](LICENSE)).
+- **Third-party open-source packages** bundled in release rootfs images retain their respective licenses (GPL-2.0/3.0, LGPL-2.1, MPL-2.0, Apache-2.0, BSD, MIT). See [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) for the full component list and corresponding source code instructions.
+- **No proprietary vendor files redistributed:** stock WD firmware images, STM32F0 MCU binaries, and proprietary kernel modules (`8811au.ko`, `8189es.ko`, `ufsd.ko`, `jnl.ko`) are **not** distributed in this repository or in release archives. Local helper scripts are provided so device owners can extract/patch files from their own legally obtained stock firmware.
+- **Trademarks:** KorraOS is an independent, unofficial community project and is **not** affiliated with, endorsed by, or sponsored by Western Digital Corporation. *Western Digital*, *WD*, and *My Passport* are registered trademarks of Western Digital Corporation and are used solely to identify hardware compatibility. Flashing custom firmware is done at your own risk and may void any remaining manufacturer warranty.
