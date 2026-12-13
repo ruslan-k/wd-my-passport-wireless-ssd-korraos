@@ -2702,7 +2702,7 @@
           + (t.speed > 0 ? ` · ${fmtBytes(t.speed)}/s` : '')
           + (eta ? ` · ${eta}` : '');
       } else if (t.state === 'ready') {
-        pct = 100;
+        pct = (t.size > 0 && t.done > 0) ? Math.min(100, Math.round((t.done * 100) / t.size)) : 0;
         label = `${tr('Ready in cloud — SSD queue', 'Готово в облаке — очередь SSD')}${t.queue_pos > 0 ? ` #${t.queue_pos}` : ''}`
           + (t.size > 0 ? ` · ${fmtBytes(t.size)}` : '');
       } else if (t.state === 'cloud') {
