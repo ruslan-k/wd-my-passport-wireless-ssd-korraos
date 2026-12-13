@@ -4,4 +4,5 @@ menu "KorraOS packages"
 	source "$BR2_EXTERNAL_KORRAOS_PATH/package/korra-slskd/Config.in"
 	source "$BR2_EXTERNAL_KORRAOS_PATH/package/korra-debridd/Config.in"
 	source "$BR2_EXTERNAL_KORRAOS_PATH/package/korra-mdnsd/Config.in"
+	source "$BR2_EXTERNAL_KORRAOS_PATH/package/korra-sntp/Config.in"
 endmenu

@@ -19,6 +19,11 @@ jobs:
           make -C src/korra-mdnsd all
           python3 tests/test_korra_mdnsd.py
           make -C src/korra-mdnsd clean
+      - name: Build and test korra-sntp (SNTPv4 + TZif2)
+        run: |
+          make -C src/korra-sntp all
+          python3 tests/test_korra_sntp.py
+          make -C src/korra-sntp clean
       - name: Build and test korra-slskd (protocol, security & 20k-file scale benchmark)
         run: |
           make -C src/korra-slskd all

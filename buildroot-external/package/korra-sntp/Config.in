@@ -1,0 +1,5 @@
+config BR2_PACKAGE_KORRA_SNTP
+	bool "korra-sntp"
+	help
+	  KorraOS ultra-lightweight native C SNTPv4 client and RFC 8536 TZif2
+	  /etc/localtime generator for zero-tzdata timezone support.

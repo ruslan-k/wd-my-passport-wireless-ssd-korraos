@@ -1549,6 +1549,49 @@ static void touch_web_activity(void) {
     if (fd >= 0) close(fd);
 }
 
+static void handle_system_time_post(int fd, const char *body) {
+    char action[32] = "";
+    if (!json_get_str(body, "action", action, sizeof(action))) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_action\"}");
+        return;
+    }
+    if (strcmp(action, "sync") == 0) {
+        char *argv[] = { "/usr/sbin/korra-timesync", "sync", NULL };
+        handle_exec_json(fd, argv, "{\"ok\":false,\"error\":\"sync_failed\"}");
+        return;
+    }
+    if (strcmp(action, "config") == 0) {
+        char tz_name[64] = "UTC", tz_posix[64] = "UTC0", ntp_srv[128] = "pool.ntp.org";
+        long ntp_en = 1;
+        (void)json_get_str(body, "tz_name", tz_name, sizeof(tz_name));
+        (void)json_get_str(body, "tz_posix", tz_posix, sizeof(tz_posix));
+        (void)json_get_str(body, "ntp_server", ntp_srv, sizeof(ntp_srv));
+        (void)json_get_int(body, "ntp_enabled", &ntp_en);
+        char *argv[] = { "/usr/sbin/korra-timesync", "config", tz_name, tz_posix, ntp_srv, ntp_en ? "1" : "0", NULL };
+        handle_exec_json(fd, argv, "{\"ok\":false,\"error\":\"time_config_failed\"}");
+        tzset();
+        return;
+    }
+    if (strcmp(action, "set_browser") == 0) {
+        long epoch = 0;
+        char tz_name[64] = "", tz_posix[64] = "";
+        if (!json_get_int(body, "epoch", &epoch) || epoch < 1704067200L) {
+            send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_epoch\"}");
+            return;
+        }
+        (void)json_get_str(body, "tz_name", tz_name, sizeof(tz_name));
+        (void)json_get_str(body, "tz_posix", tz_posix, sizeof(tz_posix));
+        char ep_s[32];
+        snprintf(ep_s, sizeof(ep_s), "%ld", epoch);
+        char *argv[] = { "/usr/sbin/korra-timesync", "set-epoch", ep_s,
+                         tz_name[0] ? tz_name : NULL, tz_posix[0] ? tz_posix : NULL, NULL };
+        handle_exec_json(fd, argv, "{\"ok\":false,\"error\":\"set_epoch_failed\"}");
+        tzset();
+        return;
+    }
+    send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"unknown_action\"}");
+}
+
 static void handle_idle_poweroff(int fd, const char *body) {
     long minutes = -1;
     if (!json_get_int(body, "minutes", &minutes) ||
@@ -4659,6 +4702,11 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_battery_protect(cfd, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/idle-poweroff") == 0) {
         handle_idle_poweroff(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/time") == 0) {
+        char *argv[] = { "/usr/sbin/korra-timesync", "status", NULL };
+        handle_exec_json(cfd, argv, "{\"ok\":true,\"local_time\":\"\",\"utc_time\":\"\",\"tz_abbr\":\"UTC\",\"epoch\":0,\"tz_name\":\"UTC\",\"tz_posix\":\"UTC0\",\"ntp_server\":\"pool.ntp.org\",\"ntp_enabled\":true,\"last_sync_ts\":0,\"last_sync_src\":\"\"}");
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/time") == 0) {
+        handle_system_time_post(cfd, body);
     } else {
         send_json(cfd, 404, "Not Found", "{\"ok\":false,\"error\":\"unknown_endpoint\"}");
     }

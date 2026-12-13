@@ -25,6 +25,10 @@ case "$1" in
         fi
         date -u +"%Y-%m-%dT%H:%M:%SZ" > "${CFG_DIR}/unclean-shutdown"
         sync
+        # Apply persistent timezone (/etc/TZ + /etc/localtime) before daemons start
+        if [ -x /usr/sbin/korra-timesync ]; then
+            /usr/sbin/korra-timesync apply-tz || true
+        fi
         # Persist Dropbear host keys
         rm -rf /etc/dropbear
         ln -s "${CFG_DIR}/dropbear" /etc/dropbear

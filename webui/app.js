@@ -106,6 +106,10 @@
       idle_po_title: 'Battery Idle Auto-Poweroff',
       idle_po_hint: 'Safely unmounts SSD and powers off when running on battery with no active SMB, SSH, Web, Music, Debrid, or Soulseek sessions. Never triggers while on USB power.',
       idle_po_off: 'Disabled', idle_po_15: '15 minutes', idle_po_30: '30 minutes', idle_po_60: '60 minutes', idle_po_120: '2 hours',
+      time_title: 'Date, Time & Timezone',
+      time_hint: 'Syncs via SNTP (UDP 123) with HTTP fallback every 6 hours, or set directly from your browser when offline.',
+      time_tz_lbl: 'Timezone', time_ntp_lbl: 'NTP Server', time_ntp_en_lbl: 'Auto-sync time via NTP / HTTP (every 6h)',
+      btn_time_save: 'Save Time Settings', btn_time_sync: 'Sync Now (NTP)', btn_time_browser: 'Use Browser Time',
       btn_reboot: 'Reboot', btn_poweroff: 'Power Off'
     },
     ru: {
@@ -214,6 +218,10 @@
       idle_po_title: 'Автовыключение по простою на батарее',
       idle_po_hint: 'Безопасно отмонтирует SSD и выключает устройство при работе от батареи без активных сессий (SMB, SSH, Web, музыка, Debrid, Soulseek). Не срабатывает при питании от USB.',
       idle_po_off: 'Выключено', idle_po_15: '15 минут', idle_po_30: '30 минут', idle_po_60: '60 минут', idle_po_120: '2 часа',
+      time_title: 'Дата, время и часовой пояс',
+      time_hint: 'Синхронизируется по SNTP (UDP 123) с резервным HTTP каждые 6 часов, либо задаётся из браузера при работе офлайн.',
+      time_tz_lbl: 'Часовой пояс', time_ntp_lbl: 'NTP-сервер', time_ntp_en_lbl: 'Автосинхронизация времени по NTP / HTTP (каждые 6 ч)',
+      btn_time_save: 'Сохранить время', btn_time_sync: 'Синхронизировать (NTP)', btn_time_browser: 'Взять из браузера',
       btn_reboot: 'Перезагрузить', btn_poweroff: 'Выключить'
     }
   };
@@ -486,7 +494,7 @@
         else if (musicTab === 'tracks') loadMusicTracks(0);
       }
       if (tab === 'books') { refreshBooksStatus(); loadBooks(0); }
-      if (tab === 'system') { refreshMemory(); refreshServices(); refreshSsh(); refreshTls(); refreshSmb(); }
+      if (tab === 'system') { refreshMemory(); refreshServices(); refreshSsh(); refreshTls(); refreshSmb(); refreshTime(); }
     };
   });
 
@@ -604,6 +612,91 @@
       ]);
     } catch (_) {}
   }
+  const KORRA_TZS = [
+    ['UTC', 'UTC0', 'UTC (+00:00)'],
+    ['Europe/London', 'GMT0BST,M3.5.0/1,M10.5.0', 'Europe/London (GMT/BST)'],
+    ['Europe/Berlin', 'CET-1CEST,M3.5.0,M10.5.0/3', 'Europe/Berlin, Paris, Warsaw (CET/CEST)'],
+    ['Europe/Kyiv', 'EET-2EEST,M3.5.0/3,M10.5.0/4', 'Europe/Kyiv, Helsinki, Athens (EET/EEST)'],
+    ['Europe/Moscow', 'MSK-3', 'Europe/Moscow (+03:00)'],
+    ['Europe/Istanbul', 'TRT-3', 'Europe/Istanbul (+03:00)'],
+    ['Asia/Dubai', 'GST-4', 'Asia/Dubai (+04:00)'],
+    ['Asia/Tbilisi', 'GET-4', 'Asia/Tbilisi (+04:00)'],
+    ['Asia/Yerevan', 'AMT-4', 'Asia/Yerevan (+04:00)'],
+    ['Asia/Baku', 'AZT-4', 'Asia/Baku (+04:00)'],
+    ['Europe/Samara', 'SAMT-4', 'Europe/Samara (+04:00)'],
+    ['Asia/Tashkent', 'UZT-5', 'Asia/Tashkent, Yekaterinburg (+05:00)'],
+    ['Asia/Almaty', 'ALMT-5', 'Asia/Almaty (+05:00)'],
+    ['Asia/Kolkata', 'IST-5:30', 'Asia/Kolkata (+05:30)'],
+    ['Asia/Bangkok', 'ICT-7', 'Asia/Bangkok, Novosibirsk (+07:00)'],
+    ['Asia/Singapore', 'SGT-8', 'Asia/Singapore, Hong Kong (+08:00)'],
+    ['Asia/Tokyo', 'JST-9', 'Asia/Tokyo, Seoul (+09:00)'],
+    ['Australia/Sydney', 'AEST-10AEDT,M10.1.0,M4.1.0/3', 'Australia/Sydney (AEST/AEDT)'],
+    ['America/New_York', 'EST5EDT,M3.2.0,M11.1.0', 'America/New_York (EST/EDT)'],
+    ['America/Chicago', 'CST6CDT,M3.2.0,M11.1.0', 'America/Chicago (CST/CDT)'],
+    ['America/Denver', 'MST7MDT,M3.2.0,M11.1.0', 'America/Denver (MST/MDT)'],
+    ['America/Los_Angeles', 'PST8PDT,M3.2.0,M11.1.0', 'America/Los_Angeles (PST/PDT)'],
+    ['UTC-11', 'UTC11', 'UTC-11:00'], ['UTC-10', 'UTC10', 'UTC-10:00'],
+    ['UTC-8', 'UTC8', 'UTC-08:00'], ['UTC-5', 'UTC5', 'UTC-05:00'],
+    ['UTC-3', 'UTC3', 'UTC-03:00'], ['UTC+1', 'UTC-1', 'UTC+01:00'],
+    ['UTC+2', 'UTC-2', 'UTC+02:00'], ['UTC+3', 'UTC-3', 'UTC+03:00'],
+    ['UTC+4', 'UTC-4', 'UTC+04:00'], ['UTC+5', 'UTC-5', 'UTC+05:00'],
+    ['UTC+6', 'UTC-6', 'UTC+06:00'], ['UTC+7', 'UTC-7', 'UTC+07:00'],
+    ['UTC+8', 'UTC-8', 'UTC+08:00'], ['UTC+9', 'UTC-9', 'UTC+09:00'],
+    ['UTC+10', 'UTC-10', 'UTC+10:00'], ['UTC+12', 'UTC-12', 'UTC+12:00'],
+  ];
+  if ($('time-tz')) {
+    KORRA_TZS.forEach(([name, posix, label]) => {
+      const o = document.createElement('option');
+      o.value = name;
+      o.dataset.posix = posix;
+      o.textContent = label;
+      $('time-tz').appendChild(o);
+    });
+  }
+  function browserTzPair() {
+    let iana = '';
+    try { iana = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (_) {}
+    const exact = KORRA_TZS.find((x) => x[0] === iana);
+    if (exact) return { name: exact[0], posix: exact[1] };
+    const offMin = new Date().getTimezoneOffset(); // west-positive, same sign as POSIX TZ!
+    const sign = offMin >= 0 ? '+' : '-';
+    const abs = Math.abs(offMin);
+    const hh = Math.floor(abs / 60), mm = abs % 60;
+    const posix = mm ? `UTC${sign}${hh}:${String(mm).padStart(2, '0')}` : `UTC${sign}${hh}`;
+    const dispSign = offMin <= 0 ? '+' : '-';
+    const name = iana || `UTC${dispSign}${hh}`;
+    return { name, posix };
+  }
+  function renderTime(d) {
+    if (!d || !$('time-detail')) return;
+    const syncSrc = d.last_sync_src
+      ? `${d.last_sync_src}${d.last_sync_ts ? ` (${new Date(d.last_sync_ts * 1000).toLocaleTimeString()})` : ''}`
+      : tr('Not synced since boot', 'Не синхронизировалось после старта');
+    fillKv($('time-detail'), [
+      [tr('Device Local Time', 'Локальное время WD'), `${d.local_time || '—'} ${d.tz_abbr || ''}`.trim(), 'ok-txt'],
+      [tr('UTC Time', 'Время UTC'), d.utc_time || '—', ''],
+      [tr('Timezone', 'Часовой пояс'), `${d.tz_name || 'UTC'} (${d.tz_posix || 'UTC0'})`, ''],
+      [tr('Last Sync', 'Последняя синхронизация'), syncSrc, d.last_sync_src ? 'ok-txt' : ''],
+    ]);
+    if ($('time-tz') && d.tz_name) {
+      let found = false;
+      for (const opt of $('time-tz').options) {
+        if (opt.value === d.tz_name) { $('time-tz').value = d.tz_name; found = true; break; }
+      }
+      if (!found && d.tz_posix) {
+        const o = document.createElement('option');
+        o.value = d.tz_name; o.dataset.posix = d.tz_posix; o.textContent = `${d.tz_name} (${d.tz_posix})`;
+        $('time-tz').appendChild(o);
+        $('time-tz').value = d.tz_name;
+      }
+    }
+    if ($('time-ntp') && d.ntp_server) $('time-ntp').value = d.ntp_server;
+    if ($('time-ntp-en')) $('time-ntp-en').checked = d.ntp_enabled !== false;
+  }
+  async function refreshTime() {
+    try { renderTime(await api('/api/system/time')); } catch (_) {}
+  }
+
   async function refreshServices() {
     try {
       const d = await api('/api/system/services');
@@ -1497,6 +1590,56 @@
         if (res.hardware) renderIdlePoweroff(res.hardware);
       } else {
         $('idle-po-msg').textContent = `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
+      }
+    };
+  }
+  if ($('time-form')) {
+    $('time-form').onsubmit = async (ev) => {
+      ev.preventDefault();
+      const sel = $('time-tz');
+      const opt = sel.options[sel.selectedIndex];
+      const tz_name = sel.value || 'UTC';
+      const tz_posix = (opt && opt.dataset.posix) || 'UTC0';
+      const ntp_server = ($('time-ntp').value || 'pool.ntp.org').trim();
+      const ntp_enabled = $('time-ntp-en').checked ? 1 : 0;
+      $('time-msg').textContent = tr('Saving...', 'Сохранение...');
+      const res = await api('/api/system/time', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'config', tz_name, tz_posix, ntp_server, ntp_enabled }),
+      });
+      if (res && res.ok) {
+        renderTime(res);
+        $('time-msg').textContent = tr('Timezone & NTP settings saved.', 'Настройки времени сохранены.');
+      } else {
+        $('time-msg').textContent = `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
+      }
+    };
+    $('btn-time-sync').onclick = async () => {
+      $('time-msg').textContent = tr('Syncing via NTP...', 'Синхронизация по NTP...');
+      const res = await api('/api/system/time', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'sync' }),
+      });
+      if (res && res.ok) {
+        renderTime(res);
+        $('time-msg').textContent = `${tr('Synced', 'Синхронизировано')} (${res.last_sync_src || 'ok'}).`;
+      } else {
+        $('time-msg').textContent = `${tr('Sync failed', 'Ошибка синхронизации')}: ${(res && res.error) || 'offline'}`;
+      }
+    };
+    $('btn-time-browser').onclick = async () => {
+      const tz = browserTzPair();
+      const epoch = Math.floor(Date.now() / 1000);
+      $('time-msg').textContent = tr('Setting time from browser...', 'Установка времени из браузера...');
+      const res = await api('/api/system/time', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'set_browser', epoch, tz_name: tz.name, tz_posix: tz.posix }),
+      });
+      if (res && res.ok) {
+        renderTime(res);
+        $('time-msg').textContent = `${tr('Set from browser', 'Установлено из браузера')}: ${res.local_time} ${res.tz_abbr}`;
+      } else {
+        $('time-msg').textContent = `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
       }
     };
   }
@@ -2994,7 +3137,7 @@
     localStorage.setItem('korra_lang', lang);
     applyI18n();
     if (!$('app').classList.contains('hidden')) {
-      refreshStorage(); refreshNetwork(); refreshImport(); refreshServices(); refreshTls(); refreshSmb(); refreshSlsk();
+      refreshStorage(); refreshNetwork(); refreshImport(); refreshServices(); refreshTls(); refreshSmb(); refreshTime(); refreshSlsk();
     }
   };
 

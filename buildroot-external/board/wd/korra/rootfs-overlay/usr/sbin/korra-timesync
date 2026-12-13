@@ -1,8 +1,61 @@
 #!/bin/sh
-# Sync system clock from HTTP Date header when no battery-backed RTC / ntpd is available.
-# Ensures GnuTLS HTTPS certificate validity checks succeed after reboot.
+# korra-timesync — Timezone, SNTPv4 (UDP 123) + HTTP Date fallback & Browser time sync
+# Config: /config/korraos/time.conf (0600)
+set -eu
 
-sync_once() {
+CFG_DIR="${KORRA_CFG_DIR:-/config/korraos}"
+CFG_FILE="${CFG_DIR}/time.conf"
+RUN_META="/run/korra-time-sync"
+
+TZ_NAME="UTC"
+TZ_POSIX="UTC0"
+NTP_SERVER="pool.ntp.org"
+NTP_ENABLED="1"
+
+[ -f "$CFG_FILE" ] && . "$CFG_FILE"
+
+j_esc() { printf '%s' "$1" | tr -d '\000-\037\177' | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+s_esc() { printf '%s' "$1" | sed "s/'/'\\\\''/g"; }
+
+save_cfg() {
+    mkdir -p "$CFG_DIR"
+    chmod 0700 "$CFG_DIR"
+    tmp="${CFG_FILE}.tmp.$$"
+    cat > "$tmp" <<EOF
+TZ_NAME='$(s_esc "$TZ_NAME")'
+TZ_POSIX='$(s_esc "$TZ_POSIX")'
+NTP_SERVER='$(s_esc "$NTP_SERVER")'
+NTP_ENABLED='$(s_esc "$NTP_ENABLED")'
+EOF
+    chmod 0600 "$tmp"
+    mv "$tmp" "$CFG_FILE"
+    sync
+}
+
+save_meta() {
+    src="$1"
+    ts="$(date -u +%s 2>/dev/null || echo 0)"
+    printf 'LAST_SYNC_TS=%s\nLAST_SYNC_SRC=%s\n' "$ts" "$src" > "${RUN_META}.tmp"
+    mv "${RUN_META}.tmp" "$RUN_META"
+}
+
+read_meta_key() {
+    key="$1"
+    [ -f "$RUN_META" ] || return 0
+    sed -n "s/^${key}=//p" "$RUN_META" | head -n 1
+}
+
+apply_tz() {
+    tzp="${TZ_POSIX:-UTC0}"
+    printf '%s\n' "$tzp" > /etc/TZ.tmp
+    chmod 0644 /etc/TZ.tmp
+    mv /etc/TZ.tmp /etc/TZ
+    if [ -x /usr/sbin/korra-sntp ]; then
+        /usr/sbin/korra-sntp write-tzif "$tzp" /etc/localtime >/dev/null 2>&1 || true
+    fi
+}
+
+sync_http() {
     for url in "http://connectivitycheck.gstatic.com/generate_204" "http://1.1.1.1/"; do
         hdr="$(curl -sI --max-time 5 "$url" 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="date:" {print $3, $4, $5, $6; exit}')"
         [ -n "$hdr" ] || continue
@@ -18,20 +71,129 @@ sync_once() {
                 }
             }')"
         if [ -n "$iso" ]; then
-            date -u -s "$iso" >/dev/null 2>&1 && return 0
+            if date -u -s "$iso" >/dev/null 2>&1; then
+                save_meta "http"
+                return 0
+            fi
         fi
     done
     return 1
 }
 
-if [ "$1" = "--wait" ]; then
+sync_once() {
+    srv="${NTP_SERVER:-pool.ntp.org}"
+    if [ -x /usr/sbin/korra-sntp ] && [ -n "$srv" ]; then
+        if /usr/sbin/korra-sntp sync "$srv" >/dev/null 2>&1; then
+            save_meta "ntp:${srv}"
+            return 0
+        fi
+    fi
+    sync_http
+}
+
+cmd_status() {
+    export TZ="${TZ_POSIX:-UTC0}"
+    local_t="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '')"
+    tz_abbr="$(date '+%Z' 2>/dev/null || echo 'UTC')"
+    utc_t="$(date -u '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '')"
+    epoch="$(date -u '+%s' 2>/dev/null || echo 0)"
+    ls_ts="$(read_meta_key LAST_SYNC_TS)"
+    [ -n "$ls_ts" ] || ls_ts="0"
+    ls_src="$(read_meta_key LAST_SYNC_SRC)"
+    ntp_en="false"
+    [ "${NTP_ENABLED:-1}" = "1" ] && ntp_en="true"
+    printf '{"ok":true,"local_time":"%s","utc_time":"%s","tz_abbr":"%s","epoch":%s,"tz_name":"%s","tz_posix":"%s","ntp_server":"%s","ntp_enabled":%s,"last_sync_ts":%s,"last_sync_src":"%s"}\n' \
+        "$(j_esc "$local_t")" "$(j_esc "$utc_t")" "$(j_esc "$tz_abbr")" "$epoch" \
+        "$(j_esc "$TZ_NAME")" "$(j_esc "$TZ_POSIX")" "$(j_esc "$NTP_SERVER")" "$ntp_en" \
+        "$ls_ts" "$(j_esc "$ls_src")"
+}
+
+validate_tz_posix() {
+    printf '%s' "$1" | grep -Eq '^[A-Za-z0-9+:,./<>-]{1,64}$'
+}
+
+validate_host() {
+    printf '%s' "$1" | grep -Eq '^[A-Za-z0-9.-]{1,128}$'
+}
+
+cmd_config() {
+    new_name="${1:-UTC}"
+    new_posix="${2:-UTC0}"
+    new_srv="${3:-pool.ntp.org}"
+    new_en="${4:-1}"
+    validate_tz_posix "$new_posix" || { echo '{"ok":false,"error":"invalid_tz"}'; exit 1; }
+    [ -z "$new_srv" ] || validate_host "$new_srv" || { echo '{"ok":false,"error":"invalid_ntp_server"}'; exit 1; }
+    [ -n "$new_srv" ] || new_srv="pool.ntp.org"
+    case "$new_en" in
+        1|true) new_en="1" ;;
+        *) new_en="0" ;;
+    esac
+    TZ_NAME="$(printf '%s' "$new_name" | tr -cd 'A-Za-z0-9/_+-' | cut -c1-64)"
+    [ -n "$TZ_NAME" ] || TZ_NAME="UTC"
+    TZ_POSIX="$new_posix"
+    NTP_SERVER="$new_srv"
+    NTP_ENABLED="$new_en"
+    save_cfg
+    apply_tz
+    cmd_status
+}
+
+cmd_set_epoch() {
+    ep="${1:-}"
+    new_name="${2:-}"
+    new_posix="${3:-}"
+    case "$ep" in
+        ''|*[!0-9]*) echo '{"ok":false,"error":"invalid_epoch"}'; exit 1 ;;
+    esac
+    if [ "$ep" -lt 1704067200 ] || [ "$ep" -gt 4102444800 ]; then
+        echo '{"ok":false,"error":"epoch_out_of_range"}'
+        exit 1
+    fi
+    date -u -s "@${ep}" >/dev/null 2>&1 || { echo '{"ok":false,"error":"date_set_failed"}'; exit 1; }
+    save_meta "browser"
+    if [ -n "$new_posix" ] && validate_tz_posix "$new_posix"; then
+        [ -n "$new_name" ] && TZ_NAME="$(printf '%s' "$new_name" | tr -cd 'A-Za-z0-9/_+-' | cut -c1-64)"
+        TZ_POSIX="$new_posix"
+        save_cfg
+        apply_tz
+    fi
+    cmd_status
+}
+
+case "${1:-sync}" in
+  status)
+    cmd_status
+    ;;
+  apply-tz)
+    apply_tz
+    ;;
+  config)
+    cmd_config "${2:-UTC}" "${3:-UTC0}" "${4:-pool.ntp.org}" "${5:-1}"
+    ;;
+  set-epoch)
+    cmd_set_epoch "${2:-}" "${3:-}" "${4:-}"
+    ;;
+  sync)
+    sync_once || { echo '{"ok":false,"error":"sync_failed"}'; exit 1; }
+    cmd_status
+    ;;
+  cron)
+    [ "${NTP_ENABLED:-1}" = "1" ] || exit 0
+    sync_once >/dev/null 2>&1 || true
+    ;;
+  --wait)
+    apply_tz
+    [ "${NTP_ENABLED:-1}" = "1" ] || exit 0
     i=0
-    while [ "$i" -lt 12 ]; do
+    while [ $i -lt 12 ]; do
         sync_once && exit 0
         sleep 5
         i=$((i + 1))
     done
     exit 1
-fi
-
-sync_once
+    ;;
+  *)
+    echo "Usage: $0 {status|apply-tz|config|set-epoch|sync|cron|--wait}" >&2
+    exit 1
+    ;;
+esac

@@ -846,6 +846,28 @@
           </form>
         </div>
         <div class="card">
+          <div class="card-h" data-i18n="time_title">Date, Time &amp; Timezone</div>
+          <p class="muted" data-i18n="time_hint">Syncs via SNTP (UDP 123) with HTTP fallback every 6 hours, or set directly from your browser when offline.</p>
+          <div id="time-detail" class="kv">Loading...</div>
+          <form id="time-form" style="margin-top:8px">
+            <label class="field">
+              <span data-i18n="time_tz_lbl">Timezone</span>
+              <select id="time-tz" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px"></select>
+            </label>
+            <label class="field">
+              <span data-i18n="time_ntp_lbl">NTP Server</span>
+              <input id="time-ntp" type="text" value="pool.ntp.org" placeholder="pool.ntp.org">
+            </label>
+            <label class="row"><input id="time-ntp-en" type="checkbox" checked> <span data-i18n="time_ntp_en_lbl">Auto-sync time via NTP / HTTP (every 6h)</span></label>
+            <div class="actions" style="margin-top:8px">
+              <button type="submit" class="btn primary sm" data-i18n="btn_time_save">Save Time Settings</button>
+              <button id="btn-time-sync" type="button" class="btn sm" data-i18n="btn_time_sync">Sync Now (NTP)</button>
+              <button id="btn-time-browser" type="button" class="btn sm ghost" data-i18n="btn_time_browser">Use Browser Time</button>
+            </div>
+            <div id="time-msg" class="muted" style="margin-top:6px"></div>
+          </form>
+        </div>
+        <div class="card">
           <div class="card-h" data-i18n="services_title">System Services</div>
           <div id="services-detail" class="kv">Loading...</div>
           <div class="card-h" style="margin-top:12px" data-i18n="idle_po_title">Battery Idle Auto-Poweroff</div>
