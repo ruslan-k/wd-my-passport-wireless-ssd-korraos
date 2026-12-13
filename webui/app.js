@@ -2721,7 +2721,7 @@
         else label = tr('Cancelled', 'Отменено');
       }
       const lDiv = document.createElement('div');
-      lDiv.className = t.state === 'failed' ? 'err-txt' : (t.state === 'completed' ? 'ok-txt' : '');
+      lDiv.className = t.state === 'failed' ? 'err-txt' : (t.state === 'completed' ? 'ok-txt' : (t.state === 'cloud' ? 'cloud-txt' : ''));
       lDiv.style.fontSize = '12.5px';
       lDiv.textContent = label;
       tdP.appendChild(lDiv);
@@ -2729,7 +2729,7 @@
         const bar = document.createElement('div');
         bar.className = 't-bar';
         const fill = document.createElement('div');
-        fill.className = 't-bar-fill' + (t.state === 'completed' ? ' done' : (indet ? ' indet' : ''));
+        fill.className = 't-bar-fill' + (t.state === 'completed' ? ' done' : (t.state === 'cloud' ? ' cloud' : (indet ? ' indet' : '')));
         if (!indet) fill.style.width = `${pct}%`;
         bar.appendChild(fill);
         tdP.appendChild(bar);
