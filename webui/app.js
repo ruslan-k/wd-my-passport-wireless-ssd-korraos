@@ -103,6 +103,9 @@
       btn_backup: 'Download Config Backup (.tar.gz)', ota_file: 'Firmware Image (rootfs.tar.gz)',
       ota_sha: 'Expected SHA-256 (optional)', btn_ota_stage: 'Upload & Stage OTA',
       power_title: 'Device Power Control', power_hint: 'Safe sync + MCU power rail control.',
+      idle_po_title: 'Battery Idle Auto-Poweroff',
+      idle_po_hint: 'Safely unmounts SSD and powers off when running on battery with no active SMB, SSH, Web, Music, Debrid, or Soulseek sessions. Never triggers while on USB power.',
+      idle_po_off: 'Disabled', idle_po_15: '15 minutes', idle_po_30: '30 minutes', idle_po_60: '60 minutes', idle_po_120: '2 hours',
       btn_reboot: 'Reboot', btn_poweroff: 'Power Off'
     },
     ru: {
@@ -208,6 +211,9 @@
       btn_backup: 'Скачать бэкап конфига (.tar.gz)', ota_file: 'Образ прошивки (rootfs.tar.gz)',
       ota_sha: 'Ожидаемый SHA-256 (опционально)', btn_ota_stage: 'Загрузить и подготовить OTA',
       power_title: 'Управление питанием', power_hint: 'Безопасная синхронизация и управление питанием MCU.',
+      idle_po_title: 'Автовыключение по простою на батарее',
+      idle_po_hint: 'Безопасно отмонтирует SSD и выключает устройство при работе от батареи без активных сессий (SMB, SSH, Web, музыка, Debrid, Soulseek). Не срабатывает при питании от USB.',
+      idle_po_off: 'Выключено', idle_po_15: '15 минут', idle_po_30: '30 минут', idle_po_60: '60 минут', idle_po_120: '2 часа',
       btn_reboot: 'Перезагрузить', btn_poweroff: 'Выключить'
     }
   };
@@ -565,6 +571,7 @@
       : tr('Disabled (home Wi-Fi connected)', 'Отключена (подключено к домашней сети)');
     fillKv($('net-status-detail'), [
       [tr('Mode', 'Режим'), modeLabel, d.mode === 'sta' ? 'ok-txt' : ''],
+      [tr('mDNS / Bonjour', 'mDNS / Bonjour'), d.mdns_running ? `https://${d.mdns_host || 'korraos.local'}/` : tr('Stopped', 'Остановлен'), d.mdns_running ? 'ok-txt' : ''],
       [tr('Home Wi-Fi Uplink', 'Домашняя сеть Wi-Fi'), staVal, d.sta_connected ? 'ok-txt' : ''],
       [tr('Home Network IP', 'IP в домашней сети'), staIp, d.sta_connected ? 'ok-txt' : ''],
       [tr('Local Fallback AP', 'Резервная точка доступа'), apStatus, apActive ? '' : 'ok-txt'],
@@ -608,6 +615,7 @@
         [tr('DHCP Server (dnsmasq)', 'DHCP-сервер (dnsmasq)'), d.dnsmasq],
         [tr('SMB3 File Server (smbd)', 'Файловый сервер SMB3 (smbd)'), d.smbd],
         ['Soulseek P2P (korra-slskd)', d.korra_slskd],
+        ['mDNS / Bonjour (korra-mdnsd)', d.korra_mdnsd],
       ];
       fillKv($('services-detail'), names.map(([label, ok]) => [label, ok ? tr('Running', 'Работает') : tr('Stopped', 'Остановлен'), ok ? 'ok-txt' : 'err-txt']));
     } catch (_) {}
@@ -1396,7 +1404,36 @@
     if (res.ok) renderTls(res);
   };
   let batpSyncedOnce = false;
+  let idlePoSyncedOnce = false;
+  function renderIdlePoweroff(hw) {
+    const det = $('idle-po-detail');
+    if (!det) return;
+    const mins = Number(hw.idle_poweroff_min || 0);
+    const idleSec = Number(hw.idle_seconds || 0);
+    const busy = hw.idle_busy_reason || '';
+    const onUsb = !!(hw.charging || hw.ac_present || hw.bat_protect_paused);
+    let stTxt;
+    let stCls = '';
+    if (mins <= 0) {
+      stTxt = tr('Disabled', 'Отключено');
+    } else if (onUsb || busy === 'usb_power') {
+      stTxt = tr(`Armed (${mins} min) — paused on USB power`, `Активно (${mins} мин) — пауза от USB`);
+      stCls = 'ok-txt';
+    } else if (busy) {
+      stTxt = tr(`Armed (${mins} min) — active: ${busy}`, `Активно (${mins} мин) — занято: ${busy}`);
+      stCls = 'ok-txt';
+    } else {
+      const mIdle = Math.floor(idleSec / 60);
+      stTxt = tr(`Battery idle ${mIdle} / ${mins} min`, `Простой от батареи: ${mIdle} / ${mins} мин`);
+    }
+    fillKv(det, [[tr('Auto-Poweroff Status', 'Статус таймера'), stTxt, stCls]]);
+    if (!idlePoSyncedOnce && $('idle-po-min')) {
+      idlePoSyncedOnce = true;
+      $('idle-po-min').value = String(mins);
+    }
+  }
   function renderBatProtect(hw) {
+    renderIdlePoweroff(hw);
     const det = $('batp-detail');
     if (!det) return;
     const sup = !!hw.bat_protect_supported;
@@ -1443,6 +1480,26 @@
       $('batp-msg').textContent = `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
     }
   };
+  if ($('idle-po-form')) {
+    $('idle-po-form').onsubmit = async (ev) => {
+      ev.preventDefault();
+      const minutes = parseInt($('idle-po-min').value, 10) || 0;
+      $('idle-po-msg').textContent = tr('Saving...', 'Сохранение...');
+      const res = await api('/api/system/idle-poweroff', {
+        method: 'POST',
+        body: JSON.stringify({ minutes }),
+      });
+      if (res && res.ok) {
+        $('idle-po-msg').textContent = minutes > 0
+          ? tr(`Saved (${minutes} min).`, `Сохранено (${minutes} мин).`)
+          : tr('Disabled.', 'Выключено.');
+        idlePoSyncedOnce = false;
+        if (res.hardware) renderIdlePoweroff(res.hardware);
+      } else {
+        $('idle-po-msg').textContent = `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
+      }
+    };
+  }
   $('smb-form').onsubmit = async (ev) => {
     ev.preventDefault();
     const res = await api('/api/system/smb', {

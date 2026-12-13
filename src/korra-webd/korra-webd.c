@@ -733,13 +733,14 @@ static bool is_pidfile_alive(const char *pidfile) {
 static void handle_services(int fd) {
     char out[512];
     snprintf(out, sizeof(out),
-        "{\"korra_hwd\":%s,\"korra_webd\":true,\"dropbear\":%s,\"hostapd\":%s,\"dnsmasq\":%s,\"smbd\":%s,\"korra_slskd\":%s}",
+        "{\"korra_hwd\":%s,\"korra_webd\":true,\"dropbear\":%s,\"hostapd\":%s,\"dnsmasq\":%s,\"smbd\":%s,\"korra_slskd\":%s,\"korra_mdnsd\":%s}",
         is_pidfile_alive("/run/korra-hwd.pid") ? "true" : "false",
         is_pidfile_alive("/var/run/dropbear.pid") || is_pidfile_alive("/run/dropbear.pid") ? "true" : "false",
         is_pidfile_alive("/run/hostapd-5g.pid") || is_pidfile_alive("/run/hostapd-2g.pid") || is_pidfile_alive("/run/hostapd.pid") ? "true" : "false",
         is_pidfile_alive("/run/dnsmasq.pid") ? "true" : "false",
         is_pidfile_alive("/run/samba/smbd.pid") || is_pidfile_alive("/var/run/smbd.pid") ? "true" : "false",
-        is_pidfile_alive("/run/korra-slskd.pid") ? "true" : "false");
+        is_pidfile_alive("/run/korra-slskd.pid") ? "true" : "false",
+        is_pidfile_alive("/run/korra-mdnsd.pid") ? "true" : "false");
     send_json(fd, 200, "OK", out);
 }
 
@@ -1537,6 +1538,36 @@ static void handle_storage_fsck(int fd, const char *body) {
     } else {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_action\"}");
     }
+}
+
+static void touch_web_activity(void) {
+    static time_t last_touch = 0;
+    time_t now = time(NULL);
+    if (now - last_touch < 10 && now >= last_touch) return;
+    last_touch = now;
+    int fd = open("/run/korra-web-activity", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (fd >= 0) close(fd);
+}
+
+static void handle_idle_poweroff(int fd, const char *body) {
+    long minutes = -1;
+    if (!json_get_int(body, "minutes", &minutes) ||
+        !(minutes == 0 || (minutes >= 5 && minutes <= 720))) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_minutes\"}");
+        return;
+    }
+    char cmd[64], resp[256] = "";
+    snprintf(cmd, sizeof(cmd), "idle_poweroff %ld\n", minutes);
+    if (!send_hwd_cmd(cmd, resp, sizeof(resp)) || strstr(resp, "\"ok\":true") == NULL) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"hwd_failed\"}");
+        return;
+    }
+    char hw[1024] = "{}";
+    read_file_str("/run/korra-hwd.json", hw, sizeof(hw), "{}");
+    if (hw[0] != '{') snprintf(hw, sizeof(hw), "{}");
+    char out[1280];
+    snprintf(out, sizeof(out), "{\"ok\":true,\"minutes\":%ld,\"hardware\":%s}", minutes, hw);
+    send_json(fd, 200, "OK", out);
 }
 
 static void handle_battery_protect(int fd, const char *body) {
@@ -4458,6 +4489,9 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         send_json(cfd, 401, "Unauthorized", "{\"ok\":false,\"error\":\"auth_required\"}");
         return;
     }
+    if (strcmp(target, "/api/system/overview") != 0 && strcmp(target, "/api/system/services") != 0) {
+        touch_web_activity();
+    }
 
     if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/overview") == 0) {
         handle_overview(cfd);
@@ -4623,6 +4657,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_power(cfd, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/battery-protect") == 0) {
         handle_battery_protect(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/idle-poweroff") == 0) {
+        handle_idle_poweroff(cfd, body);
     } else {
         send_json(cfd, 404, "Not Found", "{\"ok\":false,\"error\":\"unknown_endpoint\"}");
     }

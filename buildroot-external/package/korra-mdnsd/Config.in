@@ -1,0 +1,5 @@
+config BR2_PACKAGE_KORRA_MDNSD
+	bool "korra-mdnsd"
+	help
+	  KorraOS ultra-lightweight native C mDNS / Bonjour responder
+	  advertising korraos.local and DNS-SD services (HTTPS, HTTP, SSH, SFTP, SMB).

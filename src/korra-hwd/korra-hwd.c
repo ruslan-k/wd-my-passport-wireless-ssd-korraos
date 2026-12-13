@@ -82,6 +82,9 @@ typedef struct {
     bool     bat_protect_supported;
     int      bat_protect_mode;
     bool     bat_protect_paused;
+    int      idle_poweroff_min;
+    int      idle_seconds;
+    char     idle_busy_reason[32];
     char     last_event[64];
     time_t   updated_at;
 } korra_hw_state_t;
@@ -251,6 +254,39 @@ size_t korra_mcu_parse_rx(korra_hw_state_t *st, const korra_hw_ops_t *ops,
     return pos;
 }
 
+static bool idle_poweroff_valid(int m) {
+    return (m == 0 || (m >= 5 && m <= 720));
+}
+
+bool korra_idle_step(korra_hw_state_t *st, const korra_hw_ops_t *ops,
+                     int elapsed_sec, const char *active_reason) {
+    if (st->charging || st->ac_present || st->bat_protect_paused || st->battery_percent < 0) {
+        st->idle_seconds = 0;
+        snprintf(st->idle_busy_reason, sizeof(st->idle_busy_reason), "usb_power");
+        return false;
+    }
+    if (active_reason && active_reason[0]) {
+        st->idle_seconds = 0;
+        snprintf(st->idle_busy_reason, sizeof(st->idle_busy_reason), "%s", active_reason);
+        return false;
+    }
+    st->idle_busy_reason[0] = '\0';
+    if (st->idle_poweroff_min <= 0) {
+        st->idle_seconds = 0;
+        return false;
+    }
+    if (elapsed_sec > 0) {
+        st->idle_seconds += elapsed_sec;
+    }
+    if (!st->shutdown_requested && st->idle_seconds >= st->idle_poweroff_min * 60) {
+        st->shutdown_requested = true;
+        snprintf(st->last_event, sizeof(st->last_event), "idle_poweroff");
+        if (ops && ops->on_event) ops->on_event(ops->ctx, "idle_poweroff", st);
+        return true;
+    }
+    return false;
+}
+
 int korra_hw_state_to_json(const korra_hw_state_t *st, char *out, size_t out_sz) {
     return snprintf(
         out, out_sz,
@@ -259,6 +295,7 @@ int korra_hw_state_to_json(const korra_hw_state_t *st, char *out, size_t out_sz)
         "\"chemical_id\":\"%s\",\"temp_c\":[%d,%d,%d,%d],"
         "\"das_locked\":%s,\"overheat_warn\":%s,"
         "\"bat_protect_supported\":%s,\"bat_protect_mode\":%d,\"bat_protect_paused\":%s,"
+        "\"idle_poweroff_min\":%d,\"idle_seconds\":%d,\"idle_busy_reason\":\"%s\","
         "\"last_event\":\"%s\",\"updated_at\":%lld}\n",
         st->mcu_version,
         st->battery_percent,
@@ -273,6 +310,9 @@ int korra_hw_state_to_json(const korra_hw_state_t *st, char *out, size_t out_sz)
         st->bat_protect_supported ? "true" : "false",
         st->bat_protect_mode,
         st->bat_protect_paused ? "true" : "false",
+        st->idle_poweroff_min,
+        st->idle_seconds,
+        st->idle_busy_reason,
         st->last_event,
         (long long)st->updated_at
     );
@@ -353,7 +393,7 @@ static void safe_write_str(int fd, const char *s, size_t len) {
 
 static void write_state_file(const char *path, const korra_hw_state_t *st) {
     char tmp[256];
-    char json[512];
+    char json[1024];
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     int n = korra_hw_state_to_json(st, json, sizeof(json));
     if (n <= 0) return;
@@ -389,6 +429,7 @@ static void dispatch_hw_event(void *ctx, const char *event, const korra_hw_state
         strcmp(event, "battery_critical") == 0 ||
         strcmp(event, "overheat_critical") == 0 ||
         strcmp(event, "battery_overheat") == 0 ||
+        strcmp(event, "idle_poweroff") == 0 ||
         strcmp(event, "switch_to_das") == 0) {
         int mfd = open("/run/korra-poweroff", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
         if (mfd >= 0) close(mfd);
@@ -451,29 +492,32 @@ static bool bat_protect_mode_valid(int m) {
     return (m == 0 || m == 1 || m == 2 || (m >= 50 && m <= 99));
 }
 
-static int load_bat_protect_cfg(void) {
+static void load_power_cfg(int *bp_mode, int *idle_min) {
+    *bp_mode = 0;
+    *idle_min = 0;
     FILE *f = fopen(KORRA_POWER_CONF, "r");
-    if (!f) return 0;
+    if (!f) return;
     char line[128];
-    int mode = 0;
     while (fgets(line, sizeof(line), f)) {
         if (strncmp(line, "BAT_PROTECT_MODE=", 17) == 0) {
             int v = atoi(line + 17);
-            if (bat_protect_mode_valid(v)) mode = v;
+            if (bat_protect_mode_valid(v)) *bp_mode = v;
+        } else if (strncmp(line, "IDLE_POWEROFF_MIN=", 18) == 0) {
+            int v = atoi(line + 18);
+            if (idle_poweroff_valid(v)) *idle_min = v;
         }
     }
     fclose(f);
-    return mode;
 }
 
-static void save_bat_protect_cfg(int mode) {
+static void save_power_cfg(int bp_mode, int idle_min) {
     mkdir("/config/korraos", 0700);
     char tmp[128];
     snprintf(tmp, sizeof(tmp), "%s.tmp", KORRA_POWER_CONF);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (fd < 0) return;
-    char buf[64];
-    int n = snprintf(buf, sizeof(buf), "BAT_PROTECT_MODE=%d\n", mode);
+    char buf[128];
+    int n = snprintf(buf, sizeof(buf), "BAT_PROTECT_MODE=%d\nIDLE_POWEROFF_MIN=%d\n", bp_mode, idle_min);
     if (n > 0) safe_write_str(fd, buf, (size_t)n);
     fsync(fd);
     close(fd);
@@ -481,14 +525,122 @@ static void save_bat_protect_cfg(int mode) {
     chmod(KORRA_POWER_CONF, 0600);
 }
 
-static void handle_client_cmd(int cfd, korra_hw_state_t *st, const korra_hw_ops_t *ops) {
+static int query_unix_sock(const char *path, const char *cmd, char *out, size_t out_sz) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un sun;
+    memset(&sun, 0, sizeof(sun));
+    sun.sun_family = AF_UNIX;
+    strncpy(sun.sun_path, path, sizeof(sun.sun_path) - 1);
+    if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0 && errno != EINPROGRESS) {
+        close(fd);
+        return -1;
+    }
+    struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+    if (poll(&pfd, 1, 150) <= 0) { close(fd); return -1; }
+    size_t clen = strlen(cmd);
+    if (write(fd, cmd, clen) != (ssize_t)clen) { close(fd); return -1; }
+    size_t got = 0;
+    pfd.events = POLLIN;
+    while (got + 1 < out_sz && poll(&pfd, 1, 150) > 0) {
+        ssize_t n = read(fd, out + got, out_sz - 1 - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    out[got] = '\0';
+    close(fd);
+    return (int)got;
+}
+
+static bool check_proc_tcp_active(const char *path, char *reason, size_t rsz) {
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    char line[256];
+    if (!fgets(line, sizeof(line), f)) { fclose(f); return false; } /* skip header */
+    bool found = false;
+    while (fgets(line, sizeof(line), f)) {
+        unsigned int lport = 0, st = 0;
+        char laddr[64], raddr[64];
+        if (sscanf(line, " %*d: %63[^:]:%x %63[^ ] %x", laddr, &lport, raddr, &st) == 4) {
+            if (st != 0x01) continue; /* TCP_ESTABLISHED only */
+            if (lport == 445) { snprintf(reason, rsz, "smb"); found = true; break; }
+            if (lport == 22)  { snprintf(reason, rsz, "ssh"); found = true; break; }
+            if (lport == 443 || lport == 80) { snprintf(reason, rsz, "web"); found = true; break; }
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+static void detect_system_activity(char *reason, size_t rsz) {
+    reason[0] = '\0';
+    if (check_proc_tcp_active("/proc/net/tcp", reason, rsz)) return;
+    if (check_proc_tcp_active("/proc/net/tcp6", reason, rsz)) return;
+
+    /* Recent Web UI / Music stream / OPDS activity */
+    struct stat wst;
+    if (stat("/run/korra-web-activity", &wst) == 0) {
+        time_t now = time(NULL);
+        if (now >= wst.st_mtime && (now - wst.st_mtime) < 90) {
+            snprintf(reason, rsz, "web");
+            return;
+        }
+    }
+
+    /* Active EXT4 fsck */
+    FILE *ff = fopen("/run/korra-fsck/running.pid", "r");
+    if (ff) {
+        long pid = 0;
+        if (fscanf(ff, "%ld", &pid) == 1 && pid > 1 && kill((pid_t)pid, 0) == 0) {
+            fclose(ff);
+            snprintf(reason, rsz, "fsck");
+            return;
+        }
+        fclose(ff);
+    }
+
+    /* Active SD/USB import */
+    FILE *fi = fopen("/run/korra-import.json", "r");
+    if (fi) {
+        char ibuf[512];
+        size_t n = fread(ibuf, 1, sizeof(ibuf) - 1, fi);
+        ibuf[n] = '\0';
+        fclose(fi);
+        if (strstr(ibuf, "\"running\"") != NULL) {
+            snprintf(reason, rsz, "import");
+            return;
+        }
+    }
+
+    /* Active Debrid tasks */
+    char qbuf[4096];
+    if (query_unix_sock("/run/korra-debridd.sock", "status\n", qbuf, sizeof(qbuf)) > 0) {
+        const char *p = strstr(qbuf, "\"active_tasks\":");
+        if (p && atoi(p + 15) > 0) {
+            snprintf(reason, rsz, "debrid");
+            return;
+        }
+    }
+
+    /* Active Soulseek downloads/uploads */
+    if (query_unix_sock("/run/korra-slskd.sock", "transfers\n", qbuf, sizeof(qbuf)) > 0) {
+        if (strstr(qbuf, "\"state\":\"active\"") != NULL ||
+            strstr(qbuf, "\"state\":\"connecting\"") != NULL ||
+            strstr(qbuf, "\"state\":\"queued\"") != NULL) {
+            snprintf(reason, rsz, "soulseek");
+            return;
+        }
+    }
+}
+
+static void handle_client_cmd(int cfd, korra_hw_state_t *st, const korra_hw_ops_t *ops, const char *state_path) {
     char req[128];
     ssize_t n = read(cfd, req, sizeof(req) - 1);
     if (n <= 0) return;
     req[n] = '\0';
     while (n > 0 && (req[n - 1] == '\n' || req[n - 1] == '\r')) req[--n] = '\0';
 
-    char resp[512];
+    char resp[1024];
     if (strcmp(req, "status") == 0) {
         int r = korra_hw_state_to_json(st, resp, sizeof(resp));
         if (r > 0) safe_write_str(cfd, resp, (size_t)r);
@@ -526,17 +678,30 @@ static void handle_client_cmd(int cfd, korra_hw_state_t *st, const korra_hw_ops_
             safe_write_str(cfd, "{\"ok\":false,\"error\":\"invalid_mode\"}\n", 36);
             return;
         }
-        save_bat_protect_cfg(m);
+        save_power_cfg(m, st->idle_poweroff_min);
         int rc = korra_mcu_send_cmd(ops, MCU_CMD_BAT_PROTECT_SET, (uint8_t)m);
         if (rc == 0) {
             st->bat_protect_mode = m;
             if (m == 0) st->bat_protect_paused = false;
         }
+        write_state_file(state_path, st);
         snprintf(resp, sizeof(resp), "{\"ok\":%s,\"mode\":%d}\n", rc == 0 ? "true" : "false", m);
         safe_write_str(cfd, resp, strlen(resp));
     } else if (strcmp(req, "bat_protect_status") == 0) {
         (void)korra_mcu_send_cmd(ops, MCU_CMD_BAT_PROTECT_GET, 0);
         safe_write_str(cfd, "{\"ok\":true}\n", 12);
+    } else if (strncmp(req, "idle_poweroff ", 14) == 0) {
+        int m = atoi(req + 14);
+        if (!idle_poweroff_valid(m)) {
+            safe_write_str(cfd, "{\"ok\":false,\"error\":\"invalid_minutes\"}\n", 39);
+            return;
+        }
+        st->idle_poweroff_min = m;
+        st->idle_seconds = 0;
+        save_power_cfg(st->bat_protect_mode, m);
+        write_state_file(state_path, st);
+        snprintf(resp, sizeof(resp), "{\"ok\":true,\"minutes\":%d}\n", m);
+        safe_write_str(cfd, resp, strlen(resp));
     } else {
         safe_write_str(cfd, "{\"ok\":false,\"error\":\"unknown_cmd\"}\n", 35);
     }
@@ -606,9 +771,15 @@ int main(int argc, char **argv) {
 
     uint8_t rxbuf[256];
     size_t rxlen = 0;
-    int init_probe_step = 0; /* 0: version, 1: battery, 2: cycles, 3: chem_id, 4: bat_protect, 5+: 60s poll */
-    int saved_bp_mode = load_bat_protect_cfg();
+    int init_probe_step = 0; /* 0: version, 1: battery, 2: cycles, 3: chem_id, 4: bat_protect, 5+: steady */
+    int saved_bp_mode = 0, saved_idle_min = 0;
+    load_power_cfg(&saved_bp_mode, &saved_idle_min);
+    st.bat_protect_mode = saved_bp_mode;
+    st.idle_poweroff_min = saved_idle_min;
+    write_state_file(state_path, &st);
     time_t last_sd_btn = 0;
+    time_t last_mcu_poll = time(NULL);
+    time_t last_idle_check = time(NULL);
 
     while (g_running) {
         if (g_sd_btn_irq) {
@@ -618,6 +789,7 @@ int main(int argc, char **argv) {
             if (pressed != 0 && (now - last_sd_btn >= 2)) {
                 last_sd_btn = now;
                 st.updated_at = now;
+                st.idle_seconds = 0;
                 snprintf(st.last_event, sizeof(st.last_event), "sd_copy_button");
                 write_state_file(state_path, &st);
                 dispatch_hw_event(&g_uart_fd, "sd_copy_button", &st);
@@ -626,6 +798,7 @@ int main(int argc, char **argv) {
         if (g_pwr_btn_irq) {
             g_pwr_btn_irq = 0;
             st.updated_at = time(NULL);
+            st.idle_seconds = 0;
             snprintf(st.last_event, sizeof(st.last_event), "power_button_gpio");
             write_state_file(state_path, &st);
         }
@@ -643,13 +816,14 @@ int main(int argc, char **argv) {
             nfds++;
         }
 
-        int timeout_ms = (init_probe_step < 5) ? 1500 : 60000;
+        int timeout_ms = (init_probe_step < 5) ? 1500 : 15000;
         int rc = poll(pfds, (nfds_t)nfds, timeout_ms);
         if (rc < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (rc == 0) {
+        time_t now = time(NULL);
+        if (rc == 0 && init_probe_step < 5) {
             if (g_uart_fd >= 0) {
                 if (init_probe_step == 0 && strcmp(st.mcu_version, "unknown") == 0) {
                     korra_mcu_send_cmd(&ops, MCU_CMD_GET_VERSION, 0);
@@ -669,13 +843,8 @@ int main(int argc, char **argv) {
                     else
                         korra_mcu_send_cmd(&ops, MCU_CMD_BAT_PROTECT_GET, 0);
                     init_probe_step = 5;
-                } else {
-                    /* Low-frequency 60s refresh only */
-                    korra_mcu_send_cmd(&ops, MCU_CMD_GET_BATTERY, 0);
-                    if (st.bat_protect_supported) {
-                        usleep(60000);
-                        korra_mcu_send_cmd(&ops, MCU_CMD_BAT_PROTECT_GET, 0);
-                    }
+                    last_mcu_poll = now;
+                    last_idle_check = now;
                 }
             } else {
                 init_probe_step = 5;
@@ -685,7 +854,7 @@ int main(int argc, char **argv) {
         if (pfds[0].revents & POLLIN) {
             int cfd = accept(sock_fd, NULL, NULL);
             if (cfd >= 0) {
-                handle_client_cmd(cfd, &st, &ops);
+                handle_client_cmd(cfd, &st, &ops, state_path);
                 close(cfd);
             }
         }
@@ -700,6 +869,27 @@ int main(int argc, char **argv) {
                     write_state_file(state_path, &st);
                 }
                 if (rxlen == sizeof(rxbuf)) rxlen = 0; /* resync */
+            }
+        }
+        if (init_probe_step >= 5) {
+            if (now - last_mcu_poll >= 60) {
+                last_mcu_poll = now;
+                if (g_uart_fd >= 0) {
+                    korra_mcu_send_cmd(&ops, MCU_CMD_GET_BATTERY, 0);
+                    if (st.bat_protect_supported) {
+                        usleep(60000);
+                        korra_mcu_send_cmd(&ops, MCU_CMD_BAT_PROTECT_GET, 0);
+                    }
+                }
+            }
+            if (now - last_idle_check >= 30 || now < last_idle_check) {
+                int elapsed = (int)(now - last_idle_check);
+                if (elapsed < 0 || elapsed > 300) elapsed = 30; /* guard against NTP cold-boot clock jump */
+                last_idle_check = now;
+                char reason[32];
+                detect_system_activity(reason, sizeof(reason));
+                korra_idle_step(&st, &ops, elapsed, reason);
+                write_state_file(state_path, &st);
             }
         }
     }

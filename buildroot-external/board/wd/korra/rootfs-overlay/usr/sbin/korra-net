@@ -295,10 +295,14 @@ cmd_status() {
     elif [ "$ap_act" = "true" ]; then
         eff_mode="ap"
     fi
+    mdns_run="false"
+    is_pid_alive /run/korra-mdnsd.pid && mdns_run="true"
+    mdns_host="$(tr -d ' \r\n' < /etc/hostname 2>/dev/null || echo korraos)"
+    [ -n "$mdns_host" ] || mdns_host="korraos"
     j_esc() { printf '%s' "$1" | tr -d '\000-\037\177' | sed 's/\\/\\\\/g; s/"/\\"/g'; }
-    printf '{"ok":true,"mode":"%s","ap_ssid":"%s","ap_band":"%s","ap_ip":"%s","ap_active":%s,"ap_auto_off":%s,"sta_ssid":"%s","sta_band":"%s","sta_iface":"%s","sta_ip":"%s","sta_connected":%s,"clients":%s,"interfaces":"%s"}\n' \
+    printf '{"ok":true,"mode":"%s","ap_ssid":"%s","ap_band":"%s","ap_ip":"%s","ap_active":%s,"ap_auto_off":%s,"mdns_host":"%s.local","mdns_running":%s,"sta_ssid":"%s","sta_band":"%s","sta_iface":"%s","sta_ip":"%s","sta_connected":%s,"clients":%s,"interfaces":"%s"}\n' \
         "$(j_esc "$eff_mode")" "$(j_esc "$AP_SSID")" "$(j_esc "$AP_BAND")" "$(j_esc "$AP_IP")" \
-        "$ap_act" "$ap_auto" \
+        "$ap_act" "$ap_auto" "$(j_esc "$mdns_host")" "$mdns_run" \
         "$(j_esc "$STA_SSID")" "$(j_esc "${STA_BAND:-5g}")" "$(j_esc "$sta_if")" "$(j_esc "$sta_ip")" \
         "$sta_conn" "$clients" "$(j_esc "$ifaces")"
 }

@@ -81,14 +81,37 @@ int main(void) {
     assert(korra_mcu_send_cmd(&ops, MCU_CMD_BAT_PROTECT_GET, 0) == 0);
 
     /* 7. JSON serialization sanity */
-    char json[512];
+    char json[1024];
     int jn = korra_hw_state_to_json(&st, json, sizeof(json));
     assert(jn > 0 && strstr(json, "\"mcu_version\":\"5.19\"") != NULL);
     assert(strstr(json, "\"battery_mv\":4120") != NULL);
     assert(strstr(json, "\"bat_protect_supported\":true") != NULL);
     assert(strstr(json, "\"bat_protect_mode\":2") != NULL);
     assert(strstr(json, "\"bat_protect_paused\":true") != NULL);
+    assert(strstr(json, "\"idle_poweroff_min\":0") != NULL);
 
-    printf("test_korra_hwd: ALL 7 TEST GROUPS PASSED!\n");
+    /* 8. Battery idle auto-poweroff state machine & USB/Battery-Protect guard */
+    assert(idle_poweroff_valid(0) && idle_poweroff_valid(15) && idle_poweroff_valid(720));
+    assert(!idle_poweroff_valid(-1) && !idle_poweroff_valid(4) && !idle_poweroff_valid(721));
+    st.shutdown_requested = false;
+    st.idle_poweroff_min = 15; /* 900s */
+    st.battery_percent = 80;
+    /* 8a. USB plugged via bat_protect_paused must NEVER count idle */
+    st.charging = false; st.ac_present = false; st.bat_protect_paused = true;
+    assert(korra_idle_step(&st, &ops, 1200, "") == false);
+    assert(st.idle_seconds == 0 && strcmp(st.idle_busy_reason, "usb_power") == 0);
+    /* 8b. On battery, active SMB resets idle counter */
+    st.bat_protect_paused = false;
+    assert(korra_idle_step(&st, &ops, 600, "") == false);
+    assert(st.idle_seconds == 600 && st.idle_busy_reason[0] == '\0');
+    assert(korra_idle_step(&st, &ops, 30, "smb") == false);
+    assert(st.idle_seconds == 0 && strcmp(st.idle_busy_reason, "smb") == 0);
+    /* 8c. On battery, reaching threshold triggers idle_poweroff */
+    int ev_before = m.event_count;
+    assert(korra_idle_step(&st, &ops, 870, "") == false && st.idle_seconds == 870);
+    assert(korra_idle_step(&st, &ops, 30, "") == true && st.shutdown_requested == true);
+    assert(m.event_count == ev_before + 1 && strcmp(m.events[ev_before], "idle_poweroff") == 0);
+
+    printf("test_korra_hwd: ALL 8 TEST GROUPS PASSED!\n");
     return 0;
 }

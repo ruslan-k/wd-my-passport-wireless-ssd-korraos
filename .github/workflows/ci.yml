@@ -14,6 +14,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libgnutls28-dev zlib1g-dev pkg-config
       - name: Build and test korra-hwd
         run: make -C src/korra-hwd test all clean
+      - name: Build and test korra-mdnsd (mDNS / Bonjour responder)
+        run: |
+          make -C src/korra-mdnsd all
+          python3 tests/test_korra_mdnsd.py
+          make -C src/korra-mdnsd clean
       - name: Build and test korra-slskd (protocol, security & 20k-file scale benchmark)
         run: |
           make -C src/korra-slskd all

@@ -848,6 +848,20 @@
         <div class="card">
           <div class="card-h" data-i18n="services_title">System Services</div>
           <div id="services-detail" class="kv">Loading...</div>
+          <div class="card-h" style="margin-top:12px" data-i18n="idle_po_title">Battery Idle Auto-Poweroff</div>
+          <p class="muted" style="margin:2px 0 8px;font-size:12.5px" data-i18n="idle_po_hint">Safely unmounts SSD and powers off when running on battery with no active SMB, SSH, Web, Music, Debrid, or Soulseek sessions. Never triggers while on USB power.</p>
+          <div id="idle-po-detail" class="kv" style="margin-bottom:8px">—</div>
+          <form id="idle-po-form" class="actions" style="align-items:center;margin-bottom:10px">
+            <select id="idle-po-min" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+              <option value="0" data-i18n="idle_po_off">Disabled</option>
+              <option value="15" data-i18n="idle_po_15">15 minutes</option>
+              <option value="30" data-i18n="idle_po_30">30 minutes</option>
+              <option value="60" data-i18n="idle_po_60">60 minutes</option>
+              <option value="120" data-i18n="idle_po_120">2 hours</option>
+            </select>
+            <button type="submit" class="btn primary sm" data-i18n="btn_apply">Apply</button>
+            <span id="idle-po-msg" class="muted"></span>
+          </form>
           <div class="card-h" style="margin-top:12px" data-i18n="power_title">Device Power Control</div>
           <p class="muted" data-i18n="power_hint">Safe sync + MCU power rail control.</p>
           <div class="actions">
