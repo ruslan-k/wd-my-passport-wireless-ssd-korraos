@@ -57,6 +57,9 @@ body { margin: 0; font: 14px/1.45 system-ui, -apple-system, sans-serif; backgrou
 .tbl th { font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 600; }
 .tbl tr:last-child td { border-bottom: 0; }
 .tbl a { color: var(--accent); text-decoration: none; cursor: pointer; }
+.tbl td .actions { display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 5px; white-space: nowrap; }
+.tbl td .actions .btn.sm { padding: 5px 9px; min-width: 30px; }
+.tbl td:has(> .actions) { width: 1%; white-space: nowrap; }
 .mono { font-family: ui-monospace, monospace; font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; overflow-x: auto; margin: 0; }
 .kv { display: flex; flex-direction: column; gap: 6px; font-size: 13px; margin-top: 2px; }
 .kv-row { display: flex; justify-content: space-between; align-items: baseline; gap: 14px; padding: 7px 0; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
