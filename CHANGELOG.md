@@ -2,6 +2,21 @@
 
 All notable changes to KorraOS are documented here.
 
+## [1.0.11] — 2026-12-13 (SNTPv4 + Zero-TZData Timezones & FileBrowser Quantum-Style Files Manager)
+
+### Added
+- **Date, Time, Timezone & SNTPv4 Sync (`korra-sntp` + `korra-timesync` + `/api/system/time`):**
+  - Added native C `korra-sntp` (`9.4 KiB` ARMv7 binary, zero dependencies): RFC 4330 SNTPv4 client (UDP 123, stratum/epoch validation) + RFC 8536 TZif v2 `/etc/localtime` generator (`~130 B`, supporting both fixed offsets and DST transitions natively in glibc without installing `tzdata`).
+  - Persistent `0600` `/config/korraos/time.conf` auto-applied early in `S10korra-config`, `/etc/profile.d/korra-tz.sh` for interactive SSH/MC shells, and automatic 6-hour sync via `/etc/cron/crontabs/root` (SNTP with HTTP `Date:` fallback).
+  - Added **Date, Time & Timezone** card in the **System** tab (EN/RU) with live local/UTC clock, timezone picker (cities + `UTC-11..UTC+12`), NTP server config, **Sync Now (NTP)**, and **Use Browser Time** for offline travel.
+  - Added `tests/test_korra_sntp.py` (4/4 unit tests wired into CI).
+- **FileBrowser Quantum-Style Files Manager (`korra-webd` + Web UI, steady `VmRSS ~2.0 MiB`):**
+  - 3-zone header with clickable breadcrumbs (`🏠 / ...`), scroll-position memory per folder, `List (☰)` / `Grid (⊞)` view toggle (with lazy photo thumbnails), sortable columns (`Name`, `Size`, `Modified`), and keyboard shortcuts (`/`, `Backspace`, `Esc`, `Delete`, `←/→`, `Ctrl+S`).
+  - Fast bounded recursive search (`GET /api/files/search`, 2s cap, max 200 results, symlink-safe) with type filters (*All / Folders / Photos / Audio / Video / Docs / Archives*).
+  - Multi-selection (checkboxes + `Shift+Click` range) with contextual action bar (**Rename**, **Copy** via `POST /api/files/copy`, **Cut**, **Paste** with confirmation & overwrite protection, **Info / Folder Size** via `GET /api/files/stat`, **Download**, recursive **Delete**) plus **Drag & Drop** multi-file upload with live progress bar.
+  - Built-in **Preview Modal & Text Editor** (`GET /api/files/raw` with `fork()` + HTTP `Range` / `206 Partial Content`, `POST /api/files/write` atomic save up to `512 KiB`): photo gallery (`←/→`), HTML5 video/audio, PDF viewer (`X-Frame-Options: SAMEORIGIN`), and text/config editor (`.html`/`.svg`/`.js` forced to `text/plain` against XSS).
+  - Expanded `tests/test_korra_webd.py` with Test `6b` verifying search, `Range 206`, `.svg` XSS guard, atomic text save, copy/copy-into-self guard, recursive folder stat, and recursive delete.
+
 ## [1.0.10] — 2026-12-13 (Native C mDNS / Bonjour `korraos.local` & Battery Idle Auto-Poweroff)
 
 ### Added
