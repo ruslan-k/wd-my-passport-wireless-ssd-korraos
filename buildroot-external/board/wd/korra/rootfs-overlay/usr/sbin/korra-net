@@ -106,14 +106,32 @@ EOF
     chmod 0600 "$conf"
 }
 
+tune_wifi_rps() {
+    [ -w /proc/sys/net/core/rps_sock_flow_entries ] && echo 2048 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || true
+    for q in /sys/class/net/wlan*/queues/rx-*; do
+        [ -d "$q" ] || continue
+        [ -w "$q/rps_cpus" ] && echo 2 > "$q/rps_cpus" 2>/dev/null || true
+        [ -w "$q/rps_flow_cnt" ] && echo 512 > "$q/rps_flow_cnt" 2>/dev/null || true
+    done
+}
+
 stop_ap_only() {
-    for pf in /run/dnsmasq.pid /run/hostapd-5g.pid /run/hostapd-2g.pid; do
+    for pf in /run/dnsmasq.pid /run/hostapd-5g.pid /run/hostapd-2g.pid /tmp/cc_wpa.pid; do
         if [ -f "$pf" ]; then
             kill "$(cat "$pf")" 2>/dev/null || true
             rm -f "$pf"
         fi
     done
-    rm -f /run/hostapd-5g.conf /run/hostapd-2g.conf /run/dnsmasq.conf /run/dnsmasq.leases
+    for p in /proc/[0-9]*/cmdline; do
+        [ -r "$p" ] || continue
+        case "$(tr '\0' ' ' < "$p" 2>/dev/null)" in
+            *"/tmp/cc_wpa.conf"*)
+                pid="${p#/proc/}"; pid="${pid%/cmdline}"
+                kill "$pid" 2>/dev/null || true
+                ;;
+        esac
+    done
+    rm -f /run/hostapd-5g.conf /run/hostapd-2g.conf /run/dnsmasq.conf /run/dnsmasq.leases /tmp/cc_wpa.conf
     sta_if="$(cat /run/korra-sta-iface 2>/dev/null || true)"
     for d in /sys/class/net/wlan*; do
         [ -d "$d" ] || continue
@@ -125,6 +143,7 @@ stop_ap_only() {
     done
     ip link set br0 down 2>/dev/null || true
     brctl delbr br0 2>/dev/null || true
+    tune_wifi_rps
 }
 
 start_ap_only() {
@@ -165,6 +184,7 @@ dhcp-leasefile=/run/dnsmasq.leases
 EOF
         dnsmasq -C /run/dnsmasq.conf -x /run/dnsmasq.pid >/dev/null 2>&1 || true
     fi
+    tune_wifi_rps
 }
 
 stop_watchdog() {
@@ -266,6 +286,7 @@ EOF
     wpa_supplicant -B -i "$iface" -D nl80211 -c /run/wpa_supplicant.conf -P /run/wpa.pid >/dev/null 2>&1 || true
     udhcpc -i "$iface" -s /usr/share/udhcpc/default.script -b -p /run/udhcpc.pid -x hostname:korraos >/dev/null 2>&1 || true
     echo "$iface" > /run/korra-sta-iface
+    tune_wifi_rps
     [ -x /usr/sbin/korra-timesync ] && (exec </dev/null >/dev/null 2>&1; /usr/sbin/korra-timesync --wait) &
 }
 

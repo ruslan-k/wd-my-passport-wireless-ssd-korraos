@@ -60,6 +60,16 @@ EOF
     chmod 0600 "$conf"
 }
 
+tune_wifi_rps() {
+    # Steer Wi-Fi NET_RX softirqs onto CPU1 (bitmask 2) so CPU0 stays dedicated to USB/SSD IRQ 53
+    [ -w /proc/sys/net/core/rps_sock_flow_entries ] && echo 2048 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || true
+    for q in /sys/class/net/wlan*/queues/rx-*; do
+        [ -d "$q" ] || continue
+        [ -w "$q/rps_cpus" ] && echo 2 > "$q/rps_cpus" 2>/dev/null || true
+        [ -w "$q/rps_flow_cnt" ] && echo 512 > "$q/rps_flow_cnt" 2>/dev/null || true
+    done
+}
+
 start_ap() {
     IF5="$(find_band_iface 5g || true)"
     IF2="$(find_band_iface 2g || true)"
@@ -145,10 +155,11 @@ case "$1" in
         sleep 1
         i=$((i + 1))
     done
+    tune_wifi_rps
     start_ap
     ;;
   stop)
-    for pf in /run/korra-net-watch.pid /run/dnsmasq.pid /run/hostapd-5g.pid /run/hostapd-2g.pid /run/wpa.pid /run/udhcpc.pid; do
+    for pf in /run/korra-net-watch.pid /run/dnsmasq.pid /run/hostapd-5g.pid /run/hostapd-2g.pid /run/wpa.pid /run/udhcpc.pid /tmp/cc_wpa.pid; do
         [ -f "$pf" ] && kill "$(cat "$pf")" 2>/dev/null || true
         rm -f "$pf"
     done

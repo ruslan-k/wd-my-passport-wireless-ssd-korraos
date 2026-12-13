@@ -8,11 +8,14 @@ INIT_SCRIPT="/etc/init.d/S60korra-samba"
 PIDFILE="/run/samba/smbd.pid"
 
 ENABLE_SMB=1
+SMB_ENCRYPT=1
 
 load_cfg() {
     ENABLE_SMB=1
+    SMB_ENCRYPT=1
     [ -f "$CFG_FILE" ] && . "$CFG_FILE"
     [ "$ENABLE_SMB" = "0" ] || ENABLE_SMB=1
+    [ "$SMB_ENCRYPT" = "0" ] || SMB_ENCRYPT=1
 }
 
 is_installed() {
@@ -29,16 +32,17 @@ is_running() {
 
 save_cfg() {
     val="$1"
+    enc="$2"
     umask 077
     mkdir -p "$CFG_DIR"
     chmod 0700 "$CFG_DIR"
     tmp="${CFG_DIR}/.services.conf.tmp"
     if [ -f "$CFG_FILE" ]; then
-        grep -v '^ENABLE_SMB=' "$CFG_FILE" > "$tmp" 2>/dev/null || true
+        grep -vE '^(ENABLE_SMB|SMB_ENCRYPT)=' "$CFG_FILE" > "$tmp" 2>/dev/null || true
     else
         : > "$tmp"
     fi
-    printf 'ENABLE_SMB=%s\n' "$val" >> "$tmp"
+    printf 'ENABLE_SMB=%s\nSMB_ENCRYPT=%s\n' "$val" "$enc" >> "$tmp"
     chmod 0600 "$tmp"
     mv "$tmp" "$CFG_FILE"
     chmod 0600 "$CFG_FILE"
@@ -46,10 +50,15 @@ save_cfg() {
 }
 
 apply_cfg() {
+    need_restart="${1:-0}"
     load_cfg
     if [ "$ENABLE_SMB" = "1" ]; then
-        if ! is_running && [ -x "$INIT_SCRIPT" ]; then
-            "$INIT_SCRIPT" start >/dev/null 2>&1 || true
+        if [ -x "$INIT_SCRIPT" ]; then
+            if [ "$need_restart" = "1" ] && is_running; then
+                "$INIT_SCRIPT" restart >/dev/null 2>&1 || true
+            elif ! is_running; then
+                "$INIT_SCRIPT" start >/dev/null 2>&1 || true
+            fi
         fi
     else
         if [ -x "$INIT_SCRIPT" ]; then
@@ -61,9 +70,10 @@ apply_cfg() {
 print_status() {
     load_cfg
     en_b="false"; [ "$ENABLE_SMB" = "1" ] && en_b="true"
+    enc_b="false"; [ "$SMB_ENCRYPT" = "1" ] && enc_b="true"
     inst_b="false"; is_installed && inst_b="true"
     run_b="false"; is_running && run_b="true"
-    printf '{"ok":true,"enabled":%s,"running":%s,"installed":%s,"port":445}\n' "$en_b" "$run_b" "$inst_b"
+    printf '{"ok":true,"enabled":%s,"encrypt":%s,"running":%s,"installed":%s,"port":445}\n' "$en_b" "$enc_b" "$run_b" "$inst_b"
 }
 
 case "${1:-status}" in
@@ -71,20 +81,29 @@ case "${1:-status}" in
         print_status
         ;;
     apply)
-        apply_cfg
+        apply_cfg 0
         ;;
     set)
+        load_cfg
+        prev_enc="$SMB_ENCRYPT"
         en="${2:-}"
+        enc="${3:-$SMB_ENCRYPT}"
         case "$en" in
             0|1) ;;
             *) echo '{"ok":false,"error":"bad_enabled"}'; exit 1 ;;
         esac
-        save_cfg "$en"
-        apply_cfg
+        case "$enc" in
+            0|1) ;;
+            *) echo '{"ok":false,"error":"bad_encrypt"}'; exit 1 ;;
+        esac
+        save_cfg "$en" "$enc"
+        need_rst=0
+        [ "$enc" != "$prev_enc" ] && need_rst=1
+        apply_cfg "$need_rst"
         print_status
         ;;
     *)
-        echo "Usage: $0 {status|apply|set <0|1>}" >&2
+        echo "Usage: $0 {status|apply|set <0|1> [encrypt <0|1>]}" >&2
         exit 1
         ;;
 esac

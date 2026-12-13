@@ -22,6 +22,7 @@
 #include <ifaddrs.h>
 #include <limits.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -37,6 +38,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <zlib.h>
 #ifdef KORRA_TLS
 #include <gnutls/gnutls.h>
 #include <gnutls/x509.h>
@@ -70,6 +72,9 @@ typedef struct {
     int  fd;
     bool is_tls;
     bool handed_off;
+    bool allow_keep_alive;
+    bool keep_alive;
+    int  req_count;
 #ifdef KORRA_TLS
     gnutls_session_t tls;
 #endif
@@ -94,6 +99,8 @@ static client_conn_t g_client_conn = { .fd = -1, .is_tls = false };
 #ifdef KORRA_TLS
 static gnutls_certificate_credentials_t g_tls_cred = NULL;
 static gnutls_priority_t g_tls_prio = NULL;
+static gnutls_datum_t g_tls_ticket_key = { NULL, 0 };
+static bool g_tls_ticket_ok = false;
 #endif
 static session_t g_sessions[MAX_SESSIONS];
 static login_rate_t g_login_rates[MAX_LOGIN_TRACK];
@@ -200,22 +207,33 @@ static ssize_t net_write_all(int fd, const void *buf, size_t len) {
 
 static void send_http(int fd, int code, const char *status, const char *ctype,
                       const char *extra_hdr, const void *body, size_t blen) {
-    char hdr[1664];
+    char hdr[1792];
     const char *hsts = (g_client_conn.is_tls && g_force_https)
         ? "Strict-Transport-Security: max-age=31536000\r\n" : "";
+    bool has_cc = (extra_hdr && strcasestr(extra_hdr, "Cache-Control:") != NULL);
+    bool use_ka = (fd == g_client_conn.fd && g_client_conn.allow_keep_alive &&
+                   !g_client_conn.handed_off && code < 400);
+    if (fd == g_client_conn.fd) g_client_conn.keep_alive = use_ka;
+    const char *cc = has_cc ? "" : "Cache-Control: no-store\r\n";
+    const char *conn_hdr = use_ka
+        ? "Connection: keep-alive\r\nKeep-Alive: timeout=2, max=16\r\n"
+        : "Connection: close\r\n";
+    char cl_hdr[48] = "";
+    if (code != 304 && code != 204)
+        snprintf(cl_hdr, sizeof(cl_hdr), "Content-Length: %zu\r\n", blen);
     int n = snprintf(hdr, sizeof(hdr),
         "HTTP/1.1 %d %s\r\n"
         "Content-Type: %s\r\n"
-        "Content-Length: %zu\r\n"
+        "%s"
         "X-Content-Type-Options: nosniff\r\n"
         "X-Frame-Options: DENY\r\n"
         "Referrer-Policy: no-referrer\r\n"
         "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'\r\n"
         "%s"
-        "Cache-Control: no-store\r\n"
-        "Connection: close\r\n"
+        "%s"
+        "%s"
         "%s\r\n",
-        code, status, ctype, blen, hsts, extra_hdr ? extra_hdr : "");
+        code, status, ctype, cl_hdr, hsts, cc, conn_hdr, extra_hdr ? extra_hdr : "");
     if (n > 0 && (size_t)n < sizeof(hdr)) (void)net_write_all(fd, hdr, (size_t)n);
     if (body && blen > 0) (void)net_write_all(fd, body, blen);
 }
@@ -765,22 +783,26 @@ static void handle_services(int fd) {
     send_json(fd, 200, "OK", out);
 }
 
-static bool smb_load_enabled(void) {
+static void smb_load_cfg(bool *enabled_out, bool *encrypt_out) {
+    bool en = true, enc = true;
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/services.conf", g_cfg_dir);
     FILE *f = fopen(path, "r");
-    if (!f) return true;
-    bool en = true;
-    char line[128];
-    while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "ENABLE_SMB=0", 12) == 0) en = false;
-        else if (strncmp(line, "ENABLE_SMB=1", 12) == 0) en = true;
+    if (f) {
+        char line[128];
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, "ENABLE_SMB=0", 12) == 0) en = false;
+            else if (strncmp(line, "ENABLE_SMB=1", 12) == 0) en = true;
+            else if (strncmp(line, "SMB_ENCRYPT=0", 13) == 0) enc = false;
+            else if (strncmp(line, "SMB_ENCRYPT=1", 13) == 0) enc = true;
+        }
+        fclose(f);
     }
-    fclose(f);
-    return en;
+    if (enabled_out) *enabled_out = en;
+    if (encrypt_out) *encrypt_out = enc;
 }
 
-static bool smb_save_enabled(bool enabled) {
+static bool smb_save_cfg(bool enabled, bool encrypt) {
     char path[PATH_MAX], tmp[PATH_MAX];
     snprintf(path, sizeof(path), "%s/services.conf", g_cfg_dir);
     snprintf(tmp, sizeof(tmp), "%s/.services.conf.tmp", g_cfg_dir);
@@ -791,14 +813,15 @@ static bool smb_save_enabled(bool enabled) {
     if (orig) {
         char line[256];
         while (fgets(line, sizeof(line), orig)) {
-            if (strncmp(line, "ENABLE_SMB=", 11) == 0) continue;
+            if (strncmp(line, "ENABLE_SMB=", 11) == 0 || strncmp(line, "SMB_ENCRYPT=", 12) == 0) continue;
             size_t len = strlen(line);
             if (len > 0 && write_all(fd, line, len) != (ssize_t)len) { ok = false; break; }
         }
         fclose(orig);
     }
-    const char *s = enabled ? "ENABLE_SMB=1\n" : "ENABLE_SMB=0\n";
-    if (ok && write_all(fd, s, strlen(s)) != (ssize_t)strlen(s)) ok = false;
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "ENABLE_SMB=%d\nSMB_ENCRYPT=%d\n", enabled ? 1 : 0, encrypt ? 1 : 0);
+    if (ok && n > 0 && write_all(fd, buf, (size_t)n) != (ssize_t)n) ok = false;
     (void)fsync(fd);
     close(fd);
     if (!ok || rename(tmp, path) != 0) { unlink(tmp); return false; }
@@ -809,30 +832,38 @@ static bool smb_save_enabled(bool enabled) {
 static void handle_smb_status(int fd) {
     if (access("/usr/sbin/korra-smb", X_OK) == 0) {
         char *argv[] = { "/usr/sbin/korra-smb", "status", NULL };
-        handle_exec_json(fd, argv, "{\"ok\":true,\"enabled\":true,\"running\":false,\"installed\":false,\"port\":445}");
+        handle_exec_json(fd, argv, "{\"ok\":true,\"enabled\":true,\"encrypt\":true,\"running\":false,\"installed\":false,\"port\":445}");
         return;
     }
+    bool en = true, enc = true;
+    smb_load_cfg(&en, &enc);
     char out[256];
     snprintf(out, sizeof(out),
-        "{\"ok\":true,\"enabled\":%s,\"running\":false,\"installed\":false,\"port\":445}",
-        smb_load_enabled() ? "true" : "false");
+        "{\"ok\":true,\"enabled\":%s,\"encrypt\":%s,\"running\":false,\"installed\":false,\"port\":445}",
+        en ? "true" : "false", enc ? "true" : "false");
     send_json(fd, 200, "OK", out);
 }
 
 static void handle_smb_set(int fd, const char *body) {
-    long en = 1;
+    long en = 1, enc = -1;
     if (!json_get_int(body, "enabled", &en)) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_enabled\"}");
         return;
     }
+    bool cur_en = true, cur_enc = true;
+    smb_load_cfg(&cur_en, &cur_enc);
+    (void)cur_en;
+    bool new_enc = json_get_int(body, "encrypt", &enc) ? (enc != 0) : cur_enc;
+
     if (access("/usr/sbin/korra-smb", X_OK) == 0) {
-        char en_s[4];
+        char en_s[4], enc_s[4];
         snprintf(en_s, sizeof(en_s), "%d", en ? 1 : 0);
-        char *argv[] = { "/usr/sbin/korra-smb", "set", en_s, NULL };
-        handle_exec_json(fd, argv, "{\"ok\":true,\"enabled\":true,\"running\":false,\"installed\":false,\"port\":445}");
+        snprintf(enc_s, sizeof(enc_s), "%d", new_enc ? 1 : 0);
+        char *argv[] = { "/usr/sbin/korra-smb", "set", en_s, enc_s, NULL };
+        handle_exec_json(fd, argv, "{\"ok\":true,\"enabled\":true,\"encrypt\":true,\"running\":false,\"installed\":false,\"port\":445}");
         return;
     }
-    if (!smb_save_enabled(en != 0)) {
+    if (!smb_save_cfg(en != 0, new_enc)) {
         send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
         return;
     }
@@ -2270,7 +2301,58 @@ static const char *mime_for(const char *path) {
     return "application/octet-stream";
 }
 
-static void serve_static(int fd, const char *url_path) {
+static bool header_contains_ci(const char *hdrs, const char *name, const char *needle) {
+    if (!hdrs || !name || !needle || !needle[0]) return false;
+    char pat[80];
+    snprintf(pat, sizeof(pat), "\r\n%s:", name);
+    const char *p = strcasestr(hdrs, pat);
+    if (!p) return false;
+    p += strlen(pat);
+    const char *eol = strstr(p, "\r\n");
+    size_t vlen = eol ? (size_t)(eol - p) : strlen(p);
+    if (vlen == 0) return false;
+    char val[512];
+    if (vlen >= sizeof(val)) vlen = sizeof(val) - 1;
+    memcpy(val, p, vlen);
+    val[vlen] = '\0';
+    return strcasestr(val, needle) != NULL;
+}
+
+static bool is_compressible_static(const char *path) {
+    const char *ext = strrchr(path, '.');
+    if (!ext) return false;
+    return (strcmp(ext, ".html") == 0 || strcmp(ext, ".css") == 0 ||
+            strcmp(ext, ".js") == 0 || strcmp(ext, ".svg") == 0 ||
+            strcmp(ext, ".json") == 0);
+}
+
+static bool gzip_compress_buf(const void *in, size_t in_len, uint8_t **out, size_t *out_len) {
+    *out = NULL;
+    *out_len = 0;
+    z_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    if (deflateInit2(&zs, Z_BEST_SPEED, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK)
+        return false;
+    uLong bound = deflateBound(&zs, (uLong)in_len) + 32;
+    uint8_t *buf = malloc((size_t)bound);
+    if (!buf) { deflateEnd(&zs); return false; }
+    zs.next_in = (Bytef *)in;
+    zs.avail_in = (uInt)in_len;
+    zs.next_out = buf;
+    zs.avail_out = (uInt)bound;
+    int rc = deflate(&zs, Z_FINISH);
+    size_t got = (size_t)zs.total_out;
+    deflateEnd(&zs);
+    if (rc != Z_STREAM_END || got == 0 || got >= in_len) {
+        free(buf);
+        return false;
+    }
+    *out = buf;
+    *out_len = got;
+    return true;
+}
+
+static void serve_static(int fd, const char *url_path, const char *hdrs) {
     const char *rel = (strcmp(url_path, "/") == 0) ? "index.html" : url_path;
     char full[PATH_MAX];
     if (!resolve_jailed_path(g_web_root, rel, full, sizeof(full), false)) {
@@ -2285,16 +2367,52 @@ static void serve_static(int fd, const char *url_path) {
         send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
         return;
     }
+    bool want_gz = is_compressible_static(full) && st.st_size >= 512 &&
+                   header_contains_ci(hdrs, "Accept-Encoding", "gzip");
+    char etag[64];
+    snprintf(etag, sizeof(etag), "\"%llx-%llx%s\"",
+             (unsigned long long)st.st_mtime, (unsigned long long)st.st_size,
+             want_gz ? "-gz" : "");
+    if (header_contains_ci(hdrs, "If-None-Match", etag)) {
+        close(ffd);
+        char extra[256];
+        snprintf(extra, sizeof(extra),
+                 "ETag: %s\r\nCache-Control: no-cache\r\nVary: Accept-Encoding\r\n", etag);
+        send_http(fd, 304, "Not Modified", mime_for(full), extra, NULL, 0);
+        return;
+    }
     if (st.st_size == 0) {
         close(ffd);
-        send_http(fd, 200, "OK", mime_for(full), NULL, "", 0);
+        char extra[256];
+        snprintf(extra, sizeof(extra),
+                 "ETag: %s\r\nCache-Control: no-cache\r\nVary: Accept-Encoding\r\n", etag);
+        send_http(fd, 200, "OK", mime_for(full), extra, "", 0);
         return;
     }
     char *data = malloc((size_t)st.st_size);
     if (!data) { close(ffd); send_http(fd, 500, "Error", "text/plain", NULL, "OOM\n", 4); return; }
     ssize_t n = read(ffd, data, (size_t)st.st_size);
     close(ffd);
-    if (n >= 0) send_http(fd, 200, "OK", mime_for(full), NULL, data, (size_t)n);
+    if (n >= 0) {
+        uint8_t *gz = NULL;
+        size_t gz_len = 0;
+        if (want_gz && gzip_compress_buf(data, (size_t)n, &gz, &gz_len)) {
+            char extra[300];
+            snprintf(extra, sizeof(extra),
+                     "Content-Encoding: gzip\r\nETag: %s\r\nCache-Control: no-cache\r\nVary: Accept-Encoding\r\n",
+                     etag);
+            send_http(fd, 200, "OK", mime_for(full), extra, gz, gz_len);
+            free(gz);
+        } else {
+            char plain_etag[64], extra[256];
+            snprintf(plain_etag, sizeof(plain_etag), "\"%llx-%llx\"",
+                     (unsigned long long)st.st_mtime, (unsigned long long)st.st_size);
+            snprintf(extra, sizeof(extra),
+                     "ETag: %s\r\nCache-Control: no-cache\r\nVary: Accept-Encoding\r\n",
+                     plain_etag);
+            send_http(fd, 200, "OK", mime_for(full), extra, data, (size_t)n);
+        }
+    }
     free(data);
 }
 
@@ -5545,11 +5663,20 @@ static bool tls_init(void) {
         g_tls_cred = NULL;
         return false;
     }
+    if (gnutls_session_ticket_key_generate(&g_tls_ticket_key) == GNUTLS_E_SUCCESS) {
+        g_tls_ticket_ok = true;
+    }
     tls_compute_fingerprint(cert_path);
     return true;
 }
 
 static void tls_cleanup(void) {
+    if (g_tls_ticket_ok) {
+        if (g_tls_ticket_key.data) gnutls_free(g_tls_ticket_key.data);
+        g_tls_ticket_key.data = NULL;
+        g_tls_ticket_key.size = 0;
+        g_tls_ticket_ok = false;
+    }
     if (g_tls_prio) { gnutls_priority_deinit(g_tls_prio); g_tls_prio = NULL; }
     if (g_tls_cred) { gnutls_certificate_free_credentials(g_tls_cred); g_tls_cred = NULL; }
     gnutls_global_deinit();
@@ -5592,6 +5719,9 @@ static void send_https_redirect(int fd, const char *hdrs, const char *raw_target
 /* ---- HTTP Connection Handler ---- */
 
 static void handle_client(int cfd, uint32_t peer_ip) {
+    g_client_conn.allow_keep_alive = false;
+    g_client_conn.keep_alive = false;
+
     struct timeval tv = { .tv_sec = 15, .tv_usec = 0 };
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -5613,8 +5743,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     *hdr_end = '\0';
     const char *hdrs = (const char *)buf;
 
-    char method[16] = "", target[PATH_MAX] = "";
-    if (sscanf(hdrs, "%15s %4095s", method, target) != 2) return;
+    char method[16] = "", target[PATH_MAX] = "", proto[16] = "";
+    if (sscanf(hdrs, "%15s %4095s %15s", method, target, proto) < 2) return;
 
     if (!g_client_conn.is_tls && g_tls_ready && g_force_https) {
         send_https_redirect(cfd, hdrs, target);
@@ -5689,6 +5819,7 @@ static void handle_client(int cfd, uint32_t peer_ip) {
 
     /* Small JSON request body */
     char body[8192] = {0};
+    bool body_ok = true;
     if (content_len >= (int64_t)sizeof(body)) {
         send_json(cfd, 413, "Payload Too Large", "{\"ok\":false,\"error\":\"payload_too_large\"}");
         return;
@@ -5707,7 +5838,16 @@ static void handle_client(int cfd, uint32_t peer_ip) {
             if (n <= 0 || (size_t)n > rem) break;
             copied += (size_t)n;
         }
+        if (copied < need) body_ok = false;
         body[copied] = '\0';
+    }
+
+    /* Safe non-blocking burst HTTP/1.1 Keep-Alive (only if no pipelined excess bytes and no Connection: close) */
+    if (body_ok && strcmp(proto, "HTTP/1.1") == 0 &&
+        !header_contains_ci(hdrs, "Connection", "close") &&
+        body_init_len <= (size_t)content_len &&
+        g_client_conn.req_count < 15) {
+        g_client_conn.allow_keep_alive = true;
     }
 
     /* Public endpoints */
@@ -5737,7 +5877,7 @@ static void handle_client(int cfd, uint32_t peer_ip) {
 
     /* Static UI assets */
     if (strncmp(target, "/api/", 5) != 0) {
-        if (strcmp(method, "GET") == 0) serve_static(cfd, target);
+        if (strcmp(method, "GET") == 0) serve_static(cfd, target, hdrs);
         else send_http(cfd, 405, "Method Not Allowed", "text/plain", NULL, "Method Not Allowed\n", 19);
         return;
     }
@@ -5987,6 +6127,32 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     }
 }
 
+static void serve_conn_loop(int cfd, uint32_t peer_ip, int http_sfd, int tls_sfd) {
+    int one = 1;
+    (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    for (int req = 0; req < 16 && g_running; req++) {
+        g_client_conn.req_count = req;
+        handle_client(cfd, peer_ip);
+        if (!g_client_conn.keep_alive || g_client_conn.handed_off || !g_running) break;
+#ifdef KORRA_TLS
+        if (g_client_conn.is_tls && g_client_conn.tls && gnutls_record_check_pending(g_client_conn.tls) > 0) {
+            continue;
+        }
+#endif
+        /* Wait briefly (300ms) for a burst follow-up request, yielding immediately if another client connects */
+        struct pollfd kp[3];
+        int kn = 0;
+        kp[kn].fd = cfd; kp[kn].events = POLLIN; kn++;
+        int hi = -1, ti = -1;
+        if (http_sfd >= 0) { hi = kn; kp[kn].fd = http_sfd; kp[kn].events = POLLIN; kn++; }
+        if (tls_sfd >= 0)  { ti = kn; kp[kn].fd = tls_sfd;  kp[kn].events = POLLIN; kn++; }
+        int krc = poll(kp, (nfds_t)kn, 300);
+        if (krc <= 0) break;
+        if ((hi >= 0 && (kp[hi].revents & POLLIN)) || (ti >= 0 && (kp[ti].revents & POLLIN))) break;
+        if (!(kp[0].revents & POLLIN) || (kp[0].revents & (POLLERR | POLLHUP | POLLNVAL))) break;
+    }
+}
+
 static int open_listen_socket(int port) {
     int sfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (sfd < 0) return -1;
@@ -6117,7 +6283,7 @@ int main(int argc, char **argv) {
                 memset(&g_client_conn, 0, sizeof(g_client_conn));
                 g_client_conn.fd = cfd;
                 g_client_conn.is_tls = false;
-                handle_client(cfd, peer.sin_addr.s_addr);
+                serve_conn_loop(cfd, peer.sin_addr.s_addr, http_sfd, tls_sfd);
                 bool handed = g_client_conn.handed_off;
                 g_client_conn.fd = -1;
                 if (handed) close(cfd);
@@ -6132,6 +6298,8 @@ int main(int argc, char **argv) {
             int cfd = accept(tls_sfd, (struct sockaddr *)&peer, &plen);
             if (cfd >= 0) {
                 (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
+                int one = 1;
+                (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
                 struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
                 setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
                 setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -6140,6 +6308,7 @@ int main(int argc, char **argv) {
                 if (gnutls_init(&tls, GNUTLS_SERVER) == GNUTLS_E_SUCCESS) {
                     gnutls_priority_set(tls, g_tls_prio);
                     gnutls_credentials_set(tls, GNUTLS_CRD_CERTIFICATE, g_tls_cred);
+                    if (g_tls_ticket_ok) (void)gnutls_session_ticket_enable_server(tls, &g_tls_ticket_key);
                     gnutls_transport_set_int(tls, cfd);
                     gnutls_handshake_set_timeout(tls, 10000);
                     int hrc;
@@ -6151,7 +6320,7 @@ int main(int argc, char **argv) {
                         g_client_conn.fd = cfd;
                         g_client_conn.is_tls = true;
                         g_client_conn.tls = tls;
-                        handle_client(cfd, peer.sin_addr.s_addr);
+                        serve_conn_loop(cfd, peer.sin_addr.s_addr, http_sfd, tls_sfd);
                         handed = g_client_conn.handed_off;
                         if (!handed) (void)gnutls_bye(tls, GNUTLS_SHUT_WR);
                         g_client_conn.is_tls = false;

@@ -3,7 +3,9 @@
 
 CFG="/config/korraos/services.conf"
 ENABLE_SMB=1
+SMB_ENCRYPT=1
 [ -f "$CFG" ] && . "$CFG"
+[ "$SMB_ENCRYPT" = "0" ] || SMB_ENCRYPT=1
 
 case "$1" in
   start)
@@ -19,8 +21,11 @@ case "$1" in
         rm -rf /var/lib/samba/private
         ln -s /config/korraos/samba /var/lib/samba/private
     fi
-    echo "[korra] Starting smbd (SMB2/SMB3 only)..."
-    smbd -D -s /etc/samba/smb.conf
+    enc_val="desired"
+    [ "$SMB_ENCRYPT" = "0" ] && enc_val="off"
+    sed "s/^[[:space:]]*smb encrypt[[:space:]]*=.*/   smb encrypt = ${enc_val}/" /etc/samba/smb.conf > /run/samba/smb.conf
+    echo "[korra] Starting smbd (SMB2/SMB3 only, encrypt=${enc_val})..."
+    smbd -D -s /run/samba/smb.conf
     ;;
   stop)
     if [ -f /run/samba/smbd.pid ]; then

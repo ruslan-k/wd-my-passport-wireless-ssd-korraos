@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Host integration tests for korra-webd HTTP/REST backend & Web UI."""
+import gzip
 import hashlib
+import http.client
 import http.cookiejar
 import json
 import os
@@ -55,11 +57,53 @@ def main():
             assert e.code == 401, e.code
         print("1. Unauth 401: PASS")
 
-        # 2. Static UI serves index.html, app.css, app.js
+        # 2. Static UI serves index.html, app.css, app.js + gzip + ETag/304 + non-blocking Keep-Alive
         for asset in ("/", "/app.css", "/app.js"):
             r = op.open(f"{base}{asset}")
             assert r.status == 200 and len(r.read()) > 100
-        print("2. Static UI assets 200: PASS")
+        # 2b. Verify gzip compression, ETag, Cache-Control: no-cache, Vary, and 304 Not Modified
+        raw_js = open(os.path.join(REPO, "webui", "app.js"), "rb").read()
+        r_gz = op.open(urllib.request.Request(f"{base}/app.js", headers={"Accept-Encoding": "gzip"}))
+        assert r_gz.status == 200
+        assert (r_gz.headers.get("Content-Encoding") or "").lower() == "gzip"
+        assert "no-cache" in (r_gz.headers.get("Cache-Control") or "")
+        assert "Accept-Encoding" in (r_gz.headers.get("Vary") or "")
+        etag_gz = r_gz.headers.get("ETag")
+        assert etag_gz and etag_gz.endswith('-gz"'), etag_gz
+        gz_bytes = r_gz.read()
+        assert len(gz_bytes) < len(raw_js) * 0.4, (len(gz_bytes), len(raw_js))
+        assert gzip.decompress(gz_bytes) == raw_js
+        # Conditional GET with matching ETag returns 304 Not Modified with empty body
+        try:
+            op.open(urllib.request.Request(
+                f"{base}/app.js",
+                headers={"Accept-Encoding": "gzip", "If-None-Match": etag_gz},
+            ))
+            raise AssertionError("Expected 304 Not Modified")
+        except urllib.error.HTTPError as e:
+            assert e.code == 304, e.code
+            assert e.read() == b""
+            assert e.headers.get("ETag") == etag_gz
+        # 2c. Verify HTTP/1.1 Keep-Alive connection reuse + zero-blocking yield to concurrent client
+        kc = http.client.HTTPConnection("127.0.0.1", 18899, timeout=5)
+        try:
+            seen_fds = []
+            for pth in ("/app.css", "/app.js", "/api/auth/status", "/"):
+                kc.request("GET", pth, headers={"Accept-Encoding": "gzip"})
+                resp = kc.getresponse()
+                body_b = resp.read()
+                assert resp.status == 200 and len(body_b) > 0, (pth, resp.status)
+                assert (resp.getheader("Connection") or "").lower() == "keep-alive", resp.getheaders()
+                seen_fds.append(kc.sock.fileno())
+            assert len(set(seen_fds)) == 1, f"Expected single reused TCP socket, got {seen_fds}"
+            # While kc stays open & idle in 300ms Keep-Alive wait, a 2nd client must NOT block
+            t0 = time.monotonic()
+            r2 = op.open(f"{base}/api/auth/status")
+            dt = time.monotonic() - t0
+            assert r2.status == 200 and dt < 0.15, f"Keep-Alive blocked 2nd client for {dt:.3f}s"
+        finally:
+            kc.close()
+        print(f"2. Static UI + gzip ({len(gz_bytes)}/{len(raw_js)} B) + ETag/304 + non-blocking Keep-Alive: PASS")
 
         # 3. Login + HttpOnly session cookie
         req = urllib.request.Request(
@@ -340,27 +384,34 @@ def main():
         else:
             print("14a. TLS API status check: PASS (host built without GnuTLS)")
 
-        # 14b. SMB3 service enable/disable persistence (GET/POST /api/system/smb)
+        # 14b. SMB3 service enable/disable + encryption toggle persistence (GET/POST /api/system/smb)
         smb0 = json.loads(op2.open(f"{base}/api/system/smb").read())
-        assert smb0["ok"] is True and smb0["enabled"] is True and smb0["port"] == 445, smb0
+        assert smb0["ok"] is True and smb0["enabled"] is True and smb0["encrypt"] is True and smb0["port"] == 445, smb0
         smb_off = json.loads(op2.open(urllib.request.Request(
             f"{base}/api/system/smb", data=b'{"enabled":0}', method="POST"
         )).read())
-        assert smb_off["ok"] is True and smb_off["enabled"] is False, smb_off
+        assert smb_off["ok"] is True and smb_off["enabled"] is False and smb_off["encrypt"] is True, smb_off
         svc_conf = os.path.join(tmpd, "cfg", "services.conf")
         assert (os.stat(svc_conf).st_mode & 0o777) == 0o600
         assert "ENABLE_SMB=0" in open(svc_conf).read()
-        smb_on = json.loads(op2.open(urllib.request.Request(
-            f"{base}/api/system/smb", data=b'{"enabled":1}', method="POST"
+        smb_noenc = json.loads(op2.open(urllib.request.Request(
+            f"{base}/api/system/smb", data=b'{"enabled":1,"encrypt":0}', method="POST"
         )).read())
-        assert smb_on["ok"] is True and smb_on["enabled"] is True, smb_on
-        assert "ENABLE_SMB=1" in open(svc_conf).read()
+        assert smb_noenc["ok"] is True and smb_noenc["enabled"] is True and smb_noenc["encrypt"] is False, smb_noenc
+        sc_txt = open(svc_conf).read()
+        assert "ENABLE_SMB=1" in sc_txt and "SMB_ENCRYPT=0" in sc_txt, sc_txt
+        smb_on = json.loads(op2.open(urllib.request.Request(
+            f"{base}/api/system/smb", data=b'{"enabled":1,"encrypt":1}', method="POST"
+        )).read())
+        assert smb_on["ok"] is True and smb_on["enabled"] is True and smb_on["encrypt"] is True, smb_on
+        sc_txt2 = open(svc_conf).read()
+        assert "ENABLE_SMB=1" in sc_txt2 and "SMB_ENCRYPT=1" in sc_txt2, sc_txt2
         try:
             op2.open(urllib.request.Request(f"{base}/api/system/smb", data=b'{}', method="POST"))
             raise AssertionError("Expected 400 on missing enabled")
         except urllib.error.HTTPError as e:
             assert e.code == 400, e.code
-        print("14b. SMB3 enable/disable API & services.conf 0600 persistence: PASS")
+        print("14b. SMB3 enable/disable & encryption toggle + services.conf 0600 persistence: PASS")
 
         # 14c. Soulseek API config persistence, secret hiding, backup exclusion & traversal guard
         slsk_cfg = json.loads(op2.open(urllib.request.Request(

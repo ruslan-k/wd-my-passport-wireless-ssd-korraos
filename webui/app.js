@@ -81,7 +81,7 @@
       batp_max: 'Maximum — Stop at 80%, resume at 75% (Recommended 24/7)',
       batp_custom: 'Custom limit (50–99%)',
       batp_custom_lbl: 'Stop Charging At (%) — resumes at −5%',
-      smb_enable_lbl: 'Enable SMB3 File Sharing (port 445)', btn_smb_save: 'Save SMB Settings',
+      smb_enable_lbl: 'Enable SMB3 File Sharing (port 445)', smb_encrypt_lbl: 'SMB3 Transport Encryption (disable on trusted home Wi-Fi for 2–3× faster transfers)', btn_smb_save: 'Save SMB Settings',
       slsk_status_title: 'Soulseek Status & Shared Library',
       slsk_hint: 'Ultra-lightweight native C daemon (~2 MiB RAM) with on-disk index for 250–500 GB libraries.',
       btn_slsk_rescan: 'Rescan Library', btn_slsk_portchk: 'Check Port', slsk_cfg_title: 'Soulseek Connection & Sharing',
@@ -227,7 +227,7 @@
       batp_max: 'Максимальный — Стоп на 80%, возобновление на 75% (для работы 24/7)',
       batp_custom: 'Свой предел (50–99%)',
       batp_custom_lbl: 'Остановить заряд на (%) — возобновление на −5%',
-      smb_enable_lbl: 'Включить файловый сервер SMB3 (порт 445)', btn_smb_save: 'Сохранить SMB',
+      smb_enable_lbl: 'Включить файловый сервер SMB3 (порт 445)', smb_encrypt_lbl: 'Шифрование SMB3 (отключите в домашнем Wi-Fi для ускорения в 2–3×)', btn_smb_save: 'Сохранить SMB',
       slsk_status_title: 'Статус Soulseek и шара',
       slsk_hint: 'Сверхлёгкий нативный C-демон (~2 МиБ RAM) с дисковым индексом для библиотек 250–500 ГБ.',
       btn_slsk_rescan: 'Пересканировать', btn_slsk_portchk: 'Проверить порт', slsk_cfg_title: 'Подключение и настройки Soulseek',
@@ -1282,9 +1282,11 @@
   function renderSmb(d) {
     if (!d) return;
     $('smb-en').checked = !!d.enabled;
+    if ($('smb-enc')) $('smb-enc').checked = (d.encrypt !== false);
     fillKv($('smb-detail'), [
       [tr('SMB3 Service', 'Служба SMB3'), d.running ? `${tr('Running', 'Работает')} (:${d.port || 445})` : tr('Stopped', 'Остановлена'), d.running ? 'ok-txt' : ''],
       [tr('Start at Boot', 'Автозапуск'), d.enabled ? tr('Enabled', 'Включён') : tr('Disabled', 'Отключён'), d.enabled ? 'ok-txt' : ''],
+      [tr('Transport Encryption', 'Шифрование SMB3'), d.encrypt !== false ? tr('Enabled (AES)', 'Включено (AES)') : tr('Off (Fast LAN)', 'Выкл (быстрый LAN)'), d.encrypt !== false ? 'ok-txt' : ''],
     ]);
   }
   async function refreshSmb() {
@@ -2189,7 +2191,10 @@
     ev.preventDefault();
     const res = await api('/api/system/smb', {
       method: 'POST',
-      body: JSON.stringify({ enabled: $('smb-en').checked ? 1 : 0 })
+      body: JSON.stringify({
+        enabled: $('smb-en').checked ? 1 : 0,
+        encrypt: ($('smb-enc') && !$('smb-enc').checked) ? 0 : 1,
+      })
     });
     $('smb-msg').textContent = res.ok ? tr('Saved.', 'Сохранено.') : `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
     if (res.ok) { renderSmb(res); refreshServices(); }
