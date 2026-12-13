@@ -51,9 +51,9 @@ apply_cfg() {
     if [ "$SSH_ENABLED" = "1" ]; then
         mkdir -p /etc/dropbear /var/run
         if [ "$SSH_PASSWORD_AUTH" = "1" ]; then
-            dropbear -R -P "$PIDFILE"
+            dropbear -R -W 262144 -P "$PIDFILE"
         else
-            dropbear -R -s -P "$PIDFILE"
+            dropbear -R -s -W 262144 -P "$PIDFILE"
         fi
     fi
 }

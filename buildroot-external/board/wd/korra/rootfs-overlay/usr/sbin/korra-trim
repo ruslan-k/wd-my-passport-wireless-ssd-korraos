@@ -1,0 +1,33 @@
+#!/bin/sh
+# korra-trim — Safe periodic TRIM for the internal 8 TB QLC SSD (/mnt/data)
+# Preserves TurboWrite SLC cache & TBW without hurting I/O latency via mount -o discard.
+set -eu
+
+case "${1:-}" in
+    -h|--help)
+        echo "Usage: $0"
+        exit 0
+        ;;
+esac
+
+DATA_MNT="/mnt/data"
+HWD_STATE="/run/korra-hwd.json"
+FSCK_LOCK="/run/korra-fsck.lock"
+
+[ -x /sbin/fstrim ] || exit 0
+mountpoint -q "$DATA_MNT" 2>/dev/null || exit 0
+[ ! -f "$FSCK_LOCK" ] || exit 0
+
+# Skip scheduled TRIM on low battery (<30%) unless plugged into external USB power
+if [ -r "$HWD_STATE" ]; then
+    ext_pwr=0
+    grep -qE '"charging":true|"ac_present":true|"bat_protect_paused":true' "$HWD_STATE" 2>/dev/null && ext_pwr=1
+    if [ "$ext_pwr" = "0" ]; then
+        bat="$(sed -n 's/.*"battery_percent":\([0-9]*\).*/\1/p' "$HWD_STATE" 2>/dev/null || echo 100)"
+        [ -n "$bat" ] && [ "$bat" -lt 30 ] && exit 0
+    fi
+fi
+
+out="$(nice -n 19 /sbin/fstrim -v "$DATA_MNT" 2>&1 || true)"
+[ -n "$out" ] && logger -t korra-trim "$out" 2>/dev/null || true
+exit 0

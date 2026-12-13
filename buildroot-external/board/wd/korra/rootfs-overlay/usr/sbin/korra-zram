@@ -10,11 +10,11 @@ set -eu
 CONF="/config/korraos/memory.conf"
 SWAPFILE_DEFAULT="/mnt/data/.korra-swapfile"
 
-# Defaults (SSD-endurance friendly: ZRAM in RAM enabled, disk swap OFF, low swappiness)
+# Defaults (SSD-endurance friendly: ZRAM in RAM enabled, disk swap OFF)
 ZRAM_ENABLED=1
 ZRAM_SIZE_MB=256
 ZRAM_ALGO=lzo
-SWAPPINESS=20
+SWAPPINESS=60
 ZRAM_PRIORITY=100
 DISK_SWAP_ENABLED=0
 DISK_SWAP_SIZE_MB=0
@@ -75,9 +75,14 @@ EOF
 }
 
 cmd_apply() {
-    # Validate swappiness (0..100)
+    # Validate swappiness (0..100) and tune page-cluster (0 for ZRAM-only, 3 if SSD swap enabled)
     if [ "$SWAPPINESS" -ge 0 ] && [ "$SWAPPINESS" -le 100 ]; then
         echo "$SWAPPINESS" > /proc/sys/vm/swappiness 2>/dev/null || true
+    fi
+    if [ "$DISK_SWAP_ENABLED" = "1" ] && [ "$DISK_SWAP_SIZE_MB" -gt 0 ]; then
+        echo 3 > /proc/sys/vm/page-cluster 2>/dev/null || true
+    else
+        echo 0 > /proc/sys/vm/page-cluster 2>/dev/null || true
     fi
 
     # 1. ZRAM
@@ -116,7 +121,7 @@ cmd_apply() {
         if [ -d "$mnt" ] && mountpoint -q /mnt/data 2>/dev/null; then
             want_bytes=$((DISK_SWAP_SIZE_MB * 1024 * 1024))
             cur_bytes=0
-            [ -f "$DISK_SWAP_PATH" ] && cur_bytes="$(wc -c < "$DISK_SWAP_PATH" 2>/dev/null | tr -d ' ' || echo 0)"
+            [ -f "$DISK_SWAP_PATH" ] && cur_bytes="$(stat -c %s "$DISK_SWAP_PATH" 2>/dev/null || echo 0)"
             if [ "$cur_bytes" -ne "$want_bytes" ]; then
                 if grep -q "^${DISK_SWAP_PATH} " /proc/swaps 2>/dev/null; then
                     safe_swapoff "$DISK_SWAP_PATH"

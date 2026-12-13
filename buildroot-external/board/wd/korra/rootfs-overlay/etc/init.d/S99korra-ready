@@ -20,6 +20,7 @@ case "$1" in
         echo ondemand > "$g" 2>/dev/null || true
     done
     if [ -d /sys/devices/system/cpu/cpufreq/ondemand ]; then
+        [ -w /sys/devices/system/cpu/cpufreq/ondemand/sampling_rate ] && echo 50000 > /sys/devices/system/cpu/cpufreq/ondemand/sampling_rate 2>/dev/null || true
         [ -w /sys/devices/system/cpu/cpufreq/ondemand/up_threshold ] && echo 45 > /sys/devices/system/cpu/cpufreq/ondemand/up_threshold 2>/dev/null || true
         [ -w /sys/devices/system/cpu/cpufreq/ondemand/sampling_down_factor ] && echo 10 > /sys/devices/system/cpu/cpufreq/ondemand/sampling_down_factor 2>/dev/null || true
         [ -w /sys/devices/system/cpu/cpufreq/ondemand/io_is_busy ] && echo 1 > /sys/devices/system/cpu/cpufreq/ondemand/io_is_busy 2>/dev/null || true

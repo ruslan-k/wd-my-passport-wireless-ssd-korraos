@@ -421,6 +421,59 @@ static void set_system_led(const char *color, const char *blink) {
     }
 }
 
+/* Adaptive Wi-Fi power save: OFF on external USB/AC power (eliminates DTIM latency jitter), ON on battery */
+static void sync_wifi_powersave(const korra_hw_state_t *st) {
+    static int s_last_ps = -1;
+    static char s_last_if[16] = "";
+    if (g_dry_run || !st || st->battery_percent < 0) return;
+
+    FILE *f = fopen("/run/korra-sta-iface", "r");
+    if (!f) return;
+    char iface[16] = "";
+    if (!fgets(iface, sizeof(iface), f)) { fclose(f); return; }
+    fclose(f);
+    size_t len = strlen(iface);
+    while (len > 0 && (iface[len - 1] == '\n' || iface[len - 1] == '\r' || iface[len - 1] == ' '))
+        iface[--len] = '\0';
+    if (strncmp(iface, "wlan", 4) != 0 || len < 5 || len > 7) return;
+    for (size_t i = 4; i < len; i++) {
+        if (iface[i] < '0' || iface[i] > '9') return;
+    }
+
+    int want_ps = (st->charging || st->ac_present || st->bat_protect_paused) ? 0 : 1;
+    if (want_ps == s_last_ps && strcmp(iface, s_last_if) == 0) return;
+
+    /* Wait until STA interface has carrier (associated) so iw power_save succeeds */
+    char cpath[64], cbuf[8] = "";
+    snprintf(cpath, sizeof(cpath), "/sys/class/net/%s/carrier", iface);
+    FILE *cf = fopen(cpath, "r");
+    if (!cf) return;
+    bool has_carrier = (fgets(cbuf, sizeof(cbuf), cf) != NULL && cbuf[0] == '1');
+    fclose(cf);
+    if (!has_carrier) return;
+
+    const char *iw_bin = (access("/usr/sbin/iw", X_OK) == 0) ? "/usr/sbin/iw"
+                       : (access("/sbin/iw", X_OK) == 0) ? "/sbin/iw" : NULL;
+    if (!iw_bin) return;
+
+    /* SIGCHLD is SIG_IGN in main(), so child is auto-reaped asynchronously */
+    pid_t pid = fork();
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        execl(iw_bin, "iw", "dev", iface, "set", "power_save", want_ps ? "on" : "off", (char *)NULL);
+        _exit(127);
+    } else if (pid > 0) {
+        s_last_ps = want_ps;
+        snprintf(s_last_if, sizeof(s_last_if), "%s", iface);
+    }
+}
+
 static void dispatch_hw_event(void *ctx, const char *event, const korra_hw_state_t *st) {
     (void)ctx;
     (void)st;
@@ -954,6 +1007,7 @@ int main(int argc, char **argv) {
                 if (used > 0) {
                     memmove(rxbuf, rxbuf + used, rxlen - used);
                     rxlen -= used;
+                    sync_wifi_powersave(&st);
                     write_state_file(state_path, &st);
                 }
                 if (rxlen == sizeof(rxbuf)) rxlen = 0; /* resync */
@@ -977,6 +1031,7 @@ int main(int argc, char **argv) {
                 char reason[32];
                 detect_system_activity(reason, sizeof(reason));
                 korra_idle_step(&st, &ops, elapsed, reason);
+                sync_wifi_powersave(&st);
                 write_state_file(state_path, &st);
             }
         }

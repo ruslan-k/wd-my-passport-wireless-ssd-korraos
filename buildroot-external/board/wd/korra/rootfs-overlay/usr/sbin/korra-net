@@ -115,6 +115,16 @@ tune_wifi_rps() {
     done
 }
 
+apply_wifi_powersave() {
+    iface="${1:-}"
+    [ -n "$iface" ] || return 0
+    if [ -r /run/korra-hwd.json ] && grep -qE '"charging":true|"ac_present":true|"bat_protect_paused":true' /run/korra-hwd.json 2>/dev/null; then
+        iw dev "$iface" set power_save off 2>/dev/null || true
+    else
+        iw dev "$iface" set power_save on 2>/dev/null || true
+    fi
+}
+
 stop_ap_only() {
     for pf in /run/dnsmasq.pid /run/hostapd-5g.pid /run/hostapd-2g.pid /tmp/cc_wpa.pid; do
         if [ -f "$pf" ]; then
@@ -287,6 +297,7 @@ EOF
     udhcpc -i "$iface" -s /usr/share/udhcpc/default.script -b -p /run/udhcpc.pid -x hostname:korraos >/dev/null 2>&1 || true
     echo "$iface" > /run/korra-sta-iface
     tune_wifi_rps
+    apply_wifi_powersave "$iface"
     [ -x /usr/sbin/korra-timesync ] && (exec </dev/null >/dev/null 2>&1; /usr/sbin/korra-timesync --wait) &
 }
 

@@ -15,6 +15,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/falloc.h>
 #ifdef KORRA_TLS
 #include <gnutls/gnutls.h>
 #include <gnutls/x509.h>
@@ -174,8 +175,7 @@ static bool conn_open(const parsed_url_t *u, int timeout_sec, conn_t *c, char *e
         struct timeval tv = { .tv_sec = timeout_sec, .tv_usec = 0 };
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        int rcvbuf = 1024 * 1024;
-        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+        /* Leave SO_RCVBUF unset so Linux TCP dynamic autotuning scales cleanly up to tcp_rmem max (4 MiB) */
         if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
         close(fd);
         fd = -1;
@@ -626,23 +626,29 @@ bool dhttp_download_file(const char *url, const char *extra_headers,
             snprintf(err_out, err_sz, "open_part_failed");
             return false;
         }
-        (void)posix_fadvise(ffd, 0, 0, POSIX_FADV_SEQUENTIAL);
+        if (total > 0 && total > done && total <= (uint64_t)0x7fffffffffffffffULL) {
+            /* Preallocate EXT4 extents without changing logical st_size (preserves Range resume) */
+            (void)fallocate(ffd, FALLOC_FL_KEEP_SIZE, 0, (off_t)total);
+        }
+
+        const size_t wbuf_cap = 262144; /* 256 KiB write coalescing buffer */
+        const off_t evict_win = 8 * 1024 * 1024; /* 8 MiB sliding writeback + page-cache eviction window */
+        uint8_t *wbuf = malloc(wbuf_cap);
+        if (!wbuf) { close(ffd); conn_close(&c); snprintf(err_out, err_sz, "oom"); return false; }
+
+        size_t wbuf_len = 0;
+        off_t flushed_off = (off_t)done;
+        off_t win_start = (off_t)(done & ~(uint64_t)4095);
+        off_t prev_start = 0, prev_len = 0;
 
         uint8_t *init_data = sep + 4;
         size_t init_len = hgot - (size_t)(init_data - hbuf);
         if (init_len > 0) {
-            size_t w = 0;
-            while (w < init_len) {
-                ssize_t wn = write(ffd, init_data + w, init_len - w);
-                if (wn <= 0) { close(ffd); conn_close(&c); snprintf(err_out, err_sz, "disk_write_failed"); return false; }
-                w += (size_t)wn;
-            }
+            if (init_len > wbuf_cap) init_len = wbuf_cap;
+            memcpy(wbuf, init_data, init_len);
+            wbuf_len = init_len;
             done += init_len;
         }
-
-        const size_t io_sz = 131072;
-        uint8_t *io = malloc(io_sz);
-        if (!io) { close(ffd); conn_close(&c); snprintf(err_out, err_sz, "oom"); return false; }
 
         time_t last_tick = time(NULL);
         uint64_t tick_bytes = init_len;
@@ -655,7 +661,11 @@ bool dhttp_download_file(const char *url, const char *extra_headers,
 
         for (; !cancelled;) {
             if (total > 0 && done >= total) break;
-            ssize_t n = conn_read(&c, io, io_sz);
+            size_t avail = wbuf_cap - wbuf_len;
+            if (total > 0 && done < total && (total - done) < (uint64_t)avail) {
+                avail = (size_t)(total - done);
+            }
+            ssize_t n = conn_read(&c, wbuf + wbuf_len, avail);
             if (n < 0) {
                 /* Network read error before EOF */
                 if (total > 0 && done < total) {
@@ -665,15 +675,38 @@ bool dhttp_download_file(const char *url, const char *extra_headers,
                 break;
             }
             if (n == 0) break;
-            size_t w = 0;
-            while (w < (size_t)n) {
-                ssize_t wn = write(ffd, io + w, (size_t)n - w);
-                if (wn <= 0) { snprintf(err_out, err_sz, "disk_write_failed"); disk_err = true; break; }
-                w += (size_t)wn;
-            }
-            if (disk_err) break;
+            wbuf_len += (size_t)n;
             done += (uint64_t)n;
             tick_bytes += (uint64_t)n;
+
+            if (wbuf_len >= wbuf_cap) {
+                size_t w = 0;
+                while (w < wbuf_len) {
+                    ssize_t wn = write(ffd, wbuf + w, wbuf_len - w);
+                    if (wn <= 0) { snprintf(err_out, err_sz, "disk_write_failed"); disk_err = true; break; }
+                    w += (size_t)wn;
+                }
+                if (disk_err) break;
+                flushed_off += (off_t)wbuf_len;
+                wbuf_len = 0;
+
+                if (flushed_off - win_start >= evict_win) {
+                    off_t cur_end = flushed_off & ~(off_t)4095;
+                    off_t cur_len = cur_end - win_start;
+                    if (prev_len > 0) {
+                        (void)sync_file_range(ffd, prev_start, prev_len,
+                            SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
+                        (void)posix_fadvise(ffd, prev_start, prev_len, POSIX_FADV_DONTNEED);
+                    }
+                    if (cur_len > 0) {
+                        (void)sync_file_range(ffd, win_start, cur_len, SYNC_FILE_RANGE_WRITE);
+                        prev_start = win_start;
+                        prev_len = cur_len;
+                        win_start = cur_end;
+                    }
+                }
+            }
+
             time_t now = time(NULL);
             if (now > last_tick) {
                 speed = (uint32_t)(tick_bytes / (uint64_t)(now - last_tick));
@@ -686,8 +719,18 @@ bool dhttp_download_file(const char *url, const char *extra_headers,
             }
         }
 
-        free(io);
+        if (!disk_err && wbuf_len > 0) {
+            size_t w = 0;
+            while (w < wbuf_len) {
+                ssize_t wn = write(ffd, wbuf + w, wbuf_len - w);
+                if (wn <= 0) { snprintf(err_out, err_sz, "disk_write_failed"); disk_err = true; break; }
+                w += (size_t)wn;
+            }
+        }
+
+        free(wbuf);
         (void)fsync(ffd);
+        (void)posix_fadvise(ffd, 0, 0, POSIX_FADV_DONTNEED);
         close(ffd);
         conn_close(&c);
 
