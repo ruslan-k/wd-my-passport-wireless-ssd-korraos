@@ -3233,6 +3233,26 @@ static void handle_debrid_move(int fd, const char *body) {
     handle_debrid_proxy_simple(fd, cmd, 4, "{\"ok\":false,\"error\":\"daemon_not_running\"}");
 }
 
+static void handle_debrid_dest(int fd, const char *body) {
+    long id = 0;
+    char dest[512] = "";
+    if (!json_get_int(body, "id", &id) || id <= 0 ||
+        !json_get_str(body, "dest_dir", dest, sizeof(dest)) || !dest[0] ||
+        strchr(dest, '\t') || strchr(dest, '\n') || strchr(dest, '\r')) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_dest_dir\"}");
+        return;
+    }
+    size_t dlen = strlen(dest);
+    while (dlen > 1 && dest[dlen - 1] == '/') dest[--dlen] = '\0';
+    if (!debrid_dest_allowed(dest)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_dest_dir\"}");
+        return;
+    }
+    char cmd[600];
+    snprintf(cmd, sizeof(cmd), "dest %ld\t%s\n", id, dest);
+    handle_debrid_proxy_simple(fd, cmd, 10, "{\"ok\":false,\"error\":\"daemon_not_running\"}");
+}
+
 /* ---- TLS (GnuTLS TLS 1.2 / 1.3 + Auto ECDSA P-256 Self-Signed Cert) ---- */
 
 static void tls_load_conf(void) {
@@ -5811,6 +5831,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_debrid_cancel(cfd, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/debrid/move") == 0) {
         handle_debrid_move(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/debrid/dest") == 0) {
+        handle_debrid_dest(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/debrid/logs") == 0) {
         handle_debrid_proxy_simple(cfd, "logs\n", 4, "{\"ok\":true,\"lines\":[]}");
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/debrid/logs/clear") == 0) {

@@ -599,6 +599,56 @@ def main():
         assert not orphan_part.exists(), "Orphan .part was not adopted!"
         assert hashlib.sha256(out_movie.read_bytes()).hexdigest() == hashlib.sha256(PAYLOAD_MAGNET).hexdigest()
         print("[PASS] T10: Dedup (active queue, magnet hex/base32, .torrent<->magnet, history, force, delete & cross-restart resume) verified")
+
+        # T11: Move task to directory (POST /api/debrid/dest) — traversal check, completed SSD move + history update, mid-download change
+        st, raw = http_req(web_port, "POST", "/api/debrid/dest", json.dumps({
+            "id": r_id, "dest_dir": "/etc",
+        }).encode())
+        assert st == 400, raw
+
+        moved_dir = str(data_dir / "Videos" / "Films")
+        st, raw = http_req(web_port, "POST", "/api/debrid/dest", json.dumps({
+            "id": r_id, "dest_dir": moved_dir,
+        }).encode())
+        assert st == 200, raw
+        mj = json.loads(raw)
+        assert mj["ok"] is True and mj["moved"] is True and mj["dest_dir"] == moved_dir, mj
+        moved_file = Path(moved_dir) / "Demo.Movie.2026.mkv"
+        assert not out_movie.exists() and moved_file.exists()
+        assert hashlib.sha256(moved_file.read_bytes()).hexdigest() == hashlib.sha256(PAYLOAD_MAGNET).hexdigest()
+
+        # Dedup history must now point to moved_dir
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": custom_movies,
+            "source": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        }).encode())
+        dj = json.loads(raw)
+        assert dj["ok"] is False and dj["error"] == "already_downloaded" and dj["existing_dest"] == moved_dir, dj
+
+        # Mid-download destination change lands in new folder
+        (Path(dl_default) / "Archive.zip").unlink()
+        state.slow_cid = "301"
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": dl_default,
+            "source": "https://gofile.io/d/MoveMidDownload",
+        }).encode())
+        assert st == 200 and json.loads(raw)["ok"] is True, raw
+        md_id = json.loads(raw)["id"]
+        for _ in range(30):
+            _, rt = http_req(web_port, "GET", "/api/debrid/tasks")
+            cur = [x for x in json.loads(rt)["tasks"] if x["id"] == md_id]
+            if cur and cur[0]["state"] == "downloading":
+                break
+            time.sleep(0.05)
+        mid_dir = str(data_dir / "Videos" / "Incoming")
+        st, raw = http_req(web_port, "POST", "/api/debrid/dest", json.dumps({
+            "id": md_id, "dest_dir": mid_dir,
+        }).encode())
+        assert st == 200 and json.loads(raw)["ok"] is True, raw
+        tmd = wait_task_done(web_port, md_id)
+        assert tmd["state"] == "completed" and tmd["dest_dir"] == mid_dir, tmd
+        assert (Path(mid_dir) / "Archive.zip").exists() and not (Path(dl_default) / "Archive.zip").exists()
+        print("[PASS] T11: Move to directory (completed atomic SSD move, history update & mid-download retarget) verified")
         print("ALL DEBRID TESTS PASSED")
     finally:
         for p in (webd_proc, debrid_proc):

@@ -2765,6 +2765,14 @@
           acts.append(btnUp, btnDn);
         }
       }
+      const btnDir = document.createElement('button');
+      btnDir.type = 'button';
+      btnDir.className = 'btn ghost sm';
+      btnDir.textContent = '📁';
+      btnDir.title = tr('Move to directory', 'Переместить в директорию');
+      btnDir.onclick = () => openDebridDestModal(t);
+      acts.appendChild(btnDir);
+
       if (t.state === 'failed' || t.state === 'cancelled') {
         const btnRetry = document.createElement('button');
         btnRetry.type = 'button';
@@ -2793,6 +2801,61 @@
       tb.appendChild(trEl);
     });
   }
+
+  let debridDestTaskId = 0;
+
+  function openDebridDestModal(t) {
+    debridDestTaskId = t.id;
+    $('debrid-dest-mtitle').textContent = tr('Move to Directory', 'Переместить в директорию');
+    $('debrid-dest-task').textContent = t.name || `#${t.id}`;
+    $('debrid-dest-hint').textContent = t.state === 'completed'
+      ? tr('Downloaded file/folder on SSD will be moved to the new directory.', 'Скачанный файл/папка на SSD будет перенесён в новую директорию.')
+      : tr('File will be saved to this directory upon completion (created automatically if missing).', 'Файл сохранится в эту директорию по завершении (создастся автоматически, если её нет).');
+    $('debrid-dest-inp').value = (t.dest_dir || debridDefaultDir || '/mnt/data/Downloads/Debrid').replace(/\/+$/, '');
+    $('debrid-dest-err').textContent = '';
+    $('debrid-dest-ok').textContent = tr('Move', 'Переместить');
+    $('debrid-dest-cancel').textContent = tr('Cancel', 'Отмена');
+    $('debrid-dest-modal').classList.remove('hidden');
+    setTimeout(() => { $('debrid-dest-inp').focus(); $('debrid-dest-inp').select(); }, 20);
+  }
+
+  function closeDebridDestModal() {
+    $('debrid-dest-modal').classList.add('hidden');
+    debridDestTaskId = 0;
+  }
+
+  $('debrid-dest-mclose').onclick = closeDebridDestModal;
+  $('debrid-dest-cancel').onclick = closeDebridDestModal;
+  $('debrid-dest-modal').addEventListener('click', (ev) => {
+    if (ev.target === $('debrid-dest-modal')) closeDebridDestModal();
+  });
+  $('debrid-dest-inp').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') closeDebridDestModal();
+  });
+  $('debrid-dest-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    if (!debridDestTaskId) return;
+    const newDest = $('debrid-dest-inp').value.trim().replace(/\/+$/, '');
+    const errEl = $('debrid-dest-err');
+    if (!newDest || !newDest.startsWith('/mnt/data')) {
+      errEl.textContent = tr('Path must be inside /mnt/data', 'Путь должен находиться внутри /mnt/data');
+      return;
+    }
+    errEl.textContent = '';
+    const r = await api('/api/debrid/dest', {
+      method: 'POST',
+      body: JSON.stringify({ id: debridDestTaskId, dest_dir: newDest })
+    });
+    if (r && r.ok) {
+      closeDebridDestModal();
+      refreshDebridTasks();
+    } else {
+      const code = (r && r.error) || 'move_failed';
+      errEl.textContent = code === 'target_exists'
+        ? tr('A file with the same name already exists in the target directory.', 'Файл с таким именем уже существует в целевой папке.')
+        : `${tr('Error', 'Ошибка')}: ${code}`;
+    }
+  };
 
   async function refreshDebridTasks() {
     const r = await api('/api/debrid/tasks');
@@ -5106,6 +5169,7 @@
 
   attachPathAutocomplete($('debrid-add-dest'));
   attachPathAutocomplete($('debrid-dl-dir'));
+  attachPathAutocomplete($('debrid-dest-inp'));
   attachPathAutocomplete($('sync-fld-path'));
 
   $('btn-reboot').onclick = async () => {

@@ -554,6 +554,29 @@
         </div>
       </div>
 
+      <!-- Move Task to Directory Modal -->
+      <div id="debrid-dest-modal" class="fm-modal hidden">
+        <form id="debrid-dest-form" class="fm-modal-box" style="width:min(520px,95vw);overflow:visible">
+          <div class="fm-modal-head">
+            <span id="debrid-dest-mtitle" class="fm-m-title">Move to Directory</span>
+            <button type="button" id="debrid-dest-mclose" class="btn sm ghost" style="margin-left:auto">×</button>
+          </div>
+          <div style="padding:14px 16px;display:flex;flex-direction:column;gap:10px;overflow:visible">
+            <div id="debrid-dest-task" style="font-weight:600;word-break:break-word;font-size:13.5px"></div>
+            <div id="debrid-dest-hint" class="muted" style="font-size:12px"></div>
+            <label class="field">
+              <span data-i18n="debrid_dest_lbl">Download Folder</span>
+              <input id="debrid-dest-inp" type="text" placeholder="/mnt/data/Videos/Films" autocomplete="off" required>
+            </label>
+            <div id="debrid-dest-err" class="err-txt" style="font-size:12.5px;min-height:16px"></div>
+            <div class="actions" style="justify-content:flex-end">
+              <button type="button" id="debrid-dest-cancel" class="btn sm ghost" data-i18n="btn_cancel">Cancel</button>
+              <button type="submit" id="debrid-dest-ok" class="btn primary sm">Move</button>
+            </div>
+          </div>
+        </form>
+      </div>
+
       <div id="debrid-pane-settings" class="subpanel">
         <form id="debrid-cfg-form" class="card">
           <div class="card-h" data-i18n="debrid_cfg_title">Debrid Providers &amp; Download Paths</div>

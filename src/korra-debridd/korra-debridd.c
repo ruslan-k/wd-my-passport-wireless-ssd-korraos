@@ -1971,6 +1971,25 @@ static void download_cloud_files(int task_idx, const char *key, cloud_file_t *fi
 
         if (!file_ok) { all_ok = false; break; }
 
+        /* Re-check if destination directory was changed while file was downloading */
+        char cur_dest[512] = "";
+        pthread_mutex_lock(&g_mu);
+        if (g_tasks[task_idx].used) snprintf(cur_dest, sizeof(cur_dest), "%s", g_tasks[task_idx].dest_dir);
+        pthread_mutex_unlock(&g_mu);
+        if (cur_dest[0] && strcmp(cur_dest, dest_dir) != 0) {
+            snprintf(dest_dir, sizeof(dest_dir), "%s", cur_dest);
+            mkdir_p(dest_dir, 0755);
+            if (nfiles > 1 && !has_subdirs && rel_name[0]) {
+                char safe_rel[180];
+                sanitize_filename(rel_name, safe_rel, sizeof(safe_rel));
+                snprintf(sub_dir, sizeof(sub_dir), "%.440s/%.180s", dest_dir, safe_rel);
+                mkdir_p(sub_dir, 0755);
+            } else {
+                snprintf(sub_dir, sizeof(sub_dir), "%s", dest_dir);
+            }
+            snprintf(final_path, sizeof(final_path), "%.640s/%.380s", sub_dir, rel_clean);
+        }
+
         if (!has_subdirs && cd_fn[0] && (!files[i].name[0] || strncmp(files[i].name, "file_", 5) == 0)) {
             char safe_cd[200];
             sanitize_filename(cd_fn, safe_cd, sizeof(safe_cd));
@@ -2615,6 +2634,124 @@ static void handle_cmd(int cfd, char *cmd) {
             }
             pthread_mutex_unlock(&g_mu);
             sb_add(&out, &olen, &ocap, ok ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"not_movable\"}\n");
+        }
+    } else if (strncmp(cmd, "dest ", 5) == 0) {
+        char *p1 = cmd + 5;
+        char *tab = strchr(p1, '\t');
+        int id = tab ? atoi(p1) : 0;
+        const char *raw_dest = tab ? (tab + 1) : "";
+        char new_dest[512] = "";
+        snprintf(new_dest, sizeof(new_dest), "%.511s", raw_dest);
+        size_t dlen = strlen(new_dest);
+        while (dlen > 1 && new_dest[dlen - 1] == '/') new_dest[--dlen] = '\0';
+
+        if (id <= 0 || new_dest[0] != '/' || strstr(new_dest, "..") != NULL) {
+            sb_add(&out, &olen, &ocap, "{\"ok\":false,\"error\":\"invalid_dest_dir\"}\n");
+        } else {
+            bool found = false, need_move = false, same = false;
+            char saved[1040] = "", dkey[80] = "", ebtih[48] = "", tname[256] = "", cid[128] = "", kind[16] = "";
+            prov_id_t prov = PROV_TORBOX;
+
+            pthread_mutex_lock(&g_mu);
+            int idx = -1;
+            for (int i = 0; i < MAX_TASKS; i++) {
+                if (g_tasks[i].used && g_tasks[i].id == id) { idx = i; break; }
+            }
+            if (idx >= 0) {
+                found = true;
+                char cur_clean[512];
+                snprintf(cur_clean, sizeof(cur_clean), "%s", g_tasks[idx].dest_dir);
+                size_t cl = strlen(cur_clean);
+                while (cl > 1 && cur_clean[cl - 1] == '/') cur_clean[--cl] = '\0';
+                if (strcmp(cur_clean, new_dest) == 0) {
+                    snprintf(g_tasks[idx].dest_dir, sizeof(g_tasks[idx].dest_dir), "%s", new_dest);
+                    same = true;
+                } else if (g_tasks[idx].state == DT_COMPLETED && g_tasks[idx].saved_path[0]) {
+                    need_move = true;
+                    snprintf(saved, sizeof(saved), "%s", g_tasks[idx].saved_path);
+                    snprintf(dkey, sizeof(dkey), "%s", g_tasks[idx].dedup_key);
+                    snprintf(ebtih, sizeof(ebtih), "%s", g_tasks[idx].extra_btih);
+                    snprintf(tname, sizeof(tname), "%s", g_tasks[idx].name);
+                    snprintf(cid, sizeof(cid), "%s", g_tasks[idx].cloud_id);
+                    snprintf(kind, sizeof(kind), "%s", g_tasks[idx].kind);
+                    prov = g_tasks[idx].prov;
+                } else {
+                    snprintf(g_tasks[idx].dest_dir, sizeof(g_tasks[idx].dest_dir), "%s", new_dest);
+                    g_tasks[idx].updated_at = time(NULL);
+                }
+            }
+            pthread_mutex_unlock(&g_mu);
+
+            if (!found) {
+                sb_add(&out, &olen, &ocap, "{\"ok\":false,\"error\":\"not_found\"}\n");
+            } else if (same) {
+                char ed[600], buf[720];
+                json_esc(new_dest, ed, sizeof(ed));
+                snprintf(buf, sizeof(buf), "{\"ok\":true,\"moved\":false,\"dest_dir\":\"%s\"}\n", ed);
+                sb_add(&out, &olen, &ocap, buf);
+            } else if (!need_move) {
+                dlog("Changed destination for task #%d -> %s", id, new_dest);
+                char ed[600], buf[720];
+                json_esc(new_dest, ed, sizeof(ed));
+                snprintf(buf, sizeof(buf), "{\"ok\":true,\"moved\":false,\"dest_dir\":\"%s\"}\n", ed);
+                sb_add(&out, &olen, &ocap, buf);
+            } else {
+                struct stat st;
+                if (stat(saved, &st) != 0) {
+                    pthread_mutex_lock(&g_mu);
+                    for (int i = 0; i < MAX_TASKS; i++) {
+                        if (g_tasks[i].used && g_tasks[i].id == id) {
+                            snprintf(g_tasks[i].dest_dir, sizeof(g_tasks[i].dest_dir), "%s", new_dest);
+                            g_tasks[i].updated_at = time(NULL);
+                            break;
+                        }
+                    }
+                    pthread_mutex_unlock(&g_mu);
+                    char ed[600], buf[720];
+                    json_esc(new_dest, ed, sizeof(ed));
+                    snprintf(buf, sizeof(buf), "{\"ok\":true,\"moved\":false,\"dest_dir\":\"%s\"}\n", ed);
+                    sb_add(&out, &olen, &ocap, buf);
+                } else {
+                    const char *leaf = strrchr(saved, '/');
+                    leaf = (leaf && leaf[1]) ? (leaf + 1) : saved;
+                    char new_path[1040];
+                    snprintf(new_path, sizeof(new_path), "%.511s/%.500s", new_dest, leaf);
+                    struct stat st2;
+                    if (strcmp(saved, new_path) != 0 && stat(new_path, &st2) == 0) {
+                        sb_add(&out, &olen, &ocap, "{\"ok\":false,\"error\":\"target_exists\"}\n");
+                    } else {
+                        mkdir_p(new_dest, 0755);
+                        bool ok = (strcmp(saved, new_path) == 0);
+                        if (!ok) {
+                            if (rename(saved, new_path) == 0) ok = true;
+                            else if (S_ISREG(st.st_mode) && move_file_atomic(saved, new_path)) ok = true;
+                        }
+                        if (!ok) {
+                            sb_add(&out, &olen, &ocap, "{\"ok\":false,\"error\":\"move_failed\"}\n");
+                        } else {
+                            pthread_mutex_lock(&g_mu);
+                            for (int i = 0; i < MAX_TASKS; i++) {
+                                if (g_tasks[i].used && g_tasks[i].id == id) {
+                                    snprintf(g_tasks[i].dest_dir, sizeof(g_tasks[i].dest_dir), "%s", new_dest);
+                                    snprintf(g_tasks[i].saved_path, sizeof(g_tasks[i].saved_path), "%s", new_path);
+                                    g_tasks[i].updated_at = time(NULL);
+                                    break;
+                                }
+                            }
+                            pthread_mutex_unlock(&g_mu);
+                            char csig[160];
+                            make_cloud_sig(prov, kind, cid, csig, sizeof(csig));
+                            if (dkey[0]) history_record(dkey, new_dest, tname, new_path, csig);
+                            if (ebtih[0] && strcmp(ebtih, dkey) != 0) history_record(ebtih, new_dest, tname, new_path, csig);
+                            dlog("Moved completed task #%d: %s -> %s", id, saved, new_path);
+                            char ed[600], buf[720];
+                            json_esc(new_dest, ed, sizeof(ed));
+                            snprintf(buf, sizeof(buf), "{\"ok\":true,\"moved\":true,\"dest_dir\":\"%s\"}\n", ed);
+                            sb_add(&out, &olen, &ocap, buf);
+                        }
+                    }
+                }
+            }
         }
     } else if (strncmp(cmd, "retry ", 6) == 0) {
         int id = atoi(cmd + 6);
