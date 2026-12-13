@@ -68,7 +68,6 @@ body { margin: 0; font: 14px/1.45 system-ui, -apple-system, sans-serif; backgrou
 .kv-v { font-weight: 600; text-align: right; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
 .ok-txt { color: #22c55e; }
 .err-txt { color: #ef4444; }
-.cloud-txt { color: var(--cloud); }
 .field { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: var(--muted); }
 .field input, .field select, .login-card input { width: 100%; min-height: 36px; background: var(--panel-2); border: 1px solid var(--border); color: var(--text); padding: 8px 11px; border-radius: 9px; font: inherit; font-size: 13.5px; }
 .field input:focus, .field select:focus, .actions input:focus { outline: none; border-color: var(--accent); }
