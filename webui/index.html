@@ -508,14 +508,7 @@
             </label>
             <label class="field" style="flex:2;min-width:220px">
               <span data-i18n="debrid_dest_dir">Download Folder</span>
-              <input id="debrid-add-dest" type="text" list="debrid-dest-list" value="/mnt/data/Downloads/Debrid" required>
-              <datalist id="debrid-dest-list">
-                <option value="/mnt/data/Downloads/Debrid"></option>
-                <option value="/mnt/data/Movies"></option>
-                <option value="/mnt/data/TV"></option>
-                <option value="/mnt/data/Music"></option>
-                <option value="/mnt/data/Books"></option>
-              </datalist>
+              <input id="debrid-add-dest" type="text" autocomplete="off" spellcheck="false" value="/mnt/data/Downloads/Debrid" required>
             </label>
           </div>
           <label class="field">
@@ -572,7 +565,7 @@
             </label>
             <label class="field" style="flex:1;min-width:220px">
               <span data-i18n="debrid_default_dl">Default Download Folder</span>
-              <input id="debrid-dl-dir" type="text" value="/mnt/data/Downloads/Debrid" required>
+              <input id="debrid-dl-dir" type="text" autocomplete="off" spellcheck="false" value="/mnt/data/Downloads/Debrid" required>
             </label>
             <label class="field" style="flex:1;min-width:220px">
               <span data-i18n="debrid_inc_dir">Incomplete Folder</span>

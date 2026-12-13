@@ -2830,7 +2830,7 @@
   $('debrid-add-form').onsubmit = async (ev) => {
     ev.preventDefault();
     const prov = $('debrid-add-prov').value;
-    const dest = $('debrid-add-dest').value.trim() || debridDefaultDir;
+    const dest = $('debrid-add-dest').value.trim().replace(/\/+$/, '') || debridDefaultDir;
     const src = $('debrid-add-src').value.trim();
     const file = $('debrid-add-file').files[0];
     const msg = $('debrid-add-msg');
@@ -4884,6 +4884,181 @@
     btn.textContent = tr('✓ Copied', '✓ Скопировано');
     setTimeout(() => { btn.textContent = tr('Copy WebDAV URL', 'Скопировать URL WebDAV'); }, 1500);
   };
+
+  // ---- Path Autocomplete (Tab-to-'/' + existing dir suggestions, allows new dirs) ----
+  const pathAcCache = new Map();
+  async function fetchDirList(relParent) {
+    const key = relParent || '/';
+    const hit = pathAcCache.get(key);
+    if (hit && Date.now() - hit.ts < 10000) return hit.dirs;
+    try {
+      const r = await api(`/api/files/list?path=${encodeURIComponent(key)}&limit=500`);
+      const dirs = (r && r.ok && Array.isArray(r.entries))
+        ? r.entries.filter((e) => e.type === 'dir').map((e) => e.name).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }))
+        : [];
+      pathAcCache.set(key, { ts: Date.now(), dirs });
+      return dirs;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function longestCommonPrefix(arr) {
+    if (!arr.length) return '';
+    let p = arr[0];
+    for (let i = 1; i < arr.length; i++) {
+      let j = 0;
+      const s = arr[i];
+      while (j < p.length && j < s.length && p[j].toLowerCase() === s[j].toLowerCase()) j++;
+      p = p.slice(0, j);
+      if (!p) break;
+    }
+    return p;
+  }
+
+  function attachPathAutocomplete(inp) {
+    if (!inp || inp.dataset.pathAc) return;
+    inp.dataset.pathAc = '1';
+    const wrap = document.createElement('div');
+    wrap.className = 'path-ac-wrap';
+    inp.parentNode.insertBefore(wrap, inp);
+    wrap.appendChild(inp);
+
+    const menu = document.createElement('div');
+    menu.className = 'path-ac-menu hidden';
+    wrap.appendChild(menu);
+
+    let items = [];
+    let activeIdx = -1;
+    let userMoved = false;
+    let reqSeq = 0;
+    let curBaseFull = '/mnt/data/';
+    let curPrefix = '';
+
+    const closeMenu = () => { menu.classList.add('hidden'); activeIdx = -1; };
+
+    const applyPath = (fullPath) => {
+      inp.value = fullPath;
+      inp.focus();
+      inp.setSelectionRange(fullPath.length, fullPath.length);
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+
+    const renderMenu = () => {
+      menu.textContent = '';
+      const hasExact = items.some((n) => n.toLowerCase() === curPrefix.toLowerCase());
+      if (!items.length && !curPrefix) { closeMenu(); return; }
+      items.slice(0, 40).forEach((name, idx) => {
+        const div = document.createElement('div');
+        div.className = 'path-ac-item' + (idx === activeIdx ? ' active' : '');
+        const full = curBaseFull + name + '/';
+        const matched = curPrefix ? escHtml(name.slice(0, curPrefix.length)) : '';
+        const rest = escHtml(name.slice(curPrefix.length));
+        div.innerHTML = `<span>📁 ${escHtml(curBaseFull)}<b>${matched}</b>${rest}/</span><span class="muted" style="font-size:11px">Tab</span>`;
+        div.onmousedown = (ev) => {
+          ev.preventDefault();
+          applyPath(full);
+        };
+        menu.appendChild(div);
+      });
+      if (!hasExact && curPrefix) {
+        const hint = document.createElement('div');
+        hint.className = 'path-ac-hint';
+        hint.innerHTML = `<span>✨ ${tr('New folder will be created:', 'Будет создана новая папка:')} <code>${escHtml(curBaseFull + curPrefix)}</code></span>`;
+        menu.appendChild(hint);
+      } else if (items.length) {
+        const hint = document.createElement('div');
+        hint.className = 'path-ac-hint';
+        hint.textContent = tr('Tab: complete to "/" · ↑↓: navigate · Enter or type new name', 'Tab: дополнить до «/» · ↑↓: выбор · Enter или введите новое имя');
+        menu.appendChild(hint);
+      }
+      menu.classList.remove('hidden');
+    };
+
+    const update = async () => {
+      const mySeq = ++reqSeq;
+      const raw = inp.value;
+      const ROOT = '/mnt/data';
+      if (!raw || ROOT.startsWith(raw) && raw.length < ROOT.length) {
+        curBaseFull = '/';
+        curPrefix = raw.replace(/^\/+/, '');
+        items = ['mnt/data'];
+        activeIdx = 0;
+        renderMenu();
+        return;
+      }
+      let rel = raw;
+      if (raw === ROOT) rel = '/';
+      else if (raw.startsWith(ROOT + '/')) rel = raw.slice(ROOT.length);
+      else if (!raw.startsWith('/')) rel = '/' + raw;
+      else { closeMenu(); return; }
+
+      const lastSlash = rel.lastIndexOf('/');
+      const parentRel = lastSlash <= 0 ? '/' : rel.slice(0, lastSlash);
+      const prefix = rel.slice(lastSlash + 1);
+      curBaseFull = ROOT + (parentRel === '/' ? '/' : parentRel + '/');
+      curPrefix = prefix;
+
+      const dirs = await fetchDirList(parentRel);
+      if (mySeq !== reqSeq || document.activeElement !== inp) return;
+      const showHidden = prefix.startsWith('.');
+      items = dirs.filter((d) => (showHidden || !d.startsWith('.')) && d.toLowerCase().startsWith(prefix.toLowerCase()));
+      activeIdx = items.length ? 0 : -1;
+      userMoved = false;
+      renderMenu();
+    };
+
+    inp.addEventListener('focus', () => { pathAcCache.clear(); update(); });
+    inp.addEventListener('input', () => { update(); });
+    inp.addEventListener('blur', () => { setTimeout(closeMenu, 140); });
+    inp.addEventListener('keydown', (ev) => {
+      if (menu.classList.contains('hidden')) {
+        if (ev.key === 'Tab' && inp.value.startsWith('/mnt/data')) { update(); }
+        return;
+      }
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        closeMenu();
+        return;
+      }
+      if (ev.key === 'ArrowDown' && items.length) {
+        ev.preventDefault();
+        activeIdx = (activeIdx + 1) % Math.min(items.length, 40);
+        userMoved = true;
+        renderMenu();
+        return;
+      }
+      if (ev.key === 'ArrowUp' && items.length) {
+        ev.preventDefault();
+        const lim = Math.min(items.length, 40);
+        activeIdx = (activeIdx - 1 + lim) % lim;
+        userMoved = true;
+        renderMenu();
+        return;
+      }
+      if (ev.key === 'Tab' && items.length) {
+        ev.preventDefault();
+        const lcp = longestCommonPrefix(items);
+        if (items.length === 1 || userMoved || lcp.length <= curPrefix.length) {
+          const chosen = items[activeIdx >= 0 ? activeIdx : 0];
+          const target = chosen === 'mnt/data' ? '/mnt/data/' : (curBaseFull + chosen + '/');
+          applyPath(target);
+        } else {
+          applyPath(curBaseFull + lcp);
+        }
+        return;
+      }
+      if (ev.key === 'Enter' && userMoved && activeIdx >= 0 && items[activeIdx]) {
+        ev.preventDefault();
+        const chosen = items[activeIdx];
+        applyPath(chosen === 'mnt/data' ? '/mnt/data/' : (curBaseFull + chosen + '/'));
+      }
+    });
+  }
+
+  attachPathAutocomplete($('debrid-add-dest'));
+  attachPathAutocomplete($('debrid-dl-dir'));
+  attachPathAutocomplete($('sync-fld-path'));
 
   $('btn-reboot').onclick = async () => {
     if (confirm('Reboot KorraOS?')) await api('/api/system/power', { method: 'POST', body: JSON.stringify({ action: 'reboot' }) });
