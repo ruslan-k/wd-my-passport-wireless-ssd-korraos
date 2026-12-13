@@ -14,6 +14,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <ifaddrs.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -80,13 +82,19 @@ static void handle_sig(int sig) {
 }
 
 static bool is_smb_running(void) {
+    static time_t s_last_chk = 0;
+    static bool s_cached = false;
+    time_t now = time(NULL);
+    if (s_last_chk > 0 && now >= s_last_chk && (now - s_last_chk) < 5) return s_cached;
+    s_last_chk = now;
     FILE *f = fopen("/run/samba/smbd.pid", "r");
     if (!f) f = fopen("/var/run/samba/smbd.pid", "r");
-    if (!f) return false;
+    if (!f) { s_cached = false; return false; }
     long pid = 0;
     if (fscanf(f, "%ld", &pid) != 1) pid = 0;
     fclose(f);
-    return (pid > 1 && kill((pid_t)pid, 0) == 0);
+    s_cached = (pid > 1 && kill((pid_t)pid, 0) == 0);
+    return s_cached;
 }
 
 static void load_hostname(const char *override) {
@@ -596,15 +604,47 @@ int main(int argc, char **argv) {
 
     fprintf(stderr, "[korra-mdnsd] Advertising %s on %d interface(s) (port %u)\n", g_fqdn, n_ifaces, port);
 
+    int nl_fd = -1;
+    if (!g_has_test_ip) {
+        nl_fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE);
+        if (nl_fd >= 0) {
+            struct sockaddr_nl nla;
+            memset(&nla, 0, sizeof(nla));
+            nla.nl_family = AF_NETLINK;
+            nla.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR;
+            if (bind(nl_fd, (struct sockaddr *)&nla, sizeof(nla)) < 0) {
+                close(nl_fd);
+                nl_fd = -1;
+            }
+        }
+    }
+
     time_t last_if_check = time(NULL);
     time_t last_announce = last_if_check;
 
     while (g_running) {
-        struct pollfd pfd = { .fd = fd, .events = POLLIN };
-        int rc = poll(&pfd, 1, 5000);
+        time_t cur_t = time(NULL);
+        int wait_ms;
+        if (nl_fd >= 0) {
+            time_t rem = 60 - (cur_t - last_announce);
+            if (rem < 1) rem = 1;
+            if (rem > 60) rem = 60;
+            wait_ms = (int)(rem * 1000);
+        } else {
+            wait_ms = 5000;
+        }
+        struct pollfd pfds[2];
+        int nfds = 0;
+        pfds[nfds].fd = fd; pfds[nfds].events = POLLIN; nfds++;
+        int nl_idx = -1;
+        if (nl_fd >= 0) {
+            nl_idx = nfds;
+            pfds[nfds].fd = nl_fd; pfds[nfds].events = POLLIN; nfds++;
+        }
+        int rc = poll(pfds, (nfds_t)nfds, wait_ms);
         time_t now = time(NULL);
 
-        if (rc > 0 && (pfd.revents & POLLIN)) {
+        if (rc > 0 && (pfds[0].revents & POLLIN)) {
             uint8_t buf[MAX_PKT];
             struct sockaddr_in src;
             char cbuf[128];
@@ -632,7 +672,13 @@ int main(int argc, char **argv) {
             }
         }
 
-        if (now - last_if_check >= 10) {
+        bool nl_changed = false;
+        if (rc > 0 && nl_idx >= 0 && (pfds[nl_idx].revents & POLLIN)) {
+            char nlbuf[4096];
+            while (recv(nl_fd, nlbuf, sizeof(nlbuf), MSG_DONTWAIT) > 0) { nl_changed = true; }
+        }
+
+        if (nl_changed || (nl_fd < 0 && now - last_if_check >= 10)) {
             last_if_check = now;
             n_ifaces = refresh_ifaces(fd, ifaces, n_ifaces, &changed);
             if (changed) {
@@ -648,6 +694,7 @@ int main(int argc, char **argv) {
 
     /* Send goodbye (TTL=0) so clients drop stale cache entries immediately */
     for (int i = 0; i < n_ifaces; i++) announce_iface(fd, &ifaces[i], port, 0);
+    if (nl_fd >= 0) close(nl_fd);
     close(fd);
     return 0;
 }

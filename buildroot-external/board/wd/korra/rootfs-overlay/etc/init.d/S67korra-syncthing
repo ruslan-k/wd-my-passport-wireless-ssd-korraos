@@ -102,18 +102,20 @@ apply_tuning() {
 
     if [ "$LAN_ONLY" = "1" ]; then
         WAN_BOOL="false"
+        LISTEN_JSON="[\"tcp://0.0.0.0:22000\"]"
     else
         WAN_BOOL="true"
+        LISTEN_JSON="[\"default\"]"
     fi
 
-    OPT_JSON="{\"globalAnnounceEnabled\":${WAN_BOOL},\"relaysEnabled\":${WAN_BOOL},\"natEnabled\":${WAN_BOOL},\"localAnnounceEnabled\":true,\"maxFolderConcurrency\":1,\"progressUpdateIntervalS\":-1,\"autoUpgradeIntervalH\":0,\"urAccepted\":-1,\"crashReportingEnabled\":false,\"maxSendKbps\":${MAX_SEND_KIBS},\"maxRecvKbps\":${MAX_RECV_KIBS},\"defaultFolderPath\":\"/mnt/data/Sync\"}"
+    OPT_JSON="{\"globalAnnounceEnabled\":${WAN_BOOL},\"relaysEnabled\":${WAN_BOOL},\"natEnabled\":${WAN_BOOL},\"localAnnounceEnabled\":true,\"listenAddresses\":${LISTEN_JSON},\"maxFolderConcurrency\":1,\"maxConcurrentIncomingRequestKiB\":16384,\"progressUpdateIntervalS\":-1,\"autoUpgradeIntervalH\":0,\"urAccepted\":-1,\"crashReportingEnabled\":false,\"maxSendKbps\":${MAX_SEND_KIBS},\"maxRecvKbps\":${MAX_RECV_KIBS},\"defaultFolderPath\":\"/mnt/data/Sync\"}"
     curl -fsS --max-time 5 -X PATCH \
         -H "X-API-Key: ${API_KEY}" \
         -H "Content-Type: application/json" \
         -d "$OPT_JSON" \
         "http://${API_ADDR}/rest/config/options" >/dev/null 2>&1 || true
 
-    DEF_JSON="{\"rescanIntervalS\":${RESCAN_INTERVAL_S},\"fsWatcherEnabled\":true,\"fsWatcherDelayS\":${WATCHER_DELAY_S},\"copiers\":1,\"hashers\":1,\"pullerMaxPendingKiB\":16384,\"scanProgressIntervalS\":-1,\"minDiskFree\":{\"value\":1,\"unit\":\"%\"}}"
+    DEF_JSON="{\"rescanIntervalS\":${RESCAN_INTERVAL_S},\"fsWatcherEnabled\":true,\"fsWatcherDelayS\":${WATCHER_DELAY_S},\"caseSensitiveFS\":true,\"weakHashThresholdPct\":101,\"copiers\":1,\"hashers\":1,\"pullerMaxPendingKiB\":8192,\"scanProgressIntervalS\":-1,\"minDiskFree\":{\"value\":1,\"unit\":\"%\"}}"
     curl -fsS --max-time 5 -X PATCH \
         -H "X-API-Key: ${API_KEY}" \
         -H "Content-Type: application/json" \
@@ -166,7 +168,7 @@ case "$1" in
     STNORESTART=1 \
     STNOUPGRADE=1 \
     GOMEMLIMIT="${MEM_LIMIT_MIB}MiB" \
-    GOGC=40 \
+    GOGC=100 \
     GOMAXPROCS="$CPU_PROCS" \
     $IONICE_CMD nice -n "$NICE_LEVEL" "$BIN" serve \
         --config="$CFG_DIR" \

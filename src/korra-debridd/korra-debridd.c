@@ -162,6 +162,8 @@ typedef struct {
 static volatile sig_atomic_t g_stop = 0;
 static volatile sig_atomic_t g_reload = 0;
 static pthread_mutex_t       g_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t        g_cloud_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t        g_dl_cv = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t       g_hist_mu = PTHREAD_MUTEX_INITIALIZER;
 static debrid_cfg_t          g_cfg;
 static debrid_task_t         g_tasks[MAX_TASKS];
@@ -2075,11 +2077,30 @@ static void download_cloud_files(int task_idx, const char *key, cloud_file_t *fi
     }
 }
 
+static bool is_on_battery_power(void) {
+    FILE *f = fopen("/run/korra-hwd.json", "r");
+    if (!f) return false;
+    char buf[512];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    if (!strstr(buf, "\"battery_percent\":")) return false;
+    if (strstr(buf, "\"battery_percent\":-")) return false;
+    if (strstr(buf, "\"charging\":true") || strstr(buf, "\"ac_present\":true") ||
+        strstr(buf, "\"bat_protect_paused\":true")) {
+        return false;
+    }
+    return true;
+}
+
 static void *cloud_worker(void *arg) {
     (void)arg;
+    /* Reusable poll scratch buffer avoids 1.48 MiB calloc/free churn on every 4s poll */
+    cloud_file_t *poll_buf = NULL;
     while (!g_stop) {
         time_t now = time(NULL);
         int work_idx = -1;
+        time_t soonest_poll = 0;
         debrid_task_t snap;
         char key[256] = "";
 
@@ -2089,6 +2110,10 @@ static void *cloud_worker(void *arg) {
         for (int pass = 0; pass < 2 && work_idx < 0; pass++) {
             for (int i = 0; i < MAX_TASKS; i++) {
                 if (!g_tasks[i].used) continue;
+                if (g_tasks[i].state == DT_CLOUD && g_tasks[i].next_poll_at > now) {
+                    if (soonest_poll == 0 || g_tasks[i].next_poll_at < soonest_poll)
+                        soonest_poll = g_tasks[i].next_poll_at;
+                }
                 bool match = (pass == 0)
                     ? (g_tasks[i].state == DT_QUEUED)
                     : (g_tasks[i].state == DT_CLOUD && now >= g_tasks[i].next_poll_at);
@@ -2104,11 +2129,19 @@ static void *cloud_worker(void *arg) {
             snap.ready_nfiles = 0;
             snprintf(key, sizeof(key), "%s", g_cfg.keys[snap.prov]);
             if (g_tasks[work_idx].state == DT_QUEUED) g_tasks[work_idx].state = DT_SUBMITTING;
-        }
-        pthread_mutex_unlock(&g_mu);
-
-        if (work_idx < 0) {
-            usleep(300000);
+            pthread_mutex_unlock(&g_mu);
+        } else {
+            if (!g_stop) {
+                if (soonest_poll > 0) {
+                    struct timespec ts = { .tv_sec = soonest_poll, .tv_nsec = 0 };
+                    pthread_cond_timedwait(&g_cloud_cv, &g_mu, &ts);
+                } else {
+                    free(poll_buf);
+                    poll_buf = NULL;
+                    pthread_cond_wait(&g_cloud_cv, &g_mu);
+                }
+            }
+            pthread_mutex_unlock(&g_mu);
             continue;
         }
 
@@ -2186,19 +2219,19 @@ static void *cloud_worker(void *arg) {
                 dlog("Task #%d submit failed (%s): %s", snap.id, g_provs[snap.prov].name, err);
             }
         } else if (snap.state == DT_CLOUD) {
-            cloud_file_t *files = calloc(MAX_CLOUD_FILES, sizeof(cloud_file_t));
+            if (!poll_buf) poll_buf = calloc(MAX_CLOUD_FILES, sizeof(cloud_file_t));
             size_t nfiles = 0;
             char err[160] = "";
-            int prc = files ? poll_cloud_task(&snap, key, files, &nfiles, err, sizeof(err)) : -1;
+            int prc = poll_buf ? poll_cloud_task(&snap, key, poll_buf, &nfiles, err, sizeof(err)) : -1;
             if (prc == 1 && nfiles > 0) {
-                /* Shrink heap buffer to exact file count while waiting for SSD download slot */
-                cloud_file_t *shrunk = realloc(files, nfiles * sizeof(cloud_file_t));
-                if (shrunk) files = shrunk;
+                cloud_file_t *files = malloc(nfiles * sizeof(cloud_file_t));
+                if (files) memcpy(files, poll_buf, nfiles * sizeof(cloud_file_t));
                 uint64_t sum_sz = 0;
-                for (size_t i = 0; i < nfiles; i++) sum_sz += files[i].size;
+                for (size_t i = 0; i < nfiles; i++) sum_sz += poll_buf[i].size;
+                memset(poll_buf, 0, nfiles * sizeof(cloud_file_t));
                 bool handed_off = false;
                 pthread_mutex_lock(&g_mu);
-                if (g_tasks[work_idx].used && !g_tasks[work_idx].cancel_req) {
+                if (files && g_tasks[work_idx].used && !g_tasks[work_idx].cancel_req) {
                     task_free_files(&g_tasks[work_idx]);
                     if (snap.name[0]) snprintf(g_tasks[work_idx].name, sizeof(g_tasks[work_idx].name), "%s", snap.name);
                     if (snap.extra_btih[0]) snprintf(g_tasks[work_idx].extra_btih, sizeof(g_tasks[work_idx].extra_btih), "%s", snap.extra_btih);
@@ -2211,11 +2244,13 @@ static void *cloud_worker(void *arg) {
                     g_tasks[work_idx].state = DT_READY;
                     g_tasks[work_idx].updated_at = time(NULL);
                     handed_off = true;
+                    pthread_cond_signal(&g_dl_cv);
                 }
                 pthread_mutex_unlock(&g_mu);
                 if (handed_off) {
                     dlog("Task #%d ready on %s (%zu file(s)) -> queued for SSD (%s)", snap.id, g_provs[snap.prov].name, nfiles, snap.dest_dir);
-                    files = NULL;
+                } else {
+                    free(files);
                 }
             } else if (prc < 0) {
                 pthread_mutex_lock(&g_mu);
@@ -2239,9 +2274,9 @@ static void *cloud_worker(void *arg) {
                 }
                 pthread_mutex_unlock(&g_mu);
             }
-            free(files);
         }
     }
+    free(poll_buf);
     return NULL;
 }
 
@@ -2264,7 +2299,8 @@ static void *dl_worker(void *arg) {
                 work_idx = i;
             }
         }
-        if (work_idx >= 0) {
+        bool bat_pause = (work_idx >= 0 && g_cfg.pause_on_battery && is_on_battery_power());
+        if (work_idx >= 0 && !bat_pause) {
             files = g_tasks[work_idx].ready_files;
             nfiles = g_tasks[work_idx].ready_nfiles;
             g_tasks[work_idx].ready_files = NULL;
@@ -2274,11 +2310,17 @@ static void *dl_worker(void *arg) {
             prov = g_tasks[work_idx].prov;
             snprintf(key, sizeof(key), "%s", g_cfg.keys[prov]);
             snprintf(dest_dir, sizeof(dest_dir), "%s", g_tasks[work_idx].dest_dir);
-        }
-        pthread_mutex_unlock(&g_mu);
-
-        if (work_idx < 0 || !files) {
-            usleep(300000);
+            pthread_mutex_unlock(&g_mu);
+        } else {
+            if (!g_stop) {
+                if (bat_pause) {
+                    struct timespec ts = { .tv_sec = time(NULL) + 15, .tv_nsec = 0 };
+                    pthread_cond_timedwait(&g_dl_cv, &g_mu, &ts);
+                } else {
+                    pthread_cond_wait(&g_dl_cv, &g_mu);
+                }
+            }
+            pthread_mutex_unlock(&g_mu);
             continue;
         }
         dlog("Starting SSD download for task #%d (%s, %zu file(s)) -> %s", tid, g_provs[prov].name, nfiles, dest_dir);
@@ -2548,6 +2590,7 @@ static void handle_cmd(int cfd, char *cmd) {
                         slot->created_at = time(NULL);
                         slot->updated_at = slot->created_at;
                         int tid = slot->id;
+                        pthread_cond_signal(&g_cloud_cv);
                         pthread_mutex_unlock(&g_mu);
                         char buf[96];
                         snprintf(buf, sizeof(buf), "{\"ok\":true,\"id\":%d}\n", tid);
@@ -2815,6 +2858,10 @@ static void handle_cmd(int cfd, char *cmd) {
         sb_add(&out, &olen, &ocap, "{\"ok\":true}\n");
     } else if (strcmp(cmd, "reload") == 0) {
         cfg_load();
+        pthread_mutex_lock(&g_mu);
+        pthread_cond_broadcast(&g_cloud_cv);
+        pthread_cond_broadcast(&g_dl_cv);
+        pthread_mutex_unlock(&g_mu);
         sb_add(&out, &olen, &ocap, "{\"ok\":true}\n");
     } else {
         sb_add(&out, &olen, &ocap, "{\"ok\":false,\"error\":\"unknown_cmd\"}\n");
@@ -2899,7 +2946,7 @@ int main(int argc, char **argv) {
     sigaction(SIGHUP, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
-    (void)dhttp_global_init();
+    /* Lazy GnuTLS CA bundle init inside conn_open() saves ~2-3 MiB RSS when Debrid is unused */
     cfg_load();
 
     g_ctrl_fd = open_ctrl_sock(g_cfg.sock_path);
@@ -2919,7 +2966,10 @@ int main(int argc, char **argv) {
     }
     if (pthread_create(&dtid, &attr, dl_worker, NULL) != 0) {
         perror("pthread_create dl_worker");
+        pthread_mutex_lock(&g_mu);
         g_stop = 1;
+        pthread_cond_broadcast(&g_cloud_cv);
+        pthread_mutex_unlock(&g_mu);
         pthread_join(ctid, NULL);
         close(g_ctrl_fd);
         return 1;
@@ -2932,10 +2982,14 @@ int main(int argc, char **argv) {
         if (g_reload) {
             g_reload = 0;
             cfg_load();
+            pthread_mutex_lock(&g_mu);
+            pthread_cond_broadcast(&g_cloud_cv);
+            pthread_cond_broadcast(&g_dl_cv);
+            pthread_mutex_unlock(&g_mu);
             dlog("Reloaded config (active=%s, dir=%s)", g_cfg.active_prov, g_cfg.download_dir);
         }
         struct pollfd pf = { .fd = g_ctrl_fd, .events = POLLIN };
-        int rc = poll(&pf, 1, 500);
+        int rc = poll(&pf, 1, -1);
         if (rc > 0 && (pf.revents & POLLIN)) {
             int cfd = accept(g_ctrl_fd, NULL, NULL);
             if (cfd >= 0) {
@@ -2952,6 +3006,10 @@ int main(int argc, char **argv) {
         }
     }
 
+    pthread_mutex_lock(&g_mu);
+    pthread_cond_broadcast(&g_cloud_cv);
+    pthread_cond_broadcast(&g_dl_cv);
+    pthread_mutex_unlock(&g_mu);
     pthread_join(ctid, NULL);
     pthread_join(dtid, NULL);
     for (int i = 0; i < MAX_TASKS; i++) task_free_files(&g_tasks[i]);

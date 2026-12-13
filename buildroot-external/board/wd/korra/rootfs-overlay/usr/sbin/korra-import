@@ -123,7 +123,7 @@ do_import() {
     FLIST="/run/korra-import-files.$$"
     find "$MNT" -type f > "$FLIST"
     TOTAL="$(wc -l < "$FLIST" | tr -d ' ')"
-    COPIED=0; SKIPPED=0; FAILED=0; DONE=0
+    COPIED=0; SKIPPED=0; FAILED=0; DONE=0; LAST_PCT=-1; SINCE_SYNC=0
     write_status "running" "$SRC_DEV" "$DEST" 0 0 0 0
     send_led_progress 0
 
@@ -134,8 +134,8 @@ do_import() {
         out="${DEST}/${rel}"
         mkdir -p "$(dirname "$out")"
         if [ -f "$out" ]; then
-            s1="$(wc -c < "$f" 2>/dev/null | tr -d ' ' || echo -1)"
-            s2="$(wc -c < "$out" 2>/dev/null | tr -d ' ' || echo -2)"
+            s1="$(stat -c %s "$f" 2>/dev/null || echo -1)"
+            s2="$(stat -c %s "$out" 2>/dev/null || echo -2)"
             if [ "$s1" = "$s2" ]; then
                 h1="$(sha256sum "$f" | awk '{print $1}')"
                 h2="$(sha256sum "$out" | awk '{print $1}')"
@@ -144,7 +144,11 @@ do_import() {
                     DONE=$((DONE + 1))
                     PCT=100
                     [ "$TOTAL" -gt 0 ] && PCT=$((DONE * 100 / TOTAL))
-                    write_status "running" "$SRC_DEV" "$DEST" "$COPIED" "$SKIPPED" "$FAILED" "$PCT"
+                    if [ "$PCT" != "$LAST_PCT" ]; then
+                        write_status "running" "$SRC_DEV" "$DEST" "$COPIED" "$SKIPPED" "$FAILED" "$PCT"
+                        send_led_progress "$PCT"
+                        LAST_PCT="$PCT"
+                    fi
                     continue
                 fi
                 # Name collision with different content: never overwrite!
@@ -153,13 +157,19 @@ do_import() {
         fi
         tmp="${out}.korra_tmp"
         CUR_TMP="$tmp"
-        if cp -p "$f" "$tmp" && sync; then
-            h1="$(sha256sum "$f" | awk '{print $1}')"
+        # Single-pass SD read: tee writes to SSD while computing source SHA-256 on the fly
+        if h1="$(tee "$tmp" < "$f" | sha256sum | awk '{print $1}')" && [ -n "$h1" ]; then
+            touch -r "$f" "$tmp" 2>/dev/null || true
             h2="$(sha256sum "$tmp" | awk '{print $1}')"
             if [ "$h1" = "$h2" ]; then
                 mv "$tmp" "$out"
                 CUR_TMP=""
                 COPIED=$((COPIED + 1))
+                SINCE_SYNC=$((SINCE_SYNC + 1))
+                if [ "$SINCE_SYNC" -ge 50 ]; then
+                    sync
+                    SINCE_SYNC=0
+                fi
             else
                 rm -f "$tmp"
                 CUR_TMP=""
@@ -176,8 +186,11 @@ do_import() {
         else
             PCT=100
         fi
-        write_status "running" "$SRC_DEV" "$DEST" "$COPIED" "$SKIPPED" "$FAILED" "$PCT"
-        send_led_progress "$PCT"
+        if [ "$PCT" != "$LAST_PCT" ]; then
+            write_status "running" "$SRC_DEV" "$DEST" "$COPIED" "$SKIPPED" "$FAILED" "$PCT"
+            send_led_progress "$PCT"
+            LAST_PCT="$PCT"
+        fi
     done < "$FLIST"
     rm -f "$FLIST"
 

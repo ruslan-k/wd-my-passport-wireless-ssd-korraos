@@ -195,7 +195,24 @@ def main():
             f"{base}/api/files/delete", data=b'{"path":"/qdir","recursive":1}', method="POST"
         )).read())
         assert dr["ok"] and not os.path.exists(os.path.join(tmpd, "data", "qdir"))
-        print("6b. Quantum Files APIs (search, raw Range/XSS, write, copy, stat, recursive delete): PASS")
+        # Dynamic JSON API gzip compression for payloads >= 1 KiB
+        gdir = os.path.join(tmpd, "data", "gdir")
+        os.makedirs(gdir, exist_ok=True)
+        for gi in range(25):
+            open(os.path.join(gdir, f"track_{gi:02d}_sample_audio_file.flac"), "wb").write(b"x")
+        r_api_gz = op.open(urllib.request.Request(
+            f"{base}/api/files/list?path=/gdir&limit=100",
+            headers={"Accept-Encoding": "gzip"},
+        ))
+        assert (r_api_gz.headers.get("Content-Encoding") or "").lower() == "gzip"
+        assert "Accept-Encoding" in (r_api_gz.headers.get("Vary") or "")
+        gz_api = r_api_gz.read()
+        raw_api = gzip.decompress(gz_api)
+        assert len(gz_api) < len(raw_api) * 0.5, (len(gz_api), len(raw_api))
+        j_api = json.loads(raw_api)
+        assert j_api["ok"] and len(j_api["entries"]) == 25
+        shutil.rmtree(gdir)
+        print(f"6b. Quantum Files APIs + dynamic JSON gzip ({len(gz_api)}/{len(raw_api)} B): PASS")
 
         # 7. Storage, network, import, services, SSH, config backup endpoints
         for ep in ("/api/system/services", "/api/system/ssh", "/api/storage/info", "/api/network/status", "/api/import/status"):

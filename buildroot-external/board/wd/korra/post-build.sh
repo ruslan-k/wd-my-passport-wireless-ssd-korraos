@@ -19,6 +19,17 @@ if [ -f "${TARGET_DIR}/etc/init.d/S01syslogd" ]; then
     sed -i 's/SYSLOGD_ARGS=.*/SYSLOGD_ARGS="-s 256 -b 2"/' "${TARGET_DIR}/etc/init.d/S01syslogd" || true
 fi
 
+# Pre-compress static Web UI assets at gzip -9 so korra-webd caches them in RAM with zero runtime deflate CPU
+if [ -d "${TARGET_DIR}/usr/share/korraos/webui" ]; then
+    for f in "${TARGET_DIR}/usr/share/korraos/webui"/*.html \
+             "${TARGET_DIR}/usr/share/korraos/webui"/*.js \
+             "${TARGET_DIR}/usr/share/korraos/webui"/*.css; do
+        [ -f "$f" ] || continue
+        gzip -9 -c -n "$f" > "${f}.gz"
+        touch -r "$f" "${f}.gz"
+    done
+fi
+
 # Bundle out-of-tree 3.10.24-rtk-nas modules (zsmalloc/zram/squashfs) and optional vendor modules if provided
 MOD_DST="${TARGET_DIR}/lib/modules/3.10.24-rtk-nas/extra"
 if [ -n "${KORRA_KMODS_DIR:-}" ] && [ -d "${KORRA_KMODS_DIR}" ]; then

@@ -22,6 +22,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/falloc.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -33,6 +34,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -1805,6 +1807,9 @@ static bool peer_process_read(peer_conn_t *p) {
                 slsk_log("Download open_part_failed: %s (errno=%d)", x->part_path, errno);
                 return false;
             }
+            if (x->size > 65536 && x->size > off) {
+                (void)fallocate(fd, FALLOC_FL_KEEP_SIZE, 0, (off_t)x->size);
+            }
             p->stream_fd = fd;
             p->f_offset = off;
             x->done = off;
@@ -1844,6 +1849,9 @@ static bool peer_process_read(peer_conn_t *p) {
             }
             p->rlen = 0;
             if (x->size > 0 && x->done >= x->size) {
+                if (x->size >= 1048576 && p->stream_fd >= 0) {
+                    (void)posix_fadvise(p->stream_fd, 0, 0, POSIX_FADV_DONTNEED);
+                }
                 /* Per Soulseek spec: downloader closes F socket on completion */
                 return false;
             }
@@ -3267,8 +3275,10 @@ int main(int argc, char **argv) {
             pfds[nfds].events = POLLIN | ((g_srv_connecting || g_srv_wpos < g_srv_wlen) ? POLLOUT : 0);
             map[nfds++] = -3;
         }
+        int n_peers = 0;
         for (int i = 0; i < MAX_PEERS; i++) {
             if (!g_peers[i].used || g_peers[i].fd < 0) continue;
+            n_peers++;
             peer_conn_t *p = &g_peers[i];
             short ev = POLLIN;
             bool want_out = p->connecting || (p->wpos < p->wlen) ||
@@ -3279,7 +3289,13 @@ int main(int argc, char **argv) {
             map[nfds++] = i;
         }
 
-        int prc = poll(pfds, (nfds_t)nfds, 500);
+        /* Adaptive poll timeout: 0 Hz when disabled & idle, 0.2 Hz when enabled & idle, 2 Hz when active */
+        int poll_ms = 500;
+        if (!g_scanning && n_peers == 0 && !g_srv_connecting && g_srv_wpos == g_srv_wlen) {
+            if (!g_cfg.enabled && g_srv_fd < 0) poll_ms = -1;
+            else poll_ms = 5000;
+        }
+        int prc = poll(pfds, (nfds_t)nfds, poll_ms);
         if (prc <= 0) continue;
 
         for (int k = 0; k < nfds; k++) {
@@ -3349,17 +3365,22 @@ int main(int argc, char **argv) {
                     memcpy(g_srv_rbuf + g_srv_rlen, tmp, (size_t)rn);
                     g_srv_rlen += (size_t)rn;
 
-                    while (g_srv_rlen >= 4) {
-                        uint32_t mlen = (uint32_t)g_srv_rbuf[0] | ((uint32_t)g_srv_rbuf[1] << 8) |
-                                        ((uint32_t)g_srv_rbuf[2] << 16) | ((uint32_t)g_srv_rbuf[3] << 24);
-                        if (mlen < 4 || mlen > MAX_MSG_SIZE) { srv_disconnect("bad_frame"); break; }
-                        if (g_srv_rlen < 4 + mlen) break;
-                        uint32_t mcode = (uint32_t)g_srv_rbuf[4] | ((uint32_t)g_srv_rbuf[5] << 8) |
-                                         ((uint32_t)g_srv_rbuf[6] << 16) | ((uint32_t)g_srv_rbuf[7] << 24);
-                        handle_srv_msg(mcode, g_srv_rbuf + 8, mlen - 4);
-                        size_t cons = 4 + mlen;
-                        memmove(g_srv_rbuf, g_srv_rbuf + cons, g_srv_rlen - cons);
-                        g_srv_rlen -= cons;
+                    size_t roff = 0;
+                    while (g_srv_rlen - roff >= 4) {
+                        const uint8_t *fp = g_srv_rbuf + roff;
+                        uint32_t mlen = (uint32_t)fp[0] | ((uint32_t)fp[1] << 8) |
+                                        ((uint32_t)fp[2] << 16) | ((uint32_t)fp[3] << 24);
+                        if (mlen < 4 || mlen > MAX_MSG_SIZE) { srv_disconnect("bad_frame"); roff = g_srv_rlen; break; }
+                        if (g_srv_rlen - roff < 4 + mlen) break;
+                        uint32_t mcode = (uint32_t)fp[4] | ((uint32_t)fp[5] << 8) |
+                                         ((uint32_t)fp[6] << 16) | ((uint32_t)fp[7] << 24);
+                        handle_srv_msg(mcode, fp + 8, mlen - 4);
+                        if (g_srv_fd < 0) { roff = g_srv_rlen; break; }
+                        roff += 4 + mlen;
+                    }
+                    if (roff > 0 && g_srv_rbuf) {
+                        if (roff < g_srv_rlen) memmove(g_srv_rbuf, g_srv_rbuf + roff, g_srv_rlen - roff);
+                        g_srv_rlen = (roff < g_srv_rlen) ? (g_srv_rlen - roff) : 0;
                     }
                 }
             } else if (idx >= 0) {
@@ -3376,21 +3397,20 @@ int main(int argc, char **argv) {
                     p->connecting = false;
                 }
                 if (re & POLLOUT) {
-                    /* Refill write buffer from stream_fd in 32 KiB chunks (zero-RAM streaming!) */
+                    /* Zero-copy sendfile() directly from stream_fd to peer TCP socket (no stack/heap copy) */
                     if (p->wpos == p->wlen && p->stream_fd >= 0 &&
                         (p->role == ROLE_P || (p->role == ROLE_F_UL && p->f_got_offset))) {
                         if (p->stream_rem > 0) {
-                            uint8_t chunk[STREAM_CHUNK];
-                            size_t want = p->stream_rem < sizeof(chunk) ? (size_t)p->stream_rem : sizeof(chunk);
-                            ssize_t rn = read(p->stream_fd, chunk, want);
-                            if (rn > 0) {
-                                peer_queue(p, chunk, (size_t)rn);
-                                p->stream_rem -= (uint64_t)rn;
+                            size_t want = p->stream_rem < 65536 ? (size_t)p->stream_rem : 65536;
+                            ssize_t sn = sendfile(p->fd, p->stream_fd, NULL, want);
+                            if (sn > 0) {
+                                p->stream_rem -= (uint64_t)sn;
+                                p->last_active = now;
                                 if (p->role == ROLE_F_UL && p->transfer_id > 0) {
                                     transfer_t *x = xfer_find_by_id(p->transfer_id);
                                     if (x) {
-                                        x->done += (uint64_t)rn;
-                                        x->speed_bytes += (uint64_t)rn;
+                                        x->done += (uint64_t)sn;
+                                        x->speed_bytes += (uint64_t)sn;
                                         if (now > x->speed_tick) {
                                             x->speed_bps = (uint32_t)(x->speed_bytes / (uint64_t)(now - x->speed_tick));
                                             x->speed_bytes = 0;
@@ -3399,12 +3419,38 @@ int main(int argc, char **argv) {
                                         x->updated_at = now;
                                     }
                                 }
-                            } else {
+                            } else if (sn < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                                /* Wait for next POLLOUT */
+                            } else if (sn < 0 && (errno == EINVAL || errno == ENOSYS)) {
+                                uint8_t chunk[STREAM_CHUNK];
+                                size_t cwant = p->stream_rem < sizeof(chunk) ? (size_t)p->stream_rem : sizeof(chunk);
+                                ssize_t rn = read(p->stream_fd, chunk, cwant);
+                                if (rn > 0) {
+                                    peer_queue(p, chunk, (size_t)rn);
+                                    p->stream_rem -= (uint64_t)rn;
+                                    if (p->role == ROLE_F_UL && p->transfer_id > 0) {
+                                        transfer_t *x = xfer_find_by_id(p->transfer_id);
+                                        if (x) {
+                                            x->done += (uint64_t)rn;
+                                            x->speed_bytes += (uint64_t)rn;
+                                            x->updated_at = now;
+                                        }
+                                    }
+                                } else {
+                                    close(p->stream_fd);
+                                    p->stream_fd = -1;
+                                    p->stream_rem = 0;
+                                }
+                            } else if (sn == 0) {
                                 close(p->stream_fd);
                                 p->stream_fd = -1;
                                 p->stream_rem = 0;
+                            } else {
+                                peer_close(p);
+                                continue;
                             }
                         } else {
+                            (void)posix_fadvise(p->stream_fd, 0, 0, POSIX_FADV_DONTNEED);
                             close(p->stream_fd);
                             p->stream_fd = -1;
                             if (p->role == ROLE_F_UL && p->transfer_id > 0) {

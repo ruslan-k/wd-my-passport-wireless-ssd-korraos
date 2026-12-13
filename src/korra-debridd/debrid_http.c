@@ -22,6 +22,7 @@
 #endif
 #include <netdb.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,15 +35,69 @@
 #include <unistd.h>
 
 #ifdef KORRA_TLS
+static pthread_mutex_t g_tls_mu = PTHREAD_MUTEX_INITIALIZER;
 static gnutls_certificate_credentials_t g_tls_cred = NULL;
 static gnutls_priority_t g_tls_prio = NULL;
 static bool g_tls_inited = false;
 
+typedef struct {
+    char           host[256];
+    uint16_t       port;
+    gnutls_datum_t data;
+    time_t         saved_at;
+} tls_sess_slot_t;
+
+#define TLS_SESS_SLOTS 8
+static tls_sess_slot_t g_tls_sess[TLS_SESS_SLOTS];
+static int g_tls_sess_next = 0;
+
+static void tls_sess_load(gnutls_session_t tls, const char *host, uint16_t port) {
+    time_t now = time(NULL);
+    pthread_mutex_lock(&g_tls_mu);
+    for (int i = 0; i < TLS_SESS_SLOTS; i++) {
+        tls_sess_slot_t *s = &g_tls_sess[i];
+        if (s->data.data && s->port == port && (now - s->saved_at) <= 600 &&
+            strcasecmp(s->host, host) == 0) {
+            (void)gnutls_session_set_data(tls, s->data.data, s->data.size);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_tls_mu);
+}
+
+static void tls_sess_store(gnutls_session_t tls, const char *host, uint16_t port) {
+    if (!host || !host[0]) return;
+    gnutls_datum_t d = { NULL, 0 };
+    if (gnutls_session_get_data2(tls, &d) != GNUTLS_E_SUCCESS || !d.data || d.size == 0) return;
+    time_t now = time(NULL);
+    pthread_mutex_lock(&g_tls_mu);
+    int slot = -1;
+    for (int i = 0; i < TLS_SESS_SLOTS; i++) {
+        if (!g_tls_sess[i].data.data ||
+            (g_tls_sess[i].port == port && strcasecmp(g_tls_sess[i].host, host) == 0)) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        slot = g_tls_sess_next % TLS_SESS_SLOTS;
+        g_tls_sess_next = (g_tls_sess_next + 1) % TLS_SESS_SLOTS;
+    }
+    if (g_tls_sess[slot].data.data) gnutls_free(g_tls_sess[slot].data.data);
+    snprintf(g_tls_sess[slot].host, sizeof(g_tls_sess[slot].host), "%s", host);
+    g_tls_sess[slot].port = port;
+    g_tls_sess[slot].data = d;
+    g_tls_sess[slot].saved_at = now;
+    pthread_mutex_unlock(&g_tls_mu);
+}
+
 bool dhttp_global_init(void) {
-    if (g_tls_inited) return true;
-    if (gnutls_global_init() != GNUTLS_E_SUCCESS) return false;
+    pthread_mutex_lock(&g_tls_mu);
+    if (g_tls_inited) { pthread_mutex_unlock(&g_tls_mu); return true; }
+    if (gnutls_global_init() != GNUTLS_E_SUCCESS) { pthread_mutex_unlock(&g_tls_mu); return false; }
     if (gnutls_certificate_allocate_credentials(&g_tls_cred) != GNUTLS_E_SUCCESS) {
         gnutls_global_deinit();
+        pthread_mutex_unlock(&g_tls_mu);
         return false;
     }
     int n = 0;
@@ -59,15 +114,22 @@ bool dhttp_global_init(void) {
         g_tls_prio = NULL;
     }
     g_tls_inited = true;
+    pthread_mutex_unlock(&g_tls_mu);
     return true;
 }
 
 void dhttp_global_cleanup(void) {
-    if (!g_tls_inited) return;
+    pthread_mutex_lock(&g_tls_mu);
+    if (!g_tls_inited) { pthread_mutex_unlock(&g_tls_mu); return; }
+    for (int i = 0; i < TLS_SESS_SLOTS; i++) {
+        if (g_tls_sess[i].data.data) gnutls_free(g_tls_sess[i].data.data);
+        memset(&g_tls_sess[i], 0, sizeof(g_tls_sess[i]));
+    }
     if (g_tls_prio) { gnutls_priority_deinit(g_tls_prio); g_tls_prio = NULL; }
     if (g_tls_cred) { gnutls_certificate_free_credentials(g_tls_cred); g_tls_cred = NULL; }
     gnutls_global_deinit();
     g_tls_inited = false;
+    pthread_mutex_unlock(&g_tls_mu);
 }
 #else
 bool dhttp_global_init(void) { return true; }
@@ -140,12 +202,15 @@ typedef struct {
     bool             is_tls;
 #ifdef KORRA_TLS
     gnutls_session_t tls;
+    char             host[256];
+    uint16_t         port;
 #endif
 } conn_t;
 
 static void conn_close(conn_t *c) {
 #ifdef KORRA_TLS
     if (c->is_tls && c->tls) {
+        if (c->host[0]) tls_sess_store(c->tls, c->host, c->port);
         (void)gnutls_bye(c->tls, GNUTLS_SHUT_WR);
         gnutls_deinit(c->tls);
         c->tls = NULL;
@@ -162,6 +227,7 @@ static bool conn_open(const parsed_url_t *u, int timeout_sec, conn_t *c, char *e
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_ADDRCONFIG;
     char pstr[16];
     snprintf(pstr, sizeof(pstr), "%u", u->port);
     if (getaddrinfo(u->host, pstr, &hints, &res) != 0 || !res) {
@@ -214,6 +280,7 @@ static bool conn_open(const parsed_url_t *u, int timeout_sec, conn_t *c, char *e
         gnutls_credentials_set(c->tls, GNUTLS_CRD_CERTIFICATE, g_tls_cred);
         gnutls_server_name_set(c->tls, GNUTLS_NAME_DNS, u->host, strlen(u->host));
         gnutls_session_set_verify_cert(c->tls, u->host, 0);
+        tls_sess_load(c->tls, u->host, u->port);
         gnutls_transport_set_int(c->tls, fd);
         gnutls_handshake_set_timeout(c->tls, (unsigned int)(timeout_sec * 1000));
         int rc;
@@ -225,6 +292,9 @@ static bool conn_open(const parsed_url_t *u, int timeout_sec, conn_t *c, char *e
             conn_close(c);
             return false;
         }
+        snprintf(c->host, sizeof(c->host), "%s", u->host);
+        c->port = u->port;
+        tls_sess_store(c->tls, u->host, u->port);
 #else
         conn_close(c);
         snprintf(err, esz, "tls_not_compiled");

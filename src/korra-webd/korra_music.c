@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -913,42 +914,130 @@ bool korra_music_scan_build(const char *root0, const char *root1, const char *ca
     return true;
 }
 
-/* ---- Index Querying & Shuffle ---- */
+/* ---- Index Querying & Shuffle (Cached Read-Only mmap + O(log N) ID Lookup) ---- */
 
-static FILE *open_music_idx(const char *cache_dir, music_idx_hdr_t *hdr) {
+typedef struct {
+    char     id[17];
+    uint32_t idx;
+} music_id_slot_t;
+
+typedef struct {
+    char                 path[PATH_MAX];
+    uint8_t             *base;
+    size_t               map_sz;
+    ino_t                ino;
+    time_t               mtime_s;
+    long                 mtime_ns;
+    off_t                file_sz;
+    music_idx_hdr_t      hdr;
+    const korra_track_t *tracks;
+    size_t               count;
+    music_id_slot_t     *id_lut;
+} music_mmap_t;
+
+static music_mmap_t s_mmap = {0};
+
+static int cmp_music_id_slot(const void *a, const void *b) {
+    return strcmp(((const music_id_slot_t *)a)->id, ((const music_id_slot_t *)b)->id);
+}
+
+static void music_mmap_clear(void) {
+    if (s_mmap.base && s_mmap.base != MAP_FAILED) {
+        munmap(s_mmap.base, s_mmap.map_sz);
+    }
+    free(s_mmap.id_lut);
+    memset(&s_mmap, 0, sizeof(s_mmap));
+}
+
+static const music_mmap_t *music_mmap_get(const char *cache_dir) {
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/music.idx", cache_dir);
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    if (fread(hdr, sizeof(*hdr), 1, f) != 1 || hdr->magic != MUSIC_IDX_MAGIC || hdr->version != MUSIC_IDX_VERSION) {
-        fclose(f);
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(music_idx_hdr_t) ||
+        st.st_size > 256 * 1024 * 1024) {
+        music_mmap_clear();
         return NULL;
     }
-    return f;
+    if (s_mmap.base && strcmp(s_mmap.path, path) == 0 &&
+        s_mmap.ino == st.st_ino && s_mmap.mtime_s == st.st_mtim.tv_sec &&
+        s_mmap.mtime_ns == st.st_mtim.tv_nsec && s_mmap.file_sz == st.st_size) {
+        return &s_mmap;
+    }
+
+    music_mmap_clear();
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return NULL;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(music_idx_hdr_t) || st.st_size > 256 * 1024 * 1024) {
+        close(fd);
+        return NULL;
+    }
+    uint8_t *base = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (base == MAP_FAILED) return NULL;
+
+    music_idx_hdr_t hdr;
+    memcpy(&hdr, base, sizeof(hdr));
+    if (hdr.magic != MUSIC_IDX_MAGIC || hdr.version != MUSIC_IDX_VERSION) {
+        munmap(base, (size_t)st.st_size);
+        return NULL;
+    }
+    size_t count = ((size_t)st.st_size - sizeof(music_idx_hdr_t)) / sizeof(korra_track_t);
+    const korra_track_t *tracks = count ? (const korra_track_t *)(base + sizeof(music_idx_hdr_t)) : NULL;
+
+    music_id_slot_t *lut = NULL;
+    if (count > 0) {
+        lut = malloc(count * sizeof(music_id_slot_t));
+        if (lut) {
+            for (size_t i = 0; i < count; i++) {
+                memcpy(lut[i].id, tracks[i].id, sizeof(lut[i].id));
+                lut[i].id[16] = '\0';
+                lut[i].idx = (uint32_t)i;
+            }
+            qsort(lut, count, sizeof(music_id_slot_t), cmp_music_id_slot);
+        }
+    }
+
+    snprintf(s_mmap.path, sizeof(s_mmap.path), "%s", path);
+    s_mmap.base = base;
+    s_mmap.map_sz = (size_t)st.st_size;
+    s_mmap.ino = st.st_ino;
+    s_mmap.mtime_s = st.st_mtim.tv_sec;
+    s_mmap.mtime_ns = st.st_mtim.tv_nsec;
+    s_mmap.file_sz = st.st_size;
+    s_mmap.hdr = hdr;
+    s_mmap.tracks = tracks;
+    s_mmap.count = count;
+    s_mmap.id_lut = lut;
+    return &s_mmap;
 }
 
 bool korra_music_get_stats(const char *cache_dir, korra_music_stats_t *st) {
     memset(st, 0, sizeof(*st));
-    music_idx_hdr_t hdr;
-    FILE *f = open_music_idx(cache_dir, &hdr);
-    if (!f) return false;
-    *st = hdr.stats;
-    fclose(f);
+    const music_mmap_t *m = music_mmap_get(cache_dir);
+    if (!m) return false;
+    *st = m->hdr.stats;
     return true;
 }
 
 bool korra_music_get_by_id(const char *cache_dir, const char *id, korra_track_t *out) {
     if (!id || strlen(id) != 16) return false;
-    music_idx_hdr_t hdr;
-    FILE *f = open_music_idx(cache_dir, &hdr);
-    if (!f) return false;
-    korra_track_t t;
-    bool found = false;
-    while (fread(&t, sizeof(t), 1, f) == 1) {
-        if (strcmp(t.id, id) == 0) { *out = t; found = true; break; }
+    const music_mmap_t *m = music_mmap_get(cache_dir);
+    if (!m || !m->tracks) return false;
+    if (m->id_lut) {
+        music_id_slot_t key;
+        memset(&key, 0, sizeof(key));
+        memcpy(key.id, id, 16);
+        const music_id_slot_t *hit = bsearch(&key, m->id_lut, m->count, sizeof(music_id_slot_t), cmp_music_id_slot);
+        if (hit && hit->idx < m->count) {
+            *out = m->tracks[hit->idx];
+            return true;
+        }
+        return false;
     }
-    fclose(f);
-    return found;
+    for (size_t i = 0; i < m->count; i++) {
+        if (strcmp(m->tracks[i].id, id) == 0) { *out = m->tracks[i]; return true; }
+    }
+    return false;
 }
 
 static bool track_matches_q(const korra_track_t *t, const char *q) {
@@ -962,20 +1051,18 @@ size_t korra_music_query(const char *cache_dir, int root_filter, const char *fol
                          const char *q, size_t offset, size_t limit,
                          korra_track_t *out, size_t *total_matched) {
     if (total_matched) *total_matched = 0;
-    music_idx_hdr_t hdr;
-    FILE *f = open_music_idx(cache_dir, &hdr);
-    if (!f) return 0;
+    const music_mmap_t *m = music_mmap_get(cache_dir);
+    if (!m) return 0;
 
-    korra_track_t t;
     size_t matched = 0, written = 0;
-    while (fread(&t, sizeof(t), 1, f) == 1) {
-        if (root_filter >= 0 && (int)t.root_idx != root_filter) continue;
-        if (folder_id && folder_id[0] && strcmp(t.folder_id, folder_id) != 0) continue;
-        if (!track_matches_q(&t, q)) continue;
-        if (matched >= offset && written < limit) out[written++] = t;
+    for (size_t i = 0; i < m->count; i++) {
+        const korra_track_t *t = &m->tracks[i];
+        if (root_filter >= 0 && (int)t->root_idx != root_filter) continue;
+        if (folder_id && folder_id[0] && strcmp(t->folder_id, folder_id) != 0) continue;
+        if (!track_matches_q(t, q)) continue;
+        if (matched >= offset && written < limit) out[written++] = *t;
         matched++;
     }
-    fclose(f);
     if (total_matched) *total_matched = matched;
     return written;
 }
@@ -984,23 +1071,22 @@ size_t korra_music_list_folders(const char *cache_dir, int root_filter, const ch
                                 size_t offset, size_t limit,
                                 korra_music_folder_t *out, size_t *total_matched) {
     if (total_matched) *total_matched = 0;
-    music_idx_hdr_t hdr;
-    FILE *f = open_music_idx(cache_dir, &hdr);
-    if (!f) return 0;
+    const music_mmap_t *m = music_mmap_get(cache_dir);
+    if (!m) return 0;
 
-    korra_track_t t;
     korra_music_folder_t cur;
     bool has_cur = false;
     size_t matched = 0, written = 0;
 
-    while (fread(&t, sizeof(t), 1, f) == 1) {
-        if (root_filter >= 0 && (int)t.root_idx != root_filter) continue;
-        if (has_cur && strcmp(cur.folder_id, t.folder_id) == 0) {
+    for (size_t i = 0; i < m->count; i++) {
+        const korra_track_t *t = &m->tracks[i];
+        if (root_filter >= 0 && (int)t->root_idx != root_filter) continue;
+        if (has_cur && strcmp(cur.folder_id, t->folder_id) == 0) {
             cur.track_count++;
-            cur.duration_s += t.duration_s;
-            if (!cur.cover_ext[0] && t.cover_ext[0]) {
-                snprintf(cur.cover_id, sizeof(cur.cover_id), "%s", t.cover_id);
-                snprintf(cur.cover_ext, sizeof(cur.cover_ext), "%s", t.cover_ext);
+            cur.duration_s += t->duration_s;
+            if (!cur.cover_ext[0] && t->cover_ext[0]) {
+                snprintf(cur.cover_id, sizeof(cur.cover_id), "%s", t->cover_id);
+                snprintf(cur.cover_ext, sizeof(cur.cover_ext), "%s", t->cover_ext);
             }
             continue;
         }
@@ -1012,22 +1098,22 @@ size_t korra_music_list_folders(const char *cache_dir, int root_filter, const ch
             }
         }
         memset(&cur, 0, sizeof(cur));
-        snprintf(cur.folder_id, sizeof(cur.folder_id), "%s", t.folder_id);
-        cur.root_idx = t.root_idx;
-        snprintf(cur.folder, sizeof(cur.folder), "%s", t.folder);
-        if (t.album[0]) snprintf(cur.title, sizeof(cur.title), "%s", t.album);
-        else if (t.folder[0]) {
-            const char *leaf = strrchr(t.folder, '/');
-            snprintf(cur.title, sizeof(cur.title), "%.159s", leaf ? (leaf + 1) : t.folder);
+        snprintf(cur.folder_id, sizeof(cur.folder_id), "%s", t->folder_id);
+        cur.root_idx = t->root_idx;
+        snprintf(cur.folder, sizeof(cur.folder), "%s", t->folder);
+        if (t->album[0]) snprintf(cur.title, sizeof(cur.title), "%s", t->album);
+        else if (t->folder[0]) {
+            const char *leaf = strrchr(t->folder, '/');
+            snprintf(cur.title, sizeof(cur.title), "%.159s", leaf ? (leaf + 1) : t->folder);
         } else {
-            snprintf(cur.title, sizeof(cur.title), "%s", t.root_idx == 1 ? "Soulseek Root" : "Music Root");
+            snprintf(cur.title, sizeof(cur.title), "%s", t->root_idx == 1 ? "Soulseek Root" : "Music Root");
         }
-        snprintf(cur.artist, sizeof(cur.artist), "%s", t.album_artist[0] ? t.album_artist : t.artist);
-        snprintf(cur.year, sizeof(cur.year), "%s", t.year);
-        snprintf(cur.cover_id, sizeof(cur.cover_id), "%s", t.cover_id);
-        snprintf(cur.cover_ext, sizeof(cur.cover_ext), "%s", t.cover_ext);
+        snprintf(cur.artist, sizeof(cur.artist), "%s", t->album_artist[0] ? t->album_artist : t->artist);
+        snprintf(cur.year, sizeof(cur.year), "%s", t->year);
+        snprintf(cur.cover_id, sizeof(cur.cover_id), "%s", t->cover_id);
+        snprintf(cur.cover_ext, sizeof(cur.cover_ext), "%s", t->cover_ext);
         cur.track_count = 1;
-        cur.duration_s = t.duration_s;
+        cur.duration_s = t->duration_s;
         has_cur = true;
     }
     if (has_cur) {
@@ -1037,7 +1123,6 @@ size_t korra_music_list_folders(const char *cache_dir, int root_filter, const ch
             matched++;
         }
     }
-    fclose(f);
     if (total_matched) *total_matched = matched;
     return written;
 }
@@ -1053,9 +1138,8 @@ static uint32_t rng_next(uint32_t *state) {
 size_t korra_music_shuffle(const char *cache_dir, bool mode_folders, int root_filter,
                            const char *folder_id, size_t limit, korra_track_t *out) {
     if (limit == 0) return 0;
-    music_idx_hdr_t hdr;
-    FILE *f = open_music_idx(cache_dir, &hdr);
-    if (!f) return 0;
+    const music_mmap_t *m = music_mmap_get(cache_dir);
+    if (!m || m->count == 0) return 0;
 
     uint32_t seed = (uint32_t)time(NULL) ^ ((uint32_t)getpid() << 16);
     {
@@ -1065,20 +1149,19 @@ size_t korra_music_shuffle(const char *cache_dir, bool mode_folders, int root_fi
 
     if (!mode_folders) {
         /* Reservoir sampling + Fisher-Yates shuffle across entire library in O(limit) RAM */
-        korra_track_t t;
         size_t seen = 0, got = 0;
-        while (fread(&t, sizeof(t), 1, f) == 1) {
-            if (root_filter >= 0 && (int)t.root_idx != root_filter) continue;
-            if (folder_id && folder_id[0] && strcmp(t.folder_id, folder_id) != 0) continue;
+        for (size_t i = 0; i < m->count; i++) {
+            const korra_track_t *t = &m->tracks[i];
+            if (root_filter >= 0 && (int)t->root_idx != root_filter) continue;
+            if (folder_id && folder_id[0] && strcmp(t->folder_id, folder_id) != 0) continue;
             if (got < limit) {
-                out[got++] = t;
+                out[got++] = *t;
             } else {
                 size_t j = (size_t)(rng_next(&seed) % (uint32_t)(seen + 1));
-                if (j < limit) out[j] = t;
+                if (j < limit) out[j] = *t;
             }
             seen++;
         }
-        fclose(f);
         for (size_t i = got; i > 1; i--) {
             size_t j = (size_t)(rng_next(&seed) % (uint32_t)i);
             korra_track_t tmp = out[i - 1];
@@ -1093,17 +1176,16 @@ size_t korra_music_shuffle(const char *cache_dir, bool mode_folders, int root_fi
     typedef struct { uint32_t start; uint32_t count; } fspan_t;
     size_t fcap = 256, flen = 0;
     fspan_t *spans = malloc(fcap * sizeof(fspan_t));
-    if (!spans) { fclose(f); return 0; }
+    if (!spans) return 0;
 
-    korra_track_t t;
     char prev_fid[17] = "";
-    uint32_t rec_idx = 0;
-    while (fread(&t, sizeof(t), 1, f) == 1) {
-        bool match = (root_filter < 0 || (int)t.root_idx == root_filter) &&
-                     (!folder_id || !folder_id[0] || strcmp(t.folder_id, folder_id) == 0);
+    for (size_t rec_idx = 0; rec_idx < m->count; rec_idx++) {
+        const korra_track_t *t = &m->tracks[rec_idx];
+        bool match = (root_filter < 0 || (int)t->root_idx == root_filter) &&
+                     (!folder_id || !folder_id[0] || strcmp(t->folder_id, folder_id) == 0);
         if (match) {
-            if (flen > 0 && strcmp(prev_fid, t.folder_id) == 0 &&
-                spans[flen - 1].start + spans[flen - 1].count == rec_idx) {
+            if (flen > 0 && strcmp(prev_fid, t->folder_id) == 0 &&
+                spans[flen - 1].start + spans[flen - 1].count == (uint32_t)rec_idx) {
                 spans[flen - 1].count++;
             } else {
                 if (flen >= fcap) {
@@ -1112,13 +1194,12 @@ size_t korra_music_shuffle(const char *cache_dir, bool mode_folders, int root_fi
                     if (!ns) break;
                     spans = ns;
                 }
-                spans[flen].start = rec_idx;
+                spans[flen].start = (uint32_t)rec_idx;
                 spans[flen].count = 1;
                 flen++;
-                snprintf(prev_fid, sizeof(prev_fid), "%s", t.folder_id);
+                snprintf(prev_fid, sizeof(prev_fid), "%s", t->folder_id);
             }
         }
-        rec_idx++;
     }
 
     for (size_t i = flen; i > 1; i--) {
@@ -1130,20 +1211,19 @@ size_t korra_music_shuffle(const char *cache_dir, bool mode_folders, int root_fi
 
     size_t written = 0;
     for (size_t i = 0; i < flen && written < limit; i++) {
-        long off = (long)sizeof(music_idx_hdr_t) + (long)spans[i].start * (long)sizeof(korra_track_t);
-        if (fseek(f, off, SEEK_SET) != 0) continue;
         for (uint32_t k = 0; k < spans[i].count && written < limit; k++) {
-            if (fread(&out[written], sizeof(korra_track_t), 1, f) == 1) written++;
+            size_t idx = (size_t)spans[i].start + k;
+            if (idx < m->count) out[written++] = m->tracks[idx];
         }
     }
     free(spans);
-    fclose(f);
     return written;
 }
 
 /* ---- In-Place Index Patch Helper ---- */
 
 static void patch_index_entry(const char *cache_dir, const char *old_id, const korra_track_t *updated) {
+    music_mmap_clear();
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/music.idx", cache_dir);
     FILE *f = fopen(path, "r+b");
@@ -1808,7 +1888,8 @@ static uint8_t *http_get_raw(const char *url, const char *extra_hdr, size_t max_
             if (!s_cred || gnutls_init(&tls, GNUTLS_CLIENT) != GNUTLS_E_SUCCESS) {
                 close(fd); snprintf(err, esz, "tls_init_failed"); return NULL;
             }
-            gnutls_set_default_priority(tls);
+            if (gnutls_priority_set_direct(tls, "NORMAL:+CHACHA20-POLY1305:%COMPAT", NULL) != GNUTLS_E_SUCCESS)
+                gnutls_set_default_priority(tls);
             gnutls_credentials_set(tls, GNUTLS_CRD_CERTIFICATE, s_cred);
             gnutls_server_name_set(tls, GNUTLS_NAME_DNS, host, strlen(host));
             gnutls_session_set_verify_cert(tls, host, 0);

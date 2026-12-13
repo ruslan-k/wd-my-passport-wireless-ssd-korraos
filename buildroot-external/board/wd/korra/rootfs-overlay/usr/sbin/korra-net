@@ -210,8 +210,10 @@ start_watchdog() {
     (
         exec </dev/null >/dev/null 2>&1
         miss=0
+        stable=0
         while true; do
-            sleep 15
+            # Adaptive sleep: 30s when STA is stably up & AP already off (cuts idle forks 2-4x), 15s during failover
+            if [ "$stable" = "1" ]; then sleep 30; else sleep 15; fi
             AP_AUTO_OFF="0"; STA_SSID=""; STA_BAND="5g"
             AP_SSID="KorraOS"; AP_PASS="korraos1234"; AP_IP="192.168.60.1"
             [ -f "$CFG_FILE" ] && . "$CFG_FILE"
@@ -219,12 +221,24 @@ start_watchdog() {
                 rm -f /run/korra-net-watch.pid
                 exit 0
             fi
+            # Zero-fork fast path when STA carrier is up and AP is already off
+            sta_if=""
+            [ -r /run/korra-sta-iface ] && read -r sta_if < /run/korra-sta-iface || true
+            if [ "$stable" = "1" ] && [ -n "$sta_if" ] && [ -r "/sys/class/net/${sta_if}/carrier" ]; then
+                car=""
+                read -r car < "/sys/class/net/${sta_if}/carrier" 2>/dev/null || true
+                if [ "$car" = "1" ] && [ ! -f /run/hostapd-5g.pid ] && [ ! -f /run/hostapd-2g.pid ]; then
+                    continue
+                fi
+            fi
             if is_sta_connected; then
                 miss=0
                 if is_ap_active; then
                     stop_ap_only
                 fi
+                stable=1
             else
+                stable=0
                 miss=$((miss + 1))
                 if [ "$miss" -ge 2 ] && ! is_ap_active; then
                     start_ap_only

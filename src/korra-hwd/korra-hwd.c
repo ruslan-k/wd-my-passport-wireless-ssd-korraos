@@ -957,7 +957,9 @@ int main(int argc, char **argv) {
             nfds++;
         }
 
-        int timeout_ms = (init_probe_step < 5) ? 1500 : 15000;
+        bool need_idle_track = (st.idle_poweroff_min > 0 && !st.charging && !st.ac_present &&
+                                !st.bat_protect_paused && st.battery_percent >= 0);
+        int timeout_ms = (init_probe_step < 5) ? 1500 : (need_idle_track ? 15000 : 60000);
         int rc = poll(pfds, (nfds_t)nfds, timeout_ms);
         if (rc < 0) {
             if (errno == EINTR) continue;
@@ -1028,11 +1030,20 @@ int main(int argc, char **argv) {
                 int elapsed = (int)(now - last_idle_check);
                 if (elapsed < 0 || elapsed > 300) elapsed = 30; /* guard against NTP cold-boot clock jump */
                 last_idle_check = now;
-                char reason[32];
-                detect_system_activity(reason, sizeof(reason));
+                int prev_idle = st.idle_seconds;
+                char prev_reason[32];
+                snprintf(prev_reason, sizeof(prev_reason), "%s", st.idle_busy_reason);
+                char reason[32] = "";
+                /* Skip waking debridd/slskd/syncthing every 30s when idle poweroff is off or on USB power */
+                if (st.idle_poweroff_min > 0 && !st.charging && !st.ac_present &&
+                    !st.bat_protect_paused && st.battery_percent >= 0) {
+                    detect_system_activity(reason, sizeof(reason));
+                }
                 korra_idle_step(&st, &ops, elapsed, reason);
                 sync_wifi_powersave(&st);
-                write_state_file(state_path, &st);
+                if (st.idle_seconds != prev_idle || strcmp(st.idle_busy_reason, prev_reason) != 0) {
+                    write_state_file(state_path, &st);
+                }
             }
         }
     }

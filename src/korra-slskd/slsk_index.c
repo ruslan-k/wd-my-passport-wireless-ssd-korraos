@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -693,6 +694,14 @@ bool slsk_index_open(slsk_index_t *idx, const char *share_dir, const char *data_
         return false;
     }
     idx->fd = fd;
+    struct stat ist;
+    if (fstat(fd, &ist) == 0 && ist.st_size > 0 && ist.st_size <= 256 * 1024 * 1024) {
+        void *m = mmap(NULL, (size_t)ist.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (m != MAP_FAILED) {
+            idx->map = (uint8_t *)m;
+            idx->map_size = (size_t)ist.st_size;
+        }
+    }
     idx->dir_count = hdr.dir_count;
     idx->file_count = hdr.file_count;
     idx->total_bytes = hdr.total_bytes;
@@ -711,9 +720,20 @@ bool slsk_index_open(slsk_index_t *idx, const char *share_dir, const char *data_
 }
 
 void slsk_index_close(slsk_index_t *idx) {
+    if (idx->map && idx->map != MAP_FAILED && idx->map_size > 0) {
+        munmap(idx->map, idx->map_size);
+    }
     if (idx->fd > 0) close(idx->fd);
     memset(idx, 0, sizeof(*idx));
     idx->fd = -1;
+}
+
+static bool idx_read_at(const slsk_index_t *idx, void *buf, size_t len, uint64_t off) {
+    if (idx->map && off <= idx->map_size && len <= idx->map_size - (size_t)off) {
+        memcpy(buf, idx->map + off, len);
+        return true;
+    }
+    return pread_all(idx->fd, buf, len, off);
 }
 
 static bool read_strpool(const slsk_index_t *idx, uint32_t off, char *out, size_t out_sz) {
@@ -723,7 +743,7 @@ static bool read_strpool(const slsk_index_t *idx, uint32_t off, char *out, size_
     size_t want = out_sz - 1;
     uint64_t avail = idx->strpool_size - (uint64_t)off;
     if ((uint64_t)want > avail) want = (size_t)avail;
-    if (!pread_all(idx->fd, out, want, idx->strpool_off + off)) return false;
+    if (!idx_read_at(idx, out, want, idx->strpool_off + off)) return false;
     out[want] = '\0';
     return true;
 }
@@ -734,7 +754,7 @@ static bool lookup_token(const slsk_index_t *idx, uint64_t hash, idx_tok_rec_t *
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2;
         idx_tok_rec_t rec;
-        if (!pread_all(idx->fd, &rec, sizeof(rec), idx->tokens_off + (uint64_t)mid * sizeof(rec)))
+        if (!idx_read_at(idx, &rec, sizeof(rec), idx->tokens_off + (uint64_t)mid * sizeof(rec)))
             return false;
         if (rec.hash == hash) { *out = rec; return true; }
         if (rec.hash < hash) lo = mid + 1;
@@ -812,8 +832,8 @@ size_t slsk_index_search(const slsk_index_t *idx, const char *query,
     uint32_t c0 = recs[0].post_cnt > 65536U ? 65536U : recs[0].post_cnt;
     uint32_t *cur = malloc(c0 * sizeof(uint32_t));
     if (!cur) return 0;
-    if (!pread_all(idx->fd, cur, (size_t)c0 * sizeof(uint32_t),
-                   idx->postings_off + (uint64_t)recs[0].post_off * sizeof(uint32_t))) {
+    if (!idx_read_at(idx, cur, (size_t)c0 * sizeof(uint32_t),
+                     idx->postings_off + (uint64_t)recs[0].post_off * sizeof(uint32_t))) {
         free(cur);
         return 0;
     }
@@ -823,8 +843,8 @@ size_t slsk_index_search(const slsk_index_t *idx, const char *query,
         uint32_t ct = recs[t].post_cnt > 65536U ? 65536U : recs[t].post_cnt;
         uint32_t *other = malloc(ct * sizeof(uint32_t));
         if (!other) break;
-        if (!pread_all(idx->fd, other, (size_t)ct * sizeof(uint32_t),
-                       idx->postings_off + (uint64_t)recs[t].post_off * sizeof(uint32_t))) {
+        if (!idx_read_at(idx, other, (size_t)ct * sizeof(uint32_t),
+                         idx->postings_off + (uint64_t)recs[t].post_off * sizeof(uint32_t))) {
             free(other);
             cur_cnt = 0;
             break;
@@ -843,7 +863,7 @@ size_t slsk_index_search(const slsk_index_t *idx, const char *query,
     size_t found = 0;
     for (uint32_t i = 0; i < cur_cnt && found < max_hits; i++) {
         idx_file_rec_t frec;
-        if (!pread_all(idx->fd, &frec, sizeof(frec), idx->files_off + (uint64_t)cur[i] * sizeof(frec)))
+        if (!idx_read_at(idx, &frec, sizeof(frec), idx->files_off + (uint64_t)cur[i] * sizeof(frec)))
             continue;
         slsk_hit_t *h = &hits[found];
         if (!read_strpool(idx, frec.vpath_off, h->vpath, sizeof(h->vpath))) continue;
@@ -875,7 +895,7 @@ bool slsk_index_lookup_vpath(const slsk_index_t *idx, const char *vpath,
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2;
         idx_vmap_rec_t vm;
-        if (!pread_all(idx->fd, &vm, sizeof(vm), idx->vpath_map_off + (uint64_t)mid * sizeof(vm)))
+        if (!idx_read_at(idx, &vm, sizeof(vm), idx->vpath_map_off + (uint64_t)mid * sizeof(vm)))
             return false;
         if (vm.hash < target) lo = mid + 1;
         else hi = mid;
@@ -884,11 +904,11 @@ bool slsk_index_lookup_vpath(const slsk_index_t *idx, const char *vpath,
     /* Check matching hash entries (handles collisions) */
     for (uint32_t i = lo; i < idx->file_count; i++) {
         idx_vmap_rec_t vm;
-        if (!pread_all(idx->fd, &vm, sizeof(vm), idx->vpath_map_off + (uint64_t)i * sizeof(vm)))
+        if (!idx_read_at(idx, &vm, sizeof(vm), idx->vpath_map_off + (uint64_t)i * sizeof(vm)))
             return false;
         if (vm.hash != target) break;
         idx_file_rec_t frec;
-        if (!pread_all(idx->fd, &frec, sizeof(frec), idx->files_off + (uint64_t)vm.file_id * sizeof(frec)))
+        if (!idx_read_at(idx, &frec, sizeof(frec), idx->files_off + (uint64_t)vm.file_id * sizeof(frec)))
             continue;
         char cand[512];
         if (!read_strpool(idx, frec.vpath_off, cand, sizeof(cand))) continue;

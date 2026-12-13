@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <limits.h>
+#include <linux/falloc.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -30,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -74,6 +76,7 @@ typedef struct {
     bool handed_off;
     bool allow_keep_alive;
     bool keep_alive;
+    bool accepts_gzip;
     int  req_count;
 #ifdef KORRA_TLS
     gnutls_session_t tls;
@@ -81,6 +84,9 @@ typedef struct {
 } client_conn_t;
 
 static volatile sig_atomic_t g_running = 1;
+static int  g_sigchld_pipe[2]      = { -1, -1 };
+static int  g_active_workers       = 0;
+#define MAX_STREAM_WORKERS 6
 static char g_web_root[512]   = "/usr/share/korraos/webui";
 static char g_data_root[512]  = "/mnt/data";
 static char g_cfg_dir[512]    = "/config/korraos";
@@ -106,6 +112,19 @@ static session_t g_sessions[MAX_SESSIONS];
 static login_rate_t g_login_rates[MAX_LOGIN_TRACK];
 
 static void on_sig(int s) { (void)s; g_running = 0; }
+
+static void on_sigchld(int s) {
+    (void)s;
+    if (g_sigchld_pipe[1] >= 0) {
+        char b = 1;
+        ssize_t r = write(g_sigchld_pipe[1], &b, 1);
+        (void)r;
+    }
+}
+
+static bool gzip_compress_buf_level(const void *in, size_t in_len, int level, uint8_t **out, size_t *out_len);
+static void basic_auth_cache_clear(void);
+static ssize_t net_write_all(int fd, const void *buf, size_t len);
 
 static void secure_zero(void *p, size_t n) {
     volatile unsigned char *v = (volatile unsigned char *)p;
@@ -180,12 +199,79 @@ static void graceful_close_fd(int cfd) {
     (void)shutdown(cfd, SHUT_WR);
     uint8_t trash[4096];
     struct pollfd p = { .fd = cfd, .events = POLLIN };
-    for (int i = 0; i < 8; i++) {
-        if (poll(&p, 1, 30) <= 0 || !(p.revents & POLLIN)) break;
+    for (int i = 0; i < 2; i++) {
+        if (poll(&p, 1, 10) <= 0 || !(p.revents & POLLIN)) break;
         ssize_t n = recv(cfd, trash, sizeof(trash), MSG_DONTWAIT);
         if (n <= 0) break;
     }
     close(cfd);
+}
+
+static void stream_fd_to_client(int cfd, int ffd, int64_t offset, int64_t send_len) {
+    if (send_len <= 0) return;
+    if (send_len >= 262144) {
+        (void)posix_fadvise(ffd, (off_t)offset, (off_t)send_len, POSIX_FADV_SEQUENTIAL);
+    }
+    const int64_t evict_win = 8 * 1024 * 1024;
+    int64_t evict_base = offset & ~(int64_t)4095;
+    int64_t pos = offset;
+    int64_t rem = send_len;
+
+    if (!g_client_conn.is_tls) {
+        off_t sf_off = (off_t)offset;
+        while (rem > 0) {
+            size_t chunk = (rem > 262144) ? 262144 : (size_t)rem;
+            ssize_t n = sendfile(cfd, ffd, &sf_off, chunk);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            rem -= n;
+            pos += n;
+            if (pos - evict_base >= evict_win) {
+                int64_t end_a = pos & ~(int64_t)4095;
+                if (end_a > evict_base) {
+                    (void)posix_fadvise(ffd, (off_t)evict_base, (off_t)(end_a - evict_base), POSIX_FADV_DONTNEED);
+                    evict_base = end_a;
+                }
+            }
+        }
+    } else {
+        if (offset > 0 && lseek(ffd, (off_t)offset, SEEK_SET) != (off_t)offset) return;
+        const size_t tls_buf_sz = 131072;
+        uint8_t *io = malloc(tls_buf_sz);
+        if (io) {
+            while (rem > 0) {
+                size_t want = (rem > (int64_t)tls_buf_sz) ? tls_buf_sz : (size_t)rem;
+                ssize_t n = read(ffd, io, want);
+                if (n <= 0) break;
+                if (net_write_all(cfd, io, (size_t)n) < 0) break;
+                rem -= n;
+                pos += n;
+                if (pos - evict_base >= evict_win) {
+                    int64_t end_a = pos & ~(int64_t)4095;
+                    if (end_a > evict_base) {
+                        (void)posix_fadvise(ffd, (off_t)evict_base, (off_t)(end_a - evict_base), POSIX_FADV_DONTNEED);
+                        evict_base = end_a;
+                    }
+                }
+            }
+            free(io);
+        }
+    }
+    if (send_len >= 1048576 && pos > evict_base) {
+        (void)posix_fadvise(ffd, (off_t)evict_base, (off_t)(pos - evict_base), POSIX_FADV_DONTNEED);
+    }
+}
+
+static bool is_compressible_api_ctype(const char *ctype) {
+    if (!ctype) return false;
+    return (strncmp(ctype, "application/json", 16) == 0 ||
+            strncmp(ctype, "application/xml", 15) == 0 ||
+            strncmp(ctype, "application/atom+xml", 20) == 0 ||
+            strncmp(ctype, "text/xml", 8) == 0 ||
+            strncmp(ctype, "text/plain", 10) == 0);
 }
 
 static ssize_t net_write_all(int fd, const void *buf, size_t len) {
@@ -207,7 +293,21 @@ static ssize_t net_write_all(int fd, const void *buf, size_t len) {
 
 static void send_http(int fd, int code, const char *status, const char *ctype,
                       const char *extra_hdr, const void *body, size_t blen) {
-    char hdr[1792];
+    uint8_t *dyn_gz = NULL;
+    size_t dyn_gz_len = 0;
+    bool did_dyn_gz = false;
+    if (fd == g_client_conn.fd && g_client_conn.accepts_gzip &&
+        body && blen >= 1024 && (code == 200 || code == 207) &&
+        (!extra_hdr || strcasestr(extra_hdr, "Content-Encoding:") == NULL) &&
+        is_compressible_api_ctype(ctype)) {
+        if (gzip_compress_buf_level(body, blen, Z_BEST_SPEED, &dyn_gz, &dyn_gz_len)) {
+            body = dyn_gz;
+            blen = dyn_gz_len;
+            did_dyn_gz = true;
+        }
+    }
+
+    char hdr[1920];
     const char *hsts = (g_client_conn.is_tls && g_force_https)
         ? "Strict-Transport-Security: max-age=31536000\r\n" : "";
     bool has_cc = (extra_hdr && strcasestr(extra_hdr, "Cache-Control:") != NULL);
@@ -218,6 +318,11 @@ static void send_http(int fd, int code, const char *status, const char *ctype,
     const char *conn_hdr = use_ka
         ? "Connection: keep-alive\r\nKeep-Alive: timeout=2, max=16\r\n"
         : "Connection: close\r\n";
+    const char *gz_hdr = did_dyn_gz
+        ? ((extra_hdr && strcasestr(extra_hdr, "Vary:") != NULL)
+            ? "Content-Encoding: gzip\r\n"
+            : "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n")
+        : "";
     char cl_hdr[48] = "";
     if (code != 304 && code != 204)
         snprintf(cl_hdr, sizeof(cl_hdr), "Content-Length: %zu\r\n", blen);
@@ -232,10 +337,12 @@ static void send_http(int fd, int code, const char *status, const char *ctype,
         "%s"
         "%s"
         "%s"
+        "%s"
         "%s\r\n",
-        code, status, ctype, cl_hdr, hsts, cc, conn_hdr, extra_hdr ? extra_hdr : "");
+        code, status, ctype, cl_hdr, hsts, cc, conn_hdr, gz_hdr, extra_hdr ? extra_hdr : "");
     if (n > 0 && (size_t)n < sizeof(hdr)) (void)net_write_all(fd, hdr, (size_t)n);
     if (body && blen > 0) (void)net_write_all(fd, body, blen);
+    if (dyn_gz) free(dyn_gz);
 }
 
 static void send_json(int fd, int code, const char *status, const char *json) {
@@ -677,6 +784,7 @@ static void handle_logout(int fd, const char *hdrs) {
         }
         secure_zero(sid, sizeof(sid));
     }
+    basic_auth_cache_clear();
     char extra[160];
     snprintf(extra, sizeof(extra),
              "Set-Cookie: korra_sid=; Path=/; HttpOnly;%s SameSite=Strict; Max-Age=0\r\n",
@@ -737,6 +845,7 @@ static void handle_change_password(int fd, const char *hdrs, const char *body) {
         return;
     }
     chmod(path, 0600);
+    basic_auth_cache_clear();
 
     /* Invalidate all other active sessions on password change */
     char cur_sid[65] = "";
@@ -1216,6 +1325,7 @@ static void handle_files_list(int fd, const char *qs) {
     json_escape(rel, esc_path, sizeof(esc_path));
     size_t len = (size_t)snprintf(buf, cap, "{\"ok\":true,\"path\":\"%s\",\"offset\":%ld,\"limit\":%ld,\"entries\":[", esc_path, offset, limit);
 
+    int dir_fd = dirfd(d);
     struct dirent *de;
     long idx = 0, emitted = 0;
     while ((de = readdir(d)) != NULL) {
@@ -1223,10 +1333,8 @@ static void handle_files_list(int fd, const char *qs) {
         if (idx++ < offset) continue;
         if (emitted >= limit) continue;
 
-        char ep[PATH_MAX + NAME_MAX + 2];
-        snprintf(ep, sizeof(ep), "%s/%s", full, de->d_name);
         struct stat st;
-        if (lstat(ep, &st) != 0) continue;
+        if (fstatat(dir_fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
 
         char ename[NAME_MAX * 2];
         json_escape(de->d_name, ename, sizeof(ename));
@@ -1295,22 +1403,17 @@ static void handle_files_download(int fd, const char *qs) {
         safe_name, (long long)st.st_size);
 
     /* Offload large downloads (>256 KiB) to a child process so Web UI stays 100% responsive */
-    if (st.st_size > 262144) {
+    if (st.st_size > 262144 && g_active_workers < MAX_STREAM_WORKERS) {
         pid_t pid = fork();
         if (pid == 0) {
             if (g_http_sfd >= 0) close(g_http_sfd);
             if (g_tls_sfd >= 0) close(g_tls_sfd);
+            if (g_sigchld_pipe[0] >= 0) close(g_sigchld_pipe[0]);
+            if (g_sigchld_pipe[1] >= 0) close(g_sigchld_pipe[1]);
             struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
             if (hn > 0 && (size_t)hn < sizeof(hdr) && net_write_all(fd, hdr, (size_t)hn) == hn) {
-                uint8_t *io = malloc(IO_BUF_SZ);
-                if (io) {
-                    ssize_t n;
-                    while ((n = read(ffd, io, IO_BUF_SZ)) > 0) {
-                        if (net_write_all(fd, io, (size_t)n) < 0) break;
-                    }
-                    free(io);
-                }
+                stream_fd_to_client(fd, ffd, 0, (int64_t)st.st_size);
             }
             close(ffd);
 #ifdef KORRA_TLS
@@ -1322,6 +1425,7 @@ static void handle_files_download(int fd, const char *qs) {
             graceful_close_fd(fd);
             _exit(0);
         } else if (pid > 0) {
+            g_active_workers++;
             close(ffd);
             g_client_conn.handed_off = true;
             return;
@@ -1329,16 +1433,56 @@ static void handle_files_download(int fd, const char *qs) {
     }
 
     if (hn > 0 && (size_t)hn < sizeof(hdr)) (void)net_write_all(fd, hdr, (size_t)hn);
-
-    uint8_t *io = malloc(IO_BUF_SZ);
-    if (io) {
-        ssize_t n;
-        while ((n = read(ffd, io, IO_BUF_SZ)) > 0) {
-            if (net_write_all(fd, io, (size_t)n) < 0) break;
-        }
-        free(io);
-    }
+    stream_fd_to_client(fd, ffd, 0, (int64_t)st.st_size);
     close(ffd);
+}
+
+static bool recv_stream_to_fd(int cfd, int ffd, const uint8_t *initial, size_t init_len,
+                              int64_t content_len, int64_t *written_out) {
+    if (content_len >= 65536) {
+        (void)fallocate(ffd, FALLOC_FL_KEEP_SIZE, 0, (off_t)content_len);
+    }
+    const off_t evict_win = 8 * 1024 * 1024;
+    off_t win_start = 0, prev_start = 0, prev_len = 0;
+    int64_t written = 0;
+    bool ok = true;
+    if (init_len > 0 && content_len > 0) {
+        size_t take = (int64_t)init_len > content_len ? (size_t)content_len : init_len;
+        if (write_all(ffd, initial, take) != (ssize_t)take) ok = false;
+        written += (int64_t)take;
+    }
+    const size_t buf_sz = 131072;
+    uint8_t *io = malloc(buf_sz);
+    if (!io) ok = false;
+    while (ok && written < content_len) {
+        size_t want = (content_len - written) > (int64_t)buf_sz ? buf_sz : (size_t)(content_len - written);
+        ssize_t n = net_read(cfd, io, want);
+        if (n <= 0) { ok = false; break; }
+        if (write_all(ffd, io, (size_t)n) != n) { ok = false; break; }
+        written += n;
+        if ((off_t)written - win_start >= evict_win) {
+            off_t cur_end = (off_t)written & ~(off_t)4095;
+            off_t cur_len = cur_end - win_start;
+            if (prev_len > 0) {
+                (void)sync_file_range(ffd, prev_start, prev_len,
+                    SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
+                (void)posix_fadvise(ffd, prev_start, prev_len, POSIX_FADV_DONTNEED);
+            }
+            if (cur_len > 0) {
+                (void)sync_file_range(ffd, win_start, cur_len, SYNC_FILE_RANGE_WRITE);
+                prev_start = win_start;
+                prev_len = cur_len;
+                win_start = cur_end;
+            }
+        }
+    }
+    free(io);
+    if (ok && content_len >= 1048576) {
+        (void)fsync(ffd);
+        (void)posix_fadvise(ffd, 0, 0, POSIX_FADV_DONTNEED);
+    }
+    if (written_out) *written_out = written;
+    return ok && written == content_len;
 }
 
 static void handle_files_upload(int fd, const char *qs, const uint8_t *initial, size_t init_len, int64_t content_len) {
@@ -1357,23 +1501,47 @@ static void handle_files_upload(int fd, const char *qs, const uint8_t *initial, 
         send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"create_failed\"}");
         return;
     }
+    /* Offload large uploads (>256 KiB) to a worker child so Web UI stays responsive */
+    if (content_len > 262144 && (int64_t)init_len < content_len && g_active_workers < MAX_STREAM_WORKERS) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            if (g_http_sfd >= 0) close(g_http_sfd);
+            if (g_tls_sfd >= 0) close(g_tls_sfd);
+            if (g_sigchld_pipe[0] >= 0) close(g_sigchld_pipe[0]);
+            if (g_sigchld_pipe[1] >= 0) close(g_sigchld_pipe[1]);
+            g_client_conn.allow_keep_alive = false;
+            struct timeval tv = { .tv_sec = 30, .tv_usec = 0 };
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            int64_t written = 0;
+            bool ok = recv_stream_to_fd(fd, ffd, initial, init_len, content_len, &written);
+            close(ffd);
+            if (!ok) {
+                unlink(full);
+                send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"incomplete_upload\"}");
+            } else {
+                char resp[128];
+                snprintf(resp, sizeof(resp), "{\"ok\":true,\"bytes\":%lld}", (long long)written);
+                send_json(fd, 200, "OK", resp);
+            }
+#ifdef KORRA_TLS
+            if (g_client_conn.is_tls) {
+                (void)gnutls_bye(g_client_conn.tls, GNUTLS_SHUT_WR);
+                gnutls_deinit(g_client_conn.tls);
+            }
+#endif
+            graceful_close_fd(fd);
+            _exit(0);
+        } else if (pid > 0) {
+            g_active_workers++;
+            close(ffd);
+            g_client_conn.handed_off = true;
+            return;
+        }
+    }
     int64_t written = 0;
-    if (init_len > 0) {
-        size_t take = (int64_t)init_len > content_len ? (size_t)content_len : init_len;
-        if (write_all(ffd, initial, take) < 0) { close(ffd); send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"write_failed\"}"); return; }
-        written += (int64_t)take;
-    }
-    uint8_t *io = malloc(IO_BUF_SZ);
-    while (io && written < content_len) {
-        size_t want = (content_len - written) > IO_BUF_SZ ? IO_BUF_SZ : (size_t)(content_len - written);
-        ssize_t n = net_read(fd, io, want);
-        if (n <= 0) break;
-        if (write_all(ffd, io, (size_t)n) < 0) { written = -1; break; }
-        written += n;
-    }
-    free(io);
+    bool ok = recv_stream_to_fd(fd, ffd, initial, init_len, content_len, &written);
     close(ffd);
-    if (written != content_len) {
+    if (!ok) {
         unlink(full);
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"incomplete_upload\"}");
         return;
@@ -1468,17 +1636,43 @@ static void handle_files_move(int fd, const char *body) {
 static int copy_file_single(const char *src, const char *dst, mode_t mode) {
     int sfd = open(src, O_RDONLY | O_NOFOLLOW);
     if (sfd < 0) return -1;
+    struct stat sst;
+    off_t fsz = (fstat(sfd, &sst) == 0) ? sst.st_size : 0;
     int dfd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode & 0777);
     if (dfd < 0) { close(sfd); return -1; }
-    uint8_t *io = malloc(IO_BUF_SZ);
+    if (fsz >= 65536) {
+        (void)posix_fadvise(sfd, 0, fsz, POSIX_FADV_SEQUENTIAL);
+        (void)fallocate(dfd, FALLOC_FL_KEEP_SIZE, 0, fsz);
+    }
+    const size_t cbuf_sz = 131072;
+    uint8_t *io = malloc(cbuf_sz);
     if (!io) { close(sfd); close(dfd); unlink(dst); return -1; }
     ssize_t n;
     int ok = 0;
-    while ((n = read(sfd, io, IO_BUF_SZ)) > 0) {
+    off_t copied = 0, evict_base = 0;
+    const off_t evict_win = 8 * 1024 * 1024;
+    while ((n = read(sfd, io, cbuf_sz)) > 0) {
         if (write_all(dfd, io, (size_t)n) < 0) { ok = -1; break; }
+        copied += (off_t)n;
+        if (copied - evict_base >= evict_win) {
+            off_t end_a = copied & ~(off_t)4095;
+            if (end_a > evict_base) {
+                (void)posix_fadvise(sfd, evict_base, end_a - evict_base, POSIX_FADV_DONTNEED);
+                (void)sync_file_range(dfd, evict_base, end_a - evict_base, SYNC_FILE_RANGE_WRITE);
+                (void)posix_fadvise(dfd, evict_base, end_a - evict_base, POSIX_FADV_DONTNEED);
+                evict_base = end_a;
+            }
+        }
     }
     if (n < 0) ok = -1;
     free(io);
+    if (fsz >= 1048576) {
+        (void)posix_fadvise(sfd, 0, 0, POSIX_FADV_DONTNEED);
+        if (ok == 0) {
+            (void)fsync(dfd);
+            (void)posix_fadvise(dfd, 0, 0, POSIX_FADV_DONTNEED);
+        }
+    }
     close(sfd);
     close(dfd);
     if (ok != 0) unlink(dst);
@@ -1646,25 +1840,17 @@ static void handle_files_raw(int fd, const char *qs, const char *hdrs) {
     }
 
     /* Fork offload for media/PDF (>64 KiB or Range requests) so Web UI never stalls */
-    if (send_len > 65536 || partial) {
+    if ((send_len > 65536 || partial) && g_active_workers < MAX_STREAM_WORKERS) {
         pid_t pid = fork();
         if (pid == 0) {
             if (g_http_sfd >= 0) close(g_http_sfd);
             if (g_tls_sfd >= 0) close(g_tls_sfd);
+            if (g_sigchld_pipe[0] >= 0) close(g_sigchld_pipe[0]);
+            if (g_sigchld_pipe[1] >= 0) close(g_sigchld_pipe[1]);
             struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-            if (start > 0) (void)lseek(ffd, (off_t)start, SEEK_SET);
             if (hn > 0 && (size_t)hn < sizeof(hdr) && net_write_all(fd, hdr, (size_t)hn) == hn) {
-                uint8_t *io = malloc(IO_BUF_SZ);
-                int64_t rem = send_len;
-                while (io && rem > 0) {
-                    size_t want = rem > IO_BUF_SZ ? IO_BUF_SZ : (size_t)rem;
-                    ssize_t n = read(ffd, io, want);
-                    if (n <= 0) break;
-                    if (net_write_all(fd, io, (size_t)n) < 0) break;
-                    rem -= n;
-                }
-                free(io);
+                stream_fd_to_client(fd, ffd, start, send_len);
             }
             close(ffd);
 #ifdef KORRA_TLS
@@ -1676,24 +1862,15 @@ static void handle_files_raw(int fd, const char *qs, const char *hdrs) {
             graceful_close_fd(fd);
             _exit(0);
         } else if (pid > 0) {
+            g_active_workers++;
             close(ffd);
             g_client_conn.handed_off = true;
             return;
         }
     }
 
-    if (start > 0) (void)lseek(ffd, (off_t)start, SEEK_SET);
     if (hn > 0 && (size_t)hn < sizeof(hdr)) (void)net_write_all(fd, hdr, (size_t)hn);
-    uint8_t *io = malloc(IO_BUF_SZ);
-    int64_t rem = send_len;
-    while (io && rem > 0) {
-        size_t want = rem > IO_BUF_SZ ? IO_BUF_SZ : (size_t)rem;
-        ssize_t n = read(ffd, io, want);
-        if (n <= 0) break;
-        if (net_write_all(fd, io, (size_t)n) < 0) break;
-        rem -= n;
-    }
-    free(io);
+    stream_fd_to_client(fd, ffd, start, send_len);
     close(ffd);
 }
 
@@ -1801,11 +1978,21 @@ static void search_walk(search_ctx_t *sc, const char *abs_dir, const char *rel_d
     if (mono_ms_now() > sc->deadline_ms) { sc->truncated = true; return; }
     DIR *d = opendir(abs_dir);
     if (!d) return;
+    int dir_fd = dirfd(d);
     struct dirent *de;
+    unsigned ticks = 0;
     while ((de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
         if (!sc->show_hidden && de->d_name[0] == '.') continue;
-        if (sc->count >= sc->limit || mono_ms_now() > sc->deadline_ms) { sc->truncated = true; break; }
+        if (sc->count >= sc->limit || ((++ticks & 63U) == 0 && mono_ms_now() > sc->deadline_ms)) {
+            sc->truncated = true; break;
+        }
+        if (de->d_type == DT_LNK) continue;
+        bool name_ok = (!sc->q[0] || strcasestr(de->d_name, sc->q) != NULL);
+        /* Fast path: skip lstat() entirely for regular files that don't match query/type */
+        if (de->d_type == DT_REG && (!name_ok || !match_file_type(de->d_name, false, sc->ftype))) {
+            continue;
+        }
 
         char child_abs[PATH_MAX], child_rel[PATH_MAX];
         int an = snprintf(child_abs, sizeof(child_abs), "%s/%s", abs_dir, de->d_name);
@@ -1815,10 +2002,9 @@ static void search_walk(search_ctx_t *sc, const char *abs_dir, const char *rel_d
         if (an <= 0 || (size_t)an >= sizeof(child_abs) || rn <= 0 || (size_t)rn >= sizeof(child_rel)) continue;
 
         struct stat st;
-        if (lstat(child_abs, &st) != 0 || S_ISLNK(st.st_mode)) continue;
+        if (fstatat(dir_fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || S_ISLNK(st.st_mode)) continue;
         bool is_dir = S_ISDIR(st.st_mode);
 
-        bool name_ok = (!sc->q[0] || strcasestr(de->d_name, sc->q) != NULL);
         if (name_ok && match_file_type(de->d_name, is_dir, sc->ftype)) {
             char en[512], ep[1024], ed[1024], row[2800];
             json_escape(de->d_name, en, sizeof(en));
@@ -1901,16 +2087,19 @@ static void dir_usage_walk(du_ctx_t *du, const char *abs_dir, int depth) {
     if (depth > 20 || mono_ms_now() > du->deadline_ms) { du->truncated = true; return; }
     DIR *d = opendir(abs_dir);
     if (!d) return;
+    int dir_fd = dirfd(d);
     struct dirent *de;
+    unsigned ticks = 0;
     while ((de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-        if (mono_ms_now() > du->deadline_ms) { du->truncated = true; break; }
-        char child[PATH_MAX];
-        int n = snprintf(child, sizeof(child), "%s/%s", abs_dir, de->d_name);
-        if (n <= 0 || (size_t)n >= sizeof(child)) continue;
+        if ((++ticks & 63U) == 0 && mono_ms_now() > du->deadline_ms) { du->truncated = true; break; }
+        if (de->d_type == DT_LNK) continue;
         struct stat st;
-        if (lstat(child, &st) != 0 || S_ISLNK(st.st_mode)) continue;
+        if (fstatat(dir_fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || S_ISLNK(st.st_mode)) continue;
         if (S_ISDIR(st.st_mode)) {
+            char child[PATH_MAX];
+            int n = snprintf(child, sizeof(child), "%s/%s", abs_dir, de->d_name);
+            if (n <= 0 || (size_t)n >= sizeof(child)) continue;
             du->dirs++;
             dir_usage_walk(du, child, depth + 1);
         } else if (S_ISREG(st.st_mode)) {
@@ -2326,12 +2515,12 @@ static bool is_compressible_static(const char *path) {
             strcmp(ext, ".json") == 0);
 }
 
-static bool gzip_compress_buf(const void *in, size_t in_len, uint8_t **out, size_t *out_len) {
+static bool gzip_compress_buf_level(const void *in, size_t in_len, int level, uint8_t **out, size_t *out_len) {
     *out = NULL;
     *out_len = 0;
     z_stream zs;
     memset(&zs, 0, sizeof(zs));
-    if (deflateInit2(&zs, Z_BEST_SPEED, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK)
+    if (deflateInit2(&zs, level, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK)
         return false;
     uLong bound = deflateBound(&zs, (uLong)in_len) + 32;
     uint8_t *buf = malloc((size_t)bound);
@@ -2352,6 +2541,55 @@ static bool gzip_compress_buf(const void *in, size_t in_len, uint8_t **out, size
     return true;
 }
 
+typedef struct {
+    char     full[PATH_MAX];
+    time_t   mtime_s;
+    off_t    raw_size;
+    char     etag_gz[64];
+    uint8_t *gz_data;
+    size_t   gz_len;
+} static_gz_slot_t;
+
+#define STATIC_GZ_CACHE_SLOTS 8
+static static_gz_slot_t g_static_gz_cache[STATIC_GZ_CACHE_SLOTS];
+static int g_static_gz_next = 0;
+
+static static_gz_slot_t *static_gz_lookup(const char *full, const struct stat *st) {
+    for (int i = 0; i < STATIC_GZ_CACHE_SLOTS; i++) {
+        static_gz_slot_t *s = &g_static_gz_cache[i];
+        if (s->gz_data && s->mtime_s == st->st_mtime && s->raw_size == st->st_size &&
+            strcmp(s->full, full) == 0) {
+            return s;
+        }
+    }
+    return NULL;
+}
+
+static static_gz_slot_t *static_gz_store(const char *full, const struct stat *st,
+                                         const char *etag_gz, uint8_t *gz_data, size_t gz_len) {
+    int slot = -1;
+    for (int i = 0; i < STATIC_GZ_CACHE_SLOTS; i++) {
+        if (!g_static_gz_cache[i].gz_data || strcmp(g_static_gz_cache[i].full, full) == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        slot = g_static_gz_next % STATIC_GZ_CACHE_SLOTS;
+        g_static_gz_next = (g_static_gz_next + 1) % STATIC_GZ_CACHE_SLOTS;
+    }
+    static_gz_slot_t *s = &g_static_gz_cache[slot];
+    free(s->gz_data);
+    memset(s, 0, sizeof(*s));
+    snprintf(s->full, sizeof(s->full), "%s", full);
+    s->mtime_s = st->st_mtime;
+    s->raw_size = st->st_size;
+    snprintf(s->etag_gz, sizeof(s->etag_gz), "%s", etag_gz);
+    s->gz_data = gz_data;
+    s->gz_len = gz_len;
+    return s;
+}
+
 static void serve_static(int fd, const char *url_path, const char *hdrs) {
     const char *rel = (strcmp(url_path, "/") == 0) ? "index.html" : url_path;
     char full[PATH_MAX];
@@ -2359,11 +2597,8 @@ static void serve_static(int fd, const char *url_path, const char *hdrs) {
         send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
         return;
     }
-    int ffd = open(full, O_RDONLY | O_NOFOLLOW);
-    if (ffd < 0) { send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10); return; }
     struct stat st;
-    if (fstat(ffd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 4 * 1024 * 1024) {
-        close(ffd);
+    if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 4 * 1024 * 1024) {
         send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
         return;
     }
@@ -2374,7 +2609,6 @@ static void serve_static(int fd, const char *url_path, const char *hdrs) {
              (unsigned long long)st.st_mtime, (unsigned long long)st.st_size,
              want_gz ? "-gz" : "");
     if (header_contains_ci(hdrs, "If-None-Match", etag)) {
-        close(ffd);
         char extra[256];
         snprintf(extra, sizeof(extra),
                  "ETag: %s\r\nCache-Control: no-cache\r\nVary: Accept-Encoding\r\n", etag);
@@ -2382,13 +2616,51 @@ static void serve_static(int fd, const char *url_path, const char *hdrs) {
         return;
     }
     if (st.st_size == 0) {
-        close(ffd);
         char extra[256];
         snprintf(extra, sizeof(extra),
                  "ETag: %s\r\nCache-Control: no-cache\r\nVary: Accept-Encoding\r\n", etag);
         send_http(fd, 200, "OK", mime_for(full), extra, "", 0);
         return;
     }
+
+    /* Fast path: serve gzipped static Web UI assets directly from in-RAM cache (~103 KiB total) */
+    if (want_gz && st.st_size <= 1024 * 1024) {
+        static_gz_slot_t *hit = static_gz_lookup(full, &st);
+        if (!hit) {
+            /* Prefer build-time pre-compressed <file>.gz (gzip -9) if present and up to date */
+            char gz_path[PATH_MAX + 8];
+            int gn = snprintf(gz_path, sizeof(gz_path), "%s.gz", full);
+            struct stat gz_st;
+            if (gn > 0 && (size_t)gn < sizeof(gz_path) &&
+                lstat(gz_path, &gz_st) == 0 && S_ISREG(gz_st.st_mode) &&
+                gz_st.st_mtime >= st.st_mtime && gz_st.st_size > 0 && gz_st.st_size < st.st_size) {
+                int gfd = open(gz_path, O_RDONLY | O_NOFOLLOW);
+                if (gfd >= 0) {
+                    uint8_t *gbuf = malloc((size_t)gz_st.st_size);
+                    if (gbuf) {
+                        ssize_t nr = read(gfd, gbuf, (size_t)gz_st.st_size);
+                        if (nr == gz_st.st_size) {
+                            hit = static_gz_store(full, &st, etag, gbuf, (size_t)nr);
+                        } else {
+                            free(gbuf);
+                        }
+                    }
+                    close(gfd);
+                }
+            }
+        }
+        if (hit) {
+            char extra[300];
+            snprintf(extra, sizeof(extra),
+                     "Content-Encoding: gzip\r\nETag: %s\r\nCache-Control: no-cache\r\nVary: Accept-Encoding\r\n",
+                     hit->etag_gz);
+            send_http(fd, 200, "OK", mime_for(full), extra, hit->gz_data, hit->gz_len);
+            return;
+        }
+    }
+
+    int ffd = open(full, O_RDONLY | O_NOFOLLOW);
+    if (ffd < 0) { send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10); return; }
     char *data = malloc((size_t)st.st_size);
     if (!data) { close(ffd); send_http(fd, 500, "Error", "text/plain", NULL, "OOM\n", 4); return; }
     ssize_t n = read(ffd, data, (size_t)st.st_size);
@@ -2396,13 +2668,18 @@ static void serve_static(int fd, const char *url_path, const char *hdrs) {
     if (n >= 0) {
         uint8_t *gz = NULL;
         size_t gz_len = 0;
-        if (want_gz && gzip_compress_buf(data, (size_t)n, &gz, &gz_len)) {
+        if (want_gz && gzip_compress_buf_level(data, (size_t)n,
+                (st.st_size <= 1024 * 1024) ? Z_BEST_COMPRESSION : Z_BEST_SPEED, &gz, &gz_len)) {
             char extra[300];
             snprintf(extra, sizeof(extra),
                      "Content-Encoding: gzip\r\nETag: %s\r\nCache-Control: no-cache\r\nVary: Accept-Encoding\r\n",
                      etag);
             send_http(fd, 200, "OK", mime_for(full), extra, gz, gz_len);
-            free(gz);
+            if (st.st_size <= 1024 * 1024) {
+                (void)static_gz_store(full, &st, etag, gz, gz_len);
+            } else {
+                free(gz);
+            }
         } else {
             char plain_etag[64], extra[256];
             snprintf(plain_etag, sizeof(plain_etag), "\"%llx-%llx\"",
@@ -3514,6 +3791,98 @@ static size_t web_b64_decode(const char *in, char *out, size_t osz) {
     return w;
 }
 
+/* Self-contained FIPS 180-4 SHA-256 for keyed Basic Auth verification cache */
+static void sha256_compute(const uint8_t *data, size_t len, uint8_t out[32]) {
+    static const uint32_t K[64] = {
+        0x428a2f98U,0x71374491U,0xb5c0fbcfU,0xe9b5dba5U,0x3956c25bU,0x59f111f1U,0x923f82a4U,0xab1c5ed5U,
+        0xd807aa98U,0x12835b01U,0x243185beU,0x550c7dc3U,0x72be5d74U,0x80deb1feU,0x9bdc06a7U,0xc19bf174U,
+        0xe49b69c1U,0xefbe4786U,0x0fc19dc6U,0x240ca1ccU,0x2de92c6fU,0x4a7484aaU,0x5cb0a9dcU,0x76f988daU,
+        0x983e5152U,0xa831c66dU,0xb00327c8U,0xbf597fc7U,0xc6e00bf3U,0xd5a79147U,0x06ca6351U,0x14292967U,
+        0x27b70a85U,0x2e1b2138U,0x4d2c6dfcU,0x53380d13U,0x650a7354U,0x766a0abbU,0x81c2c92eU,0x92722c85U,
+        0xa2bfe8a1U,0xa81a664bU,0xc24b8b70U,0xc76c51a3U,0xd192e819U,0xd6990624U,0xf40e3585U,0x106aa070U,
+        0x19a4c116U,0x1e376c08U,0x2748774cU,0x34b0bcb5U,0x391c0cb3U,0x4ed8aa4aU,0x5b9cca4fU,0x682e6ff3U,
+        0x748f82eeU,0x78a5636fU,0x84c87814U,0x8cc70208U,0x90befffaU,0xa4506cebU,0xbef9a3f7U,0xc67178f2U
+    };
+    uint32_t H[8] = {
+        0x6a09e667U,0xbb67ae85U,0x3c6ef372U,0xa54ff53aU,
+        0x510e527fU,0x9b05688cU,0x1f83d9abU,0x5be0cd19U
+    };
+    size_t rem = len % 64;
+    size_t pad_len = len + 1 + ((rem < 56) ? (55 - rem) : (119 - rem)) + 8;
+    uint8_t *msg = calloc(1, pad_len);
+    if (!msg) { memset(out, 0, 32); return; }
+    memcpy(msg, data, len);
+    msg[len] = 0x80;
+    uint64_t bitlen = (uint64_t)len * 8ULL;
+    for (int i = 0; i < 8; i++) msg[pad_len - 1 - i] = (uint8_t)(bitlen >> (i * 8));
+    for (size_t off = 0; off < pad_len; off += 64) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; i++) {
+            w[i] = ((uint32_t)msg[off + i*4] << 24) | ((uint32_t)msg[off + i*4 + 1] << 16) |
+                   ((uint32_t)msg[off + i*4 + 2] << 8) | (uint32_t)msg[off + i*4 + 3];
+        }
+        for (int i = 16; i < 64; i++) {
+            uint32_t s0 = ((w[i-15] >> 7) | (w[i-15] << 25)) ^ ((w[i-15] >> 18) | (w[i-15] << 14)) ^ (w[i-15] >> 3);
+            uint32_t s1 = ((w[i-2] >> 17) | (w[i-2] << 15)) ^ ((w[i-2] >> 19) | (w[i-2] << 13)) ^ (w[i-2] >> 10);
+            w[i] = w[i-16] + s0 + w[i-7] + s1;
+        }
+        uint32_t a=H[0], b=H[1], c=H[2], d=H[3], e=H[4], f=H[5], g=H[6], h=H[7];
+        for (int i = 0; i < 64; i++) {
+            uint32_t S1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = h + S1 + ch + K[i] + w[i];
+            uint32_t S0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+        }
+        H[0]+=a; H[1]+=b; H[2]+=c; H[3]+=d; H[4]+=e; H[5]+=f; H[6]+=g; H[7]+=h;
+    }
+    secure_zero(msg, pad_len);
+    free(msg);
+    for (int i = 0; i < 8; i++) {
+        out[i*4]   = (uint8_t)(H[i] >> 24);
+        out[i*4+1] = (uint8_t)(H[i] >> 16);
+        out[i*4+2] = (uint8_t)(H[i] >> 8);
+        out[i*4+3] = (uint8_t)(H[i]);
+    }
+}
+
+typedef struct {
+    uint8_t digest[32];
+    time_t  expires_at;
+    ino_t   hash_ino;
+    time_t  hash_mtime;
+    off_t   hash_size;
+} basic_auth_slot_t;
+
+#define BASIC_AUTH_CACHE_SLOTS 4
+static basic_auth_slot_t g_basic_cache[BASIC_AUTH_CACHE_SLOTS];
+static uint8_t g_basic_nonce[32];
+static bool g_basic_nonce_ok = false;
+static int g_basic_cache_next = 0;
+
+static void basic_auth_cache_clear(void) {
+    secure_zero(g_basic_cache, sizeof(g_basic_cache));
+}
+
+static bool ct_memeq32(const uint8_t a[32], const uint8_t b[32]) {
+    uint8_t diff = 0;
+    for (int i = 0; i < 32; i++) diff |= (uint8_t)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
+static void basic_auth_hash_stat(ino_t *ino, time_t *mtime, off_t *sz) {
+    char p[PATH_MAX];
+    snprintf(p, sizeof(p), "%s/auth.hash", g_cfg_dir);
+    struct stat st;
+    if (stat(p, &st) == 0) {
+        *ino = st.st_ino; *mtime = st.st_mtime; *sz = st.st_size;
+    } else {
+        *ino = 0; *mtime = 0; *sz = 0;
+    }
+}
+
 static bool check_basic_or_cookie_auth(const char *hdrs, uint32_t peer_ip, bool *rate_limited) {
     if (rate_limited) *rate_limited = false;
     if (is_authenticated(hdrs)) return true;
@@ -3523,9 +3892,37 @@ static bool check_basic_or_cookie_auth(const char *hdrs, uint32_t peer_ip, bool 
     time_t now = time(NULL);
     login_rate_t *lr = get_login_slot(peer_ip);
     if (lr->locked_until > now) {
+        secure_zero(auth, sizeof(auth));
         if (rate_limited) *rate_limited = true;
         return false;
     }
+
+    /* Fast path: keyed SHA-256 verification cache avoids 5000-round SHA-512 crypt() on WebDAV/OPDS bursts */
+    if (!g_basic_nonce_ok) g_basic_nonce_ok = read_urandom(g_basic_nonce, sizeof(g_basic_nonce));
+    uint8_t key_dig[32];
+    ino_t h_ino = 0; time_t h_mtime = 0; off_t h_sz = 0;
+    bool have_dig = false;
+    if (g_basic_nonce_ok) {
+        uint8_t kbuf[32 + sizeof(auth)];
+        size_t alen = strlen(auth);
+        memcpy(kbuf, g_basic_nonce, 32);
+        memcpy(kbuf + 32, auth, alen);
+        sha256_compute(kbuf, 32 + alen, key_dig);
+        secure_zero(kbuf, sizeof(kbuf));
+        have_dig = true;
+        basic_auth_hash_stat(&h_ino, &h_mtime, &h_sz);
+        for (int i = 0; i < BASIC_AUTH_CACHE_SLOTS; i++) {
+            basic_auth_slot_t *s = &g_basic_cache[i];
+            if (s->expires_at > now && s->hash_ino == h_ino &&
+                s->hash_mtime == h_mtime && s->hash_size == h_sz &&
+                ct_memeq32(s->digest, key_dig)) {
+                secure_zero(auth, sizeof(auth));
+                lr->fails = 0; lr->locked_until = 0; lr->window_start = 0;
+                return true;
+            }
+        }
+    }
+
     char dec[200] = "";
     web_b64_decode(auth + 6, dec, sizeof(dec));
     char *colon = strchr(dec, ':');
@@ -3541,6 +3938,15 @@ static bool check_basic_or_cookie_auth(const char *hdrs, uint32_t peer_ip, bool 
         lr->fails++;
         if (lr->fails >= LOGIN_MAX_FAILS) { lr->locked_until = now + LOGIN_LOCKOUT_S; lr->fails = 0; }
         return false;
+    }
+    if (have_dig) {
+        int slot = g_basic_cache_next % BASIC_AUTH_CACHE_SLOTS;
+        g_basic_cache_next = (g_basic_cache_next + 1) % BASIC_AUTH_CACHE_SLOTS;
+        memcpy(g_basic_cache[slot].digest, key_dig, 32);
+        g_basic_cache[slot].expires_at = now + 60;
+        g_basic_cache[slot].hash_ino = h_ino;
+        g_basic_cache[slot].hash_mtime = h_mtime;
+        g_basic_cache[slot].hash_size = h_sz;
     }
     lr->fails = 0; lr->locked_until = 0; lr->window_start = 0;
     return true;
@@ -3763,15 +4169,36 @@ static void handle_books_download(int fd, const char *qs) {
         "Content-Length: %lld\r\n"
         "Connection: close\r\n\r\n",
         korra_books_mime(b.fmt), safe_name, (long long)st.st_size);
-    if (hn > 0 && (size_t)hn < sizeof(hdr)) (void)net_write_all(fd, hdr, (size_t)hn);
-    uint8_t *io = malloc(IO_BUF_SZ);
-    if (io) {
-        ssize_t n;
-        while ((n = read(ffd, io, IO_BUF_SZ)) > 0) {
-            if (net_write_all(fd, io, (size_t)n) < 0) break;
+    if (st.st_size > 262144 && g_active_workers < MAX_STREAM_WORKERS) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            if (g_http_sfd >= 0) close(g_http_sfd);
+            if (g_tls_sfd >= 0) close(g_tls_sfd);
+            if (g_sigchld_pipe[0] >= 0) close(g_sigchld_pipe[0]);
+            if (g_sigchld_pipe[1] >= 0) close(g_sigchld_pipe[1]);
+            struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            if (hn > 0 && (size_t)hn < sizeof(hdr) && net_write_all(fd, hdr, (size_t)hn) == hn) {
+                stream_fd_to_client(fd, ffd, 0, (int64_t)st.st_size);
+            }
+            close(ffd);
+#ifdef KORRA_TLS
+            if (g_client_conn.is_tls) {
+                (void)gnutls_bye(g_client_conn.tls, GNUTLS_SHUT_WR);
+                gnutls_deinit(g_client_conn.tls);
+            }
+#endif
+            graceful_close_fd(fd);
+            _exit(0);
+        } else if (pid > 0) {
+            g_active_workers++;
+            close(ffd);
+            g_client_conn.handed_off = true;
+            return;
         }
-        free(io);
     }
+    if (hn > 0 && (size_t)hn < sizeof(hdr)) (void)net_write_all(fd, hdr, (size_t)hn);
+    stream_fd_to_client(fd, ffd, 0, (int64_t)st.st_size);
     close(ffd);
 }
 
@@ -4256,51 +4683,38 @@ static void handle_music_stream(int fd, const char *qs, const char *hdrs) {
             korra_music_mime(t.fmt), (long long)send_len);
 
     /* Offload audio streaming to a forked child so Web UI stays 100% responsive */
-    pid_t pid = fork();
-    if (pid == 0) {
-        if (g_http_sfd >= 0) close(g_http_sfd);
-        if (g_tls_sfd >= 0) close(g_tls_sfd);
-        struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        if (hn > 0 && net_write_all(fd, rhdr, (size_t)hn) == hn && lseek(afd, (off_t)start, SEEK_SET) == (off_t)start) {
-            uint8_t *io = malloc(IO_BUF_SZ);
-            int64_t rem = send_len;
-            while (io && rem > 0) {
-                size_t want = rem > IO_BUF_SZ ? IO_BUF_SZ : (size_t)rem;
-                ssize_t n = read(afd, io, want);
-                if (n <= 0) break;
-                if (net_write_all(fd, io, (size_t)n) < 0) break;
-                rem -= n;
+    if (g_active_workers < MAX_STREAM_WORKERS) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            if (g_http_sfd >= 0) close(g_http_sfd);
+            if (g_tls_sfd >= 0) close(g_tls_sfd);
+            if (g_sigchld_pipe[0] >= 0) close(g_sigchld_pipe[0]);
+            if (g_sigchld_pipe[1] >= 0) close(g_sigchld_pipe[1]);
+            struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            if (hn > 0 && net_write_all(fd, rhdr, (size_t)hn) == hn) {
+                stream_fd_to_client(fd, afd, start, send_len);
             }
-            free(io);
-        }
-        close(afd);
+            close(afd);
 #ifdef KORRA_TLS
-        if (g_client_conn.is_tls) {
-            (void)gnutls_bye(g_client_conn.tls, GNUTLS_SHUT_WR);
-            gnutls_deinit(g_client_conn.tls);
-        }
+            if (g_client_conn.is_tls) {
+                (void)gnutls_bye(g_client_conn.tls, GNUTLS_SHUT_WR);
+                gnutls_deinit(g_client_conn.tls);
+            }
 #endif
-        graceful_close_fd(fd);
-        _exit(0);
-    } else if (pid > 0) {
-        close(afd);
-        g_client_conn.handed_off = true;
-        return;
+            graceful_close_fd(fd);
+            _exit(0);
+        } else if (pid > 0) {
+            g_active_workers++;
+            close(afd);
+            g_client_conn.handed_off = true;
+            return;
+        }
     }
 
-    /* Fallback inline if fork fails */
-    if (hn > 0 && net_write_all(fd, rhdr, (size_t)hn) == hn && lseek(afd, (off_t)start, SEEK_SET) == (off_t)start) {
-        uint8_t *io = malloc(IO_BUF_SZ);
-        int64_t rem = send_len;
-        while (io && rem > 0) {
-            size_t want = rem > IO_BUF_SZ ? IO_BUF_SZ : (size_t)rem;
-            ssize_t n = read(afd, io, want);
-            if (n <= 0) break;
-            if (net_write_all(fd, io, (size_t)n) < 0) break;
-            rem -= n;
-        }
-        free(io);
+    /* Fallback inline if fork fails or worker cap reached */
+    if (hn > 0 && net_write_all(fd, rhdr, (size_t)hn) == hn) {
+        stream_fd_to_client(fd, afd, start, send_len);
     }
     close(afd);
 }
@@ -4484,39 +4898,49 @@ static void vault_scan_dir(vault_scan_t *vs, const char *abs_dir, const char *re
     if (depth > 6 || vs->count >= 64 || time(NULL) > vs->deadline) return;
     DIR *d = opendir(abs_dir);
     if (!d) return;
+    int dir_fd = dirfd(d);
     struct dirent *de;
-    while ((de = readdir(d)) != NULL && vs->count < 64 && time(NULL) <= vs->deadline) {
+    unsigned ticks = 0;
+    while ((de = readdir(d)) != NULL && vs->count < 64) {
         if (de->d_name[0] == '.') continue; /* skip hidden dirs/files */
+        if ((++ticks & 63U) == 0 && time(NULL) > vs->deadline) break;
+        if (de->d_type == DT_LNK) continue;
+        /* Fast path: avoid lstat() on millions of non-.kdbx regular files on 8 TB SSD */
+        const char *dot = strrchr(de->d_name, '.');
+        bool is_kdbx = (dot && strcasecmp(dot, ".kdbx") == 0);
+        if (de->d_type == DT_REG && !is_kdbx) continue;
+
         char abs_ch[PATH_MAX], rel_ch[PATH_MAX];
         int an = snprintf(abs_ch, sizeof(abs_ch), "%s/%s", abs_dir, de->d_name);
         int rn = (rel_dir[0] == '/' && rel_dir[1] == '\0')
             ? snprintf(rel_ch, sizeof(rel_ch), "/%s", de->d_name)
             : snprintf(rel_ch, sizeof(rel_ch), "%s/%s", rel_dir, de->d_name);
         if (an <= 0 || (size_t)an >= sizeof(abs_ch) || rn <= 0 || (size_t)rn >= sizeof(rel_ch)) continue;
+        if (de->d_type == DT_DIR) {
+            vault_scan_dir(vs, abs_ch, rel_ch, depth + 1);
+            continue;
+        }
         struct stat st;
-        if (lstat(abs_ch, &st) != 0 || S_ISLNK(st.st_mode)) continue;
+        if (fstatat(dir_fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || S_ISLNK(st.st_mode)) continue;
         if (S_ISDIR(st.st_mode)) {
             vault_scan_dir(vs, abs_ch, rel_ch, depth + 1);
-        } else if (S_ISREG(st.st_mode)) {
-            const char *dot = strrchr(de->d_name, '.');
-            if (dot && strcasecmp(dot, ".kdbx") == 0) {
-                char ep[PATH_MAX * 2], en[NAME_MAX * 2], etag[96];
-                json_escape(rel_ch, ep, sizeof(ep));
-                json_escape(de->d_name, en, sizeof(en));
-                dav_make_etag(&st, etag, sizeof(etag));
-                char eet[128];
-                json_escape(etag, eet, sizeof(eet));
-                if (vs->len + 1024 >= vs->cap) {
-                    size_t ncap = vs->cap * 2;
-                    char *nb = realloc(vs->buf, ncap);
-                    if (!nb) break;
-                    vs->buf = nb; vs->cap = ncap;
-                }
-                vs->len += (size_t)snprintf(vs->buf + vs->len, vs->cap - vs->len,
-                    "%s{\"path\":\"%s\",\"name\":\"%s\",\"size\":%lld,\"mtime\":%lld,\"etag\":\"%s\"}",
-                    vs->count ? "," : "", ep, en, (long long)st.st_size, (long long)st.st_mtime, eet);
-                vs->count++;
+        } else if (S_ISREG(st.st_mode) && is_kdbx) {
+            char ep[PATH_MAX * 2], en[NAME_MAX * 2], etag[96];
+            json_escape(rel_ch, ep, sizeof(ep));
+            json_escape(de->d_name, en, sizeof(en));
+            dav_make_etag(&st, etag, sizeof(etag));
+            char eet[128];
+            json_escape(etag, eet, sizeof(eet));
+            if (vs->len + 1024 >= vs->cap) {
+                size_t ncap = vs->cap * 2;
+                char *nb = realloc(vs->buf, ncap);
+                if (!nb) break;
+                vs->buf = nb; vs->cap = ncap;
             }
+            vs->len += (size_t)snprintf(vs->buf + vs->len, vs->cap - vs->len,
+                "%s{\"path\":\"%s\",\"name\":\"%s\",\"size\":%lld,\"mtime\":%lld,\"etag\":\"%s\"}",
+                vs->count ? "," : "", ep, en, (long long)st.st_size, (long long)st.st_mtime, eet);
+            vs->count++;
         }
     }
     closedir(d);
@@ -4800,24 +5224,41 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
                 "Connection: close\r\n\r\n",
                 ct, (long long)send_len, etag, date_s);
         }
-        (void)net_write_all(cfd, hbuf, (size_t)hn);
         if (strcmp(method, "HEAD") == 0 || send_len == 0) {
+            (void)net_write_all(cfd, hbuf, (size_t)hn);
             close(ffd);
             return;
         }
-        if (rstart > 0) (void)lseek(ffd, (off_t)rstart, SEEK_SET);
-        uint8_t *io = malloc(IO_BUF_SZ);
-        if (io) {
-            int64_t rem = send_len;
-            while (rem > 0) {
-                size_t chunk = (size_t)(rem > IO_BUF_SZ ? IO_BUF_SZ : rem);
-                ssize_t n = read(ffd, io, chunk);
-                if (n <= 0) break;
-                if (net_write_all(cfd, io, (size_t)n) < 0) break;
-                rem -= n;
+        if (send_len > 262144 && g_active_workers < MAX_STREAM_WORKERS) {
+            pid_t pid = fork();
+            if (pid == 0) {
+                if (g_http_sfd >= 0) close(g_http_sfd);
+                if (g_tls_sfd >= 0) close(g_tls_sfd);
+                if (g_sigchld_pipe[0] >= 0) close(g_sigchld_pipe[0]);
+                if (g_sigchld_pipe[1] >= 0) close(g_sigchld_pipe[1]);
+                struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
+                setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                if (hn > 0 && net_write_all(cfd, hbuf, (size_t)hn) == hn) {
+                    stream_fd_to_client(cfd, ffd, rstart, send_len);
+                }
+                close(ffd);
+#ifdef KORRA_TLS
+                if (g_client_conn.is_tls) {
+                    (void)gnutls_bye(g_client_conn.tls, GNUTLS_SHUT_WR);
+                    gnutls_deinit(g_client_conn.tls);
+                }
+#endif
+                graceful_close_fd(cfd);
+                _exit(0);
+            } else if (pid > 0) {
+                g_active_workers++;
+                close(ffd);
+                g_client_conn.handed_off = true;
+                return;
             }
-            free(io);
         }
+        (void)net_write_all(cfd, hbuf, (size_t)hn);
+        stream_fd_to_client(cfd, ffd, rstart, send_len);
         close(ffd);
         return;
     }
@@ -4878,23 +5319,50 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
             return;
         }
         fchmod(tfd, 0644);
+        if (content_len > 262144 && (int64_t)body_init_len < content_len && g_active_workers < MAX_STREAM_WORKERS) {
+            pid_t pid = fork();
+            if (pid == 0) {
+                if (g_http_sfd >= 0) close(g_http_sfd);
+                if (g_tls_sfd >= 0) close(g_tls_sfd);
+                if (g_sigchld_pipe[0] >= 0) close(g_sigchld_pipe[0]);
+                if (g_sigchld_pipe[1] >= 0) close(g_sigchld_pipe[1]);
+                g_client_conn.allow_keep_alive = false;
+                struct timeval tv = { .tv_sec = 30, .tv_usec = 0 };
+                setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                int64_t written = 0;
+                bool ok = recv_stream_to_fd(cfd, tfd, body_init, body_init_len, content_len, &written);
+                if (ok) (void)fsync(tfd);
+                close(tfd);
+                if (!ok || rename(tmp, full) != 0) {
+                    unlink(tmp);
+                    send_http(cfd, 500, "Error", "text/plain", NULL, "Write failed\n", 13);
+                } else {
+                    struct stat nst;
+                    char extra[160] = "";
+                    if (stat(full, &nst) == 0) {
+                        char netag[96];
+                        dav_make_etag(&nst, netag, sizeof(netag));
+                        snprintf(extra, sizeof(extra), "ETag: %s\r\n", netag);
+                    }
+                    send_http(cfd, existed ? 204 : 201, existed ? "No Content" : "Created", "text/plain", extra, "", 0);
+                }
+#ifdef KORRA_TLS
+                if (g_client_conn.is_tls) {
+                    (void)gnutls_bye(g_client_conn.tls, GNUTLS_SHUT_WR);
+                    gnutls_deinit(g_client_conn.tls);
+                }
+#endif
+                graceful_close_fd(cfd);
+                _exit(0);
+            } else if (pid > 0) {
+                g_active_workers++;
+                close(tfd);
+                g_client_conn.handed_off = true;
+                return;
+            }
+        }
         int64_t written = 0;
-        bool ok = true;
-        if (body_init_len > 0 && content_len > 0) {
-            size_t to_w = (int64_t)body_init_len > content_len ? (size_t)content_len : body_init_len;
-            if (write_all(tfd, body_init, to_w) != (ssize_t)to_w) ok = false;
-            written += (int64_t)to_w;
-        }
-        uint8_t *io = malloc(IO_BUF_SZ);
-        if (!io) ok = false;
-        while (ok && written < content_len) {
-            size_t chunk = (size_t)((content_len - written) > IO_BUF_SZ ? IO_BUF_SZ : (content_len - written));
-            ssize_t n = net_read(cfd, io, chunk);
-            if (n <= 0) { ok = false; break; }
-            if (write_all(tfd, io, (size_t)n) != n) { ok = false; break; }
-            written += n;
-        }
-        free(io);
+        bool ok = recv_stream_to_fd(cfd, tfd, body_init, body_init_len, content_len, &written);
         if (ok) (void)fsync(tfd);
         close(tfd);
         if (!ok || rename(tmp, full) != 0) {
@@ -5721,6 +6189,7 @@ static void send_https_redirect(int fd, const char *hdrs, const char *raw_target
 static void handle_client(int cfd, uint32_t peer_ip) {
     g_client_conn.allow_keep_alive = false;
     g_client_conn.keep_alive = false;
+    g_client_conn.accepts_gzip = false;
 
     struct timeval tv = { .tv_sec = 15, .tv_usec = 0 };
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -5745,6 +6214,7 @@ static void handle_client(int cfd, uint32_t peer_ip) {
 
     char method[16] = "", target[PATH_MAX] = "", proto[16] = "";
     if (sscanf(hdrs, "%15s %4095s %15s", method, target, proto) < 2) return;
+    g_client_conn.accepts_gzip = header_contains_ci(hdrs, "Accept-Encoding", "gzip");
 
     if (!g_client_conn.is_tls && g_tls_ready && g_force_https) {
         send_https_redirect(cfd, hdrs, target);
@@ -6050,8 +6520,13 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/network/ap") == 0) {
         handle_network_ap(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/import/status") == 0) {
-        char *argv[] = { "/usr/sbin/korra-import", "status", NULL };
-        handle_exec_json(cfd, argv, "{\"state\":\"idle\",\"copied\":0,\"skipped\":0,\"failed\":0,\"percent\":0}");
+        char imp[1024];
+        read_file_str("/run/korra-import.json", imp, sizeof(imp), "");
+        if (imp[0] == '{') {
+            send_json(cfd, 200, "OK", imp);
+        } else {
+            send_json(cfd, 200, "OK", "{\"state\":\"idle\",\"copied\":0,\"skipped\":0,\"failed\":0,\"percent\":0}");
+        }
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/import/start") == 0) {
         if (access("/usr/sbin/korra-import", X_OK) == 0 && fork() == 0) {
             close_extra_fds();
@@ -6195,7 +6670,15 @@ int main(int argc, char **argv) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
-    /* Keep SIGCHLD default so waitpid() in run_exec_capture() gets real exit status */
+    /* Self-pipe SIGCHLD wakeup allows poll(..., -1) with 0 Hz idle wakeups while keeping waitpid() intact */
+    if (pipe2(g_sigchld_pipe, O_NONBLOCK | O_CLOEXEC) == 0) {
+        struct sigaction sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.sa_handler = on_sigchld;
+        sigemptyset(&sc.sa_mask);
+        sc.sa_flags = SA_NOCLDSTOP;
+        sigaction(SIGCHLD, &sc, NULL);
+    }
 
     int http_sfd = open_listen_socket(port);
     if (http_sfd < 0) {
@@ -6251,13 +6734,15 @@ int main(int argc, char **argv) {
     while (g_running) {
         (void)books_is_scanning();
         (void)music_is_scanning();
-        while (waitpid(-1, NULL, WNOHANG) > 0) {}
-        struct pollfd pfds[2];
+        while (waitpid(-1, NULL, WNOHANG) > 0) {
+            if (g_active_workers > 0) g_active_workers--;
+        }
+        struct pollfd pfds[3];
         int nfds = 0;
         pfds[nfds].fd = http_sfd;
         pfds[nfds].events = POLLIN;
         nfds++;
-        int tls_idx = -1;
+        int tls_idx = -1, chld_idx = -1;
         (void)tls_idx;
         if (tls_sfd >= 0) {
             tls_idx = nfds;
@@ -6265,13 +6750,23 @@ int main(int argc, char **argv) {
             pfds[nfds].events = POLLIN;
             nfds++;
         }
+        if (g_sigchld_pipe[0] >= 0) {
+            chld_idx = nfds;
+            pfds[nfds].fd = g_sigchld_pipe[0];
+            pfds[nfds].events = POLLIN;
+            nfds++;
+        }
 
-        int rc = poll(pfds, (nfds_t)nfds, 1000);
+        int rc = poll(pfds, (nfds_t)nfds, (chld_idx >= 0) ? -1 : 1000);
         if (rc < 0) {
             if (errno == EINTR) continue;
             break;
         }
         if (rc == 0) continue;
+        if (chld_idx >= 0 && (pfds[chld_idx].revents & POLLIN)) {
+            char drain[64];
+            while (read(g_sigchld_pipe[0], drain, sizeof(drain)) > 0) {}
+        }
 
         if (pfds[0].revents & POLLIN) {
             struct sockaddr_in peer;

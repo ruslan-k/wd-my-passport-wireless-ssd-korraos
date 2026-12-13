@@ -318,16 +318,28 @@ static long proc_read_rss_kb(long pid, long *ppid_out) {
 }
 
 static int st_get_pid_and_rss(long *rss_kb) {
+    static long s_cached_mon = 0;
+    static long s_cached_wrk = 0;
     if (rss_kb) *rss_kb = 0;
     FILE *f = fopen(st_get_pidfile(), "r");
-    if (!f) return 0;
+    if (!f) { s_cached_mon = 0; s_cached_wrk = 0; return 0; }
     long pid = 0;
-    if (fscanf(f, "%ld", &pid) != 1 || pid <= 1) { fclose(f); return 0; }
+    if (fscanf(f, "%ld", &pid) != 1 || pid <= 1) { fclose(f); s_cached_mon = 0; s_cached_wrk = 0; return 0; }
     fclose(f);
-    if (kill((pid_t)pid, 0) != 0) return 0;
+    if (kill((pid_t)pid, 0) != 0) { s_cached_mon = 0; s_cached_wrk = 0; return 0; }
     if (rss_kb) {
+        /* Fast path: reuse cached worker PID without scanning /proc on every 5s UI poll */
+        if (s_cached_mon == pid && s_cached_wrk > 1) {
+            long wppid = 0;
+            long wrss = proc_read_rss_kb(s_cached_wrk, &wppid);
+            if (wppid == pid && wrss > 0) {
+                *rss_kb = wrss;
+                return (int)pid;
+            }
+            s_cached_wrk = 0;
+        }
         long mon_rss = proc_read_rss_kb(pid, NULL);
-        long worker_rss = 0;
+        long worker_rss = 0, worker_pid = 0;
         /* Syncthing v2 runs monitor (pid) -> worker (ppid == pid); report worker RSS when present */
         DIR *d = opendir("/proc");
         if (d) {
@@ -338,10 +350,15 @@ static int st_get_pid_and_rss(long *rss_kb) {
                 if (cpid <= 1 || cpid == pid) continue;
                 long ppid = 0;
                 long crss = proc_read_rss_kb(cpid, &ppid);
-                if (ppid == pid && crss > worker_rss) worker_rss = crss;
+                if (ppid == pid && crss > worker_rss) {
+                    worker_rss = crss;
+                    worker_pid = cpid;
+                }
             }
             closedir(d);
         }
+        s_cached_mon = pid;
+        s_cached_wrk = worker_pid;
         *rss_kb = worker_rss > 0 ? worker_rss : mon_rss;
     }
     return (int)pid;
@@ -376,7 +393,43 @@ static char *decode_chunked(const char *in, size_t in_len, size_t *out_len) {
     return out;
 }
 
-/* Loopback-only HTTP/1.1 client for Syncthing REST API */
+static int s_st_ka_fd = -1;
+static int s_st_ka_port = 0;
+
+static void st_ka_close(void) {
+    if (s_st_ka_fd >= 0) {
+        close(s_st_ka_fd);
+        s_st_ka_fd = -1;
+    }
+    s_st_ka_port = 0;
+}
+
+static bool chunked_is_complete(const char *buf, size_t len) {
+    size_t pos = 0;
+    while (pos < len) {
+        const char *crlf = memmem(buf + pos, len - pos, "\r\n", 2);
+        if (!crlf) return false;
+        size_t llen = (size_t)(crlf - (buf + pos));
+        if (llen == 0 || llen >= 32) return false;
+        char hex[32];
+        memcpy(hex, buf + pos, llen);
+        hex[llen] = '\0';
+        char *semi = strchr(hex, ';');
+        if (semi) *semi = '\0';
+        unsigned long csz = strtoul(hex, NULL, 16);
+        pos = (size_t)(crlf - buf) + 2;
+        if (csz == 0) {
+            /* Expect trailing \r\n (or trailers ending in \r\n\r\n) */
+            if (pos + 2 <= len && buf[pos] == '\r' && buf[pos + 1] == '\n') return true;
+            return memmem(buf + pos, len - pos, "\r\n\r\n", 4) != NULL;
+        }
+        if (pos + csz + 2 > len) return false;
+        pos += csz + 2;
+    }
+    return false;
+}
+
+/* Loopback-only HTTP/1.1 Keep-Alive client for Syncthing REST API (auto-retries stale sockets) */
 static int st_http_req(const char *api_key, const char *method, const char *path,
                        const char *body, char **out_body, size_t *out_len) {
     if (out_body) *out_body = NULL;
@@ -399,28 +452,10 @@ static int st_http_req(const char *api_key, const char *method, const char *path
         return -1;
     if (port <= 0 || port > 65535) return -1;
 
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return -1;
-
-    struct timeval tv = { .tv_sec = 2, .tv_usec = 500000 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    struct sockaddr_in sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_port = htons((uint16_t)port);
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-
-    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
-        close(fd);
-        return -1;
-    }
-
     size_t blen = body ? strlen(body) : 0;
     sbuf_t req;
     sb_init(&req, 512 + blen);
-    sb_appendf(&req, "%s %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: close\r\n",
+    sb_appendf(&req, "%s %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: keep-alive\r\n",
                method, path, port);
     if (api_key && api_key[0])
         sb_appendf(&req, "X-API-Key: %s\r\n", api_key);
@@ -429,45 +464,138 @@ static int st_http_req(const char *api_key, const char *method, const char *path
     sb_append(&req, "\r\n");
     if (body && blen > 0) sb_append_n(&req, body, blen);
 
-    size_t sent = 0;
-    while (sent < req.len) {
-        ssize_t w = send(fd, req.buf + sent, req.len - sent, MSG_NOSIGNAL);
-        if (w <= 0) {
-            if (w < 0 && errno == EINTR) continue;
+    char *raw = NULL;
+    size_t len = 0;
+    char *hdr_end = NULL;
+    bool keep_open = false;
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        bool reused = false;
+        if (s_st_ka_fd >= 0 && s_st_ka_port == port) {
+            reused = true;
+        } else {
+            st_ka_close();
+            int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            if (fd < 0) { free(req.buf); return -1; }
+            struct timeval tv = { .tv_sec = 2, .tv_usec = 500000 };
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            struct sockaddr_in sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sin_family = AF_INET;
+            sa.sin_port = htons((uint16_t)port);
+            sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+                close(fd);
+                free(req.buf);
+                return -1;
+            }
+            s_st_ka_fd = fd;
+            s_st_ka_port = port;
+        }
+
+        size_t sent = 0;
+        bool send_ok = true;
+        while (sent < req.len) {
+            ssize_t w = send(s_st_ka_fd, req.buf + sent, req.len - sent, MSG_NOSIGNAL);
+            if (w <= 0) {
+                if (w < 0 && errno == EINTR) continue;
+                send_ok = false;
+                break;
+            }
+            sent += (size_t)w;
+        }
+        if (!send_ok) {
+            st_ka_close();
+            if (reused) continue;
             free(req.buf);
-            close(fd);
             return -1;
         }
-        sent += (size_t)w;
+
+        size_t cap = 8192;
+        len = 0;
+        hdr_end = NULL;
+        raw = malloc(cap);
+        if (!raw) { st_ka_close(); free(req.buf); return -1; }
+
+        bool parsed_hdr = false;
+        bool is_chunked = false;
+        bool has_cl = false;
+        size_t content_len = 0;
+        bool srv_close = false;
+        bool got_eof = false;
+
+        for (;;) {
+            if (len + 4096 >= cap) {
+                if (cap >= ST_MAX_RESP_SZ) break;
+                size_t ncap = cap * 2;
+                if (ncap > ST_MAX_RESP_SZ) ncap = ST_MAX_RESP_SZ;
+                char *nb = realloc(raw, ncap);
+                if (!nb) break;
+                raw = nb;
+                cap = ncap;
+            }
+            ssize_t r = recv(s_st_ka_fd, raw + len, cap - len - 1, 0);
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                st_ka_close();
+                break;
+            }
+            if (r == 0) {
+                got_eof = true;
+                st_ka_close();
+                break;
+            }
+            len += (size_t)r;
+            raw[len] = '\0';
+
+            if (!parsed_hdr) {
+                hdr_end = memmem(raw, len, "\r\n\r\n", 4);
+                if (hdr_end) {
+                    parsed_hdr = true;
+                    size_t hlen_r = (size_t)(hdr_end - raw);
+                    char saved = raw[hlen_r];
+                    raw[hlen_r] = '\0';
+                    if (strncmp(raw, "HTTP/1.0", 8) == 0 ||
+                        strcasestr(raw, "Connection: close") != NULL) {
+                        srv_close = true;
+                    }
+                    if (strcasestr(raw, "Transfer-Encoding: chunked") != NULL) {
+                        is_chunked = true;
+                    }
+                    const char *cl = strcasestr(raw, "\r\nContent-Length:");
+                    if (cl) {
+                        content_len = (size_t)strtoull(cl + 17, NULL, 10);
+                        has_cl = true;
+                    }
+                    raw[hlen_r] = saved;
+                }
+            }
+            if (parsed_hdr) {
+                size_t body_got = len - (size_t)((hdr_end + 4) - raw);
+                if (has_cl && body_got >= content_len) {
+                    keep_open = (!srv_close && body_got == content_len);
+                    break;
+                }
+                if (is_chunked && chunked_is_complete(hdr_end + 4, body_got)) {
+                    keep_open = !srv_close;
+                    break;
+                }
+            }
+        }
+
+        if (hdr_end) break;
+        free(raw);
+        raw = NULL;
+        if (reused && got_eof) continue;
+        free(req.buf);
+        return -1;
     }
+
     free(req.buf);
-
-    size_t cap = 8192, len = 0;
-    char *raw = malloc(cap);
-    if (!raw) { close(fd); return -1; }
-    for (;;) {
-        if (len + 4096 >= cap) {
-            if (cap >= ST_MAX_RESP_SZ) break;
-            size_t ncap = cap * 2;
-            if (ncap > ST_MAX_RESP_SZ) ncap = ST_MAX_RESP_SZ;
-            char *nb = realloc(raw, ncap);
-            if (!nb) break;
-            raw = nb;
-            cap = ncap;
-        }
-        ssize_t r = recv(fd, raw + len, cap - len - 1, 0);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (r == 0) break;
-        len += (size_t)r;
-    }
-    close(fd);
+    if (!keep_open) st_ka_close();
+    if (!raw || !hdr_end) { free(raw); return -1; }
     raw[len] = '\0';
-
-    char *hdr_end = memmem(raw, len, "\r\n\r\n", 4);
-    if (!hdr_end) { free(raw); return -1; }
     int code = 0;
     if (sscanf(raw, "HTTP/%*d.%*d %d", &code) != 1) { free(raw); return -1; }
 
@@ -706,24 +834,26 @@ static int extract_folder_ids(const char *json, char ids[][65], int max_ids) {
 }
 
 static bool st_apply_live_tuning(const st_cfg_t *c) {
-    char opt[512];
+    char opt[640];
     const char *wan = c->lan_only ? "false" : "true";
+    const char *listen = c->lan_only ? "[\"tcp://0.0.0.0:22000\"]" : "[\"default\"]";
     snprintf(opt, sizeof(opt),
         "{\"globalAnnounceEnabled\":%s,\"relaysEnabled\":%s,\"natEnabled\":%s,"
-        "\"localAnnounceEnabled\":true,\"maxFolderConcurrency\":1,"
+        "\"localAnnounceEnabled\":true,\"listenAddresses\":%s,"
+        "\"maxFolderConcurrency\":1,\"maxConcurrentIncomingRequestKiB\":16384,"
         "\"progressUpdateIntervalS\":-1,\"autoUpgradeIntervalH\":0,"
         "\"urAccepted\":-1,\"crashReportingEnabled\":false,"
         "\"maxSendKbps\":%d,\"maxRecvKbps\":%d,"
         "\"defaultFolderPath\":\"/mnt/data/Sync\"}",
-        wan, wan, wan, c->max_send_kibs, c->max_recv_kibs);
+        wan, wan, wan, listen, c->max_send_kibs, c->max_recv_kibs);
     int r1 = st_http_req(c->api_key, "PATCH", "/rest/config/options", opt, NULL, NULL);
 
-    char def[384];
+    char def[448];
     snprintf(def, sizeof(def),
         "{\"rescanIntervalS\":%d,\"fsWatcherEnabled\":true,"
-        "\"fsWatcherDelayS\":%d,\"copiers\":1,\"hashers\":1,"
-        "\"pullerMaxPendingKiB\":16384,\"scanProgressIntervalS\":-1,"
-        "\"minDiskFree\":{\"value\":1,\"unit\":\"%%\"}}",
+        "\"fsWatcherDelayS\":%d,\"caseSensitiveFS\":true,\"weakHashThresholdPct\":101,"
+        "\"copiers\":1,\"hashers\":1,\"pullerMaxPendingKiB\":8192,"
+        "\"scanProgressIntervalS\":-1,\"minDiskFree\":{\"value\":1,\"unit\":\"%%\"}}",
         c->rescan_interval_s, c->watcher_delay_s);
     int r2 = st_http_req(c->api_key, "PATCH", "/rest/config/defaults/folder", def, NULL, NULL);
     return (r1 >= 200 && r1 < 300 && r2 >= 200 && r2 < 300);
@@ -1028,7 +1158,8 @@ korra_sync_resp_t korra_sync_post_folder(const char *cfg_dir, const char *data_r
         sb_append_json_str(&pl, ftype);
         sb_appendf(&pl,
             ",\"rescanIntervalS\":%d,\"fsWatcherEnabled\":%s,\"fsWatcherDelayS\":%d,"
-            "\"copiers\":1,\"hashers\":1,\"pullerMaxPendingKiB\":16384,"
+            "\"caseSensitiveFS\":true,\"weakHashThresholdPct\":101,"
+            "\"copiers\":1,\"hashers\":1,\"pullerMaxPendingKiB\":8192,"
             "\"scanProgressIntervalS\":-1,\"minDiskFree\":{\"value\":1,\"unit\":\"%%\"},",
             rescan_s, watcher ? "true" : "false", watch_delay);
         append_folder_devices(&pl, body, my_id);

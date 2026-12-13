@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -1014,47 +1015,101 @@ bool korra_books_scan_build(const char *books_dir, const char *cache_dir) {
     return true;
 }
 
-/* ---- Index Readers (Low RAM, On-Demand) ---- */
+/* ---- Index Readers (Cached Read-Only mmap, Zero Per-Request Heap Churn) ---- */
 
 typedef struct {
-    idx_hdr_t  hdr;
-    idx_rec_t *recs;
-    char      *sp;
+    char              path[600];
+    uint8_t          *base;
+    size_t            map_sz;
+    ino_t             ino;
+    time_t            mtime_s;
+    long              mtime_ns;
+    off_t             file_sz;
+    idx_hdr_t         hdr;
+    const idx_rec_t  *recs;
+    const char       *sp;
+    bool              stats_cached;
+    korra_books_stats_t cached_stats;
+} books_mmap_t;
+
+static books_mmap_t s_bmap = {0};
+
+static void books_mmap_clear(void) {
+    if (s_bmap.base && s_bmap.base != MAP_FAILED) {
+        munmap(s_bmap.base, s_bmap.map_sz);
+    }
+    memset(&s_bmap, 0, sizeof(s_bmap));
+}
+
+typedef struct {
+    idx_hdr_t        hdr;
+    const idx_rec_t *recs;
+    const char      *sp;
 } loaded_idx_t;
 
 static bool load_index(const char *cache_dir, loaded_idx_t *li) {
     memset(li, 0, sizeof(*li));
     char path[600];
     snprintf(path, sizeof(path), "%s/books.idx", cache_dir);
-    FILE *f = fopen(path, "rb");
-    if (!f) return false;
-    if (fread(&li->hdr, sizeof(li->hdr), 1, f) != 1 ||
-        memcmp(li->hdr.magic, KBOOK_MAGIC, 7) != 0 ||
-        li->hdr.count > KBOOK_MAX_BOOKS ||
-        li->hdr.str_bytes > 32 * 1024 * 1024) {
-        fclose(f);
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(idx_hdr_t) ||
+        st.st_size > 64 * 1024 * 1024) {
+        books_mmap_clear();
         return false;
     }
-    if (li->hdr.count > 0) {
-        li->recs = malloc(li->hdr.count * sizeof(idx_rec_t));
-        if (!li->recs || fread(li->recs, sizeof(idx_rec_t), li->hdr.count, f) != li->hdr.count) {
-            free(li->recs); fclose(f); return false;
-        }
+    if (s_bmap.base && strcmp(s_bmap.path, path) == 0 &&
+        s_bmap.ino == st.st_ino && s_bmap.mtime_s == st.st_mtim.tv_sec &&
+        s_bmap.mtime_ns == st.st_mtim.tv_nsec && s_bmap.file_sz == st.st_size) {
+        li->hdr = s_bmap.hdr;
+        li->recs = s_bmap.recs;
+        li->sp = s_bmap.sp;
+        return true;
     }
-    if (li->hdr.str_bytes > 0) {
-        li->sp = malloc(li->hdr.str_bytes + 1);
-        if (!li->sp || fread(li->sp, 1, li->hdr.str_bytes, f) != li->hdr.str_bytes) {
-            free(li->recs); free(li->sp); fclose(f); return false;
-        }
-        li->sp[li->hdr.str_bytes] = '\0';
+
+    books_mmap_clear();
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return false;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(idx_hdr_t) || st.st_size > 64 * 1024 * 1024) {
+        close(fd);
+        return false;
     }
-    fclose(f);
+    uint8_t *base = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (base == MAP_FAILED) return false;
+
+    idx_hdr_t hdr;
+    memcpy(&hdr, base, sizeof(hdr));
+    size_t recs_bytes = (size_t)hdr.count * sizeof(idx_rec_t);
+    size_t need = sizeof(idx_hdr_t) + recs_bytes + (size_t)hdr.str_bytes;
+    if (memcmp(hdr.magic, KBOOK_MAGIC, 7) != 0 ||
+        hdr.count > KBOOK_MAX_BOOKS ||
+        hdr.str_bytes > 32 * 1024 * 1024 ||
+        need > (size_t)st.st_size ||
+        (hdr.str_bytes > 0 && base[sizeof(idx_hdr_t) + recs_bytes + hdr.str_bytes - 1] != '\0')) {
+        munmap(base, (size_t)st.st_size);
+        return false;
+    }
+
+    snprintf(s_bmap.path, sizeof(s_bmap.path), "%s", path);
+    s_bmap.base = base;
+    s_bmap.map_sz = (size_t)st.st_size;
+    s_bmap.ino = st.st_ino;
+    s_bmap.mtime_s = st.st_mtim.tv_sec;
+    s_bmap.mtime_ns = st.st_mtim.tv_nsec;
+    s_bmap.file_sz = st.st_size;
+    s_bmap.hdr = hdr;
+    s_bmap.recs = hdr.count ? (const idx_rec_t *)(base + sizeof(idx_hdr_t)) : NULL;
+    s_bmap.sp = hdr.str_bytes ? (const char *)(base + sizeof(idx_hdr_t) + recs_bytes) : NULL;
+    s_bmap.stats_cached = false;
+
+    li->hdr = s_bmap.hdr;
+    li->recs = s_bmap.recs;
+    li->sp = s_bmap.sp;
     return true;
 }
 
 static void free_index(loaded_idx_t *li) {
-    free(li->recs);
-    free(li->sp);
+    /* Backed by persistent read-only mmap in s_bmap; nothing to free per-request */
     memset(li, 0, sizeof(*li));
 }
 
@@ -1086,6 +1141,11 @@ bool korra_books_get_stats(const char *cache_dir, korra_books_stats_t *st) {
     memset(st, 0, sizeof(*st));
     loaded_idx_t li;
     if (!load_index(cache_dir, &li)) return false;
+    if (s_bmap.stats_cached) {
+        *st = s_bmap.cached_stats;
+        free_index(&li);
+        return true;
+    }
     st->total_books = li.hdr.count;
     st->total_bytes = li.hdr.total_bytes;
     st->built_at = li.hdr.built_at;
@@ -1109,6 +1169,8 @@ bool korra_books_get_stats(const char *cache_dir, korra_books_stats_t *st) {
         st->total_authors = u;
     }
     free(auths);
+    s_bmap.cached_stats = *st;
+    s_bmap.stats_cached = true;
     free_index(&li);
     return true;
 }

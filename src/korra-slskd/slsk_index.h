@@ -18,6 +18,8 @@ typedef struct {
 
 typedef struct {
     int      fd;
+    uint8_t *map;
+    size_t   map_size;
     char     share_dir[512];
     char     idx_path[512];
     char     zlib_path[512];
