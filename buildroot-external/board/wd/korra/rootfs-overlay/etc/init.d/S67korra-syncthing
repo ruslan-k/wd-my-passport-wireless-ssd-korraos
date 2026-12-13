@@ -160,6 +160,7 @@ case "$1" in
     fi
     STCONFDIR="$CFG_DIR" \
     STDATADIR="$DATA_DIR" \
+    STGUIAPIKEY="$API_KEY" \
     STNODEFAULTFOLDER=1 \
     STNOBROWSER=1 \
     STNORESTART=1 \
@@ -174,7 +175,6 @@ case "$1" in
         --no-restart \
         --no-upgrade \
         --gui-address="$API_ADDR" \
-        --gui-apikey="$API_KEY" \
         >>"$LOGFILE" 2>&1 &
     echo $! > "$PIDFILE"
     (apply_tuning) >/dev/null 2>&1 &

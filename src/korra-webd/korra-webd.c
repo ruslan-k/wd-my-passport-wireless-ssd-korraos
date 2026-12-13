@@ -258,6 +258,25 @@ static bool url_decode(const char *src, char *dst, size_t dsz) {
     return true;
 }
 
+/* RFC 3986 path percent-decoder: preserves literal '+' characters in filenames */
+static bool url_decode_path(const char *src, char *dst, size_t dsz) {
+    size_t j = 0;
+    for (size_t i = 0; src[i] && j + 1 < dsz; i++) {
+        if (src[i] == '%') {
+            if (!isxdigit((unsigned char)src[i+1]) || !isxdigit((unsigned char)src[i+2])) return false;
+            char hex[3] = { src[i+1], src[i+2], 0 };
+            long v = strtol(hex, NULL, 16);
+            if (v <= 0) return false;
+            dst[j++] = (char)v;
+            i += 2;
+        } else {
+            dst[j++] = src[i];
+        }
+    }
+    dst[j] = '\0';
+    return true;
+}
+
 static bool query_param(const char *qs, const char *key, char *out, size_t osz) {
     if (!qs || !*qs) return false;
     size_t klen = strlen(key);
@@ -4429,7 +4448,7 @@ static bool dav_parse_dest_rel(const char *hdrs, char *out_rel, size_t osz) {
     snprintf(raw, sizeof(raw), "%s", p + 4);
     char *q = strchr(raw, '?');
     if (q) *q = '\0';
-    return url_decode(raw, out_rel, osz);
+    return url_decode_path(raw, out_rel, osz);
 }
 
 static void handle_webdav(int cfd, const char *method, const char *target, const char *hdrs,
@@ -4454,7 +4473,7 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
 
     const char *raw_rel = (strcmp(target, "/dav") == 0) ? "/" : (target + 4);
     char rel[PATH_MAX] = "/";
-    if (!url_decode(raw_rel, rel, sizeof(rel)) || rel[0] != '/') {
+    if (!url_decode_path(raw_rel, rel, sizeof(rel)) || rel[0] != '/') {
         send_http(cfd, 400, "Bad Request", "text/plain", NULL, "Bad path\n", 9);
         return;
     }
@@ -4613,6 +4632,8 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
                 "HTTP/1.1 206 Partial Content\r\nContent-Type: %s\r\nContent-Length: %lld\r\n"
                 "Content-Range: bytes %lld-%lld/%lld\r\nAccept-Ranges: bytes\r\n"
                 "ETag: %s\r\nLast-Modified: %s\r\nX-Content-Type-Options: nosniff\r\n"
+                "X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n"
+                "Content-Security-Policy: default-src 'none'; sandbox\r\n"
                 "Connection: close\r\n\r\n",
                 ct, (long long)send_len, (long long)rstart, (long long)rend, (long long)fsz,
                 etag, date_s);
@@ -4620,7 +4641,10 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
             hn = snprintf(hbuf, sizeof(hbuf),
                 "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %lld\r\n"
                 "Accept-Ranges: bytes\r\nETag: %s\r\nLast-Modified: %s\r\n"
-                "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n"
+                "Referrer-Policy: no-referrer\r\n"
+                "Content-Security-Policy: default-src 'none'; sandbox\r\n"
+                "Connection: close\r\n\r\n",
                 ct, (long long)send_len, etag, date_s);
         }
         (void)net_write_all(cfd, hbuf, (size_t)hn);
@@ -4646,6 +4670,12 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
     }
 
     if (strcmp(method, "PUT") == 0) {
+        /* Reject Transfer-Encoding: chunked or missing Content-Length so vaults are never truncated to 0 bytes */
+        if (strcasestr(hdrs, "\r\nTransfer-Encoding:") != NULL ||
+            strcasestr(hdrs, "\r\nContent-Length:") == NULL) {
+            send_http(cfd, 411, "Length Required", "text/plain", NULL, "Content-Length required\n", 24);
+            return;
+        }
         char full[PATH_MAX], root_real[PATH_MAX];
         if (!realpath(g_data_root, root_real) ||
             !resolve_jailed_path(g_data_root, rel, full, sizeof(full), true) ||
@@ -4783,6 +4813,12 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
             !resolve_jailed_path(g_data_root, dst_rel, dst_full, sizeof(dst_full), true) ||
             strcmp(src_full, root_real) == 0 || strcmp(dst_full, root_real) == 0) {
             send_http(cfd, 403, "Forbidden", "text/plain", NULL, "Forbidden\n", 10);
+            return;
+        }
+        size_t slen = strlen(src_full);
+        if (strcmp(src_full, dst_full) == 0 ||
+            (strncmp(dst_full, src_full, slen) == 0 && dst_full[slen] == '/')) {
+            send_http(cfd, 400, "Bad Request", "text/plain", NULL, "Cannot copy or move into self\n", 30);
             return;
         }
         char ov[16] = "T";
@@ -5571,7 +5607,11 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         }
     }
 
-    if ((strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0) && !check_csrf_origin(hdrs)) {
+    if ((strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0 ||
+         strcmp(method, "DELETE") == 0 || strcmp(method, "MKCOL") == 0 ||
+         strcmp(method, "MOVE") == 0 || strcmp(method, "COPY") == 0 ||
+         strcmp(method, "LOCK") == 0 || strcmp(method, "UNLOCK") == 0 ||
+         strcmp(method, "PATCH") == 0) && !check_csrf_origin(hdrs)) {
         send_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"csrf_origin_mismatch\"}");
         return;
     }

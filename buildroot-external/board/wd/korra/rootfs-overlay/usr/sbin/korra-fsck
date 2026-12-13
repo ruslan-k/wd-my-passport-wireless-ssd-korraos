@@ -111,7 +111,7 @@ run_e2fsck_unmounted() {
     mode="$2"
     trigger="$3"
     logf="$4"
-    mkdir -p "${CFG_DIR}/fsck-scratch" 2>/dev/null || true
+    mkdir -m 0700 -p "${CFG_DIR}/fsck-scratch" 2>/dev/null || true
     now="$(date +%s 2>/dev/null || echo 0)"
     save_meta "$RUN_STATE" "running" "$trigger" "$mode" "$dev" "0" "$now" "Running e2fsck (${mode}) on ${dev}..."
 

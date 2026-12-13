@@ -119,14 +119,35 @@ def main():
         assert st == 204
         print("5. LOCK/UNLOCK, COPY, MOVE (Overwrite F=412) & DELETE: PASS")
 
-        # 6. Security: block .korra-syncthing, root DELETE, and path traversal
+        # 6. Security: block .korra-syncthing, root DELETE, traversal, chunked PUT 411, copy-into-self 400, CSRF 403, CSP sandbox, '+' literal
         st, _, _ = dav_req("GET", "/dav/.korra-syncthing/secret.db")
         assert st == 403, st
         st, _, _ = dav_req("DELETE", "/dav/")
         assert st == 403, st
         st, _, _ = dav_req("GET", "/dav/%2e%2e/%2e%2e/etc/passwd")
         assert st in (400, 403, 404), st
-        print("6. Security jail (.korra-syncthing 403, root DELETE 403, traversal): PASS")
+        # Chunked PUT must fail 411 and leave existing vault untouched
+        st, _, _ = dav_req("PUT", "/dav/Sync/Passwords/demo.kdbx", headers={"Transfer-Encoding": "chunked"}, body=b"5\r\nhello\r\n0\r\n\r\n")
+        assert st == 411, st
+        st, hg2, data_after = dav_req("GET", "/dav/Sync/Passwords/demo.kdbx")
+        assert st == 200 and data_after == payload2
+        assert "default-src 'none'" in hg2.get("content-security-policy", "") and hg2.get("x-frame-options") == "DENY"
+        # Copy into self blocked (400)
+        st, _, _ = dav_req("COPY", "/dav/Sync", headers={"Destination": "/dav/Sync/nested"})
+        assert st == 400, st
+        # Cross-origin CSRF on DELETE / MKCOL blocked (403)
+        st, _, _ = dav_req("DELETE", "/dav/Sync/Passwords/demo.kdbx", headers={"Origin": "https://evil.example"})
+        assert st == 403, st
+        st, _, _ = dav_req("MKCOL", "/dav/Sync/evil", headers={"Origin": "https://evil.example"})
+        assert st == 403, st
+        # Literal '+' preserved in WebDAV filenames (RFC 3986)
+        st, _, _ = dav_req("PUT", "/dav/Sync/Passwords/c++_test.txt", body=b"plus-ok")
+        assert st == 201, st
+        st, _, pdata = dav_req("GET", "/dav/Sync/Passwords/c++_test.txt")
+        assert st == 200 and pdata == b"plus-ok"
+        st, _, _ = dav_req("DELETE", "/dav/Sync/Passwords/c++_test.txt")
+        assert st == 204
+        print("6. Security hardening (jail, chunked 411, CSP sandbox, copy-into-self 400, CSRF 403, literal '+'): PASS")
 
         # 7. /api/vault/list discovery + /api/system/webdav toggle
         cj = http.cookiejar.CookieJar()

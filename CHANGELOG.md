@@ -24,6 +24,10 @@ All notable changes to KorraOS are documented here.
 - **Web UI Layout & Navigation Overhaul:**
   - Renamed **System & ZRAM** → **System** and organized it into 5 sub-tabs (**Power & Time**, **Memory & ZRAM**, **SSH, SMB & WebDAV**, **Security & TLS**, **Backup & OTA**).
   - Upgraded responsive grid spacing across all tabs (`auto-fit, minmax(360px, 1fr)`, `align-items: stretch` equal-height sibling cards, sticky sidebar, consistent form/button alignment, zero layout shift on Copy actions, and overflow-safe `.kv-row` wrapping).
+- **Security & Kernel 3.10 Hardening:**
+  - WebDAV: reject `Transfer-Encoding: chunked` / missing `Content-Length` on `PUT` (`411 Length Required`), block `COPY`/`MOVE` into self (`400`), extend `Origin` CSRF checks to all mutating methods, add `Content-Security-Policy: default-src 'none'; sandbox` on `GET /dav/`, and preserve literal `+` in RFC 3986 path decoding.
+  - Pass Syncthing `API_KEY` via `STGUIAPIKEY` environment variable instead of CLI argv (`ps` hidden), tighten `/config/korraos/fsck-scratch` to `0700`.
+  - Hardened `/etc/sysctl.conf` for Linux 3.10.24: disabled TCP SACK/DSACK (`net.ipv4.tcp_sack=0`, mitigating **CVE-2019-11477/11478/11479 SACK Panic**), tightened IP fragment limits (**CVE-2018-5391 FragmentSmack**), enabled full ASLR (`randomize_va_space=2`), `kptr_restrict=2`, `dmesg_restrict=1`, `protected_hardlinks=1`, and `protected_symlinks=1`.
 - Fixed parallel-make race in `korra-hwd.mk` (`rm -f` before `make all`).
 
 ## [1.0.11] — 2026-12-13 (SNTPv4 + Zero-TZData Timezones & FileBrowser Quantum-Style Files Manager)
