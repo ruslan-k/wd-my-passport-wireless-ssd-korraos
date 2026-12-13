@@ -34,6 +34,7 @@
 
 #ifdef KORRA_TLS
 static gnutls_certificate_credentials_t g_tls_cred = NULL;
+static gnutls_priority_t g_tls_prio = NULL;
 static bool g_tls_inited = false;
 
 bool dhttp_global_init(void) {
@@ -50,12 +51,19 @@ bool dhttp_global_init(void) {
     if (n <= 0) {
         (void)gnutls_certificate_set_x509_system_trust(g_tls_cred);
     }
+    /* Prefer ChaCha20-Poly1305 on ARMv7 Cortex-A7 (no ARMv8 AES instructions -> faster TLS & lower CPU) */
+    if (gnutls_priority_init(&g_tls_prio,
+            "NORMAL:-VERS-ALL:+VERS-TLS1.3:+VERS-TLS1.2:-CIPHER-ALL:+CHACHA20-POLY1305:+AES-128-GCM:+AES-256-GCM:+AES-128-CBC:+AES-256-CBC",
+            NULL) != GNUTLS_E_SUCCESS) {
+        g_tls_prio = NULL;
+    }
     g_tls_inited = true;
     return true;
 }
 
 void dhttp_global_cleanup(void) {
     if (!g_tls_inited) return;
+    if (g_tls_prio) { gnutls_priority_deinit(g_tls_prio); g_tls_prio = NULL; }
     if (g_tls_cred) { gnutls_certificate_free_credentials(g_tls_cred); g_tls_cred = NULL; }
     gnutls_global_deinit();
     g_tls_inited = false;
@@ -166,6 +174,8 @@ static bool conn_open(const parsed_url_t *u, int timeout_sec, conn_t *c, char *e
         struct timeval tv = { .tv_sec = timeout_sec, .tv_usec = 0 };
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        int rcvbuf = 1024 * 1024;
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
         if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
         close(fd);
         fd = -1;
@@ -199,7 +209,8 @@ static bool conn_open(const parsed_url_t *u, int timeout_sec, conn_t *c, char *e
             return false;
         }
         c->is_tls = true;
-        gnutls_set_default_priority(c->tls);
+        if (g_tls_prio) gnutls_priority_set(c->tls, g_tls_prio);
+        else gnutls_set_default_priority(c->tls);
         gnutls_credentials_set(c->tls, GNUTLS_CRD_CERTIFICATE, g_tls_cred);
         gnutls_server_name_set(c->tls, GNUTLS_NAME_DNS, u->host, strlen(u->host));
         gnutls_session_set_verify_cert(c->tls, u->host, 0);
@@ -615,6 +626,7 @@ bool dhttp_download_file(const char *url, const char *extra_headers,
             snprintf(err_out, err_sz, "open_part_failed");
             return false;
         }
+        (void)posix_fadvise(ffd, 0, 0, POSIX_FADV_SEQUENTIAL);
 
         uint8_t *init_data = sep + 4;
         size_t init_len = hgot - (size_t)(init_data - hbuf);
@@ -628,7 +640,8 @@ bool dhttp_download_file(const char *url, const char *extra_headers,
             done += init_len;
         }
 
-        uint8_t *io = malloc(65536);
+        const size_t io_sz = 131072;
+        uint8_t *io = malloc(io_sz);
         if (!io) { close(ffd); conn_close(&c); snprintf(err_out, err_sz, "oom"); return false; }
 
         time_t last_tick = time(NULL);
@@ -642,7 +655,7 @@ bool dhttp_download_file(const char *url, const char *extra_headers,
 
         for (; !cancelled;) {
             if (total > 0 && done >= total) break;
-            ssize_t n = conn_read(&c, io, 65536);
+            ssize_t n = conn_read(&c, io, io_sz);
             if (n < 0) {
                 /* Network read error before EOF */
                 if (total > 0 && done < total) {

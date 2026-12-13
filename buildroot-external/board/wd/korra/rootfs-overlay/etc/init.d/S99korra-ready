@@ -12,6 +12,18 @@ case "$1" in
         rm -f /config/korraos/boot-pending
         sync
     fi
+    # Switch CPU scaling from boot 'performance' to responsive 'ondemand' (500-1100 MHz)
+    # so idle stays cool/low-power while bursting immediately on CPU or I/O load.
+    for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+        [ -w "$g" ] || continue
+        grep -qw ondemand "$(dirname "$g")/scaling_available_governors" 2>/dev/null || continue
+        echo ondemand > "$g" 2>/dev/null || true
+    done
+    if [ -d /sys/devices/system/cpu/cpufreq/ondemand ]; then
+        [ -w /sys/devices/system/cpu/cpufreq/ondemand/up_threshold ] && echo 45 > /sys/devices/system/cpu/cpufreq/ondemand/up_threshold 2>/dev/null || true
+        [ -w /sys/devices/system/cpu/cpufreq/ondemand/sampling_down_factor ] && echo 10 > /sys/devices/system/cpu/cpufreq/ondemand/sampling_down_factor 2>/dev/null || true
+        [ -w /sys/devices/system/cpu/cpufreq/ondemand/io_is_busy ] && echo 1 > /sys/devices/system/cpu/cpufreq/ondemand/io_is_busy 2>/dev/null || true
+    fi
     echo "=========================================="
     cat /etc/korraos-release 2>/dev/null || true
     echo "Kernel: $(uname -a)"

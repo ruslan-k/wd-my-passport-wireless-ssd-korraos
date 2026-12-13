@@ -12,8 +12,41 @@ detect_data_dev() {
     fi
 }
 
+ensure_ufsd() {
+    grep -qw ufsd /proc/filesystems 2>/dev/null && return 0
+    KVER="$(uname -r)"
+    for m in jnl ufsd; do
+        for p in \
+            "/lib/modules/${KVER}/korra/${m}.ko" \
+            "/lib/modules/${KVER}/extra/${m}.ko" \
+            "/lib/modules/${KVER}/${m}.ko"; do
+            if [ -f "$p" ]; then
+                insmod "$p" 2>/dev/null && break
+            fi
+        done
+    done
+    grep -qw ufsd /proc/filesystems 2>/dev/null
+}
+
+tune_ssd_queues() {
+    for q in /sys/block/sd*/queue; do
+        [ -d "$q" ] || continue
+        [ "$(cat "$q/rotational" 2>/dev/null)" = "0" ] || continue
+        if grep -qw noop "$q/scheduler" 2>/dev/null; then
+            echo noop > "$q/scheduler" 2>/dev/null || true
+        elif grep -qw deadline "$q/scheduler" 2>/dev/null; then
+            echo deadline > "$q/scheduler" 2>/dev/null || true
+        fi
+        [ -w "$q/add_random" ] && echo 0 > "$q/add_random" 2>/dev/null || true
+        if [ -w "$q/rq_affinity" ]; then
+            echo 2 > "$q/rq_affinity" 2>/dev/null || echo 1 > "$q/rq_affinity" 2>/dev/null || true
+        fi
+    done
+}
+
 case "$1" in
   start)
+    tune_ssd_queues
     mkdir -p "$DATA_MNT"
     DEV="$(detect_data_dev)"
     if [ -z "$DEV" ]; then
@@ -37,8 +70,8 @@ case "$1" in
             echo "[korra] WARN: ext4 mount failed on ${DEV}"
         ;;
       exfat)
-        # Fallback read-write only if vendor ufsd is present; otherwise leave unmounted safely
-        if grep -qw ufsd /proc/filesystems; then
+        # Fallback read-write only if vendor ufsd is present (loaded lazily on demand)
+        if ensure_ufsd; then
             mount -t ufsd -o nls=utf8,fmask=0,dmask=0,discard "$DEV" "$DATA_MNT" || true
         else
             echo "[korra] INFO: ${DEV} is exfat (not auto-formatting); mount skipped until EXT4 conversion or ufsd"

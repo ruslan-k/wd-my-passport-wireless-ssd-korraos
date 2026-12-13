@@ -35,14 +35,30 @@ find_import_source() {
     return 1
 }
 
+ensure_ufsd() {
+    grep -qw ufsd /proc/filesystems 2>/dev/null && return 0
+    KVER="$(uname -r)"
+    for m in jnl ufsd; do
+        for p in \
+            "/lib/modules/${KVER}/korra/${m}.ko" \
+            "/lib/modules/${KVER}/extra/${m}.ko" \
+            "/lib/modules/${KVER}/${m}.ko"; do
+            if [ -f "$p" ]; then
+                insmod "$p" 2>/dev/null && break
+            fi
+        done
+    done
+    grep -qw ufsd /proc/filesystems 2>/dev/null
+}
+
 mount_ro_source() {
     dev="$1"
     mnt="$2"
     if mount -o ro "$dev" "$mnt" 2>/dev/null; then
         return 0
     fi
-    # Linux 3.10.24-rtk-nas uses vendor ufsd.ko for exFAT / NTFS / HFS+
-    if grep -qw ufsd /proc/filesystems 2>/dev/null; then
+    # Linux 3.10.24-rtk-nas uses vendor ufsd.ko for exFAT / NTFS / HFS+ (loaded lazily on demand)
+    if ensure_ufsd; then
         mount -t ufsd -o ro,nls=utf8 "$dev" "$mnt" 2>/dev/null && return 0
     fi
     return 1

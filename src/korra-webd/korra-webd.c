@@ -5535,7 +5535,11 @@ static bool tls_init(void) {
         g_tls_cred = NULL;
         return false;
     }
+    /* Prefer ChaCha20-Poly1305 on ARMv7 Cortex-A7 (no ARMv8 AES crypto extensions) */
     if (gnutls_priority_init(&g_tls_prio,
+            "NORMAL:-VERS-ALL:+VERS-TLS1.3:+VERS-TLS1.2:-CIPHER-ALL:+CHACHA20-POLY1305:+AES-128-GCM:+AES-256-GCM:%SERVER_PRECEDENCE",
+            NULL) < 0 &&
+        gnutls_priority_init(&g_tls_prio,
             "NORMAL:-VERS-ALL:+VERS-TLS1.3:+VERS-TLS1.2:%SERVER_PRECEDENCE", NULL) < 0) {
         gnutls_certificate_free_credentials(g_tls_cred);
         g_tls_cred = NULL;
