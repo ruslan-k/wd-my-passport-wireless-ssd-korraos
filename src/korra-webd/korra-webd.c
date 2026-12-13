@@ -1287,12 +1287,33 @@ static void handle_files_mkdir(int fd, const char *body) {
     send_json(fd, 200, "OK", "{\"ok\":true}");
 }
 
+static int remove_tree_jailed(const char *path, int depth) {
+    if (depth > 24) return -1;
+    struct stat st;
+    if (lstat(path, &st) != 0) return -1;
+    if (!S_ISDIR(st.st_mode)) return unlink(path);
+    DIR *d = opendir(path);
+    if (!d) return -1;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char child[PATH_MAX];
+        int n = snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(child)) continue;
+        if (remove_tree_jailed(child, depth + 1) != 0) { closedir(d); return -1; }
+    }
+    closedir(d);
+    return rmdir(path);
+}
+
 static void handle_files_delete(int fd, const char *body) {
     char rel[PATH_MAX] = "";
+    long recursive = 0;
     if (!json_get_str(body, "path", rel, sizeof(rel)) || strcmp(rel, "/") == 0) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_path\"}");
         return;
     }
+    (void)json_get_int(body, "recursive", &recursive);
     char full[PATH_MAX], root_real[PATH_MAX];
     if (!realpath(g_data_root, root_real) ||
         !resolve_jailed_path(g_data_root, rel, full, sizeof(full), false) ||
@@ -1300,7 +1321,7 @@ static void handle_files_delete(int fd, const char *body) {
         send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
         return;
     }
-    int rc = remove(full);
+    int rc = recursive ? remove_tree_jailed(full, 0) : remove(full);
     send_json(fd, rc == 0 ? 200 : 409, rc == 0 ? "OK" : "Conflict",
               rc == 0 ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"remove_failed\"}");
 }
@@ -1328,6 +1349,502 @@ static void handle_files_move(int fd, const char *body) {
     int rc = rename(src_full, dst_full);
     send_json(fd, rc == 0 ? 200 : 409, rc == 0 ? "OK" : "Conflict",
               rc == 0 ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"rename_failed\"}");
+}
+
+static int copy_file_single(const char *src, const char *dst, mode_t mode) {
+    int sfd = open(src, O_RDONLY | O_NOFOLLOW);
+    if (sfd < 0) return -1;
+    int dfd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode & 0777);
+    if (dfd < 0) { close(sfd); return -1; }
+    uint8_t *io = malloc(IO_BUF_SZ);
+    if (!io) { close(sfd); close(dfd); unlink(dst); return -1; }
+    ssize_t n;
+    int ok = 0;
+    while ((n = read(sfd, io, IO_BUF_SZ)) > 0) {
+        if (write_all(dfd, io, (size_t)n) < 0) { ok = -1; break; }
+    }
+    if (n < 0) ok = -1;
+    free(io);
+    close(sfd);
+    close(dfd);
+    if (ok != 0) unlink(dst);
+    return ok;
+}
+
+static int copy_tree_jailed(const char *src, const char *dst, int depth) {
+    if (depth > 24) return -1;
+    struct stat st;
+    if (lstat(src, &st) != 0) return -1;
+    if (S_ISLNK(st.st_mode)) return 0; /* skip symlinks safely */
+    if (S_ISREG(st.st_mode)) return copy_file_single(src, dst, st.st_mode ? st.st_mode : 0644);
+    if (!S_ISDIR(st.st_mode)) return 0;
+    if (mkdir(dst, (st.st_mode & 0777) ? (st.st_mode & 0777) : 0755) != 0) return -1;
+    DIR *d = opendir(src);
+    if (!d) return -1;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char s_ch[PATH_MAX], d_ch[PATH_MAX];
+        int sn = snprintf(s_ch, sizeof(s_ch), "%s/%s", src, de->d_name);
+        int dn = snprintf(d_ch, sizeof(d_ch), "%s/%s", dst, de->d_name);
+        if (sn <= 0 || (size_t)sn >= sizeof(s_ch) || dn <= 0 || (size_t)dn >= sizeof(d_ch)) continue;
+        if (copy_tree_jailed(s_ch, d_ch, depth + 1) != 0) { closedir(d); return -1; }
+    }
+    closedir(d);
+    return 0;
+}
+
+static void handle_files_copy(int fd, const char *body) {
+    char src_rel[PATH_MAX] = "", dst_rel[PATH_MAX] = "";
+    if (!json_get_str(body, "from", src_rel, sizeof(src_rel)) ||
+        !json_get_str(body, "to", dst_rel, sizeof(dst_rel))) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_from_or_to\"}");
+        return;
+    }
+    char src_full[PATH_MAX], dst_full[PATH_MAX], root_real[PATH_MAX];
+    if (!realpath(g_data_root, root_real) ||
+        !resolve_jailed_path(g_data_root, src_rel, src_full, sizeof(src_full), false) ||
+        !resolve_jailed_path(g_data_root, dst_rel, dst_full, sizeof(dst_full), true) ||
+        strcmp(src_full, root_real) == 0 || strcmp(dst_full, root_real) == 0) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+    size_t slen = strlen(src_full);
+    if (strcmp(src_full, dst_full) == 0 ||
+        (strncmp(dst_full, src_full, slen) == 0 && dst_full[slen] == '/')) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"copy_into_self\"}");
+        return;
+    }
+    struct stat dst_st;
+    if (lstat(dst_full, &dst_st) == 0) {
+        send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"target_exists\"}");
+        return;
+    }
+    int rc = copy_tree_jailed(src_full, dst_full, 0);
+    send_json(fd, rc == 0 ? 200 : 409, rc == 0 ? "OK" : "Conflict",
+              rc == 0 ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"copy_failed\"}");
+}
+
+static const char *safe_preview_mime(const char *path) {
+    const char *dot = strrchr(path, '.');
+    if (!dot) return "text/plain; charset=utf-8";
+    if (strcasecmp(dot, ".jpg") == 0 || strcasecmp(dot, ".jpeg") == 0) return "image/jpeg";
+    if (strcasecmp(dot, ".png") == 0) return "image/png";
+    if (strcasecmp(dot, ".gif") == 0) return "image/gif";
+    if (strcasecmp(dot, ".webp") == 0) return "image/webp";
+    if (strcasecmp(dot, ".mp4") == 0 || strcasecmp(dot, ".m4v") == 0) return "video/mp4";
+    if (strcasecmp(dot, ".webm") == 0) return "video/webm";
+    if (strcasecmp(dot, ".mov") == 0) return "video/quicktime";
+    if (strcasecmp(dot, ".mp3") == 0) return "audio/mpeg";
+    if (strcasecmp(dot, ".flac") == 0) return "audio/flac";
+    if (strcasecmp(dot, ".ogg") == 0 || strcasecmp(dot, ".opus") == 0) return "audio/ogg";
+    if (strcasecmp(dot, ".m4a") == 0) return "audio/mp4";
+    if (strcasecmp(dot, ".wav") == 0) return "audio/wav";
+    if (strcasecmp(dot, ".pdf") == 0) return "application/pdf";
+    /* Force HTML/SVG/JS/XML/text to text/plain to prevent stored XSS */
+    return "text/plain; charset=utf-8";
+}
+
+static void handle_files_raw(int fd, const char *qs, const char *hdrs) {
+    char rel[PATH_MAX] = "";
+    if (!query_param(qs, "path", rel, sizeof(rel))) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_path\"}");
+        return;
+    }
+    char full[PATH_MAX];
+    if (!resolve_jailed_path(g_data_root, rel, full, sizeof(full), false)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+    int ffd = open(full, O_RDONLY | O_NOFOLLOW);
+    if (ffd < 0) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"open_failed\"}");
+        return;
+    }
+    struct stat st;
+    if (fstat(ffd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(ffd);
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_a_file\"}");
+        return;
+    }
+
+    int64_t total = (int64_t)st.st_size;
+    int64_t start = 0, end = total > 0 ? total - 1 : 0;
+    bool partial = false;
+    const char *rng = strcasestr(hdrs, "\r\nRange:");
+    if (rng) {
+        const char *eq = strstr(rng, "bytes=");
+        if (eq) {
+            eq += 6;
+            const char *dash = strchr(eq, '-');
+            if (dash) {
+                if (dash == eq) {
+                    int64_t suf = strtoll(dash + 1, NULL, 10);
+                    if (suf > 0) { start = total > suf ? total - suf : 0; partial = true; }
+                } else {
+                    start = strtoll(eq, NULL, 10);
+                    if (isdigit((unsigned char)dash[1])) end = strtoll(dash + 1, NULL, 10);
+                    partial = true;
+                }
+            }
+        }
+    }
+    if (partial && (start < 0 || start >= total || end < start)) {
+        close(ffd);
+        char r416[256];
+        int n = snprintf(r416, sizeof(r416),
+            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */%lld\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            (long long)total);
+        if (n > 0) (void)net_write_all(fd, r416, (size_t)n);
+        return;
+    }
+    if (end >= total && total > 0) end = total - 1;
+    int64_t send_len = (total == 0) ? 0 : (end - start + 1);
+    const char *mime = safe_preview_mime(full);
+
+    char hdr[768];
+    int hn;
+    if (partial) {
+        hn = snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 206 Partial Content\r\n"
+            "Content-Type: %s\r\n"
+            "Content-Range: bytes %lld-%lld/%lld\r\n"
+            "Accept-Ranges: bytes\r\n"
+            "Content-Length: %lld\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "X-Frame-Options: SAMEORIGIN\r\n"
+            "Content-Security-Policy: default-src 'none'; frame-ancestors 'self'\r\n"
+            "Cache-Control: private, max-age=30\r\n"
+            "Connection: close\r\n\r\n",
+            mime, (long long)start, (long long)end, (long long)total, (long long)send_len);
+    } else {
+        hn = snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: %s\r\n"
+            "Accept-Ranges: bytes\r\n"
+            "Content-Length: %lld\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "X-Frame-Options: SAMEORIGIN\r\n"
+            "Content-Security-Policy: default-src 'none'; frame-ancestors 'self'\r\n"
+            "Cache-Control: private, max-age=30\r\n"
+            "Connection: close\r\n\r\n",
+            mime, (long long)send_len);
+    }
+
+    /* Fork offload for media/PDF (>64 KiB or Range requests) so Web UI never stalls */
+    if (send_len > 65536 || partial) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            if (g_http_sfd >= 0) close(g_http_sfd);
+            if (g_tls_sfd >= 0) close(g_tls_sfd);
+            struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            if (start > 0) (void)lseek(ffd, (off_t)start, SEEK_SET);
+            if (hn > 0 && (size_t)hn < sizeof(hdr) && net_write_all(fd, hdr, (size_t)hn) == hn) {
+                uint8_t *io = malloc(IO_BUF_SZ);
+                int64_t rem = send_len;
+                while (io && rem > 0) {
+                    size_t want = rem > IO_BUF_SZ ? IO_BUF_SZ : (size_t)rem;
+                    ssize_t n = read(ffd, io, want);
+                    if (n <= 0) break;
+                    if (net_write_all(fd, io, (size_t)n) < 0) break;
+                    rem -= n;
+                }
+                free(io);
+            }
+            close(ffd);
+#ifdef KORRA_TLS
+            if (g_client_conn.is_tls) {
+                (void)gnutls_bye(g_client_conn.tls, GNUTLS_SHUT_WR);
+                gnutls_deinit(g_client_conn.tls);
+            }
+#endif
+            graceful_close_fd(fd);
+            _exit(0);
+        } else if (pid > 0) {
+            close(ffd);
+            g_client_conn.handed_off = true;
+            return;
+        }
+    }
+
+    if (start > 0) (void)lseek(ffd, (off_t)start, SEEK_SET);
+    if (hn > 0 && (size_t)hn < sizeof(hdr)) (void)net_write_all(fd, hdr, (size_t)hn);
+    uint8_t *io = malloc(IO_BUF_SZ);
+    int64_t rem = send_len;
+    while (io && rem > 0) {
+        size_t want = rem > IO_BUF_SZ ? IO_BUF_SZ : (size_t)rem;
+        ssize_t n = read(ffd, io, want);
+        if (n <= 0) break;
+        if (net_write_all(fd, io, (size_t)n) < 0) break;
+        rem -= n;
+    }
+    free(io);
+    close(ffd);
+}
+
+static void handle_files_write(int fd, const char *qs, const uint8_t *initial, size_t init_len, int64_t content_len) {
+    char rel[PATH_MAX] = "";
+    if (!query_param(qs, "path", rel, sizeof(rel)) || content_len < 0) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_path_or_length\"}");
+        return;
+    }
+    if (content_len > 524288) {
+        send_json(fd, 413, "Payload Too Large", "{\"ok\":false,\"error\":\"file_too_large_max_512k\"}");
+        return;
+    }
+    char full[PATH_MAX];
+    if (!resolve_jailed_path(g_data_root, rel, full, sizeof(full), true)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+    char tmp[PATH_MAX];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.korratmp.%ld", full, (long)getpid());
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"path_too_long\"}");
+        return;
+    }
+    int ffd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (ffd < 0) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"create_failed\"}");
+        return;
+    }
+    int64_t written = 0;
+    if (init_len > 0) {
+        size_t take = (int64_t)init_len > content_len ? (size_t)content_len : init_len;
+        if (write_all(ffd, initial, take) < 0) { close(ffd); unlink(tmp); send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"write_failed\"}"); return; }
+        written += (int64_t)take;
+    }
+    uint8_t *io = malloc(IO_BUF_SZ);
+    while (io && written < content_len) {
+        size_t want = (content_len - written) > IO_BUF_SZ ? IO_BUF_SZ : (size_t)(content_len - written);
+        ssize_t n = net_read(fd, io, want);
+        if (n <= 0) break;
+        if (write_all(ffd, io, (size_t)n) < 0) { written = -1; break; }
+        written += n;
+    }
+    free(io);
+    (void)fsync(ffd);
+    close(ffd);
+    if (written != content_len || rename(tmp, full) != 0) {
+        unlink(tmp);
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"save_failed\"}");
+        return;
+    }
+    char resp[128];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"bytes\":%lld}", (long long)written);
+    send_json(fd, 200, "OK", resp);
+}
+
+static uint64_t mono_ms_now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static bool match_file_type(const char *name, bool is_dir, const char *ftype) {
+    if (!ftype[0] || strcmp(ftype, "all") == 0) return true;
+    if (strcmp(ftype, "dir") == 0) return is_dir;
+    if (is_dir) return false;
+    const char *dot = strrchr(name, '.');
+    if (!dot) return false;
+    if (strcmp(ftype, "image") == 0)
+        return !strcasecmp(dot, ".jpg") || !strcasecmp(dot, ".jpeg") || !strcasecmp(dot, ".png") ||
+               !strcasecmp(dot, ".gif") || !strcasecmp(dot, ".webp") || !strcasecmp(dot, ".bmp") ||
+               !strcasecmp(dot, ".raf") || !strcasecmp(dot, ".cr2") || !strcasecmp(dot, ".arw") || !strcasecmp(dot, ".dng");
+    if (strcmp(ftype, "audio") == 0)
+        return !strcasecmp(dot, ".mp3") || !strcasecmp(dot, ".flac") || !strcasecmp(dot, ".ogg") ||
+               !strcasecmp(dot, ".opus") || !strcasecmp(dot, ".m4a") || !strcasecmp(dot, ".wav") || !strcasecmp(dot, ".aac");
+    if (strcmp(ftype, "video") == 0)
+        return !strcasecmp(dot, ".mp4") || !strcasecmp(dot, ".mkv") || !strcasecmp(dot, ".webm") ||
+               !strcasecmp(dot, ".mov") || !strcasecmp(dot, ".avi") || !strcasecmp(dot, ".m4v");
+    if (strcmp(ftype, "doc") == 0)
+        return !strcasecmp(dot, ".pdf") || !strcasecmp(dot, ".epub") || !strcasecmp(dot, ".fb2") ||
+               !strcasecmp(dot, ".txt") || !strcasecmp(dot, ".md") || !strcasecmp(dot, ".json") ||
+               !strcasecmp(dot, ".csv") || !strcasecmp(dot, ".doc") || !strcasecmp(dot, ".docx") || !strcasecmp(dot, ".log");
+    if (strcmp(ftype, "archive") == 0)
+        return !strcasecmp(dot, ".zip") || !strcasecmp(dot, ".tar") || !strcasecmp(dot, ".gz") ||
+               !strcasecmp(dot, ".tgz") || !strcasecmp(dot, ".xz") || !strcasecmp(dot, ".7z") || !strcasecmp(dot, ".rar");
+    return true;
+}
+
+typedef struct {
+    const char *q;
+    const char *ftype;
+    bool        show_hidden;
+    bool        recursive;
+    int         limit;
+    int         count;
+    bool        truncated;
+    uint64_t    deadline_ms;
+    char       *buf;
+    size_t      len;
+    size_t      cap;
+} search_ctx_t;
+
+static void search_walk(search_ctx_t *sc, const char *abs_dir, const char *rel_dir, int depth) {
+    if (sc->count >= sc->limit || depth > 12) { sc->truncated = true; return; }
+    if (mono_ms_now() > sc->deadline_ms) { sc->truncated = true; return; }
+    DIR *d = opendir(abs_dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (!sc->show_hidden && de->d_name[0] == '.') continue;
+        if (sc->count >= sc->limit || mono_ms_now() > sc->deadline_ms) { sc->truncated = true; break; }
+
+        char child_abs[PATH_MAX], child_rel[PATH_MAX];
+        int an = snprintf(child_abs, sizeof(child_abs), "%s/%s", abs_dir, de->d_name);
+        int rn = (strcmp(rel_dir, "/") == 0)
+            ? snprintf(child_rel, sizeof(child_rel), "/%s", de->d_name)
+            : snprintf(child_rel, sizeof(child_rel), "%s/%s", rel_dir, de->d_name);
+        if (an <= 0 || (size_t)an >= sizeof(child_abs) || rn <= 0 || (size_t)rn >= sizeof(child_rel)) continue;
+
+        struct stat st;
+        if (lstat(child_abs, &st) != 0 || S_ISLNK(st.st_mode)) continue;
+        bool is_dir = S_ISDIR(st.st_mode);
+
+        bool name_ok = (!sc->q[0] || strcasestr(de->d_name, sc->q) != NULL);
+        if (name_ok && match_file_type(de->d_name, is_dir, sc->ftype)) {
+            char en[512], ep[1024], ed[1024], row[2800];
+            json_escape(de->d_name, en, sizeof(en));
+            json_escape(child_rel, ep, sizeof(ep));
+            json_escape(rel_dir, ed, sizeof(ed));
+            int n = snprintf(row, sizeof(row),
+                "%s{\"name\":\"%s\",\"path\":\"%s\",\"dir\":\"%s\",\"type\":\"%s\",\"size\":%lld,\"mtime\":%lld}",
+                sc->count ? "," : "", en, ep, ed, is_dir ? "dir" : "file",
+                (long long)st.st_size, (long long)st.st_mtime);
+            if (n > 0) {
+                if (sc->len + (size_t)n + 64 >= sc->cap) {
+                    sc->cap *= 2;
+                    char *nb = realloc(sc->buf, sc->cap);
+                    if (!nb) { sc->truncated = true; break; }
+                    sc->buf = nb;
+                }
+                memcpy(sc->buf + sc->len, row, (size_t)n);
+                sc->len += (size_t)n;
+                sc->buf[sc->len] = '\0';
+                sc->count++;
+            }
+        }
+        if (is_dir && sc->recursive && sc->count < sc->limit) {
+            search_walk(sc, child_abs, child_rel, depth + 1);
+        }
+    }
+    closedir(d);
+}
+
+static void handle_files_search(int fd, const char *qs) {
+    char rel[PATH_MAX] = "/", q[128] = "", ftype[16] = "all", hid_s[8] = "0", rec_s[8] = "1", lim_s[16] = "200";
+    (void)query_param(qs, "path", rel, sizeof(rel));
+    (void)query_param(qs, "q", q, sizeof(q));
+    (void)query_param(qs, "type", ftype, sizeof(ftype));
+    (void)query_param(qs, "hidden", hid_s, sizeof(hid_s));
+    (void)query_param(qs, "recursive", rec_s, sizeof(rec_s));
+    (void)query_param(qs, "limit", lim_s, sizeof(lim_s));
+    if (!rel[0]) strcpy(rel, "/");
+
+    char full[PATH_MAX];
+    if (!resolve_jailed_path(g_data_root, rel, full, sizeof(full), false)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+    int lim = atoi(lim_s);
+    if (lim <= 0 || lim > 300) lim = 200;
+
+    search_ctx_t sc;
+    memset(&sc, 0, sizeof(sc));
+    sc.q = q;
+    sc.ftype = ftype;
+    sc.show_hidden = (strcmp(hid_s, "1") == 0);
+    sc.recursive = (strcmp(rec_s, "0") != 0);
+    sc.limit = lim;
+    sc.deadline_ms = mono_ms_now() + 2000ULL;
+    sc.cap = 16384;
+    sc.buf = malloc(sc.cap);
+    if (!sc.buf) { send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+
+    char ep[1024], eq[260];
+    json_escape(rel, ep, sizeof(ep));
+    json_escape(q, eq, sizeof(eq));
+    sc.len = (size_t)snprintf(sc.buf, sc.cap, "{\"ok\":true,\"path\":\"%s\",\"q\":\"%s\",\"entries\":[", ep, eq);
+    search_walk(&sc, full, rel, 0);
+    sc.len += (size_t)snprintf(sc.buf + sc.len, sc.cap - sc.len, "],\"total\":%d,\"truncated\":%s}",
+                               sc.count, sc.truncated ? "true" : "false");
+    send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, sc.buf, sc.len);
+    free(sc.buf);
+}
+
+typedef struct {
+    uint64_t bytes;
+    uint64_t files;
+    uint64_t dirs;
+    bool     truncated;
+    uint64_t deadline_ms;
+} du_ctx_t;
+
+static void dir_usage_walk(du_ctx_t *du, const char *abs_dir, int depth) {
+    if (depth > 20 || mono_ms_now() > du->deadline_ms) { du->truncated = true; return; }
+    DIR *d = opendir(abs_dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (mono_ms_now() > du->deadline_ms) { du->truncated = true; break; }
+        char child[PATH_MAX];
+        int n = snprintf(child, sizeof(child), "%s/%s", abs_dir, de->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(child)) continue;
+        struct stat st;
+        if (lstat(child, &st) != 0 || S_ISLNK(st.st_mode)) continue;
+        if (S_ISDIR(st.st_mode)) {
+            du->dirs++;
+            dir_usage_walk(du, child, depth + 1);
+        } else if (S_ISREG(st.st_mode)) {
+            du->files++;
+            du->bytes += (uint64_t)st.st_size;
+        }
+    }
+    closedir(d);
+}
+
+static void handle_files_stat(int fd, const char *qs) {
+    char rel[PATH_MAX] = "";
+    if (!query_param(qs, "path", rel, sizeof(rel))) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_path\"}");
+        return;
+    }
+    char full[PATH_MAX];
+    if (!resolve_jailed_path(g_data_root, rel, full, sizeof(full), false)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+    struct stat st;
+    if (lstat(full, &st) != 0 || S_ISLNK(st.st_mode)) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}");
+        return;
+    }
+    bool is_dir = S_ISDIR(st.st_mode);
+    du_ctx_t du;
+    memset(&du, 0, sizeof(du));
+    if (is_dir) {
+        du.deadline_ms = mono_ms_now() + 2000ULL;
+        dir_usage_walk(&du, full, 0);
+    } else {
+        du.bytes = (uint64_t)st.st_size;
+        du.files = 1;
+    }
+    const char *base = strrchr(rel, '/');
+    base = (base && base[1]) ? base + 1 : rel;
+    char en[512], ep[1024], out[2048];
+    json_escape(base, en, sizeof(en));
+    json_escape(rel, ep, sizeof(ep));
+    snprintf(out, sizeof(out),
+        "{\"ok\":true,\"name\":\"%s\",\"path\":\"%s\",\"type\":\"%s\",\"size\":%llu,"
+        "\"files\":%llu,\"dirs\":%llu,\"truncated\":%s,\"mtime\":%lld,\"mode\":\"%04o\"}",
+        en, ep, is_dir ? "dir" : "file",
+        (unsigned long long)du.bytes, (unsigned long long)du.files, (unsigned long long)du.dirs,
+        du.truncated ? "true" : "false", (long long)st.st_mtime, (unsigned)(st.st_mode & 07777));
+    send_json(fd, 200, "OK", out);
 }
 
 /* ---- ZRAM / Swap / Power / Static ---- */
@@ -4441,18 +4958,22 @@ static void handle_client(int cfd, uint32_t peer_ip) {
 
     /* Streaming uploads skip buffering body in RAM */
     if (strcmp(method, "POST") == 0 && (strcmp(target, "/api/files/upload") == 0 ||
+        strcmp(target, "/api/files/write") == 0 ||
         strcmp(target, "/api/system/ota") == 0 || strcmp(target, "/api/books/upload") == 0 ||
         strcmp(target, "/api/debrid/upload") == 0)) {
         if (!is_authenticated(hdrs)) {
             send_json(cfd, 401, "Unauthorized", "{\"ok\":false,\"error\":\"auth_required\"}");
             return;
         }
+        touch_web_activity();
         if (strcmp(target, "/api/system/ota") == 0)
             handle_system_ota(cfd, qs, body_init, body_init_len, content_len);
         else if (strcmp(target, "/api/books/upload") == 0)
             handle_books_upload(cfd, qs, body_init, body_init_len, content_len);
         else if (strcmp(target, "/api/debrid/upload") == 0)
             handle_debrid_upload(cfd, qs, body_init, body_init_len, content_len);
+        else if (strcmp(target, "/api/files/write") == 0)
+            handle_files_write(cfd, qs, body_init, body_init_len, content_len);
         else
             handle_files_upload(cfd, qs, body_init, body_init_len, content_len);
         return;
@@ -4684,6 +5205,12 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         send_json(cfd, 202, "Accepted", "{\"ok\":true,\"started\":true}");
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/files/list") == 0) {
         handle_files_list(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/files/search") == 0) {
+        handle_files_search(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/files/stat") == 0) {
+        handle_files_stat(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/files/raw") == 0) {
+        handle_files_raw(cfd, qs, hdrs);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/files/download") == 0) {
         handle_files_download(cfd, qs);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/files/mkdir") == 0) {
@@ -4692,6 +5219,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_files_delete(cfd, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/files/move") == 0) {
         handle_files_move(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/files/copy") == 0) {
+        handle_files_copy(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/memory/status") == 0) {
         handle_memory_status(cfd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/memory/apply") == 0) {

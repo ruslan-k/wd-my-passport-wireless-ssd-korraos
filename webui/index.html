@@ -93,30 +93,114 @@
     </section>
 
     <section id="tab-files" class="tab">
-      <div class="toolbar">
-        <div id="fm-crumb" class="crumb">/</div>
-        <div class="actions" style="align-items:center">
-          <label class="row muted" style="font-size:12.5px;cursor:pointer;margin-right:4px">
-            <input id="fm-hidden" type="checkbox">
-            <span data-i18n="fm_show_hidden">Show hidden files</span>
+      <div class="fm-topbar">
+        <div class="fm-nav-left">
+          <button id="fm-up" type="button" class="btn sm ghost" title="Up (Backspace)">↑</button>
+          <div id="fm-crumb" class="fm-crumbs"></div>
+        </div>
+        <div class="fm-search-mid">
+          <div class="fm-search-box">
+            <span class="muted">🔍</span>
+            <input id="fm-search" type="text" placeholder="Search files... (/)" autocomplete="off">
+            <button id="fm-search-clr" type="button" class="fm-clr-btn hidden" title="Clear search">×</button>
+          </div>
+          <select id="fm-type" class="fm-sel" title="Filter by type">
+            <option value="all" data-i18n="fm_t_all">All types</option>
+            <option value="dir" data-i18n="fm_t_dir">Folders</option>
+            <option value="image" data-i18n="fm_t_img">Photos</option>
+            <option value="audio" data-i18n="fm_t_aud">Audio</option>
+            <option value="video" data-i18n="fm_t_vid">Video</option>
+            <option value="doc" data-i18n="fm_t_doc">Documents</option>
+            <option value="archive" data-i18n="fm_t_arc">Archives</option>
+          </select>
+          <label class="row muted" style="font-size:12px;cursor:pointer;white-space:nowrap">
+            <input id="fm-rec" type="checkbox" checked>
+            <span data-i18n="fm_recursive">Subfolders</span>
           </label>
-          <button id="fm-refresh" class="btn sm ghost" data-i18n="btn_refresh">Refresh</button>
-          <button id="fm-up" class="btn sm" data-i18n="btn_up">Up</button>
-          <button id="fm-mkdir" class="btn sm" data-i18n="btn_mkdir">New Folder</button>
-          <button id="fm-paste" class="btn sm active-toggle hidden" data-i18n="btn_paste">Paste</button>
-          <button id="fm-paste-cancel" class="btn sm ghost hidden" title="Cancel cut">×</button>
-          <label class="btn primary sm">
+        </div>
+        <div class="fm-nav-right">
+          <div class="fm-seg">
+            <button id="fm-view-list" type="button" class="btn sm ghost active-toggle" title="List view">☰</button>
+            <button id="fm-view-grid" type="button" class="btn sm ghost" title="Grid view">⊞</button>
+          </div>
+          <label class="row muted" style="font-size:12px;cursor:pointer;white-space:nowrap">
+            <input id="fm-hidden" type="checkbox">
+            <span data-i18n="fm_show_hidden">Hidden</span>
+          </label>
+          <button id="fm-refresh" type="button" class="btn sm ghost" title="Refresh">↻</button>
+          <button id="fm-mkdir" type="button" class="btn sm" data-i18n="btn_mkdir">New Folder</button>
+          <label class="btn primary sm" style="cursor:pointer">
             <span data-i18n="btn_upload">Upload</span>
-            <input id="fm-upload" type="file" hidden>
+            <input id="fm-upload" type="file" multiple hidden>
           </label>
         </div>
       </div>
-      <div id="fm-prog" class="bar hidden"><div id="fm-prog-fill" class="fill accent"></div></div>
-      <div class="card table-wrap">
-        <table class="tbl">
-          <thead><tr><th data-i18n="col_name">Name</th><th data-i18n="col_size">Size</th><th data-i18n="col_actions">Actions</th></tr></thead>
-          <tbody id="fm-body"></tbody>
-        </table>
+
+      <div id="fm-ctxbar" class="fm-ctxbar hidden">
+        <span id="fm-sel-cnt" class="pill">0</span>
+        <button id="fm-sel-clr" type="button" class="btn sm ghost" title="Clear selection">×</button>
+        <div class="actions" style="flex:1">
+          <button id="fm-act-rename" type="button" class="btn sm" data-i18n="btn_rename">Rename</button>
+          <button id="fm-act-copy" type="button" class="btn sm" data-i18n="btn_copy">Copy</button>
+          <button id="fm-act-cut" type="button" class="btn sm" data-i18n="btn_cut">Cut</button>
+          <button id="fm-paste" type="button" class="btn sm active-toggle hidden" data-i18n="btn_paste">Paste</button>
+          <button id="fm-paste-cancel" type="button" class="btn sm ghost hidden" title="Clear clipboard">×</button>
+          <button id="fm-act-info" type="button" class="btn sm ghost" data-i18n="btn_info">Info</button>
+          <button id="fm-act-dl" type="button" class="btn sm ghost" data-i18n="btn_download">Download</button>
+          <button id="fm-act-del" type="button" class="btn sm danger" data-i18n="btn_delete">Delete</button>
+        </div>
+      </div>
+
+      <div id="fm-search-banner" class="fm-banner hidden">
+        <span id="fm-search-msg" class="muted"></span>
+        <button id="fm-search-exit" type="button" class="btn sm ghost" data-i18n="fm_exit_search">Back to folder</button>
+      </div>
+
+      <div id="fm-prog-wrap" class="hidden" style="margin-bottom:8px">
+        <div id="fm-prog-lbl" class="muted" style="font-size:12px;margin-bottom:4px"></div>
+        <div id="fm-prog" class="bar"><div id="fm-prog-fill" class="fill accent"></div></div>
+      </div>
+
+      <div id="fm-dropzone" class="fm-dropzone">
+        <div id="fm-drop-overlay" class="fm-drop-overlay hidden" data-i18n="fm_drop_hint">Drop files here to upload</div>
+
+        <div id="fm-table-wrap" class="card table-wrap">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th style="width:32px"><input id="fm-sel-all" type="checkbox" title="Select all"></th>
+                <th class="fm-sort" data-sort="name"><span data-i18n="col_name">Name</span> <span class="fm-sort-arr" data-sort-arr="name"></span></th>
+                <th class="fm-sort" data-sort="size" style="width:110px"><span data-i18n="col_size">Size</span> <span class="fm-sort-arr" data-sort-arr="size"></span></th>
+                <th class="fm-sort" data-sort="mtime" style="width:155px"><span data-i18n="col_mtime">Modified</span> <span class="fm-sort-arr" data-sort-arr="mtime"></span></th>
+                <th style="width:110px" data-i18n="col_actions">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="fm-body"></tbody>
+          </table>
+        </div>
+
+        <div id="fm-grid" class="fm-grid hidden"></div>
+      </div>
+
+      <div id="fm-modal" class="fm-modal hidden" role="dialog" aria-modal="true">
+        <div class="fm-modal-box">
+          <div class="fm-modal-head">
+            <div style="min-width:0;flex:1">
+              <div id="fm-m-title" class="fm-m-title"></div>
+              <div id="fm-m-sub" class="muted" style="font-size:12px"></div>
+            </div>
+            <div class="actions">
+              <button id="fm-m-prev" type="button" class="btn sm ghost hidden" title="Previous (←)">←</button>
+              <button id="fm-m-next" type="button" class="btn sm ghost hidden" title="Next (→)">→</button>
+              <button id="fm-m-save" type="button" class="btn sm primary hidden" data-i18n="btn_save">Save</button>
+              <a id="fm-m-open" class="btn sm ghost hidden" target="_blank" rel="noopener" data-i18n="btn_open_tab">Open</a>
+              <a id="fm-m-dl" class="btn sm ghost hidden" data-i18n="btn_download">Download</a>
+              <button id="fm-m-close" type="button" class="btn sm ghost" title="Close (Esc)">×</button>
+            </div>
+          </div>
+          <div id="fm-m-msg" class="muted" style="font-size:12px;padding:0 14px"></div>
+          <div id="fm-m-body" class="fm-modal-body"></div>
+        </div>
       </div>
     </section>
 

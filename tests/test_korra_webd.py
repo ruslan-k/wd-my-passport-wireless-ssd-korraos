@@ -112,6 +112,47 @@ def main():
         op.open(urllib.request.Request(f"{base}/api/files/delete", data=b'{"path":"/tdir"}', method="POST"))
         print(f"6. File Manager CRUD + 1 MiB SHA-256 ({h1[:12]}...): PASS")
 
+        # 6b. Quantum Files APIs: search, raw Range/XSS guard, write, copy, stat, recursive delete
+        op.open(urllib.request.Request(f"{base}/api/files/mkdir", data=b'{"path":"/qdir"}', method="POST"))
+        op.open(urllib.request.Request(f"{base}/api/files/mkdir", data=b'{"path":"/qdir/sub"}', method="POST"))
+        wres = json.loads(op.open(urllib.request.Request(
+            f"{base}/api/files/write?path=/qdir/sub/note.txt", data=b"Hello KorraOS Quantum!", method="POST"
+        )).read())
+        assert wres["ok"] and wres["bytes"] == 22
+        op.open(urllib.request.Request(
+            f"{base}/api/files/write?path=/qdir/evil.svg", data=b"<svg onload=alert(1)/>", method="POST"
+        ))
+        # Raw preview forces .svg to text/plain (no stored XSS) + Range 206 works
+        r_svg = op.open(f"{base}/api/files/raw?path=/qdir/evil.svg")
+        assert r_svg.headers.get("Content-Type", "").startswith("text/plain")
+        assert r_svg.headers.get("X-Frame-Options") == "SAMEORIGIN"
+        r_rng = op.open(urllib.request.Request(
+            f"{base}/api/files/raw?path=/qdir/sub/note.txt", headers={"Range": "bytes=6-12"}
+        ))
+        assert r_rng.status == 206 and r_rng.read() == b"KorraOS"
+        # Recursive search + type filter
+        sr = json.loads(op.open(f"{base}/api/files/search?path=/&q=note&type=doc&recursive=1").read())
+        assert sr["ok"] and sr["total"] == 1 and sr["entries"][0]["path"] == "/qdir/sub/note.txt"
+        # Copy file & directory stat
+        cp = json.loads(op.open(urllib.request.Request(
+            f"{base}/api/files/copy", data=b'{"from":"/qdir/sub/note.txt","to":"/qdir/note_copy.txt"}', method="POST"
+        )).read())
+        assert cp["ok"]
+        st_dir = json.loads(op.open(f"{base}/api/files/stat?path=/qdir").read())
+        assert st_dir["ok"] and st_dir["type"] == "dir" and st_dir["files"] == 3 and st_dir["dirs"] == 1 and st_dir["size"] == 66
+        # Copy-into-self rejected with 400
+        try:
+            op.open(urllib.request.Request(f"{base}/api/files/copy", data=b'{"from":"/qdir","to":"/qdir/inside"}', method="POST"))
+            raise AssertionError("Expected 400 on copy into self")
+        except urllib.error.HTTPError as e:
+            assert e.code == 400
+        # Recursive delete cleans non-empty directory
+        dr = json.loads(op.open(urllib.request.Request(
+            f"{base}/api/files/delete", data=b'{"path":"/qdir","recursive":1}', method="POST"
+        )).read())
+        assert dr["ok"] and not os.path.exists(os.path.join(tmpd, "data", "qdir"))
+        print("6b. Quantum Files APIs (search, raw Range/XSS, write, copy, stat, recursive delete): PASS")
+
         # 7. Storage, network, import, services, SSH, config backup endpoints
         for ep in ("/api/system/services", "/api/system/ssh", "/api/storage/info", "/api/network/status", "/api/import/status"):
             res = json.loads(op.open(f"{base}{ep}").read())
