@@ -768,8 +768,9 @@
         tdM.textContent = fmFmtDate(e.mtime);
 
         const tdA = document.createElement('td');
+        tdA.style.whiteSpace = 'nowrap';
         const acts = document.createElement('div');
-        acts.className = 'actions';
+        acts.className = 'fm-row-acts';
 
         const infoBtn = document.createElement('button');
         infoBtn.type = 'button'; infoBtn.className = 'btn ghost sm'; infoBtn.textContent = 'ℹ';
