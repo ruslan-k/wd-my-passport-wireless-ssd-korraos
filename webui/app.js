@@ -2694,7 +2694,7 @@
       let indet = false;
       if (t.state === 'completed') {
         pct = 100;
-        label = `${tr('Completed', 'Готово')} · ${fmtBytes(t.size || t.done || 0)}`;
+        label = `${tr('Completed', 'Готово')}${t.already_on_ssd ? ` · ${tr('already on SSD', 'уже на SSD')}` : ''} · ${fmtBytes(t.size || t.done || 0)}`;
       } else if (t.state === 'downloading') {
         pct = t.size > 0 ? Math.min(100, Math.round((t.done * 100) / t.size)) : 0;
         const eta = t.size > t.done ? fmtEta(t.size - t.done, t.speed) : '';
@@ -2716,7 +2716,9 @@
       } else if (t.state === 'failed') {
         label = `${tr('Failed', 'Ошибка')}: ${t.error || 'error'}`;
       } else if (t.state === 'cancelled') {
-        label = tr('Cancelled', 'Отменено');
+        if (t.error === 'duplicate_in_queue') label = tr('Duplicate — already in queue', 'Дубликат — уже в очереди');
+        else if (t.error === 'already_downloaded') label = tr('Skipped — already downloaded', 'Пропущено — уже скачано');
+        else label = tr('Cancelled', 'Отменено');
       }
       const lDiv = document.createElement('div');
       lDiv.className = t.state === 'failed' ? 'err-txt' : (t.state === 'completed' ? 'ok-txt' : '');
@@ -2827,8 +2829,49 @@
     refreshDebridLogs();
   };
 
-  $('debrid-add-form').onsubmit = async (ev) => {
-    ev.preventDefault();
+  function debridStateLabel(st) {
+    const map = {
+      queued: tr('Queued', 'В очереди'),
+      submitting: tr('Submitting', 'Отправка'),
+      cloud: tr('In cloud', 'В облаке'),
+      ready: tr('SSD queue', 'Очередь SSD'),
+      downloading: tr('Downloading', 'Скачивание'),
+      completed: tr('Completed', 'Готово'),
+    };
+    return map[st] || st || '';
+  }
+
+  function showDebridAddError(msg, r, onForce) {
+    msg.textContent = '';
+    msg.className = 'err-txt';
+    if (r && r.error === 'duplicate_in_queue') {
+      const stLbl = debridStateLabel(r.existing_state);
+      const who = r.existing_name ? `: ${r.existing_name}` : '';
+      const idTxt = r.existing_id ? `#${r.existing_id}${stLbl ? ', ' + stLbl : ''}` : stLbl;
+      msg.textContent = `${tr('Already in queue', 'Эта раздача уже в очереди')}${idTxt ? ` (${idTxt})` : ''}${who}`;
+      return;
+    }
+    if (r && r.error === 'already_downloaded') {
+      const who = r.existing_name || '';
+      const where = r.existing_dest ? ` → ${r.existing_dest}` : '';
+      const span = document.createElement('span');
+      span.textContent = `${tr('Already downloaded', 'Эта раздача уже скачана')}${who ? `: ${who}` : ''}${where} `;
+      msg.appendChild(span);
+      if (typeof onForce === 'function') {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn ghost sm';
+        btn.style.marginLeft = '6px';
+        btn.textContent = tr('Download anyway', 'Скачать повторно');
+        btn.onclick = () => onForce();
+        msg.appendChild(btn);
+      }
+      return;
+    }
+    msg.textContent = `${tr('Error', 'Ошибка')}: ${(r && r.error) || 'failed'}`;
+  }
+
+  async function submitDebridAdd(force) {
     const prov = $('debrid-add-prov').value;
     const dest = $('debrid-add-dest').value.trim().replace(/\/+$/, '') || debridDefaultDir;
     const src = $('debrid-add-src').value.trim();
@@ -2860,8 +2903,7 @@
             $('debrid-add-file').value = '';
             refreshDebridTasks();
           } else {
-            msg.className = 'err-txt';
-            msg.textContent = `${tr('Error', 'Ошибка')}: ${r.error || 'upload_failed'}`;
+            showDebridAddError(msg, r, () => submitDebridAdd(true));
           }
         } catch (_) {
           msg.className = 'err-txt';
@@ -2869,16 +2911,18 @@
         }
       };
       xhr.onerror = () => { msg.className = 'err-txt'; msg.textContent = tr('Network error', 'Ошибка сети'); };
-      xhr.open('POST', `/api/debrid/upload?provider=${encodeURIComponent(prov)}&dest=${encodeURIComponent(dest)}&name=${encodeURIComponent(file.name)}`);
+      xhr.open('POST', `/api/debrid/upload?provider=${encodeURIComponent(prov)}&dest=${encodeURIComponent(dest)}&name=${encodeURIComponent(file.name)}${force ? '&force=1' : ''}`);
       xhr.send(file);
       return;
     }
 
     msg.className = 'muted';
     msg.textContent = tr('Submitting...', 'Отправка...');
+    const payload = { provider: prov, dest_dir: dest, source: src };
+    if (force) payload.force = 1;
     const r = await api('/api/debrid/add', {
       method: 'POST',
-      body: JSON.stringify({ provider: prov, dest_dir: dest, source: src })
+      body: JSON.stringify(payload)
     });
     if (r.ok) {
       msg.className = 'ok-txt';
@@ -2886,9 +2930,13 @@
       $('debrid-add-src').value = '';
       refreshDebridTasks();
     } else {
-      msg.className = 'err-txt';
-      msg.textContent = `${tr('Error', 'Ошибка')}: ${r.error || 'failed'}`;
+      showDebridAddError(msg, r, () => submitDebridAdd(true));
     }
+  }
+
+  $('debrid-add-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    await submitDebridAdd(false);
   };
 
   $('debrid-cfg-form').onsubmit = async (ev) => {

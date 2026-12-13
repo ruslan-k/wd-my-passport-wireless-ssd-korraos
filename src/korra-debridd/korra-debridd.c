@@ -31,6 +31,9 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef KORRA_TLS
+#include <gnutls/crypto.h>
+#endif
 
 #define MAX_TASKS       64
 #define MAX_CLOUD_FILES 1024
@@ -98,6 +101,9 @@ typedef struct {
     char         source[4096];  /* magnet/url or temp upload path */
     char         orig_file[256];
     char         dest_dir[512];
+    char         dedup_key[80];
+    char         extra_btih[48];
+    char         saved_path[1040];
     char         cloud_id[128];
     char         cloud_state[64];
     char         current_file[256];
@@ -109,6 +115,8 @@ typedef struct {
     int          files_done;
     task_state_t state;
     bool         cancel_req;
+    bool         force;
+    bool         skipped_all;
     char         error[160];
     time_t       created_at;
     time_t       updated_at;
@@ -119,6 +127,10 @@ typedef struct {
 
 static bool task_is_pending(task_state_t s) {
     return (s == DT_QUEUED || s == DT_SUBMITTING || s == DT_CLOUD || s == DT_READY);
+}
+
+static bool task_is_active(task_state_t s) {
+    return (task_is_pending(s) || s == DT_DOWNLOADING);
 }
 
 static void task_free_files(debrid_task_t *t) {
@@ -149,6 +161,7 @@ typedef struct {
 static volatile sig_atomic_t g_stop = 0;
 static volatile sig_atomic_t g_reload = 0;
 static pthread_mutex_t       g_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t       g_hist_mu = PTHREAD_MUTEX_INITIALIZER;
 static debrid_cfg_t          g_cfg;
 static debrid_task_t         g_tasks[MAX_TASKS];
 static int                   g_next_task_id = 1;
@@ -425,6 +438,468 @@ static uint64_t read_rss_kb(void) {
     }
     fclose(f);
     return kb;
+}
+
+/* ---- Deduplication Fingerprints & Persistent SSD History ---- */
+
+static void bytes_to_hex(const uint8_t *in, size_t n, char *out) {
+    static const char hx[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) {
+        out[i * 2]     = hx[(in[i] >> 4) & 0x0f];
+        out[i * 2 + 1] = hx[in[i] & 0x0f];
+    }
+    out[n * 2] = '\0';
+}
+
+static uint32_t sha1_rol(uint32_t v, unsigned bits) {
+    return (v << bits) | (v >> (32U - bits));
+}
+
+static void sha1_block(uint32_t st[5], const uint8_t blk[64]) {
+    uint32_t w[80];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)blk[i * 4] << 24) | ((uint32_t)blk[i * 4 + 1] << 16) |
+               ((uint32_t)blk[i * 4 + 2] << 8) | (uint32_t)blk[i * 4 + 3];
+    }
+    for (int i = 16; i < 80; i++) w[i] = sha1_rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    uint32_t a = st[0], b = st[1], c = st[2], d = st[3], e = st[4];
+    for (int i = 0; i < 80; i++) {
+        uint32_t f, k;
+        if (i < 20)      { f = (b & c) | ((~b) & d); k = 0x5A827999U; }
+        else if (i < 40) { f = b ^ c ^ d;            k = 0x6ED9EBA1U; }
+        else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCU; }
+        else             { f = b ^ c ^ d;            k = 0xCA62C1D6U; }
+        uint32_t t = sha1_rol(a, 5) + f + e + k + w[i];
+        e = d; d = c; c = sha1_rol(b, 30); b = a; a = t;
+    }
+    st[0] += a; st[1] += b; st[2] += c; st[3] += d; st[4] += e;
+}
+
+static bool sha1_hex(const void *data, size_t len, char out[41]) {
+    uint32_t st[5] = { 0x67452301U, 0xEFCDAB89U, 0x98BADCFEU, 0x10325476U, 0xC3D2E1F0U };
+    const uint8_t *p = (const uint8_t *)data;
+    size_t rem = len;
+    while (rem >= 64) { sha1_block(st, p); p += 64; rem -= 64; }
+    uint8_t tail[128];
+    memset(tail, 0, sizeof(tail));
+    if (rem > 0) memcpy(tail, p, rem);
+    tail[rem] = 0x80;
+    size_t pad_len = (rem < 56) ? 64 : 128;
+    uint64_t bitlen = (uint64_t)len * 8ULL;
+    for (int i = 0; i < 8; i++) tail[pad_len - 1 - (size_t)i] = (uint8_t)(bitlen >> (i * 8));
+    sha1_block(st, tail);
+    if (pad_len == 128) sha1_block(st, tail + 64);
+    uint8_t dig[20];
+    for (int i = 0; i < 5; i++) {
+        dig[i * 4]     = (uint8_t)(st[i] >> 24);
+        dig[i * 4 + 1] = (uint8_t)(st[i] >> 16);
+        dig[i * 4 + 2] = (uint8_t)(st[i] >> 8);
+        dig[i * 4 + 3] = (uint8_t)st[i];
+    }
+    bytes_to_hex(dig, 20, out);
+    return true;
+}
+
+static bool sha256_hex(const void *data, size_t len, char out[65]) {
+    uint8_t dig[32];
+#ifdef KORRA_TLS
+    if (gnutls_hash_fast(GNUTLS_DIG_SHA256, data, len, dig) != 0) return false;
+#else
+    uint64_t h1 = 14695981039346656037ULL, h2 = 0x9e3779b97f4a7c15ULL;
+    uint64_t h3 = 0x517cc1b727220a95ULL, h4 = 0x94d049bb133111ebULL;
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; i++) {
+        h1 = (h1 ^ p[i]) * 1099511628211ULL;
+        h2 = (h2 ^ (uint64_t)(p[i] ^ 0x5a)) * 0xbf58476d1ce4e5b9ULL;
+        h3 = (h3 + p[i] + 1) * 0x94d049bb133111ebULL;
+        h4 = (h4 ^ (h1 >> 17)) * 1099511628211ULL;
+    }
+    memcpy(dig, &h1, 8); memcpy(dig + 8, &h2, 8);
+    memcpy(dig + 16, &h3, 8); memcpy(dig + 24, &h4, 8);
+#endif
+    bytes_to_hex(dig, 32, out);
+    return true;
+}
+
+static bool bencode_skip(const uint8_t *buf, size_t len, size_t *pos, int depth) {
+    if (depth > 64 || *pos >= len) return false;
+    uint8_t c = buf[*pos];
+    if (c == 'i') {
+        (*pos)++;
+        if (*pos < len && buf[*pos] == '-') (*pos)++;
+        size_t start = *pos;
+        while (*pos < len && buf[*pos] >= '0' && buf[*pos] <= '9') (*pos)++;
+        if (*pos == start || *pos >= len || buf[*pos] != 'e') return false;
+        (*pos)++;
+        return true;
+    }
+    if (c == 'l') {
+        (*pos)++;
+        while (*pos < len && buf[*pos] != 'e') {
+            if (!bencode_skip(buf, len, pos, depth + 1)) return false;
+        }
+        if (*pos >= len || buf[*pos] != 'e') return false;
+        (*pos)++;
+        return true;
+    }
+    if (c == 'd') {
+        (*pos)++;
+        while (*pos < len && buf[*pos] != 'e') {
+            if (buf[*pos] < '0' || buf[*pos] > '9') return false;
+            if (!bencode_skip(buf, len, pos, depth + 1)) return false;
+            if (!bencode_skip(buf, len, pos, depth + 1)) return false;
+        }
+        if (*pos >= len || buf[*pos] != 'e') return false;
+        (*pos)++;
+        return true;
+    }
+    if (c >= '0' && c <= '9') {
+        size_t slen = 0;
+        while (*pos < len && buf[*pos] >= '0' && buf[*pos] <= '9') {
+            if (slen > (len / 10) + 1) return false;
+            slen = slen * 10 + (size_t)(buf[*pos] - '0');
+            (*pos)++;
+        }
+        if (*pos >= len || buf[*pos] != ':') return false;
+        (*pos)++;
+        if (slen > len - *pos) return false;
+        *pos += slen;
+        return true;
+    }
+    return false;
+}
+
+/* Extract canonical BitTorrent v1 info-hash (SHA-1 of bencoded "info" dict) */
+static bool torrent_extract_info_hash(const uint8_t *buf, size_t len, char hex40[41]) {
+    if (!buf || len < 8 || buf[0] != 'd') return false;
+    size_t pos = 1;
+    while (pos < len && buf[pos] != 'e') {
+        if (buf[pos] < '0' || buf[pos] > '9') return false;
+        size_t klen = 0;
+        while (pos < len && buf[pos] >= '0' && buf[pos] <= '9') {
+            if (klen > 1024) return false;
+            klen = klen * 10 + (size_t)(buf[pos] - '0');
+            pos++;
+        }
+        if (pos >= len || buf[pos] != ':') return false;
+        pos++;
+        if (klen > len - pos) return false;
+        bool is_info = (klen == 4 && memcmp(buf + pos, "info", 4) == 0);
+        pos += klen;
+        size_t v_start = pos;
+        if (!bencode_skip(buf, len, &pos, 0)) return false;
+        size_t v_end = pos;
+        if (is_info && v_end > v_start) {
+            return sha1_hex(buf + v_start, v_end - v_start, hex40);
+        }
+    }
+    return false;
+}
+
+static bool decode_base32_20(const char *s, uint8_t out[20]) {
+    uint32_t acc = 0;
+    int bits = 0;
+    size_t w = 0;
+    for (int i = 0; i < 32; i++) {
+        unsigned char c = (unsigned char)s[i];
+        int v = -1;
+        if (c >= 'A' && c <= 'Z') v = c - 'A';
+        else if (c >= 'a' && c <= 'z') v = c - 'a';
+        else if (c >= '2' && c <= '7') v = 26 + (c - '2');
+        else return false;
+        acc = (acc << 5) | (uint32_t)v;
+        bits += 5;
+        if (bits >= 8) {
+            bits -= 8;
+            if (w < 20) out[w++] = (uint8_t)((acc >> bits) & 0xff);
+        }
+    }
+    return (w == 20);
+}
+
+static bool is_hex_str(const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (!isxdigit((unsigned char)s[i])) return false;
+    }
+    return true;
+}
+
+static bool extract_magnet_dedup_key(const char *src, char out[80]) {
+    if (!src || strncasecmp(src, "magnet:", 7) != 0) return false;
+    const char *q = strchr(src, '?');
+    if (!q) return false;
+    const char *p = q + 1;
+    while (*p) {
+        const char *amp = strchr(p, '&');
+        size_t plen = amp ? (size_t)(amp - p) : strlen(p);
+        if (plen > 3 && strncasecmp(p, "xt=", 3) == 0) {
+            /* URL-decode param value so both urn:btih: and urn%3Abtih%3A work */
+            char val[160];
+            size_t w = 0;
+            for (size_t i = 3; i < plen && w + 1 < sizeof(val); i++) {
+                if (p[i] == '%' && i + 2 < plen && isxdigit((unsigned char)p[i + 1]) && isxdigit((unsigned char)p[i + 2])) {
+                    char hx[3] = { p[i + 1], p[i + 2], 0 };
+                    val[w++] = (char)strtol(hx, NULL, 16);
+                    i += 2;
+                } else {
+                    val[w++] = p[i];
+                }
+            }
+            val[w] = '\0';
+            if (strncasecmp(val, "urn:btih:", 9) == 0) {
+                const char *h = val + 9;
+                size_t hl = strlen(h);
+                if (hl == 40 && is_hex_str(h, 40)) {
+                    memcpy(out, "btih:", 5);
+                    for (size_t i = 0; i < 40; i++) out[5 + i] = (char)tolower((unsigned char)h[i]);
+                    out[45] = '\0';
+                    return true;
+                }
+                if (hl == 32) {
+                    uint8_t raw[20];
+                    if (decode_base32_20(h, raw)) {
+                        memcpy(out, "btih:", 5);
+                        bytes_to_hex(raw, 20, out + 5);
+                        return true;
+                    }
+                }
+            } else if (strncasecmp(val, "urn:btmh:1220", 13) == 0) {
+                const char *h = val + 13;
+                if (strlen(h) == 64 && is_hex_str(h, 64)) {
+                    memcpy(out, "btmh:", 5);
+                    for (size_t i = 0; i < 64; i++) out[5 + i] = (char)tolower((unsigned char)h[i]);
+                    out[69] = '\0';
+                    return true;
+                }
+            }
+        }
+        if (!amp) break;
+        p = amp + 1;
+    }
+    return false;
+}
+
+static void normalize_url_str(const char *src, char *out, size_t osz) {
+    if (!osz) return;
+    out[0] = '\0';
+    if (!src) return;
+    while (*src && isspace((unsigned char)*src)) src++;
+    size_t len = strlen(src);
+    while (len > 0 && isspace((unsigned char)src[len - 1])) len--;
+
+    const char *sep = strstr(src, "://");
+    if (!sep || (size_t)(sep - src) >= len) {
+        size_t n = len < osz - 1 ? len : osz - 1;
+        memcpy(out, src, n);
+        out[n] = '\0';
+        return;
+    }
+    size_t w = 0;
+    size_t sch_len = (size_t)(sep - src);
+    bool is_http = (sch_len == 4 && strncasecmp(src, "http", 4) == 0);
+    bool is_https = (sch_len == 5 && strncasecmp(src, "https", 5) == 0);
+    for (size_t i = 0; i < sch_len && w + 1 < osz; i++)
+        out[w++] = (char)tolower((unsigned char)src[i]);
+    if (w + 3 < osz) { out[w++] = ':'; out[w++] = '/'; out[w++] = '/'; }
+
+    const char *auth = sep + 3;
+    const char *end = src + len;
+    const char *p = auth;
+    while (p < end && *p != '/' && *p != '?' && *p != '#') p++;
+
+    /* Preserve optional userinfo@ case; lowercase host; strip default :80/:443 */
+    const char *at = memchr(auth, '@', (size_t)(p - auth));
+    const char *host = at ? (at + 1) : auth;
+    if (at) {
+        for (const char *u = auth; u <= at && w + 1 < osz; u++) out[w++] = *u;
+    }
+    const char *host_end = p;
+    if (is_http && host_end - host > 3 && memcmp(host_end - 3, ":80", 3) == 0) host_end -= 3;
+    else if (is_https && host_end - host > 4 && memcmp(host_end - 4, ":443", 4) == 0) host_end -= 4;
+    for (const char *h = host; h < host_end && w + 1 < osz; h++)
+        out[w++] = (char)tolower((unsigned char)*h);
+
+    /* Normalize bare trailing slash on root URL (https://host/ == https://host) */
+    if (p + 1 == end && *p == '/') {
+        out[w] = '\0';
+        return;
+    }
+    while (p < end && w + 1 < osz) out[w++] = *p++;
+    out[w] = '\0';
+}
+
+static void compute_dedup_key(const char *kind, const char *src, char out[80]) {
+    out[0] = '\0';
+    if (!src || !src[0]) return;
+
+    if (strncasecmp(src, "magnet:", 7) == 0) {
+        if (extract_magnet_dedup_key(src, out)) return;
+    }
+
+    bool is_file = (src[0] == '/' && (strcmp(kind, "torrent") == 0 || strcmp(kind, "nzb") == 0));
+    if (is_file) {
+        size_t flen = 0;
+        uint8_t *fdata = read_entire_file(src, 64 * 1024 * 1024, &flen);
+        if (fdata && flen > 0) {
+            char hx[65];
+            if (strcmp(kind, "torrent") == 0 && torrent_extract_info_hash(fdata, flen, hx)) {
+                snprintf(out, 80, "btih:%s", hx);
+                free(fdata);
+                return;
+            }
+            if (sha256_hex(fdata, flen, hx)) {
+                snprintf(out, 80, "file:%s", hx);
+                free(fdata);
+                return;
+            }
+        }
+        free(fdata);
+    }
+
+    char norm[4096];
+    normalize_url_str(src, norm, sizeof(norm));
+    char hx[65];
+    if (sha256_hex(norm, strlen(norm), hx)) {
+        snprintf(out, 80, "url:%s", hx);
+    }
+}
+
+static void make_cloud_sig(prov_id_t prov, const char *kind, const char *cloud_id, char *out, size_t osz) {
+    out[0] = '\0';
+    if (!cloud_id || !cloud_id[0]) return;
+    if (strcmp(cloud_id, "instant") == 0 || strcmp(cloud_id, "instant_url") == 0) return;
+    const char *ns = (strcmp(kind, "nzb") == 0) ? "nzb" : (strcmp(kind, "url") == 0 ? "url" : "torrent");
+    snprintf(out, osz, "%s:%s:%s", g_provs[prov].id, ns, cloud_id);
+}
+
+static void history_clean_field(const char *in, char *out, size_t osz) {
+    size_t w = 0;
+    for (const char *p = in ? in : ""; *p && w + 1 < osz; p++) {
+        out[w++] = (*p == '\t' || *p == '\r' || *p == '\n') ? ' ' : *p;
+    }
+    out[w] = '\0';
+}
+
+static void history_get_path(char *out, size_t osz) {
+    char dl[512];
+    pthread_mutex_lock(&g_mu);
+    snprintf(dl, sizeof(dl), "%s", g_cfg.download_dir);
+    pthread_mutex_unlock(&g_mu);
+    snprintf(out, osz, "%.500s/.debrid-history.tsv", dl);
+}
+
+static void history_compact_locked(const char *hpath) {
+    struct stat st;
+    if (stat(hpath, &st) != 0 || st.st_size <= 512 * 1024) return;
+    int fd = open(hpath, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return;
+    off_t keep = 256 * 1024;
+    if (lseek(fd, st.st_size - keep, SEEK_SET) < 0) { close(fd); return; }
+    char *buf = malloc((size_t)keep + 1);
+    if (!buf) { close(fd); return; }
+    ssize_t n = read(fd, buf, (size_t)keep);
+    close(fd);
+    if (n <= 0) { free(buf); return; }
+    buf[n] = '\0';
+    char *nl = strchr(buf, '\n');
+    const char *start = nl ? (nl + 1) : buf;
+    char tmp[560];
+    snprintf(tmp, sizeof(tmp), "%.540s.tmp", hpath);
+    int out_fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (out_fd >= 0) {
+        size_t wlen = (size_t)(buf + n - start);
+        ssize_t w = write(out_fd, start, wlen);
+        close(out_fd);
+        if (w == (ssize_t)wlen) (void)rename(tmp, hpath);
+        else unlink(tmp);
+    }
+    free(buf);
+}
+
+static void history_record(const char *dedup_key, const char *dest_dir, const char *name,
+                           const char *saved_path, const char *cloud_sig) {
+    if (!dedup_key || !dedup_key[0] || !saved_path || !saved_path[0]) return;
+    char hpath[540], hdir[512];
+    pthread_mutex_lock(&g_mu);
+    snprintf(hdir, sizeof(hdir), "%s", g_cfg.download_dir);
+    pthread_mutex_unlock(&g_mu);
+    snprintf(hpath, sizeof(hpath), "%.500s/.debrid-history.tsv", hdir);
+
+    char ck[80], cd[512], cn[256], cp[1040], cs[160];
+    history_clean_field(dedup_key, ck, sizeof(ck));
+    history_clean_field(dest_dir, cd, sizeof(cd));
+    history_clean_field(name, cn, sizeof(cn));
+    history_clean_field(saved_path, cp, sizeof(cp));
+    history_clean_field(cloud_sig, cs, sizeof(cs));
+
+    pthread_mutex_lock(&g_hist_mu);
+    mkdir_p(hdir, 0755);
+    FILE *f = fopen(hpath, "a");
+    if (f) {
+        fprintf(f, "%s\t%lld\t%s\t%s\t%s\t%s\n", ck, (long long)time(NULL), cd, cn, cp, cs);
+        fclose(f);
+        history_compact_locked(hpath);
+    }
+    pthread_mutex_unlock(&g_hist_mu);
+}
+
+static bool history_find(const char *dedup_key, const char *extra_key, const char *cloud_sig,
+                         char *name_out, size_t nsz, char *dest_out, size_t dsz,
+                         char *path_out, size_t psz, time_t *ts_out) {
+    if (nsz) name_out[0] = '\0';
+    if (dsz) dest_out[0] = '\0';
+    if (psz) path_out[0] = '\0';
+    if (ts_out) *ts_out = 0;
+
+    bool has_k1 = (dedup_key && dedup_key[0]);
+    bool has_k2 = (extra_key && extra_key[0]);
+    bool has_cs = (cloud_sig && cloud_sig[0]);
+    if (!has_k1 && !has_k2 && !has_cs) return false;
+
+    char hpath[540];
+    history_get_path(hpath, sizeof(hpath));
+
+    bool found = false;
+    pthread_mutex_lock(&g_hist_mu);
+    FILE *f = fopen(hpath, "r");
+    if (f) {
+        char line[2400];
+        while (fgets(line, sizeof(line), f)) {
+            size_t ln = strlen(line);
+            while (ln > 0 && (line[ln - 1] == '\n' || line[ln - 1] == '\r')) line[--ln] = '\0';
+            if (!line[0]) continue;
+            char *t1 = strchr(line, '\t'); if (!t1) continue; *t1 = '\0';
+            char *t2 = strchr(t1 + 1, '\t'); if (!t2) continue; *t2 = '\0';
+            char *t3 = strchr(t2 + 1, '\t'); if (!t3) continue; *t3 = '\0';
+            char *t4 = strchr(t3 + 1, '\t'); if (!t4) continue; *t4 = '\0';
+            char *t5 = strchr(t4 + 1, '\t');
+            if (t5) *t5 = '\0';
+            const char *fk = line;
+            const char *fts = t1 + 1;
+            const char *fdst = t2 + 1;
+            const char *fnm = t3 + 1;
+            const char *fsp = t4 + 1;
+            const char *fcs = t5 ? (t5 + 1) : "";
+
+            bool match = (has_k1 && strcmp(fk, dedup_key) == 0) ||
+                         (has_k2 && strcmp(fk, extra_key) == 0) ||
+                         (has_cs && fcs[0] && strcmp(fcs, cloud_sig) == 0);
+            if (!match) continue;
+
+            /* Only treat as already downloaded if the recorded file/folder still exists on SSD */
+            struct stat st;
+            if (fsp[0] && stat(fsp, &st) == 0) {
+                found = true;
+                if (nsz) snprintf(name_out, nsz, "%s", fnm);
+                if (dsz) snprintf(dest_out, dsz, "%s", fdst);
+                if (psz) snprintf(path_out, psz, "%s", fsp);
+                if (ts_out) *ts_out = (time_t)strtoll(fts, NULL, 10);
+            }
+        }
+        fclose(f);
+    }
+    pthread_mutex_unlock(&g_hist_mu);
+    return found;
 }
 
 /* ---- Provider Account Verification ---- */
@@ -826,10 +1301,16 @@ static int poll_cloud_task(debrid_task_t *t, const char *key, cloud_file_t *file
         if (r.status < 200 || r.status >= 300 || !r.body) {
             snprintf(err, esz, "poll_http_%d", r.status); dhttp_resp_free(&r); return 0;
         }
-        char nm[256] = "", dst[64] = "";
+        char nm[256] = "", dst[64] = "", thash[64] = "";
         double prog = 0, sz = 0;
         bool dl_present = false, dl_fin = false;
         if (json_get_str(r.body, "name", nm, sizeof(nm)) && nm[0]) snprintf(t->name, sizeof(t->name), "%s", nm);
+        if (!is_nzb && !is_web && json_get_str(r.body, "hash", thash, sizeof(thash)) &&
+            strlen(thash) == 40 && is_hex_str(thash, 40)) {
+            memcpy(t->extra_btih, "btih:", 5);
+            for (int hi = 0; hi < 40; hi++) t->extra_btih[5 + hi] = (char)tolower((unsigned char)thash[hi]);
+            t->extra_btih[45] = '\0';
+        }
         if (json_get_str(r.body, "download_state", dst, sizeof(dst))) snprintf(t->cloud_state, sizeof(t->cloud_state), "%s", dst);
         if (json_get_num(r.body, "progress", &prog)) {
             if (prog <= 1.0 && prog >= 0.0) prog *= 100.0;
@@ -1326,19 +1807,25 @@ static bool resolve_torbox_dl_url(prov_id_t prov, const char *kind, const char *
 
 static void download_cloud_files(int task_idx, const char *key, cloud_file_t *files, size_t nfiles) {
     char dest_dir[512], inc_dir[540], rel_name[256], cloud_id[128], kind[16];
+    char dedup_key[80], extra_btih[48];
     int task_id;
     prov_id_t prov;
+    bool force = false;
     pthread_mutex_lock(&g_mu);
     task_id = g_tasks[task_idx].id;
     prov = g_tasks[task_idx].prov;
+    force = g_tasks[task_idx].force;
     snprintf(dest_dir, sizeof(dest_dir), "%s", g_tasks[task_idx].dest_dir);
     snprintf(inc_dir, sizeof(inc_dir), "%s", g_cfg.incomplete_dir);
     snprintf(rel_name, sizeof(rel_name), "%s", g_tasks[task_idx].name);
     snprintf(cloud_id, sizeof(cloud_id), "%s", g_tasks[task_idx].cloud_id);
     snprintf(kind, sizeof(kind), "%s", g_tasks[task_idx].kind);
+    snprintf(dedup_key, sizeof(dedup_key), "%s", g_tasks[task_idx].dedup_key);
+    snprintf(extra_btih, sizeof(extra_btih), "%s", g_tasks[task_idx].extra_btih);
     g_tasks[task_idx].state = DT_DOWNLOADING;
     g_tasks[task_idx].files_total = (int)nfiles;
     g_tasks[task_idx].files_done = 0;
+    g_tasks[task_idx].skipped_all = false;
     uint64_t sum_sz = 0;
     for (size_t i = 0; i < nfiles; i++) sum_sz += files[i].size;
     if (sum_sz > 0) g_tasks[task_idx].total_bytes = sum_sz;
@@ -1367,6 +1854,8 @@ static void download_cloud_files(int task_idx, const char *key, cloud_file_t *fi
     }
 
     uint64_t base_done = 0;
+    size_t skipped_cnt = 0;
+    char first_saved[1040] = "";
     bool all_ok = true;
     char last_err[160] = "";
 
@@ -1395,11 +1884,13 @@ static void download_cloud_files(int task_idx, const char *key, cloud_file_t *fi
         snprintf(final_path, sizeof(final_path), "%.640s/%.380s", sub_dir, rel_clean);
         snprintf(part_path, sizeof(part_path), "%.540s/d%d_%zu_%.180s.part", inc_dir, task_id, i, base_fn);
 
-        /* Skip if exact file already exists on SSD */
+        /* Skip if exact file already exists on SSD (unless forced re-download) */
         struct stat st;
-        if (stat(final_path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+        if (!force && stat(final_path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
             (files[i].size == 0 || (uint64_t)st.st_size == files[i].size)) {
             dlog("Skipped already downloaded file: %s", final_path);
+            if (!first_saved[0]) snprintf(first_saved, sizeof(first_saved), "%s", final_path);
+            skipped_cnt++;
             base_done += (uint64_t)st.st_size;
             pthread_mutex_lock(&g_mu);
             g_tasks[task_idx].files_done = (int)(i + 1);
@@ -1450,6 +1941,7 @@ static void download_cloud_files(int task_idx, const char *key, cloud_file_t *fi
             dlog("Atomic move failed: %s -> %s", part_path, final_path);
             break;
         }
+        if (!first_saved[0]) snprintf(first_saved, sizeof(first_saved), "%s", final_path);
         if (stat(final_path, &st) == 0) base_done += (uint64_t)st.st_size;
         if (nfiles <= 8 || i + 1 == nfiles) {
             dlog("Downloaded: %s (%llu B)", final_path, (unsigned long long)st.st_size);
@@ -1460,6 +1952,33 @@ static void download_cloud_files(int task_idx, const char *key, cloud_file_t *fi
         pthread_mutex_unlock(&g_mu);
     }
 
+    char saved_path[1040] = "";
+    if (all_ok) {
+        if (nfiles > 1 && !has_subdirs && strcmp(sub_dir, dest_dir) != 0) {
+            snprintf(saved_path, sizeof(saved_path), "%s", sub_dir);
+        } else if (nfiles > 1 && has_subdirs && first_saved[0]) {
+            size_t dlen = strlen(dest_dir);
+            if (strncmp(first_saved, dest_dir, dlen) == 0 && first_saved[dlen] == '/') {
+                const char *rest = first_saved + dlen + 1;
+                const char *sl = strchr(rest, '/');
+                if (sl) {
+                    size_t seglen = (size_t)(sl - rest);
+                    if (dlen + 1 + seglen < sizeof(saved_path)) {
+                        memcpy(saved_path, first_saved, dlen + 1 + seglen);
+                        saved_path[dlen + 1 + seglen] = '\0';
+                        struct stat dst_st;
+                        if (stat(saved_path, &dst_st) != 0 || !S_ISDIR(dst_st.st_mode))
+                            saved_path[0] = '\0';
+                    }
+                }
+            }
+            if (!saved_path[0]) snprintf(saved_path, sizeof(saved_path), "%s", first_saved);
+        } else if (first_saved[0]) {
+            snprintf(saved_path, sizeof(saved_path), "%s", first_saved);
+        }
+    }
+
+    bool all_skipped = (all_ok && nfiles > 0 && skipped_cnt == nfiles);
     pthread_mutex_lock(&g_mu);
     if (g_tasks[task_idx].used) {
         g_tasks[task_idx].speed_bps = 0;
@@ -1470,6 +1989,9 @@ static void download_cloud_files(int task_idx, const char *key, cloud_file_t *fi
         } else if (all_ok) {
             g_tasks[task_idx].state = DT_COMPLETED;
             g_tasks[task_idx].cloud_pct = 100;
+            g_tasks[task_idx].skipped_all = all_skipped;
+            if (all_skipped) snprintf(g_tasks[task_idx].cloud_state, sizeof(g_tasks[task_idx].cloud_state), "already_on_ssd");
+            if (saved_path[0]) snprintf(g_tasks[task_idx].saved_path, sizeof(g_tasks[task_idx].saved_path), "%s", saved_path);
             g_tasks[task_idx].error[0] = '\0';
         } else {
             g_tasks[task_idx].state = DT_FAILED;
@@ -1477,6 +1999,15 @@ static void download_cloud_files(int task_idx, const char *key, cloud_file_t *fi
         }
     }
     pthread_mutex_unlock(&g_mu);
+
+    if (all_ok && saved_path[0]) {
+        char csig[160];
+        make_cloud_sig(prov, kind, cloud_id, csig, sizeof(csig));
+        if (dedup_key[0]) history_record(dedup_key, dest_dir, rel_name, saved_path, csig);
+        if (extra_btih[0] && strcmp(extra_btih, dedup_key) != 0) {
+            history_record(extra_btih, dest_dir, rel_name, saved_path, csig);
+        }
+    }
 }
 
 static void *cloud_worker(void *arg) {
@@ -1530,6 +2061,47 @@ static void *cloud_worker(void *arg) {
             char err[160] = "";
             dlog("Submitting task #%d (%s/%s) to %s...", snap.id, snap.kind, snap.name, g_provs[snap.prov].name);
             if (submit_task_to_cloud(&snap, key, err, sizeof(err))) {
+                char csig[160];
+                make_cloud_sig(snap.prov, snap.kind, snap.cloud_id, csig, sizeof(csig));
+                int dup_active_id = 0;
+                pthread_mutex_lock(&g_mu);
+                if (csig[0]) {
+                    for (int i = 0; i < MAX_TASKS; i++) {
+                        if (i == work_idx || !g_tasks[i].used || !task_is_active(g_tasks[i].state)) continue;
+                        char other_sig[160];
+                        make_cloud_sig(g_tasks[i].prov, g_tasks[i].kind, g_tasks[i].cloud_id, other_sig, sizeof(other_sig));
+                        if (other_sig[0] && strcmp(other_sig, csig) == 0) {
+                            dup_active_id = g_tasks[i].id;
+                            break;
+                        }
+                    }
+                }
+                if (dup_active_id > 0) {
+                    if (g_tasks[work_idx].used) {
+                        g_tasks[work_idx].state = DT_CANCELLED;
+                        snprintf(g_tasks[work_idx].error, sizeof(g_tasks[work_idx].error), "duplicate_in_queue");
+                        g_tasks[work_idx].updated_at = time(NULL);
+                    }
+                    pthread_mutex_unlock(&g_mu);
+                    dlog("Task #%d cancelled: duplicate of active task #%d (cloud_id=%s)", snap.id, dup_active_id, snap.cloud_id);
+                    continue;
+                }
+                pthread_mutex_unlock(&g_mu);
+
+                char hnm[256] = "", hdst[512] = "", hpath[1040] = "";
+                if (!snap.force && csig[0] &&
+                    history_find(NULL, NULL, csig, hnm, sizeof(hnm), hdst, sizeof(hdst), hpath, sizeof(hpath), NULL)) {
+                    pthread_mutex_lock(&g_mu);
+                    if (g_tasks[work_idx].used) {
+                        g_tasks[work_idx].state = DT_CANCELLED;
+                        snprintf(g_tasks[work_idx].error, sizeof(g_tasks[work_idx].error), "already_downloaded");
+                        g_tasks[work_idx].updated_at = time(NULL);
+                    }
+                    pthread_mutex_unlock(&g_mu);
+                    dlog("Task #%d skipped: already downloaded (%s -> %s)", snap.id, hnm[0] ? hnm : snap.name, hpath);
+                    continue;
+                }
+
                 pthread_mutex_lock(&g_mu);
                 if (g_tasks[work_idx].used && !g_tasks[work_idx].cancel_req) {
                     snprintf(g_tasks[work_idx].cloud_id, sizeof(g_tasks[work_idx].cloud_id), "%s", snap.cloud_id);
@@ -1564,6 +2136,7 @@ static void *cloud_worker(void *arg) {
                 if (g_tasks[work_idx].used && !g_tasks[work_idx].cancel_req) {
                     task_free_files(&g_tasks[work_idx]);
                     if (snap.name[0]) snprintf(g_tasks[work_idx].name, sizeof(g_tasks[work_idx].name), "%s", snap.name);
+                    if (snap.extra_btih[0]) snprintf(g_tasks[work_idx].extra_btih, sizeof(g_tasks[work_idx].extra_btih), "%s", snap.extra_btih);
                     g_tasks[work_idx].cloud_pct = 100;
                     snprintf(g_tasks[work_idx].cloud_state, sizeof(g_tasks[work_idx].cloud_state), "ready");
                     if (sum_sz > 0) g_tasks[work_idx].total_bytes = sum_sz;
@@ -1592,6 +2165,7 @@ static void *cloud_worker(void *arg) {
                 pthread_mutex_lock(&g_mu);
                 if (g_tasks[work_idx].used) {
                     if (snap.name[0]) snprintf(g_tasks[work_idx].name, sizeof(g_tasks[work_idx].name), "%s", snap.name);
+                    if (snap.extra_btih[0]) snprintf(g_tasks[work_idx].extra_btih, sizeof(g_tasks[work_idx].extra_btih), "%s", snap.extra_btih);
                     g_tasks[work_idx].cloud_pct = snap.cloud_pct;
                     snprintf(g_tasks[work_idx].cloud_state, sizeof(g_tasks[work_idx].cloud_state), "%s", snap.cloud_state);
                     if (snap.total_bytes > 0) g_tasks[work_idx].total_bytes = snap.total_bytes;
@@ -1752,82 +2326,168 @@ static void handle_cmd(int cfd, char *cmd) {
                 "%s{\"id\":%d,\"priority\":%d,\"provider\":\"%s\",\"provider_name\":\"%s\",\"kind\":\"%s\","
                 "\"name\":\"%s\",\"dest_dir\":\"%s\",\"current_file\":\"%s\",\"cloud_id\":\"%s\",\"cloud_state\":\"%s\","
                 "\"cloud_pct\":%d,\"queue_pos\":%d,\"size\":%llu,\"done\":%llu,\"speed\":%u,"
-                "\"files_done\":%d,\"files_total\":%d,\"state\":\"%s\",\"error\":\"%s\"}",
+                "\"files_done\":%d,\"files_total\":%d,\"already_on_ssd\":%s,\"state\":\"%s\",\"error\":\"%s\"}",
                 first ? "" : ",", t->id, t->priority, g_provs[t->prov].id, g_provs[t->prov].name, t->kind,
                 en, ed, ef, t->cloud_id, ec, t->cloud_pct, qpos,
                 (unsigned long long)t->total_bytes, (unsigned long long)t->done_bytes, t->speed_bps,
-                t->files_done, t->files_total, task_state_str(t->state), ee);
+                t->files_done, t->files_total, t->skipped_all ? "true" : "false", task_state_str(t->state), ee);
             first = false;
             sb_add(&out, &olen, &ocap, row);
         }
         sb_add(&out, &olen, &ocap, "]}\n");
         pthread_mutex_unlock(&g_mu);
     } else if (strncmp(cmd, "add ", 4) == 0) {
-        /* Format: add <prov>\t<kind>\t<dest_dir>\t<source>\t<orig_name> */
+        /* Format: add <prov>\t<kind>\t<dest_dir>\t<source>\t<orig_name>[\t<force>] */
         char *p1 = cmd + 4;
         char *t1 = strchr(p1, '\t');
         char *t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
         char *t3 = t2 ? strchr(t2 + 1, '\t') : NULL;
         char *t4 = t3 ? strchr(t3 + 1, '\t') : NULL;
+        char *t5 = t4 ? strchr(t4 + 1, '\t') : NULL;
         if (!t1 || !t2 || !t3) {
             sb_add(&out, &olen, &ocap, "{\"ok\":false,\"error\":\"bad_args\"}\n");
         } else {
             *t1 = '\0'; *t2 = '\0'; *t3 = '\0';
             if (t4) *t4 = '\0';
+            if (t5) *t5 = '\0';
             const char *prov_s = p1, *kind = t1 + 1, *dest = t2 + 1, *src = t3 + 1;
             const char *orig = t4 ? (t4 + 1) : "";
+            bool force = (t5 && (strcmp(t5 + 1, "1") == 0 || strcasecmp(t5 + 1, "true") == 0));
             int pi = prov_s[0] ? find_prov(prov_s) : find_prov(g_cfg.active_prov);
             if (pi < 0 || !src[0]) {
                 sb_add(&out, &olen, &ocap, "{\"ok\":false,\"error\":\"invalid_provider_or_source\"}\n");
             } else if (strcmp(kind, "nzb") == 0 && !g_provs[pi].nzb) {
                 sb_add(&out, &olen, &ocap, "{\"ok\":false,\"error\":\"nzb_not_supported_by_provider\"}\n");
             } else {
-                pthread_mutex_lock(&g_mu);
-                debrid_task_t *slot = NULL;
-                for (int i = 0; i < MAX_TASKS; i++) {
-                    if (!g_tasks[i].used) { slot = &g_tasks[i]; break; }
+                const char *eff_kind = kind[0] ? kind : "magnet";
+                char dkey[80] = "";
+                compute_dedup_key(eff_kind, src, dkey);
+
+                /* Check persistent SSD history outside g_mu (unless force=1) */
+                char h_name[256] = "", h_dest[512] = "", h_path[1040] = "";
+                bool in_history = false;
+                if (!force && dkey[0]) {
+                    in_history = history_find(dkey, NULL, NULL, h_name, sizeof(h_name),
+                                              h_dest, sizeof(h_dest), h_path, sizeof(h_path), NULL);
                 }
-                if (!slot) {
-                    pthread_mutex_unlock(&g_mu);
-                    sb_add(&out, &olen, &ocap, "{\"ok\":false,\"error\":\"queue_full\"}\n");
-                } else {
-                    memset(slot, 0, sizeof(*slot));
-                    slot->used = true;
-                    slot->id = g_next_task_id++;
-                    slot->priority = g_next_prio++;
-                    slot->prov = (prov_id_t)pi;
-                    snprintf(slot->kind, sizeof(slot->kind), "%.15s", kind[0] ? kind : "magnet");
-                    snprintf(slot->source, sizeof(slot->source), "%.4095s", src);
-                    snprintf(slot->orig_file, sizeof(slot->orig_file), "%.255s", orig);
-                    snprintf(slot->dest_dir, sizeof(slot->dest_dir), "%.511s", dest[0] ? dest : g_cfg.download_dir);
-                    if (orig[0]) snprintf(slot->name, sizeof(slot->name), "%.255s", orig);
-                    else {
-                        /* Extract dn= display name from magnet if present */
-                        const char *dn = strstr(src, "dn=");
-                        if (dn) {
-                            dn += 3;
-                            size_t w = 0;
-                            while (*dn && *dn != '&' && w + 1 < sizeof(slot->name)) {
-                                if (*dn == '+') { slot->name[w++] = ' '; dn++; }
-                                else if (*dn == '%' && isxdigit((unsigned char)dn[1]) && isxdigit((unsigned char)dn[2])) {
-                                    char hx[3] = { dn[1], dn[2], 0 };
-                                    slot->name[w++] = (char)strtol(hx, NULL, 16);
-                                    dn += 3;
-                                } else slot->name[w++] = *dn++;
-                            }
-                            slot->name[w] = '\0';
-                        } else {
-                            snprintf(slot->name, sizeof(slot->name), "%.80s", src);
+
+                bool dup_active = false, dup_done = false;
+                int ex_id = 0;
+                char ex_state[32] = "", ex_name[256] = "", ex_dest[512] = "", ex_path[1040] = "";
+
+                pthread_mutex_lock(&g_mu);
+                /* 1. Reject duplicates currently in active queue (always, even if force=1) */
+                if (dkey[0]) {
+                    for (int i = 0; i < MAX_TASKS; i++) {
+                        const debrid_task_t *t = &g_tasks[i];
+                        if (!t->used || !task_is_active(t->state)) continue;
+                        if ((t->dedup_key[0] && strcmp(t->dedup_key, dkey) == 0) ||
+                            (t->extra_btih[0] && strcmp(t->extra_btih, dkey) == 0)) {
+                            dup_active = true;
+                            ex_id = t->id;
+                            snprintf(ex_state, sizeof(ex_state), "%s", task_state_str(t->state));
+                            snprintf(ex_name, sizeof(ex_name), "%s", t->name);
+                            snprintf(ex_dest, sizeof(ex_dest), "%s", t->dest_dir);
+                            break;
                         }
                     }
-                    slot->state = DT_QUEUED;
-                    slot->created_at = time(NULL);
-                    slot->updated_at = slot->created_at;
-                    int tid = slot->id;
+                }
+                /* 2. Check completed in-memory tasks (unless force=1) */
+                if (!dup_active && !force && dkey[0]) {
+                    for (int i = 0; i < MAX_TASKS; i++) {
+                        const debrid_task_t *t = &g_tasks[i];
+                        if (!t->used || t->state != DT_COMPLETED) continue;
+                        if ((t->dedup_key[0] && strcmp(t->dedup_key, dkey) == 0) ||
+                            (t->extra_btih[0] && strcmp(t->extra_btih, dkey) == 0)) {
+                            struct stat st;
+                            if (t->saved_path[0] && stat(t->saved_path, &st) == 0) {
+                                dup_done = true;
+                                ex_id = t->id;
+                                snprintf(ex_name, sizeof(ex_name), "%s", t->name);
+                                snprintf(ex_dest, sizeof(ex_dest), "%s", t->dest_dir);
+                                snprintf(ex_path, sizeof(ex_path), "%s", t->saved_path);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!dup_active && !dup_done && in_history) {
+                    dup_done = true;
+                    snprintf(ex_name, sizeof(ex_name), "%s", h_name);
+                    snprintf(ex_dest, sizeof(ex_dest), "%s", h_dest);
+                    snprintf(ex_path, sizeof(ex_path), "%s", h_path);
+                }
+
+                if (dup_active) {
                     pthread_mutex_unlock(&g_mu);
-                    char buf[96];
-                    snprintf(buf, sizeof(buf), "{\"ok\":true,\"id\":%d}\n", tid);
+                    char en[520], ed[600], buf[1400];
+                    json_esc(ex_name, en, sizeof(en));
+                    json_esc(ex_dest, ed, sizeof(ed));
+                    snprintf(buf, sizeof(buf),
+                        "{\"ok\":false,\"error\":\"duplicate_in_queue\",\"existing_id\":%d,"
+                        "\"existing_state\":\"%s\",\"existing_name\":\"%s\",\"existing_dest\":\"%s\"}\n",
+                        ex_id, ex_state, en, ed);
                     sb_add(&out, &olen, &ocap, buf);
+                } else if (dup_done) {
+                    pthread_mutex_unlock(&g_mu);
+                    char en[520], ed[600], ep[1200], buf[2600];
+                    json_esc(ex_name, en, sizeof(en));
+                    json_esc(ex_dest, ed, sizeof(ed));
+                    json_esc(ex_path, ep, sizeof(ep));
+                    snprintf(buf, sizeof(buf),
+                        "{\"ok\":false,\"error\":\"already_downloaded\",\"existing_id\":%d,"
+                        "\"existing_name\":\"%s\",\"existing_dest\":\"%s\",\"existing_path\":\"%s\"}\n",
+                        ex_id, en, ed, ep);
+                    sb_add(&out, &olen, &ocap, buf);
+                } else {
+                    debrid_task_t *slot = NULL;
+                    for (int i = 0; i < MAX_TASKS; i++) {
+                        if (!g_tasks[i].used) { slot = &g_tasks[i]; break; }
+                    }
+                    if (!slot) {
+                        pthread_mutex_unlock(&g_mu);
+                        sb_add(&out, &olen, &ocap, "{\"ok\":false,\"error\":\"queue_full\"}\n");
+                    } else {
+                        memset(slot, 0, sizeof(*slot));
+                        slot->used = true;
+                        slot->id = g_next_task_id++;
+                        slot->priority = g_next_prio++;
+                        slot->prov = (prov_id_t)pi;
+                        slot->force = force;
+                        snprintf(slot->kind, sizeof(slot->kind), "%.15s", eff_kind);
+                        snprintf(slot->source, sizeof(slot->source), "%.4095s", src);
+                        snprintf(slot->orig_file, sizeof(slot->orig_file), "%.255s", orig);
+                        snprintf(slot->dest_dir, sizeof(slot->dest_dir), "%.511s", dest[0] ? dest : g_cfg.download_dir);
+                        snprintf(slot->dedup_key, sizeof(slot->dedup_key), "%s", dkey);
+                        if (orig[0]) snprintf(slot->name, sizeof(slot->name), "%.255s", orig);
+                        else {
+                            /* Extract dn= display name from magnet if present */
+                            const char *dn = strstr(src, "dn=");
+                            if (dn) {
+                                dn += 3;
+                                size_t w = 0;
+                                while (*dn && *dn != '&' && w + 1 < sizeof(slot->name)) {
+                                    if (*dn == '+') { slot->name[w++] = ' '; dn++; }
+                                    else if (*dn == '%' && isxdigit((unsigned char)dn[1]) && isxdigit((unsigned char)dn[2])) {
+                                        char hx[3] = { dn[1], dn[2], 0 };
+                                        slot->name[w++] = (char)strtol(hx, NULL, 16);
+                                        dn += 3;
+                                    } else slot->name[w++] = *dn++;
+                                }
+                                slot->name[w] = '\0';
+                            } else {
+                                snprintf(slot->name, sizeof(slot->name), "%.80s", src);
+                            }
+                        }
+                        slot->state = DT_QUEUED;
+                        slot->created_at = time(NULL);
+                        slot->updated_at = slot->created_at;
+                        int tid = slot->id;
+                        pthread_mutex_unlock(&g_mu);
+                        char buf[96];
+                        snprintf(buf, sizeof(buf), "{\"ok\":true,\"id\":%d}\n", tid);
+                        sb_add(&out, &olen, &ocap, buf);
+                    }
                 }
             }
         }
@@ -1912,22 +2572,35 @@ static void handle_cmd(int cfd, char *cmd) {
         }
     } else if (strncmp(cmd, "retry ", 6) == 0) {
         int id = atoi(cmd + 6);
-        bool found = false;
+        bool found = false, dup_active = false;
         pthread_mutex_lock(&g_mu);
         for (int i = 0; i < MAX_TASKS; i++) {
             if (g_tasks[i].used && g_tasks[i].id == id &&
                 (g_tasks[i].state == DT_FAILED || g_tasks[i].state == DT_CANCELLED)) {
                 found = true;
-                g_tasks[i].cancel_req = false;
-                g_tasks[i].error[0] = '\0';
-                g_tasks[i].state = g_tasks[i].cloud_id[0] ? DT_CLOUD : DT_QUEUED;
-                g_tasks[i].next_poll_at = time(NULL);
-                g_tasks[i].updated_at = time(NULL);
+                if (g_tasks[i].dedup_key[0]) {
+                    for (int j = 0; j < MAX_TASKS; j++) {
+                        if (j != i && g_tasks[j].used && task_is_active(g_tasks[j].state) &&
+                            strcmp(g_tasks[j].dedup_key, g_tasks[i].dedup_key) == 0) {
+                            dup_active = true;
+                            break;
+                        }
+                    }
+                }
+                if (!dup_active) {
+                    if (strcmp(g_tasks[i].error, "already_downloaded") == 0) g_tasks[i].force = true;
+                    g_tasks[i].cancel_req = false;
+                    g_tasks[i].error[0] = '\0';
+                    g_tasks[i].state = g_tasks[i].cloud_id[0] ? DT_CLOUD : DT_QUEUED;
+                    g_tasks[i].next_poll_at = time(NULL);
+                    g_tasks[i].updated_at = time(NULL);
+                }
                 break;
             }
         }
         pthread_mutex_unlock(&g_mu);
-        sb_add(&out, &olen, &ocap, found ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"not_found\"}\n");
+        if (dup_active) sb_add(&out, &olen, &ocap, "{\"ok\":false,\"error\":\"duplicate_in_queue\"}\n");
+        else sb_add(&out, &olen, &ocap, found ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"not_found\"}\n");
     } else if (strcmp(cmd, "clear") == 0 || strncmp(cmd, "clear ", 6) == 0) {
         bool failed_only = (cmd[5] == ' ' && strcmp(cmd + 6, "failed") == 0);
         pthread_mutex_lock(&g_mu);

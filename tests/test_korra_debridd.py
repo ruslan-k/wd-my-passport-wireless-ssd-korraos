@@ -503,6 +503,96 @@ def main():
         wait_task_done(web_port, id2)
         wait_task_done(web_port, id3)
         print("[PASS] T9: Queue reorder (POST /api/debrid/move up/down) verified")
+
+        # T10: Duplicate & already-downloaded detection (active queue, magnet hex/base32, .torrent<->magnet, history, force, delete)
+        # 10a: Clear finished list — persistent SSD history (.debrid-history.tsv) must still remember T3/T4/T9
+        st, _ = http_req(web_port, "POST", "/api/debrid/cancel", json.dumps({"clear": 1, "scope": "completed"}).encode())
+        assert st == 200
+
+        # 10b: Same magnet with uppercase hex + extra tracker -> already_downloaded (Demo.Movie.2026.mkv still on SSD)
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": custom_movies,
+            "source": "magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&tr=udp://tracker.test:80",
+        }).encode())
+        assert st == 200, raw
+        dj = json.loads(raw)
+        assert dj["ok"] is False and dj["error"] == "already_downloaded", dj
+
+        # 10c: Same magnet encoded as 32-char Base32 info-hash -> already_downloaded
+        import base64
+        b32_hash = base64.b32encode(bytes.fromhex("0123456789abcdef0123456789abcdef01234567")).decode()
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": dl_default,
+            "source": f"magnet:?xt=urn:btih:{b32_hash}&dn=DifferentName",
+        }).encode())
+        dj = json.loads(raw)
+        assert dj["ok"] is False and dj["error"] == "already_downloaded", dj
+
+        # 10d: Cross-format .torrent <-> magnet dedup via info-dict SHA-1 (T4 SampleAlbum.torrent)
+        t4_info_sha1 = hashlib.sha1(b"d4:name11:SampleAlbume").hexdigest()
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": dl_default,
+            "source": f"magnet:?xt=urn:btih:{t4_info_sha1}&dn=SampleAlbum",
+        }).encode())
+        dj = json.loads(raw)
+        assert dj["ok"] is False and dj["error"] == "already_downloaded", dj
+
+        # Re-uploading identical .torrent file -> already_downloaded
+        st, raw = http_req(
+            web_port, "POST",
+            f"/api/debrid/upload?provider=torbox&dest={urllib.parse.quote(dl_default)}&name=SampleAlbum.torrent",
+            body=fake_torrent, headers={"Content-Type": "application/octet-stream"},
+        )
+        dj = json.loads(raw)
+        assert dj["ok"] is False and dj["error"] == "already_downloaded", dj
+
+        # 10e: URL normalization (uppercase scheme/host) matches already-downloaded URL from T9
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": dl_default,
+            "source": "HTTPS://GOFILE.IO:443/d/Second",
+        }).encode())
+        dj = json.loads(raw)
+        assert dj["ok"] is False and dj["error"] == "already_downloaded", dj
+
+        # 10f: Active queue duplicate rejection (even with force=1)
+        (Path(dl_default) / "Archive.zip").unlink()
+        state.slow_cid = "301"
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": dl_default,
+            "source": "https://gofile.io/d/ActiveDupTest",
+        }).encode())
+        assert st == 200 and json.loads(raw)["ok"] is True, raw
+        act_id = json.loads(raw)["id"]
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": dl_default,
+            "source": "HTTPS://GOFILE.IO/d/ActiveDupTest", "force": 1,
+        }).encode())
+        dj = json.loads(raw)
+        assert dj["ok"] is False and dj["error"] == "duplicate_in_queue" and dj["existing_id"] == act_id, dj
+        wait_task_done(web_port, act_id)
+
+        # 10g: force=1 overrides already_downloaded
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": custom_movies,
+            "source": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            "force": 1,
+        }).encode())
+        assert st == 200 and json.loads(raw)["ok"] is True, raw
+        f_id = json.loads(raw)["id"]
+        tf = wait_task_done(web_port, f_id)
+        assert tf["state"] == "completed", tf
+
+        # 10h: Deleting downloaded file from SSD allows re-add without force
+        out_movie.unlink()
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": custom_movies,
+            "source": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        }).encode())
+        assert st == 200 and json.loads(raw)["ok"] is True, raw
+        r_id = json.loads(raw)["id"]
+        tr_done = wait_task_done(web_port, r_id)
+        assert tr_done["state"] == "completed" and out_movie.exists(), tr_done
+        print("[PASS] T10: Dedup (active queue, magnet hex/base32, .torrent<->magnet, history, force & delete) verified")
         print("ALL DEBRID TESTS PASSED")
     finally:
         for p in (webd_proc, debrid_proc):

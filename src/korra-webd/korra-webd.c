@@ -3065,8 +3065,16 @@ static void handle_debrid_add(int fd, const char *body) {
         return;
     }
 
+    long force_n = 0;
+    bool force = (json_get_int(body, "force", &force_n) && force_n != 0) ||
+                 (strstr(body, "\"force\":true") != NULL) ||
+                 (strstr(body, "\"force\": true") != NULL);
+
     char cmd[4800];
-    snprintf(cmd, sizeof(cmd), "add %s\t%s\t%s\t%s\t\n", prov, kind, dest, source);
+    if (force)
+        snprintf(cmd, sizeof(cmd), "add %s\t%s\t%s\t%s\t\t1\n", prov, kind, dest, source);
+    else
+        snprintf(cmd, sizeof(cmd), "add %s\t%s\t%s\t%s\t\n", prov, kind, dest, source);
     handle_debrid_proxy_simple(fd, cmd, 5, "{\"ok\":false,\"error\":\"daemon_not_running\"}");
 }
 
@@ -3164,8 +3172,15 @@ static void handle_debrid_upload(int fd, const char *qs, const uint8_t *initial,
         return;
     }
 
+    char force_s[16] = "";
+    bool force = query_param(qs, "force", force_s, sizeof(force_s)) &&
+                 (strcmp(force_s, "1") == 0 || strcasecmp(force_s, "true") == 0);
+
     char cmd[1400];
-    snprintf(cmd, sizeof(cmd), "add %s\t%s\t%s\t%s\t%s\n", prov, kind, dest, tmp, name);
+    if (force)
+        snprintf(cmd, sizeof(cmd), "add %s\t%s\t%s\t%s\t%s\t1\n", prov, kind, dest, tmp, name);
+    else
+        snprintf(cmd, sizeof(cmd), "add %s\t%s\t%s\t%s\t%s\n", prov, kind, dest, tmp, name);
     char *resp = NULL;
     size_t rlen = 0;
     if (debrid_ipc_query(cmd, 5, &resp, &rlen)) {
