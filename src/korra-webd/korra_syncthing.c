@@ -3,6 +3,7 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -300,6 +301,22 @@ static bool st_is_data_mounted(const char *data_root) {
     return mounted;
 }
 
+static long proc_read_rss_kb(long pid, long *ppid_out) {
+    char sp[64];
+    snprintf(sp, sizeof(sp), "/proc/%ld/status", pid);
+    FILE *sf = fopen(sp, "r");
+    if (!sf) return 0;
+    long rss = 0, ppid = 0;
+    char line[128];
+    while (fgets(line, sizeof(line), sf)) {
+        if (strncmp(line, "PPid:", 5) == 0) ppid = atol(line + 5);
+        else if (strncmp(line, "VmRSS:", 6) == 0) rss = atol(line + 6);
+    }
+    fclose(sf);
+    if (ppid_out) *ppid_out = ppid;
+    return rss;
+}
+
 static int st_get_pid_and_rss(long *rss_kb) {
     if (rss_kb) *rss_kb = 0;
     FILE *f = fopen(st_get_pidfile(), "r");
@@ -309,19 +326,23 @@ static int st_get_pid_and_rss(long *rss_kb) {
     fclose(f);
     if (kill((pid_t)pid, 0) != 0) return 0;
     if (rss_kb) {
-        char sp[64];
-        snprintf(sp, sizeof(sp), "/proc/%ld/status", pid);
-        FILE *sf = fopen(sp, "r");
-        if (sf) {
-            char line[128];
-            while (fgets(line, sizeof(line), sf)) {
-                if (strncmp(line, "VmRSS:", 6) == 0) {
-                    *rss_kb = atol(line + 6);
-                    break;
-                }
+        long mon_rss = proc_read_rss_kb(pid, NULL);
+        long worker_rss = 0;
+        /* Syncthing v2 runs monitor (pid) -> worker (ppid == pid); report worker RSS when present */
+        DIR *d = opendir("/proc");
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                if (!isdigit((unsigned char)de->d_name[0])) continue;
+                long cpid = atol(de->d_name);
+                if (cpid <= 1 || cpid == pid) continue;
+                long ppid = 0;
+                long crss = proc_read_rss_kb(cpid, &ppid);
+                if (ppid == pid && crss > worker_rss) worker_rss = crss;
             }
-            fclose(sf);
+            closedir(d);
         }
+        *rss_kb = worker_rss > 0 ? worker_rss : mon_rss;
     }
     return (int)pid;
 }
@@ -1022,6 +1043,9 @@ korra_sync_resp_t korra_sync_post_folder(const char *cfg_dir, const char *data_r
         code = st_http_req(c.api_key, "DELETE", ep, NULL, &resp, NULL);
     } else if (strcmp(action, "rescan") == 0) {
         snprintf(ep, sizeof(ep), "/rest/db/scan?folder=%s", enc_id);
+        code = st_http_req(c.api_key, "POST", ep, "", &resp, NULL);
+    } else if (strcmp(action, "revert") == 0) {
+        snprintf(ep, sizeof(ep), "/rest/db/revert?folder=%s", enc_id);
         code = st_http_req(c.api_key, "POST", ep, "", &resp, NULL);
     } else if (strcmp(action, "pause") == 0 || strcmp(action, "resume") == 0) {
         snprintf(ep, sizeof(ep), "/rest/config/folders/%s", enc_id);

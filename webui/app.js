@@ -4124,9 +4124,13 @@
         });
         const row = document.createElement('div'); row.className = 'sync-item';
         const main = document.createElement('div'); main.className = 'sync-item-main';
-        const stateLabel = state === 'idle' ? tr('Up to Date', 'Синхронизировано')
+        const roDiff = (f.type === 'receiveonly') ? (fs.receiveOnlyTotalItems || 0) : 0;
+        const stateLabel = state === 'idle' ? (roDiff > 0 ? tr('Local Additions', 'Локальные отличия') : tr('Up to Date', 'Синхронизировано'))
           : (state === 'syncing' ? `${tr('Syncing', 'Синхронизация')} ${pct}%` : state);
-        main.innerHTML = `<div class="sync-item-title">${escHtml(f.label || f.id)} <span class="sync-badge ${stateCls}">${escHtml(stateLabel)}</span> <span class="sync-badge">${escHtml(typeLbl)}</span></div>`
+        const effCls = (state === 'idle' && roDiff > 0) ? 'warn' : stateCls;
+        main.innerHTML = `<div class="sync-item-title">${escHtml(f.label || f.id)} <span class="sync-badge ${effCls}">${escHtml(stateLabel)}</span> <span class="sync-badge">${escHtml(typeLbl)}</span>`
+          + (roDiff > 0 ? ` <span class="sync-badge warn">${tr('Diff', 'Отличий')}: ${roDiff}</span>` : '')
+          + `</div>`
           + `<div class="sync-item-meta">${escHtml(f.path)} · ID: ${escHtml(f.id)} · ${fs.localFiles || 0}/${fs.globalFiles || 0} ${tr('files', 'файлов')} (${fmtBytes(fs.localBytes || 0)})`
           + (sharedNames.length ? ` · ${tr('Peers', 'Устройства')}: ${escHtml(sharedNames.join(', '))}` : '')
           + (fs.error ? `<br><span style="color:#ef4444">${escHtml(fs.error)}</span>` : '')
@@ -4139,6 +4143,16 @@
           b.textContent = txt; b.title = title; b.onclick = fn;
           return b;
         };
+        if (f.type === 'receiveonly' && roDiff > 0) {
+          acts.appendChild(mkBtn(tr('Revert', 'Сбросить'), tr('Revert local changes to match remote peer 1-to-1', 'Привести папку 1-в-1 к удалённому устройству'), 'danger', async () => {
+            if (!confirm(tr(
+              `Revert ${roDiff} local differences in "${f.label || f.id}"?\n\nLocal-only files will be deleted and modified files will be overwritten with versions from the remote peer. Identical files will not be re-downloaded.`,
+              `Сбросить ${roDiff} локальных отличий в «${f.label || f.id}»?\n\nЛишние локальные файлы будут удалены, а отличающиеся перезаписаны версиями с удалённого устройства. Совпадающие файлы заново скачиваться не будут.`
+            ))) return;
+            await api('/api/sync/folder', { method: 'POST', body: JSON.stringify({ action: 'revert', id: f.id }) });
+            refreshSyncStatus(false);
+          }));
+        }
         acts.append(
           mkBtn('↻', tr('Rescan', 'Пересканировать'), '', async () => {
             await api('/api/sync/folder', { method: 'POST', body: JSON.stringify({ action: 'rescan', id: f.id }) });

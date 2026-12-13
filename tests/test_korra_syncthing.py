@@ -31,6 +31,7 @@ class MockSyncthing:
         self.folders = {}
         self.ignores = {}
         self.rescans = []
+        self.reverts = []
         self.pending_devices = {
             "9999999-8888888-7777777-6666666-5555555-4444444-3333333-2222222": {
                 "name": "Pixel 9",
@@ -154,6 +155,9 @@ class MockSyncthing:
                 q = urllib.parse.parse_qs(u.query)
                 if u.path == "/rest/db/scan":
                     st.rescans.append(q.get("folder", [""])[0])
+                    self._send(200, None)
+                elif u.path == "/rest/db/revert":
+                    st.reverts.append(q.get("folder", [""])[0])
                     self._send(200, None)
                 elif u.path == "/rest/db/ignores":
                     fid = q.get("folder", [""])[0]
@@ -341,6 +345,13 @@ def main():
             method="POST",
         )).read()
         assert "photos" in mock.rescans
+
+        op.open(urllib.request.Request(
+            f"{base}/api/sync/folder",
+            data=json.dumps({"action": "revert", "id": "photos"}).encode(),
+            method="POST",
+        )).read()
+        assert "photos" in mock.reverts
 
         # Ignores POST & GET
         op.open(urllib.request.Request(
