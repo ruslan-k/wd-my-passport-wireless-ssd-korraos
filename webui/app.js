@@ -635,14 +635,14 @@
     ['America/Chicago', 'CST6CDT,M3.2.0,M11.1.0', 'America/Chicago (CST/CDT)'],
     ['America/Denver', 'MST7MDT,M3.2.0,M11.1.0', 'America/Denver (MST/MDT)'],
     ['America/Los_Angeles', 'PST8PDT,M3.2.0,M11.1.0', 'America/Los_Angeles (PST/PDT)'],
-    ['UTC-11', 'UTC11', 'UTC-11:00'], ['UTC-10', 'UTC10', 'UTC-10:00'],
-    ['UTC-8', 'UTC8', 'UTC-08:00'], ['UTC-5', 'UTC5', 'UTC-05:00'],
-    ['UTC-3', 'UTC3', 'UTC-03:00'], ['UTC+1', 'UTC-1', 'UTC+01:00'],
-    ['UTC+2', 'UTC-2', 'UTC+02:00'], ['UTC+3', 'UTC-3', 'UTC+03:00'],
-    ['UTC+4', 'UTC-4', 'UTC+04:00'], ['UTC+5', 'UTC-5', 'UTC+05:00'],
-    ['UTC+6', 'UTC-6', 'UTC+06:00'], ['UTC+7', 'UTC-7', 'UTC+07:00'],
-    ['UTC+8', 'UTC-8', 'UTC+08:00'], ['UTC+9', 'UTC-9', 'UTC+09:00'],
-    ['UTC+10', 'UTC-10', 'UTC+10:00'], ['UTC+12', 'UTC-12', 'UTC+12:00'],
+    ['UTC-11', '<-11>11', 'UTC-11:00'], ['UTC-10', '<-10>10', 'UTC-10:00'],
+    ['UTC-8', '<-08>8', 'UTC-08:00'], ['UTC-5', '<-05>5', 'UTC-05:00'],
+    ['UTC-3', '<-03>3', 'UTC-03:00'], ['UTC+1', '<+01>-1', 'UTC+01:00'],
+    ['UTC+2', '<+02>-2', 'UTC+02:00'], ['UTC+3', '<+03>-3', 'UTC+03:00'],
+    ['UTC+4', '<+04>-4', 'UTC+04:00'], ['UTC+5', '<+05>-5', 'UTC+05:00'],
+    ['UTC+6', '<+06>-6', 'UTC+06:00'], ['UTC+7', '<+07>-7', 'UTC+07:00'],
+    ['UTC+8', '<+08>-8', 'UTC+08:00'], ['UTC+9', '<+09>-9', 'UTC+09:00'],
+    ['UTC+10', '<+10>-10', 'UTC+10:00'], ['UTC+12', '<+12>-12', 'UTC+12:00'],
   ];
   if ($('time-tz')) {
     KORRA_TZS.forEach(([name, posix, label]) => {
@@ -662,8 +662,9 @@
     const sign = offMin >= 0 ? '+' : '-';
     const abs = Math.abs(offMin);
     const hh = Math.floor(abs / 60), mm = abs % 60;
-    const posix = mm ? `UTC${sign}${hh}:${String(mm).padStart(2, '0')}` : `UTC${sign}${hh}`;
     const dispSign = offMin <= 0 ? '+' : '-';
+    const abbr = `<${dispSign}${String(hh).padStart(2, '0')}>`;
+    const posix = mm ? `${abbr}${sign}${hh}:${String(mm).padStart(2, '0')}` : `${abbr}${sign}${hh}`;
     const name = iana || `UTC${dispSign}${hh}`;
     return { name, posix };
   }
