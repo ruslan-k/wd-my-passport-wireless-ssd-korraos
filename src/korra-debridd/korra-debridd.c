@@ -14,6 +14,7 @@
 #include "debrid_http.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -1805,6 +1806,45 @@ static bool resolve_torbox_dl_url(prov_id_t prov, const char *kind, const char *
     return ok;
 }
 
+/* Adopt an interrupted .part file from a previous daemon run (different task_id) for HTTP Range resume */
+static void adopt_existing_part(const char *inc_dir, size_t file_idx, const char *base_fn,
+                                uint64_t expected_sz, const char *part_path) {
+    struct stat st;
+    if (stat(part_path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) return;
+
+    char suffix[240];
+    snprintf(suffix, sizeof(suffix), "_%zu_%.180s.part", file_idx, base_fn);
+    size_t slen = strlen(suffix);
+
+    DIR *d = opendir(inc_dir);
+    if (!d) return;
+    char best_path[920] = "";
+    uint64_t best_sz = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const char *nm = de->d_name;
+        if (nm[0] != 'd' || !isdigit((unsigned char)nm[1])) continue;
+        size_t nlen = strlen(nm);
+        if (nlen <= slen || strcmp(nm + nlen - slen, suffix) != 0) continue;
+        char cand[920];
+        snprintf(cand, sizeof(cand), "%.540s/%.350s", inc_dir, nm);
+        if (strcmp(cand, part_path) == 0) continue;
+        if (stat(cand, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+            uint64_t csz = (uint64_t)st.st_size;
+            if (expected_sz > 0 && csz > expected_sz) continue;
+            if (csz > best_sz) {
+                best_sz = csz;
+                snprintf(best_path, sizeof(best_path), "%s", cand);
+            }
+        }
+    }
+    closedir(d);
+
+    if (best_path[0] && rename(best_path, part_path) == 0) {
+        dlog("Resuming partial file from previous session: %s (%llu B)", base_fn, (unsigned long long)best_sz);
+    }
+}
+
 static void download_cloud_files(int task_idx, const char *key, cloud_file_t *files, size_t nfiles) {
     char dest_dir[512], inc_dir[540], rel_name[256], cloud_id[128], kind[16];
     char dedup_key[80], extra_btih[48];
@@ -1897,6 +1937,12 @@ static void download_cloud_files(int task_idx, const char *key, cloud_file_t *fi
             g_tasks[task_idx].done_bytes = base_done;
             pthread_mutex_unlock(&g_mu);
             continue;
+        }
+
+        if (force) {
+            unlink(part_path);
+        } else {
+            adopt_existing_part(inc_dir, i, base_fn, files[i].size, part_path);
         }
 
         bool file_ok = false;

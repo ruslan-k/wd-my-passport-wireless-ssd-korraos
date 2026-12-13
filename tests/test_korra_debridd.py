@@ -582,8 +582,11 @@ def main():
         tf = wait_task_done(web_port, f_id)
         assert tf["state"] == "completed", tf
 
-        # 10h: Deleting downloaded file from SSD allows re-add without force
+        # 10h: Deleting downloaded file from SSD allows re-add without force AND adopts leftover .part from any task_id
         out_movie.unlink()
+        orphan_part = Path(inc_default) / "d999_0_Demo.Movie.2026.mkv.part"
+        orphan_part.write_bytes(PAYLOAD_MAGNET[:40960])
+        prev_ranges = state.range_requests
         st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
             "provider": "torbox", "dest_dir": custom_movies,
             "source": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
@@ -592,7 +595,10 @@ def main():
         r_id = json.loads(raw)["id"]
         tr_done = wait_task_done(web_port, r_id)
         assert tr_done["state"] == "completed" and out_movie.exists(), tr_done
-        print("[PASS] T10: Dedup (active queue, magnet hex/base32, .torrent<->magnet, history, force & delete) verified")
+        assert state.range_requests > prev_ranges, "Expected cross-task_id HTTP Range resume from d999_0_*.part!"
+        assert not orphan_part.exists(), "Orphan .part was not adopted!"
+        assert hashlib.sha256(out_movie.read_bytes()).hexdigest() == hashlib.sha256(PAYLOAD_MAGNET).hexdigest()
+        print("[PASS] T10: Dedup (active queue, magnet hex/base32, .torrent<->magnet, history, force, delete & cross-restart resume) verified")
         print("ALL DEBRID TESTS PASSED")
     finally:
         for p in (webd_proc, debrid_proc):
