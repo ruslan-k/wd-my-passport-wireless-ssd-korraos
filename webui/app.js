@@ -394,7 +394,7 @@
       $('val-swap').textContent = `${(d.mem.swap_used_kb / 1024).toFixed(1)} / ${(d.mem.swap_total_kb / 1024).toFixed(0)} MiB`;
       $('val-net').textContent = `↓ ${fmtBytes(d.network.rx_bytes)}`;
       $('sub-net').textContent = `↑ ${fmtBytes(d.network.tx_bytes)}`;
-      $('net-detail').textContent = `RX: ${fmtBytes(d.network.rx_bytes)}   TX: ${fmtBytes(d.network.tx_bytes)}`;
+      if ($('net-detail')) $('net-detail').textContent = `RX: ${fmtBytes(d.network.rx_bytes)}   TX: ${fmtBytes(d.network.tx_bytes)}`;
     } catch (_) {}
   }
 
@@ -2613,8 +2613,6 @@
     if (!debridDestTouched || !$('debrid-add-dest').value.trim()) {
       $('debrid-add-dest').value = debridDefaultDir;
     }
-    const dlOpt = $('debrid-dest-list').querySelector('option');
-    if (dlOpt) dlOpt.value = debridDefaultDir;
 
     renderDebridProviders(st, !!rebuildInputs);
   }
