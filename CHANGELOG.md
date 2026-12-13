@@ -2,6 +2,30 @@
 
 All notable changes to KorraOS are documented here.
 
+## [1.0.12] — 2026-12-13 (Syncthing P2P Sync, Zero-Knowledge KeePass Vault, RFC 4918 WebDAV & UI Overhaul)
+
+### Added
+- **Lightweight, SSD-Safe Syncthing P2P Synchronization (`korra-syncthing` v2.2.0 + `S67korra-syncthing` + `korra_syncthing.c`):**
+  - Packaged upstream ARMv7 `syncthing v2.2.0` (SHA-256 verified) managed via `S67korra-syncthing` with strict low-RAM and SSD-endurance defaults (`GOMEMLIMIT=96MiB`, `GOGC=40`, `GOMAXPROCS=1`, `nice 15`, `ionice -c 3`, `maxFolderConcurrency=1`, `copiers=1`, `hashers=1`, `rescanIntervalS=21600`, `fsWatcherDelayS=30`, `fs.inotify.max_user_watches=65536`; idle `VmRSS ~11.7 MiB` on live WD hardware).
+  - **Flash protection:** refuses to start if `/mnt/data` is unmounted; stores SQLite `index-v2` strictly in `/mnt/data/.korra-syncthing`, keeps only static config/certs (`0600`, excluded from `/api/system/backup`) in `/config/korraos/syncthing`, and logs exclusively to RAM (`/tmp/syncthing.log`).
+  - Native C loopback REST proxy (`/api/sync/*`) binds Syncthing's API strictly to `127.0.0.1:8384` with an internal 32-hex `X-API-Key` (never exposed to browser) and jails folder paths strictly inside `/mnt/data` (blocking `..` and `.korra-syncthing`).
+  - Added **Sync (P2P)** Web UI tab (EN/RU) organized into 4 sub-tabs (**Folders**, **Devices & QR**, **Settings**, **Logs**) with an offline ISO/IEC 18004 SVG QR code generator for instant mobile pairing, 1-click pending device/folder approval, `.stignore` editor, live RAM/traffic metrics, and Internet P2P (UPnP/NAT-PMP + Relays) vs LAN-Only toggle.
+  - Integrated active transfer-delta detection (`>= 32 KiB`) in `korra-hwd` (idle keepalives still permit battery idle auto-poweroff) and clean stop/restart in `korra-fsck`.
+  - Added `tests/test_korra_syncthing.py` (7/7 tests wired into CI).
+- **Native RFC 4918 WebDAV Server (`/dav/...`) inside `korra-webd` (0 extra RAM):**
+  - Full WebDAV support (`OPTIONS`, `PROPFIND`, `GET`/`HEAD` with `Range 206` & `If-None-Match 304`, atomic `PUT` via temp+`fsync`+`rename` with `If-Match` / `ETag` conflict protection, `MKCOL`, `DELETE`, `MOVE`, `COPY`, `LOCK`/`UNLOCK`) for **KeePassium**, **Strongbox**, **KeePassDX**, **KeePassXC**, **macOS Finder**, and **FolderSync**.
+  - Protected by HTTP Basic Auth (`admin` + KorraOS password + brute-force rate limiter), jailed inside `/mnt/data` (`.korra-syncthing` blocked `403`), with enable/disable toggle (`/api/system/webdav`).
+- **Zero-Knowledge In-Browser KeePass Password Manager (`webui/kdbx.js` + Passwords Tab):**
+  - Pure client-side **KDBX 3.1 & 4.x** crypto engine (`Argon2id`, `Argon2d`, `AES-KDF`, `AES-256-CBC`, `ChaCha20`, `Salsa20`, `HMAC-SHA256`, `Gzip`, RFC 6238 **2FA TOTP**, CSPRNG password generator) — master password never leaves the browser.
+  - Auto-discovers `.kdbx` vaults on `/mnt/data` (`GET /api/vault/list`), supports creating/unlocking/searching/editing/saving vaults atomically via `/dav/` with `If-Match` conflict detection, keyfile support (`.keyx`/`.key`), 5-minute auto-lock, and 1-click open from the **Files** tab.
+  - Added `tests/test_korra_webdav_vault.py` (8/8 tests wired into CI, including RFC 9106 Argon2d/Argon2id & RFC 6238 TOTP vectors and E2E KDBX 4.0 over WebDAV).
+
+### Changed
+- **Web UI Layout & Navigation Overhaul:**
+  - Renamed **System & ZRAM** → **System** and organized it into 5 sub-tabs (**Power & Time**, **Memory & ZRAM**, **SSH, SMB & WebDAV**, **Security & TLS**, **Backup & OTA**).
+  - Upgraded responsive grid spacing across all tabs (`auto-fit, minmax(360px, 1fr)`, `align-items: stretch` equal-height sibling cards, sticky sidebar, consistent form/button alignment, zero layout shift on Copy actions, and overflow-safe `.kv-row` wrapping).
+- Fixed parallel-make race in `korra-hwd.mk` (`rm -f` before `make all`).
+
 ## [1.0.11] — 2026-12-13 (SNTPv4 + Zero-TZData Timezones & FileBrowser Quantum-Style Files Manager)
 
 ### Added

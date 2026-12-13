@@ -2,8 +2,40 @@
   const I18N = {
     en: {
       login_sub: 'Portable NAS · WD My Passport Wireless SSD', sign_in: 'Sign In',
-      nav_dashboard: 'Dashboard', nav_files: 'Files', nav_storage: 'Storage',
-      nav_network: 'Network', nav_import: 'SD / USB Import', nav_slsk: 'Soulseek P2P', nav_debrid: 'Debrid', nav_music: 'Music', nav_books: 'Books & OPDS', nav_system: 'System & ZRAM',
+      nav_dashboard: 'Dashboard', nav_files: 'Files', nav_sync: 'Sync (P2P)', nav_vault: 'Passwords', nav_storage: 'Storage',
+      vault_save: 'Save Vault', vault_lock: 'Lock', vault_tab_vault: 'KeePass Vault', vault_tab_gen: 'Generator', vault_tab_sync: 'WebDAV & Apps',
+      vault_files_title: 'KeePass Databases (.kdbx)', vault_new: '+ New Vault', vault_unlock_title: 'Unlock Vault (Zero-Knowledge)',
+      vault_zk_hint: 'KDBX 3.1 & 4.x (Argon2id / Argon2d / AES-KDF) decrypted 100% locally in your browser. Your master password is never sent to the WD.',
+      vault_path_lbl: 'Vault Path (/mnt/data/...)', vault_pass_lbl: 'Master Password', vault_pass2_lbl: 'Confirm Master Password',
+      vault_keyfile_lbl: 'Key File (optional .keyx / .key)', vault_unlock_btn: 'Unlock', vault_groups: 'Groups', vault_add_entry: '+ Add Entry',
+      vault_gen_title: 'Password Generator', vault_regen: 'Generate', vault_noamb: 'Exclude ambiguous (0O1lI)',
+      vault_dav_title: 'WebDAV Sync Endpoint (HTTPS)', vault_dav_hint: 'Built directly into korra-webd (0 extra RAM) with atomic writes & ETag conflict protection. Use your KorraOS admin credentials.',
+      vault_copy_url: 'Copy WebDAV URL', vault_apps_title: 'Recommended KeePass Clients',
+      vault_group_lbl: 'Group', vault_entry_title: 'Title', vault_entry_user: 'Username / Email', vault_entry_pass: 'Password',
+      vault_entry_url: 'URL', vault_entry_totp: '2FA TOTP Secret or otpauth:// URI (optional)', vault_entry_notes: 'Notes',
+      vault_name_lbl: 'Database Name', vault_create_btn: 'Create Vault',
+      dav_title: 'WebDAV File Server (/dav/)', dav_hint: 'RFC 4918 WebDAV over HTTPS for KeePassium, Strongbox, macOS Finder & FolderSync (0 extra RAM, atomic writes).',
+      dav_enable_lbl: 'Enable WebDAV (/dav/)', btn_dav_save: 'Save WebDAV Settings',
+      sync_title: 'Syncthing P2P Sync', sync_sub: 'Continuous P2P folder sync over LAN & Internet · Low-RAM & SSD-safe',
+      sync_tab_folders: 'Folders', sync_tab_devices: 'Devices & QR',
+      sync_enable: 'Enable & Start', sync_disable: 'Stop & Disable', sync_ram: 'RAM Usage', sync_peers: 'Peers Online',
+      sync_traffic: 'Traffic (↓ / ↑)', sync_mode: 'Network Mode', sync_dev_id: 'This Device ID (scan or paste on phone / PC)',
+      sync_copy: 'Copy', sync_qr: 'QR Code', sync_pending_title: 'Incoming Pairing Requests',
+      sync_folders_title: 'Synchronized Folders', sync_add_folder: '+ Add Folder',
+      sync_devices_title: 'Remote Devices', sync_add_device: '+ Add Device',
+      sync_cfg_title: 'Performance & SSD Protection',
+      sync_ssd_note: 'SQLite index is stored strictly on /mnt/data/.korra-syncthing and logs stay in RAM — internal flash is never worn down.',
+      sync_lan_only: 'LAN Only (disable Global Discovery & Internet Relays)',
+      sync_mem_lim: 'RAM Limit (GOMEMLIMIT)', sync_cpu_procs: 'CPU Threads (GOMAXPROCS)',
+      sync_rescan: 'Full Rescan Interval', sync_watch_delay: 'Watcher Batch Delay',
+      sync_max_recv: 'Max Download (KiB/s, 0=unlim)', sync_max_send: 'Max Upload (KiB/s, 0=unlim)',
+      sync_logs_title: 'Syncthing Logs (RAM)', sync_fld_label: 'Label', sync_fld_id: 'Folder ID (must match remote peer)',
+      sync_fld_path: 'Path on SSD (/mnt/data/...)', sync_fld_type: 'Sync Mode',
+      sync_fld_watch: 'Watch for Changes (inotify)', sync_fld_share: 'Share With Devices',
+      sync_dev_id_lbl: 'Remote Device ID', sync_dev_name: 'Device Name',
+      sync_dev_auto: 'Auto-accept folders shared by this device', btn_cancel: 'Cancel',
+      nav_network: 'Network', nav_import: 'SD / USB Import', nav_slsk: 'Soulseek P2P', nav_debrid: 'Debrid', nav_music: 'Music', nav_books: 'Books & OPDS', nav_system: 'System',
+      sys_tab_general: 'Power & Time', sys_tab_memory: 'Memory & ZRAM', sys_tab_services: 'SSH, SMB & WebDAV', sys_tab_security: 'Security & TLS', sys_tab_ota: 'Backup & OTA',
       theme_toggle: 'Theme', card_cpu: 'CPU & Load', card_ram: 'Memory (RAM)',
       card_storage: 'SSD Storage', card_power: 'Battery & Thermal', card_zram: 'ZRAM & Swap',
       card_net: 'Network I/O', btn_up: 'Up', btn_mkdir: 'New Folder', btn_upload: 'Upload', fm_show_hidden: 'Hidden', btn_cut: 'Cut', btn_copy: 'Copy', btn_paste: 'Paste', btn_rename: 'Rename', btn_info: 'Info', btn_download: 'Download', btn_delete: 'Delete', btn_open_tab: 'Open',
@@ -116,8 +148,40 @@
     },
     ru: {
       login_sub: 'Портативный NAS · WD My Passport Wireless SSD', sign_in: 'Войти',
-      nav_dashboard: 'Панель', nav_files: 'Файлы', nav_storage: 'Накопитель',
-      nav_network: 'Сеть', nav_import: 'Импорт SD / USB', nav_slsk: 'Soulseek P2P', nav_debrid: 'Debrid', nav_music: 'Музыка', nav_books: 'Книги и OPDS', nav_system: 'Система и ZRAM',
+      nav_dashboard: 'Панель', nav_files: 'Файлы', nav_sync: 'Синхронизация', nav_vault: 'Пароли', nav_storage: 'Накопитель',
+      vault_save: 'Сохранить базу', vault_lock: 'Заблокировать', vault_tab_vault: 'Хранилище KeePass', vault_tab_gen: 'Генератор', vault_tab_sync: 'WebDAV и клиенты',
+      vault_files_title: 'Базы KeePass (.kdbx)', vault_new: '+ Новая база', vault_unlock_title: 'Открыть базу (Zero-Knowledge)',
+      vault_zk_hint: 'KDBX 3.1 и 4.x (Argon2id / Argon2d / AES-KDF) расшифровываются на 100% локально в браузере. Мастер-пароль никогда не отправляется на WD.',
+      vault_path_lbl: 'Путь к базе (/mnt/data/...)', vault_pass_lbl: 'Мастер-пароль', vault_pass2_lbl: 'Подтвердите мастер-пароль',
+      vault_keyfile_lbl: 'Ключевой файл (опционально .keyx / .key)', vault_unlock_btn: 'Открыть', vault_groups: 'Группы', vault_add_entry: '+ Запись',
+      vault_gen_title: 'Генератор паролей', vault_regen: 'Сгенерировать', vault_noamb: 'Без похожих символов (0O1lI)',
+      vault_dav_title: 'Адрес WebDAV для синхронизации (HTTPS)', vault_dav_hint: 'Встроен прямо в korra-webd (0 лишней RAM) с атомарной записью и защитой конфликтов по ETag. Логин и пароль — от KorraOS (admin).',
+      vault_copy_url: 'Скопировать URL WebDAV', vault_apps_title: 'Рекомендуемые клиенты KeePass',
+      vault_group_lbl: 'Группа', vault_entry_title: 'Название', vault_entry_user: 'Логин / Email', vault_entry_pass: 'Пароль',
+      vault_entry_url: 'Сайт (URL)', vault_entry_totp: 'Секрет 2FA TOTP или otpauth:// (опционально)', vault_entry_notes: 'Заметки',
+      vault_name_lbl: 'Название базы', vault_create_btn: 'Создать базу',
+      dav_title: 'WebDAV Сервер (/dav/)', dav_hint: 'RFC 4918 WebDAV поверх HTTPS для KeePassium, Strongbox, macOS Finder и FolderSync (0 лишней RAM, атомарная запись).',
+      dav_enable_lbl: 'Включить WebDAV (/dav/)', btn_dav_save: 'Сохранить настройки WebDAV',
+      sync_title: 'Syncthing P2P Синхронизация', sync_sub: 'Непрерывная P2P синхронизация папок в LAN и через интернет · Low-RAM и защита SSD',
+      sync_tab_folders: 'Папки', sync_tab_devices: 'Устройства и QR',
+      sync_enable: 'Включить и запустить', sync_disable: 'Остановить и выключить', sync_ram: 'Память RAM', sync_peers: 'Устройств онлайн',
+      sync_traffic: 'Трафик (↓ / ↑)', sync_mode: 'Режим сети', sync_dev_id: 'ID этого устройства (отсканируйте или скопируйте на телефон / ПК)',
+      sync_copy: 'Копировать', sync_qr: 'QR-код', sync_pending_title: 'Входящие запросы на подключение',
+      sync_folders_title: 'Синхронизируемые папки', sync_add_folder: '+ Добавить папку',
+      sync_devices_title: 'Удалённые устройства', sync_add_device: '+ Добавить устройство',
+      sync_cfg_title: 'Производительность и защита диска',
+      sync_ssd_note: 'База SQLite хранится строго на /mnt/data/.korra-syncthing, а логи — в RAM, поэтому внутренняя флешка не изнашивается.',
+      sync_lan_only: 'Только локальная сеть (отключить Global Discovery и Internet Relays)',
+      sync_mem_lim: 'Лимит RAM (GOMEMLIMIT)', sync_cpu_procs: 'Потоки CPU (GOMAXPROCS)',
+      sync_rescan: 'Интервал полного скана', sync_watch_delay: 'Задержка Watcher (группировка)',
+      sync_max_recv: 'Лимит скачивания (КиБ/с, 0=без лимита)', sync_max_send: 'Лимит отдачи (КиБ/с, 0=без лимита)',
+      sync_logs_title: 'Логи Syncthing (RAM)', sync_fld_label: 'Название', sync_fld_id: 'ID папки (должен совпадать на удалённом устройстве)',
+      sync_fld_path: 'Путь на SSD (/mnt/data/...)', sync_fld_type: 'Режим синхронизации',
+      sync_fld_watch: 'Отслеживать изменения (inotify)', sync_fld_share: 'Общий доступ с устройствами',
+      sync_dev_id_lbl: 'ID удалённого устройства', sync_dev_name: 'Имя устройства',
+      sync_dev_auto: 'Автоматически принимать папки от этого устройства', btn_cancel: 'Отмена',
+      nav_network: 'Сеть', nav_import: 'Импорт SD / USB', nav_slsk: 'Soulseek P2P', nav_debrid: 'Debrid', nav_music: 'Музыка', nav_books: 'Книги и OPDS', nav_system: 'Система',
+      sys_tab_general: 'Питание и время', sys_tab_memory: 'Память и ZRAM', sys_tab_services: 'SSH, SMB и WebDAV', sys_tab_security: 'Безопасность и TLS', sys_tab_ota: 'Бэкап и OTA',
       theme_toggle: 'Тема', card_cpu: 'Процессор и нагрузка', card_ram: 'Оперативная память',
       card_storage: 'SSD Накопитель', card_power: 'Батарея и температура', card_zram: 'ZRAM и Swap',
       card_net: 'Сетевой трафик', btn_up: 'Наверх', btn_mkdir: 'Новая папка', btn_upload: 'Загрузить', fm_show_hidden: 'Скрытые', btn_cut: 'Вырезать', btn_copy: 'Копировать', btn_paste: 'Вставить', btn_rename: 'Переименовать', btn_info: 'Инфо', btn_download: 'Скачать', btn_delete: 'Удалить', btn_open_tab: 'Открыть',
@@ -577,6 +641,13 @@
 
   async function openFmPreview(e) {
     const path = fmEntryPath(e);
+    if (/\.kdbx$/i.test(e.name)) {
+      const btn = document.querySelector('#nav button[data-tab="vault"]');
+      if (btn) btn.click();
+      if ($('vault-path')) $('vault-path').value = path;
+      if ($('vault-pass')) $('vault-pass').focus();
+      return;
+    }
     const rawUrl = `/api/files/raw?path=${encodeURIComponent(path)}`;
     const dlUrl = `/api/files/download?path=${encodeURIComponent(path)}`;
     const isImg = FM_IMG_EXT.test(e.name);
@@ -917,6 +988,17 @@
       $(`tab-${tab}`).classList.add('active');
       $('page-title').textContent = btn.textContent;
       if (tab === 'files') loadFiles(curPath);
+      if (tab === 'sync') {
+        refreshSyncStatus(true); refreshSyncLogs();
+        startSyncAuto();
+      } else {
+        stopSyncAuto();
+      }
+      if (tab === 'vault') {
+        refreshVaultList();
+        renderVaultDavInfo();
+        runVaultGen();
+      }
       if (tab === 'storage') { refreshStorage(); refreshFsck(); }
       if (tab === 'network') refreshNetwork();
       if (tab === 'import') refreshImport();
@@ -938,7 +1020,7 @@
         else if (musicTab === 'tracks') loadMusicTracks(0);
       }
       if (tab === 'books') { refreshBooksStatus(); loadBooks(0); }
-      if (tab === 'system') { refreshMemory(); refreshServices(); refreshSsh(); refreshTls(); refreshSmb(); refreshTime(); }
+      if (tab === 'system') { refreshMemory(); refreshServices(); refreshSsh(); refreshTls(); refreshSmb(); refreshWebdav(); refreshTime(); }
     };
   });
 
@@ -1207,6 +1289,21 @@
   }
   async function refreshSmb() {
     try { renderSmb(await api('/api/system/smb')); } catch (_) {}
+  }
+  function renderWebdav(d) {
+    if (!d) return;
+    if ($('dav-en')) $('dav-en').checked = !!d.enabled;
+    if ($('dav-detail')) {
+      const url = `${location.origin}/dav/`;
+      fillKv($('dav-detail'), [
+        [tr('Status', 'Статус'), d.enabled ? tr('Enabled', 'Включён') : tr('Disabled', 'Отключён'), d.enabled ? 'ok-txt' : ''],
+        [tr('Endpoint', 'Адрес'), url],
+        [tr('Auth', 'Авторизация'), 'HTTP Basic (admin + KorraOS password)'],
+      ]);
+    }
+  }
+  async function refreshWebdav() {
+    try { renderWebdav(await api('/api/system/webdav')); } catch (_) {}
   }
 
   let slskSearchToken = 0;
@@ -3708,6 +3805,1070 @@
     });
     $('zram-msg').textContent = res.ok ? 'Saved & applied.' : `Failed: ${res.error || 'error'}`;
     refreshMemory();
+  };
+
+  // ---- Syncthing P2P Sync ----
+  const escHtml = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  let syncTimer = null;
+  let lastSyncData = null;
+
+  document.querySelectorAll('#sync-subtabs .subtab').forEach((btn) => {
+    btn.onclick = () => {
+      document.querySelectorAll('#sync-subtabs .subtab').forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('#tab-sync .subpanel').forEach((p) => p.classList.remove('active'));
+      btn.classList.add('active');
+      const k = btn.dataset.syncTab;
+      const pane = $(`sync-pane-${k}`);
+      if (pane) pane.classList.add('active');
+      if (k === 'logs') refreshSyncLogs();
+    };
+  });
+
+  document.querySelectorAll('#sys-subtabs .subtab').forEach((btn) => {
+    btn.onclick = () => {
+      document.querySelectorAll('#sys-subtabs .subtab').forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('#tab-system .subpanel').forEach((p) => p.classList.remove('active'));
+      btn.classList.add('active');
+      const k = btn.dataset.sysTab;
+      const pane = $(`sys-pane-${k}`);
+      if (pane) pane.classList.add('active');
+      if (k === 'general') { refreshServices(); refreshTime(); }
+      if (k === 'memory') refreshMemory();
+      if (k === 'services') { refreshSsh(); refreshSmb(); refreshWebdav(); }
+      if (k === 'security') refreshTls();
+    };
+  });
+
+  function stopSyncAuto() {
+    if (syncTimer) { clearInterval(syncTimer); syncTimer = null; }
+  }
+  function startSyncAuto() {
+    stopSyncAuto();
+    syncTimer = setInterval(() => {
+      if ($('tab-sync') && $('tab-sync').classList.contains('active')) refreshSyncStatus(false);
+    }, 5000);
+  }
+
+  // Self-contained ISO/IEC 18004 QR Code (Version 4-M Alphanumeric, 33x33) -> SVG
+  function makeQrSvg(text, px) {
+    const ALNUM = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:';
+    const s = String(text || '').toUpperCase();
+    for (let i = 0; i < s.length; i++) if (ALNUM.indexOf(s[i]) < 0) return '';
+    if (s.length > 90) return '';
+    const bits = [];
+    const pushBits = (val, n) => { for (let i = n - 1; i >= 0; i--) bits.push((val >> i) & 1); };
+    pushBits(0b0010, 4); // Alphanumeric
+    pushBits(s.length, 9);
+    for (let i = 0; i < s.length; i += 2) {
+      if (i + 1 < s.length) pushBits(ALNUM.indexOf(s[i]) * 45 + ALNUM.indexOf(s[i + 1]), 11);
+      else pushBits(ALNUM.indexOf(s[i]), 6);
+    }
+    const maxBits = 64 * 8;
+    for (let i = 0; i < 4 && bits.length < maxBits; i++) bits.push(0);
+    while (bits.length % 8) bits.push(0);
+    const data = [];
+    for (let i = 0; i < bits.length; i += 8) {
+      let b = 0;
+      for (let j = 0; j < 8; j++) b = (b << 1) | bits[i + j];
+      data.push(b);
+    }
+    const pads = [0xEC, 0x11];
+    for (let p = 0; data.length < 64; p ^= 1) data.push(pads[p]);
+
+    // GF(256) with primitive poly 0x11D
+    const exp = new Uint8Array(512), log = new Uint8Array(256);
+    for (let x = 1, i = 0; i < 255; i++) {
+      exp[i] = x; log[x] = i;
+      x = (x << 1) ^ (x & 0x80 ? 0x11D : 0);
+    }
+    for (let i = 255; i < 512; i++) exp[i] = exp[i - 255];
+    const gfMul = (a, b) => (a && b) ? exp[log[a] + log[b]] : 0;
+    let gen = [1];
+    for (let i = 0; i < 18; i++) {
+      const ng = new Array(gen.length + 1).fill(0);
+      const factor = exp[i];
+      for (let j = 0; j < gen.length; j++) {
+        ng[j] ^= gen[j];
+        ng[j + 1] ^= gfMul(gen[j], factor);
+      }
+      gen = ng;
+    }
+    const rsEc = (block) => {
+      const rem = new Array(18).fill(0);
+      for (const byte of block) {
+        const f = byte ^ rem.shift();
+        rem.push(0);
+        if (f) for (let j = 0; j < 18; j++) rem[j] ^= gfMul(gen[j + 1], f);
+      }
+      return rem;
+    };
+    const b0 = data.slice(0, 32), b1 = data.slice(32, 64);
+    const e0 = rsEc(b0), e1 = rsEc(b1);
+    const codewords = [];
+    for (let i = 0; i < 32; i++) { codewords.push(b0[i], b1[i]); }
+    for (let i = 0; i < 18; i++) { codewords.push(e0[i], e1[i]); }
+    const stream = [];
+    for (const cw of codewords) for (let i = 7; i >= 0; i--) stream.push((cw >> i) & 1);
+    for (let i = 0; i < 7; i++) stream.push(0); // 7 remainder bits for v4
+
+    const N = 33;
+    const mat = Array.from({ length: N }, () => new Int8Array(N)); // 0=empty, 1=dark, -1=light
+    const res = Array.from({ length: N }, () => new Uint8Array(N));
+    const setF = (r, c, dark) => { if (r >= 0 && r < N && c >= 0 && c < N) { mat[r][c] = dark ? 1 : -1; res[r][c] = 1; } };
+    const finder = (r0, c0) => {
+      for (let r = -1; r <= 7; r++) for (let c = -1; c <= 7; c++) {
+        const inside = r >= 0 && r <= 6 && c >= 0 && c <= 6;
+        const dark = inside && (r === 0 || r === 6 || c === 0 || c === 6 || (r >= 2 && r <= 4 && c >= 2 && c <= 4));
+        setF(r0 + r, c0 + c, dark);
+      }
+    };
+    finder(0, 0); finder(0, N - 7); finder(N - 7, 0);
+    // Alignment pattern centered at (26, 26)
+    for (let r = -2; r <= 2; r++) for (let c = -2; c <= 2; c++) {
+      setF(26 + r, 26 + c, Math.max(Math.abs(r), Math.abs(c)) !== 1);
+    }
+    // Timing patterns
+    for (let i = 8; i < N - 8; i++) { setF(6, i, i % 2 === 0); setF(i, 6, i % 2 === 0); }
+    // Dark module & reserve format areas
+    setF(25, 8, true);
+    for (let i = 0; i < 9; i++) {
+      if (!res[8][i]) res[8][i] = 1;
+      if (!res[i][8]) res[i][8] = 1;
+    }
+    for (let i = 0; i < 8; i++) {
+      if (!res[8][N - 1 - i]) res[8][N - 1 - i] = 1;
+      if (!res[N - 1 - i][8]) res[N - 1 - i][8] = 1;
+    }
+    // Place data bits + mask 0 ((r + c) % 2 === 0)
+    let bi = 0;
+    for (let col = N - 1; col > 0; col -= 2) {
+      if (col === 6) col--;
+      const up = ((N - 1 - col) >> 1) % 2 === 0;
+      for (let i = 0; i < N; i++) {
+        const r = up ? (N - 1 - i) : i;
+        for (let dx = 0; dx < 2; dx++) {
+          const c = col - dx;
+          if (!res[r][c]) {
+            let bit = bi < stream.length ? stream[bi++] : 0;
+            if ((r + c) % 2 === 0) bit ^= 1;
+            mat[r][c] = bit ? 1 : -1;
+          }
+        }
+      }
+    }
+    // Format info for ECC-M (00) + mask 0 (000) -> 0x5412 = 101010000010010 (MSB first)
+    const fmt = 0x5412;
+    const fbit = (i) => ((fmt >> (14 - i)) & 1) === 1;
+    const f1 = [[8,0],[8,1],[8,2],[8,3],[8,4],[8,5],[8,7],[8,8],[7,8],[5,8],[4,8],[3,8],[2,8],[1,8],[0,8]];
+    const f2 = [[N-1,8],[N-2,8],[N-3,8],[N-4,8],[N-5,8],[N-6,8],[N-7,8],[8,N-8],[8,N-7],[8,N-6],[8,N-5],[8,N-4],[8,N-3],[8,N-2],[8,N-1]];
+    for (let i = 0; i < 15; i++) {
+      const d = fbit(i) ? 1 : -1;
+      mat[f1[i][0]][f1[i][1]] = d;
+      mat[f2[i][0]][f2[i][1]] = d;
+    }
+    const q = 3, sz = N + q * 2;
+    let dPath = '';
+    for (let r = 0; r < N; r++) {
+      for (let c = 0; c < N; c++) {
+        if (mat[r][c] === 1) dPath += `M${c + q},${r + q}h1v1h-1z`;
+      }
+    }
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${sz} ${sz}" width="${px || 156}" height="${px || 156}" shape-rendering="crispEdges"><rect width="${sz}" height="${sz}" fill="#fff"/><path d="${dPath}" fill="#000"/></svg>`;
+  }
+
+  function renderSync(st, fillForm) {
+    lastSyncData = st;
+    const badge = $('sync-badge');
+    const toggleBtn = $('sync-toggle');
+    const running = !!st.running;
+    const apiReady = !!st.api_ready;
+    const enabled = !!st.enabled;
+    const cfg = st.config || {};
+
+    if (!st.installed) {
+      badge.textContent = tr('Not Installed', 'Не установлен');
+      badge.style.color = '#ef4444';
+    } else if (running && apiReady) {
+      badge.textContent = tr('Running', 'Работает');
+      badge.style.color = '#22c55e';
+    } else if (running) {
+      badge.textContent = tr('Starting...', 'Запуск...');
+      badge.style.color = '#f59e0b';
+    } else {
+      badge.textContent = tr('Stopped', 'Остановлен');
+      badge.style.color = 'var(--muted)';
+    }
+    toggleBtn.textContent = enabled ? tr('Stop & Disable', 'Остановить и выключить') : tr('Enable & Start', 'Включить и запустить');
+    toggleBtn.className = enabled ? 'btn danger sm' : 'btn primary sm';
+
+    const rssMb = st.rss_kb ? (st.rss_kb / 1024).toFixed(1) : '0.0';
+    $('sync-val-ram').textContent = running ? `${rssMb} MiB / ${cfg.mem_limit_mib || 96} MiB` : '0 MiB';
+
+    const myId = (st.system && st.system.myID) || '';
+    const conns = (st.connections && st.connections.connections) || {};
+    const total = (st.connections && st.connections.total) || {};
+    const remoteDevs = (st.devices || []).filter((d) => d.deviceID && d.deviceID !== myId);
+    const onlineCnt = remoteDevs.filter((d) => conns[d.deviceID] && conns[d.deviceID].connected).length;
+    $('sync-val-peers').textContent = running ? `${onlineCnt}/${remoteDevs.length} ${tr('peers', 'пиров')}` : '0 ' + tr('peers', 'пиров');
+    $('sync-val-traffic').textContent = running
+      ? `↓ ${fmtBytes(total.inBytesTotal || 0)} · ↑ ${fmtBytes(total.outBytesTotal || 0)}`
+      : '↓ 0 B · ↑ 0 B';
+    $('sync-val-mode').textContent = cfg.lan_only
+      ? tr('LAN Only', 'Только LAN')
+      : tr('Internet P2P + LAN', 'Интернет P2P + LAN');
+    const bF = $('sync-badge-folders'), bD = $('sync-badge-devices');
+    if (bF) bF.textContent = (st.folders && st.folders.length) ? String(st.folders.length) : '';
+    if (bD) bD.textContent = remoteDevs.length ? String(remoteDevs.length) : '';
+
+    if (myId) {
+      $('sync-id-box').classList.remove('hidden');
+      $('sync-my-id').textContent = myId;
+      if (!$('sync-qr-wrap').classList.contains('hidden')) {
+        $('sync-qr-wrap').innerHTML = makeQrSvg(myId, 152);
+      }
+    } else {
+      $('sync-id-box').classList.add('hidden');
+    }
+
+    if (fillForm) {
+      $('sync-lan-only').checked = !!cfg.lan_only;
+      $('sync-mem-lim').value = String(cfg.mem_limit_mib || 96);
+      $('sync-cpu-procs').value = String(cfg.cpu_procs || 1);
+      $('sync-rescan').value = String(cfg.rescan_interval_s || 21600);
+      $('sync-watch-delay').value = String(cfg.watcher_delay_s || 30);
+      $('sync-max-recv').value = String(cfg.max_recv_kibs || 0);
+      $('sync-max-send').value = String(cfg.max_send_kibs || 0);
+    }
+
+    // Pending devices & folders
+    const pDevs = st.pending_devices || {};
+    const pFlds = st.pending_folders || {};
+    const pWrap = $('sync-pending-list');
+    pWrap.textContent = '';
+    let pCount = 0;
+    Object.entries(pDevs).forEach(([did, info]) => {
+      pCount++;
+      const row = document.createElement('div'); row.className = 'sync-item';
+      const main = document.createElement('div'); main.className = 'sync-item-main';
+      main.innerHTML = `<div class="sync-item-title">${escHtml(info.name || tr('New Device', 'Новое устройство'))} <span class="sync-badge warn">${tr('Device Request', 'Запрос устройства')}</span></div><div class="sync-item-meta">${escHtml(did)} · ${escHtml(info.address || '')}</div>`;
+      const acts = document.createElement('div'); acts.className = 'fm-row-acts';
+      const bAcc = document.createElement('button'); bAcc.className = 'btn primary sm'; bAcc.textContent = tr('Accept', 'Принять');
+      bAcc.onclick = async () => {
+        await api('/api/sync/device', { method: 'POST', body: JSON.stringify({ action: 'add', device_id: did, name: info.name || did.slice(0, 7) }) });
+        refreshSyncStatus(false);
+      };
+      const bDis = document.createElement('button'); bDis.className = 'btn sm'; bDis.textContent = tr('Dismiss', 'Отклонить');
+      bDis.onclick = async () => {
+        await api('/api/sync/device', { method: 'POST', body: JSON.stringify({ action: 'dismiss_pending', device_id: did }) });
+        refreshSyncStatus(false);
+      };
+      acts.append(bAcc, bDis);
+      row.append(main, acts);
+      pWrap.appendChild(row);
+    });
+    Object.entries(pFlds).forEach(([fid, info]) => {
+      const offeredBy = info.offeredBy || {};
+      Object.entries(offeredBy).forEach(([did, offer]) => {
+        pCount++;
+        const lbl = offer.label || fid;
+        const devObj = remoteDevs.find((d) => d.deviceID === did);
+        const devName = (devObj && devObj.name) || did.slice(0, 7);
+        const row = document.createElement('div'); row.className = 'sync-item';
+        const main = document.createElement('div'); main.className = 'sync-item-main';
+        main.innerHTML = `<div class="sync-item-title">${escHtml(lbl)} <span class="sync-badge warn">${tr('Shared Folder', 'Общая папка')}</span></div><div class="sync-item-meta">ID: ${escHtml(fid)} · ${tr('from', 'от')} ${escHtml(devName)}</div>`;
+        const acts = document.createElement('div'); acts.className = 'fm-row-acts';
+        const bAcc = document.createElement('button'); bAcc.className = 'btn primary sm'; bAcc.textContent = tr('Add Folder', 'Добавить папку');
+        bAcc.onclick = () => openSyncFolderModal({
+          mode: 'add', id: fid, label: lbl,
+          path: '/mnt/data/Sync/' + lbl.replace(/[^A-Za-z0-9._ -]/g, '_'),
+          type: 'sendreceive', fsWatcherEnabled: true,
+          rescanIntervalS: cfg.rescan_interval_s || 21600,
+          devices: [{ deviceID: did }]
+        });
+        const bDis = document.createElement('button'); bDis.className = 'btn sm'; bDis.textContent = tr('Dismiss', 'Отклонить');
+        bDis.onclick = async () => {
+          await api('/api/sync/folder', { method: 'POST', body: JSON.stringify({ action: 'dismiss_pending', id: fid, device_id: did }) });
+          refreshSyncStatus(false);
+        };
+        acts.append(bAcc, bDis);
+        row.append(main, acts);
+        pWrap.appendChild(row);
+      });
+    });
+    $('sync-pending-card').classList.toggle('hidden', pCount === 0);
+
+    // Folders list
+    const fWrap = $('sync-folders-list');
+    fWrap.textContent = '';
+    const folders = st.folders || [];
+    const fstats = st.folder_stats || {};
+    if (!running || !apiReady) {
+      fWrap.textContent = enabled
+        ? tr('Waiting for Syncthing daemon to start...', 'Ожидание запуска Syncthing...')
+        : tr('Syncthing is disabled. Click "Enable & Start" above to begin.', 'Syncthing выключен. Нажмите «Включить и запустить» выше.');
+    } else if (!folders.length) {
+      fWrap.textContent = tr('No folders configured yet. Click "+ Add Folder" to sync a folder on /mnt/data.', 'Папки ещё не добавлены. Нажмите «+ Добавить папку», чтобы синхронизировать папку на /mnt/data.');
+    } else {
+      folders.forEach((f) => {
+        const fs = fstats[f.id] || {};
+        const state = f.paused ? 'paused' : (fs.state || 'unknown');
+        const stateCls = state === 'idle' ? 'ok' : (state === 'error' ? 'err' : 'warn');
+        const pct = (fs.globalBytes > 0 && fs.needBytes > 0)
+          ? Math.max(0, Math.min(99, Math.round(((fs.globalBytes - fs.needBytes) / fs.globalBytes) * 100)))
+          : (state === 'idle' ? 100 : 0);
+        const typeLbl = f.type === 'receiveonly' ? tr('Receive Only', 'Только приём')
+          : (f.type === 'sendonly' ? tr('Send Only', 'Только отправка') : tr('Send & Receive', 'Двусторонняя'));
+        const sharedNames = (f.devices || []).filter((d) => d.deviceID !== myId).map((d) => {
+          const dev = remoteDevs.find((x) => x.deviceID === d.deviceID);
+          return (dev && dev.name) || d.deviceID.slice(0, 7);
+        });
+        const row = document.createElement('div'); row.className = 'sync-item';
+        const main = document.createElement('div'); main.className = 'sync-item-main';
+        const stateLabel = state === 'idle' ? tr('Up to Date', 'Синхронизировано')
+          : (state === 'syncing' ? `${tr('Syncing', 'Синхронизация')} ${pct}%` : state);
+        main.innerHTML = `<div class="sync-item-title">${escHtml(f.label || f.id)} <span class="sync-badge ${stateCls}">${escHtml(stateLabel)}</span> <span class="sync-badge">${escHtml(typeLbl)}</span></div>`
+          + `<div class="sync-item-meta">${escHtml(f.path)} · ID: ${escHtml(f.id)} · ${fs.localFiles || 0}/${fs.globalFiles || 0} ${tr('files', 'файлов')} (${fmtBytes(fs.localBytes || 0)})`
+          + (sharedNames.length ? ` · ${tr('Peers', 'Устройства')}: ${escHtml(sharedNames.join(', '))}` : '')
+          + (fs.error ? `<br><span style="color:#ef4444">${escHtml(fs.error)}</span>` : '')
+          + `</div>`
+          + (state === 'syncing' ? `<div class="bar" style="margin-top:6px"><div class="fill accent" style="width:${pct}%"></div></div>` : '');
+        const acts = document.createElement('div'); acts.className = 'fm-row-acts';
+        const mkBtn = (txt, title, cls, fn) => {
+          const b = document.createElement('button');
+          b.type = 'button'; b.className = 'btn sm' + (cls ? ' ' + cls : '');
+          b.textContent = txt; b.title = title; b.onclick = fn;
+          return b;
+        };
+        acts.append(
+          mkBtn('↻', tr('Rescan', 'Пересканировать'), '', async () => {
+            await api('/api/sync/folder', { method: 'POST', body: JSON.stringify({ action: 'rescan', id: f.id }) });
+            refreshSyncStatus(false);
+          }),
+          mkBtn(f.paused ? '▶' : '⏸', f.paused ? tr('Resume', 'Возобновить') : tr('Pause', 'Пауза'), '', async () => {
+            await api('/api/sync/folder', { method: 'POST', body: JSON.stringify({ action: f.paused ? 'resume' : 'pause', id: f.id }) });
+            refreshSyncStatus(false);
+          }),
+          mkBtn('.stignore', tr('Ignore Patterns', 'Исключения (.stignore)'), '', () => openSyncIgnoreModal(f)),
+          mkBtn('✎', tr('Edit', 'Изменить'), '', () => openSyncFolderModal({ ...f, mode: 'update' })),
+          mkBtn('✕', tr('Remove from Sync', 'Удалить из синхронизации'), 'danger', async () => {
+            if (!confirm(tr(`Remove folder "${f.label || f.id}" from Syncthing? (Files on SSD will NOT be deleted)`, `Убрать папку «${f.label || f.id}» из Syncthing? (Файлы на SSD НЕ будут удалены)`))) return;
+            await api('/api/sync/folder', { method: 'POST', body: JSON.stringify({ action: 'remove', id: f.id }) });
+            refreshSyncStatus(false);
+          })
+        );
+        row.append(main, acts);
+        fWrap.appendChild(row);
+      });
+    }
+
+    // Remote devices list
+    const dWrap = $('sync-devices-list');
+    dWrap.textContent = '';
+    if (!running || !apiReady) {
+      dWrap.textContent = '—';
+    } else if (!remoteDevs.length) {
+      dWrap.textContent = tr('No remote devices added yet. Scan the QR code above on your phone or click "+ Add Device".', 'Удалённые устройства не добавлены. Отсканируйте QR-код выше с телефона или нажмите «+ Добавить устройство».');
+    } else {
+      remoteDevs.forEach((d) => {
+        const cn = conns[d.deviceID] || {};
+        const online = !!cn.connected;
+        const stCls = d.paused ? 'warn' : (online ? 'ok' : '');
+        const stTxt = d.paused ? tr('Paused', 'Пауза')
+          : (online ? `${tr('Connected', 'Подключено')} (${cn.type || 'P2P'})` : tr('Disconnected', 'Не в сети'));
+        const row = document.createElement('div'); row.className = 'sync-item';
+        const main = document.createElement('div'); main.className = 'sync-item-main';
+        main.innerHTML = `<div class="sync-item-title">${escHtml(d.name || d.deviceID.slice(0, 7))} <span class="sync-badge ${stCls}">${escHtml(stTxt)}</span></div>`
+          + `<div class="sync-item-meta">${escHtml(d.deviceID)}`
+          + (cn.address ? ` · ${escHtml(cn.address)}` : '')
+          + ` · ↓ ${fmtBytes(cn.inBytesTotal || 0)} ↑ ${fmtBytes(cn.outBytesTotal || 0)}</div>`;
+        const acts = document.createElement('div'); acts.className = 'fm-row-acts';
+        const bPause = document.createElement('button'); bPause.type = 'button'; bPause.className = 'btn sm';
+        bPause.textContent = d.paused ? '▶' : '⏸';
+        bPause.title = d.paused ? tr('Resume', 'Возобновить') : tr('Pause', 'Пауза');
+        bPause.onclick = async () => {
+          await api('/api/sync/device', { method: 'POST', body: JSON.stringify({ action: d.paused ? 'resume' : 'pause', device_id: d.deviceID }) });
+          refreshSyncStatus(false);
+        };
+        const bDel = document.createElement('button'); bDel.type = 'button'; bDel.className = 'btn danger sm';
+        bDel.textContent = '✕'; bDel.title = tr('Remove Device', 'Удалить устройство');
+        bDel.onclick = async () => {
+          if (!confirm(tr(`Remove device "${d.name || d.deviceID}"?`, `Удалить устройство «${d.name || d.deviceID}»?`))) return;
+          await api('/api/sync/device', { method: 'POST', body: JSON.stringify({ action: 'remove', device_id: d.deviceID }) });
+          refreshSyncStatus(false);
+        };
+        acts.append(bPause, bDel);
+        row.append(main, acts);
+        dWrap.appendChild(row);
+      });
+    }
+  }
+
+  async function refreshSyncStatus(fillForm) {
+    try {
+      const st = await api('/api/sync/status');
+      if (st && st.ok) renderSync(st, fillForm);
+    } catch (e) {
+      $('sync-msg').textContent = String(e.message || e);
+    }
+  }
+
+  async function refreshSyncLogs() {
+    try {
+      const r = await api('/api/sync/logs');
+      $('sync-logs-pre').textContent = (r && r.lines && r.lines.length) ? r.lines.join('\n') : tr('No logs yet.', 'Логов пока нет.');
+    } catch (_) {}
+  }
+
+  function openSyncFolderModal(f) {
+    const mode = f ? (f.mode || 'update') : 'add';
+    const cfg = (lastSyncData && lastSyncData.config) || {};
+    const myId = (lastSyncData && lastSyncData.system && lastSyncData.system.myID) || '';
+    const remoteDevs = ((lastSyncData && lastSyncData.devices) || []).filter((d) => d.deviceID !== myId);
+    const chosen = new Set(((f && f.devices) || []).map((d) => d.deviceID));
+
+    $('sync-fld-mode').value = mode;
+    $('sync-fld-mtitle').textContent = mode === 'add' ? tr('Add Sync Folder', 'Добавить папку синхронизации') : tr('Edit Sync Folder', 'Изменить папку синхронизации');
+    $('sync-fld-label').value = (f && f.label) || '';
+    $('sync-fld-id').value = (f && f.id) || '';
+    $('sync-fld-id').readOnly = (mode === 'update');
+    $('sync-fld-path').value = (f && f.path) || '/mnt/data/Sync/';
+    $('sync-fld-type').value = (f && f.type) || 'sendreceive';
+    $('sync-fld-watch').checked = f ? (f.fsWatcherEnabled !== false) : true;
+    $('sync-fld-rescan').value = String((f && f.rescanIntervalS) || cfg.rescan_interval_s || 21600);
+    $('sync-fld-err').classList.add('hidden');
+
+    const dl = $('sync-fld-devs');
+    dl.textContent = '';
+    if (!remoteDevs.length) {
+      dl.innerHTML = `<span class="muted" style="font-size:12px">${tr('No remote devices yet (you can share later).', 'Удалённых устройств пока нет (можно расшарить позже).')}</span>`;
+    } else {
+      remoteDevs.forEach((d) => {
+        const lbl = document.createElement('label'); lbl.className = 'row';
+        const cb = document.createElement('input'); cb.type = 'checkbox'; cb.value = d.deviceID;
+        cb.checked = chosen.has(d.deviceID);
+        const sp = document.createElement('span'); sp.textContent = `${d.name || d.deviceID.slice(0, 7)} (${d.deviceID.slice(0, 7)}…)`;
+        lbl.append(cb, sp);
+        dl.appendChild(lbl);
+      });
+    }
+    $('sync-fld-modal').classList.remove('hidden');
+  }
+
+  async function openSyncIgnoreModal(f) {
+    $('sync-ign-fid').value = f.id;
+    $('sync-ign-title').textContent = `.stignore — ${f.label || f.id}`;
+    $('sync-ign-text').value = '';
+    $('sync-ign-err').classList.add('hidden');
+    $('sync-ign-modal').classList.remove('hidden');
+    try {
+      const r = await api('/api/sync/ignores?folder=' + encodeURIComponent(f.id));
+      if (r && r.ok && r.data && Array.isArray(r.data.ignore)) {
+        $('sync-ign-text').value = r.data.ignore.join('\n');
+      }
+    } catch (e) {
+      $('sync-ign-err').textContent = String(e.message || e);
+      $('sync-ign-err').classList.remove('hidden');
+    }
+  }
+
+  $('sync-fld-label').oninput = () => {
+    if ($('sync-fld-mode').value !== 'add') return;
+    const raw = $('sync-fld-label').value.trim();
+    const slug = raw.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+    if (!$('sync-fld-id').dataset.touched && slug) $('sync-fld-id').value = slug;
+    if (!$('sync-fld-path').dataset.touched && raw) $('sync-fld-path').value = '/mnt/data/Sync/' + raw.replace(/[^A-Za-z0-9._ -]/g, '_');
+  };
+  $('sync-fld-id').oninput = () => { $('sync-fld-id').dataset.touched = '1'; };
+  $('sync-fld-path').oninput = () => { $('sync-fld-path').dataset.touched = '1'; };
+
+  $('sync-toggle').onclick = async () => {
+    const nextEn = !(lastSyncData && lastSyncData.enabled);
+    $('sync-msg').textContent = nextEn ? tr('Starting Syncthing...', 'Запуск Syncthing...') : tr('Stopping Syncthing...', 'Остановка Syncthing...');
+    const r = await api('/api/sync/config', { method: 'POST', body: JSON.stringify({ enabled: nextEn }) });
+    if (r && r.ok) {
+      $('sync-msg').textContent = '';
+      renderSync(r, true);
+      if (nextEn) setTimeout(() => { refreshSyncStatus(false); refreshSyncLogs(); }, 2500);
+    } else {
+      $('sync-msg').textContent = tr('Failed: ', 'Ошибка: ') + ((r && r.error) || 'error');
+    }
+  };
+  $('sync-refresh').onclick = () => { refreshSyncStatus(false); refreshSyncLogs(); };
+  $('sync-logs-refresh').onclick = refreshSyncLogs;
+  $('sync-copy-id').onclick = async () => {
+    const id = $('sync-my-id').textContent;
+    if (navigator.clipboard) await navigator.clipboard.writeText(id).catch(() => {});
+    $('sync-msg').textContent = tr('Device ID copied!', 'ID устройства скопирован!');
+    setTimeout(() => { $('sync-msg').textContent = ''; }, 2000);
+  };
+  $('sync-qr-btn').onclick = () => {
+    const wrap = $('sync-qr-wrap');
+    const show = wrap.classList.contains('hidden');
+    wrap.classList.toggle('hidden', !show);
+    if (show) wrap.innerHTML = makeQrSvg($('sync-my-id').textContent, 152);
+  };
+
+  $('sync-cfg-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    $('sync-cfg-msg').textContent = tr('Applying...', 'Применение...');
+    const r = await api('/api/sync/config', {
+      method: 'POST',
+      body: JSON.stringify({
+        lan_only: $('sync-lan-only').checked,
+        mem_limit_mib: Number($('sync-mem-lim').value),
+        cpu_procs: Number($('sync-cpu-procs').value),
+        rescan_interval_s: Number($('sync-rescan').value),
+        watcher_delay_s: Number($('sync-watch-delay').value),
+        max_recv_kibs: Number($('sync-max-recv').value),
+        max_send_kibs: Number($('sync-max-send').value)
+      })
+    });
+    $('sync-cfg-msg').textContent = (r && r.ok) ? tr('Saved & applied.', 'Сохранено и применено.') : (tr('Failed: ', 'Ошибка: ') + ((r && r.error) || 'error'));
+    if (r && r.ok) renderSync(r, false);
+  };
+
+  $('sync-add-folder').onclick = () => {
+    delete $('sync-fld-id').dataset.touched;
+    delete $('sync-fld-path').dataset.touched;
+    openSyncFolderModal(null);
+  };
+  $('sync-fld-mclose').onclick = $('sync-fld-mcancel').onclick = () => $('sync-fld-modal').classList.add('hidden');
+  $('sync-fld-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const devIds = Array.from($('sync-fld-devs').querySelectorAll('input:checked')).map((c) => c.value);
+    const r = await api('/api/sync/folder', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: $('sync-fld-mode').value,
+        id: $('sync-fld-id').value.trim(),
+        label: $('sync-fld-label').value.trim(),
+        path: $('sync-fld-path').value.trim(),
+        type: $('sync-fld-type').value,
+        fs_watcher: $('sync-fld-watch').checked,
+        rescan_interval_s: Number($('sync-fld-rescan').value),
+        device_ids: devIds
+      })
+    });
+    if (r && r.ok) {
+      $('sync-fld-modal').classList.add('hidden');
+      refreshSyncStatus(false);
+    } else {
+      $('sync-fld-err').textContent = (r && r.error) || 'error';
+      $('sync-fld-err').classList.remove('hidden');
+    }
+  };
+
+  $('sync-add-device').onclick = () => {
+    $('sync-dev-id').value = '';
+    $('sync-dev-name').value = '';
+    $('sync-dev-auto').checked = false;
+    $('sync-dev-err').classList.add('hidden');
+    $('sync-dev-modal').classList.remove('hidden');
+  };
+  $('sync-dev-mclose').onclick = $('sync-dev-mcancel').onclick = () => $('sync-dev-modal').classList.add('hidden');
+  $('sync-dev-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const r = await api('/api/sync/device', {
+      method: 'POST',
+      body: JSON.stringify({
+        action: 'add',
+        device_id: $('sync-dev-id').value.trim(),
+        name: $('sync-dev-name').value.trim(),
+        auto_accept: $('sync-dev-auto').checked
+      })
+    });
+    if (r && r.ok) {
+      $('sync-dev-modal').classList.add('hidden');
+      refreshSyncStatus(false);
+    } else {
+      $('sync-dev-err').textContent = (r && r.error) || 'error';
+      $('sync-dev-err').classList.remove('hidden');
+    }
+  };
+
+  $('sync-ign-mclose').onclick = $('sync-ign-mcancel').onclick = () => $('sync-ign-modal').classList.add('hidden');
+  $('sync-ign-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const r = await api('/api/sync/ignores', {
+      method: 'POST',
+      body: JSON.stringify({ folder: $('sync-ign-fid').value, text: $('sync-ign-text').value })
+    });
+    if (r && r.ok) $('sync-ign-modal').classList.add('hidden');
+    else {
+      $('sync-ign-err').textContent = (r && r.error) || 'error';
+      $('sync-ign-err').classList.remove('hidden');
+    }
+  };
+
+  // ---- WebDAV Settings (System tab) ----
+  if ($('dav-form')) {
+    $('dav-form').onsubmit = async (ev) => {
+      ev.preventDefault();
+      $('dav-msg').textContent = tr('Saving...', 'Сохранение...');
+      const r = await api('/api/system/webdav', { method: 'POST', body: JSON.stringify({ enabled: $('dav-en').checked ? 1 : 0 }) });
+      if (r && r.ok) {
+        renderWebdav(r);
+        $('dav-msg').textContent = tr('Saved.', 'Сохранено.');
+      } else {
+        $('dav-msg').textContent = tr('Failed: ', 'Ошибка: ') + ((r && r.error) || 'error');
+      }
+    };
+  }
+
+  // ---- Zero-Knowledge KeePass Vault (.kdbx) + Generator + WebDAV ----
+  let kdbxLoaded = null;
+  function loadKdbx() {
+    if (window.KorraKdbx) return Promise.resolve(window.KorraKdbx);
+    if (kdbxLoaded) return kdbxLoaded;
+    kdbxLoaded = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = '/kdbx.js';
+      s.onload = () => window.KorraKdbx ? resolve(window.KorraKdbx) : reject(new Error('kdbx.js load failed'));
+      s.onerror = () => reject(new Error('Failed to load /kdbx.js'));
+      document.head.appendChild(s);
+    });
+    return kdbxLoaded;
+  }
+
+  let vaultState = {
+    open: false, path: '', etag: '', password: '', keyFile: null,
+    data: null, dirty: false, groupUuid: '__all__',
+    lockAt: 0, timer: null
+  };
+
+  document.querySelectorAll('#vault-subtabs .subtab').forEach((btn) => {
+    btn.onclick = () => {
+      document.querySelectorAll('#vault-subtabs .subtab').forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('#tab-vault .subpanel').forEach((p) => p.classList.remove('active'));
+      btn.classList.add('active');
+      const k = btn.dataset.vaultTab;
+      const pane = $(`vault-pane-${k}`);
+      if (pane) pane.classList.add('active');
+      if (k === 'gen') runVaultGen();
+      if (k === 'sync') renderVaultDavInfo();
+    };
+  });
+
+  function touchVaultActivity() {
+    if (vaultState.open) vaultState.lockAt = Date.now() + 5 * 60 * 1000;
+  }
+
+  function lockVault(msg) {
+    vaultState.open = false;
+    vaultState.password = '';
+    vaultState.keyFile = null;
+    vaultState.data = null;
+    vaultState.dirty = false;
+    vaultState.etag = '';
+    if (vaultState.timer) { clearInterval(vaultState.timer); vaultState.timer = null; }
+    $('vault-pass').value = '';
+    $('vault-keyfile').value = '';
+    $('vault-locked-view').classList.remove('hidden');
+    $('vault-unlocked-view').classList.add('hidden');
+    $('vault-btn-save').classList.add('hidden');
+    $('vault-btn-lock').classList.add('hidden');
+    $('vault-pill-timer').classList.add('hidden');
+    $('vault-pill-state').textContent = tr('Locked', 'Заблокировано');
+    $('vault-pill-state').style.color = 'var(--muted)';
+    $('vault-pill-count').textContent = '0 ' + tr('entries', 'записей');
+    if (msg) $('vault-msg').textContent = msg;
+  }
+
+  function updateVaultHeader() {
+    const st = vaultState;
+    $('vault-pill-state').textContent = st.open
+      ? (st.dirty ? tr('Unlocked · Unsaved*', 'Открыто · Не сохранено*') : tr('Unlocked', 'Открыто'))
+      : tr('Locked', 'Заблокировано');
+    $('vault-pill-state').style.color = st.open ? (st.dirty ? '#f59e0b' : '#22c55e') : 'var(--muted)';
+    $('vault-pill-file').textContent = st.path || tr('No vault', 'Нет базы');
+    const n = (st.data && st.data.entries) ? st.data.entries.length : 0;
+    $('vault-pill-count').textContent = `${n} ${tr('entries', 'записей')}`;
+    $('vault-btn-save').classList.toggle('hidden', !st.open);
+    $('vault-btn-lock').classList.toggle('hidden', !st.open);
+    $('vault-pill-timer').classList.toggle('hidden', !st.open);
+  }
+
+  async function refreshVaultList() {
+    try {
+      const r = await api('/api/vault/list');
+      const wrap = $('vault-list');
+      wrap.textContent = '';
+      if (!r || !r.ok || !r.vaults || !r.vaults.length) {
+        wrap.textContent = tr('No .kdbx databases found on /mnt/data. Click "+ New Vault" or sync one via Syncthing / WebDAV.',
+          'Базы .kdbx на /mnt/data не найдены. Нажмите «+ Новая база» или синхронизируйте существующую через Syncthing / WebDAV.');
+        return;
+      }
+      r.vaults.forEach((v) => {
+        const row = document.createElement('div'); row.className = 'sync-item';
+        const main = document.createElement('div'); main.className = 'sync-item-main';
+        main.innerHTML = `<div class="sync-item-title">🔐 ${escHtml(v.name)}</div><div class="sync-item-meta">${escHtml(v.path)} · ${fmtBytes(v.size)}</div>`;
+        const b = document.createElement('button'); b.type = 'button'; b.className = 'btn sm primary';
+        b.textContent = tr('Select', 'Выбрать');
+        b.onclick = () => { $('vault-path').value = v.path; $('vault-pass').focus(); };
+        row.append(main, b);
+        wrap.appendChild(row);
+      });
+      if (!$('vault-path').value && r.vaults[0]) $('vault-path').value = r.vaults[0].path;
+    } catch (_) {}
+  }
+
+  function renderVaultDavInfo() {
+    const base = `${location.origin}/dav/`;
+    const mdns = 'https://korraos.local/dav/';
+    const wrap = $('vault-dav-detail');
+    if (!wrap) return;
+    const rows = [
+      [tr('WebDAV URL (current)', 'URL WebDAV (текущий)'), base, true],
+      [tr('WebDAV URL (mDNS)', 'URL WebDAV (mDNS)'), mdns, true],
+      [tr('Username', 'Логин'), 'admin', true],
+      [tr('Password', 'Пароль'), tr('Your KorraOS admin password', 'Ваш пароль администратора KorraOS'), false],
+      [tr('Recommended Vault Path', 'Рекомендуемый путь базы'), '/dav/Sync/Passwords/vault.kdbx', true],
+    ];
+    wrap.innerHTML = rows.map(([k, v, isCode]) =>
+      `<div class="vault-sync-item"><span class="lbl">${escHtml(k)}</span>${isCode ? `<code>${escHtml(v)}</code>` : `<span class="val">${escHtml(v)}</span>`}</div>`
+    ).join('');
+  }
+
+  function renderVaultGroups() {
+    const wrap = $('vault-groups-list');
+    wrap.textContent = '';
+    const ents = (vaultState.data && vaultState.data.entries) || [];
+    const groups = (vaultState.data && vaultState.data.groups) || [];
+    const mkBtn = (uuid, label, cnt, depth) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'vault-grp-btn' + (vaultState.groupUuid === uuid ? ' active' : '');
+      b.style.paddingLeft = (9 + depth * 12) + 'px';
+      b.innerHTML = `<span>${escHtml(label)}</span><span class="muted">${cnt}</span>`;
+      b.onclick = () => { vaultState.groupUuid = uuid; touchVaultActivity(); renderVaultGroups(); renderVaultEntries(); };
+      wrap.appendChild(b);
+    };
+    mkBtn('__all__', tr('All Entries', 'Все записи'), ents.length, 0);
+    groups.forEach((g) => {
+      const cnt = ents.filter((e) => e.groupUuid === g.uuid).length;
+      mkBtn(g.uuid, g.name, cnt, g.depth || 0);
+    });
+  }
+
+  function copySecret(val, label) {
+    touchVaultActivity();
+    if (navigator.clipboard) navigator.clipboard.writeText(val).catch(() => {});
+    $('vault-msg').textContent = tr(`${label} copied!`, `${label} скопировано!`);
+    setTimeout(() => { if ($('vault-msg').textContent.includes(label)) $('vault-msg').textContent = ''; }, 2500);
+  }
+
+  async function renderVaultEntries() {
+    const wrap = $('vault-entries-list');
+    wrap.textContent = '';
+    if (!vaultState.open || !vaultState.data) return;
+    const q = ($('vault-search').value || '').trim().toLowerCase();
+    const groupsById = new Map(vaultState.data.groups.map((g) => [g.uuid, g.name]));
+    const list = vaultState.data.entries.filter((e) => {
+      if (vaultState.groupUuid !== '__all__' && e.groupUuid !== vaultState.groupUuid) return false;
+      if (!q) return true;
+      return (e.title || '').toLowerCase().includes(q)
+        || (e.username || '').toLowerCase().includes(q)
+        || (e.url || '').toLowerCase().includes(q)
+        || (e.notes || '').toLowerCase().includes(q)
+        || (e.tags || '').toLowerCase().includes(q);
+    });
+    if (!list.length) {
+      wrap.textContent = tr('No matching entries.', 'Записи не найдены.');
+      return;
+    }
+    const K = await loadKdbx();
+    for (const e of list) {
+      const row = document.createElement('div'); row.className = 'sync-item';
+      const main = document.createElement('div'); main.className = 'sync-item-main';
+      const gname = groupsById.get(e.groupUuid) || '';
+      const urlHtml = e.url && /^https?:\/\//i.test(e.url)
+        ? ` · <a href="${escHtml(e.url)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">${escHtml(e.url.replace(/^https?:\/\//i, '').slice(0, 42))}</a>`
+        : (e.url ? ` · ${escHtml(e.url)}` : '');
+      main.innerHTML = `<div class="sync-item-title">${escHtml(e.title)} ${gname ? `<span class="sync-badge">${escHtml(gname)}</span>` : ''}</div>`
+        + `<div class="sync-item-meta">${escHtml(e.username || '—')}${urlHtml}</div>`;
+
+      const acts = document.createElement('div'); acts.className = 'fm-row-acts';
+      if (e.totp) {
+        const tp = await K.totp(e.totp).catch(() => null);
+        if (tp) {
+          const tb = document.createElement('button');
+          tb.type = 'button'; tb.className = 'vault-totp-pill';
+          tb.dataset.totpSpec = e.totp;
+          tb.textContent = `${tp.code.slice(0, 3)} ${tp.code.slice(3)} (${tp.remaining}s)`;
+          tb.title = tr('Click to copy 2FA code', 'Нажмите, чтобы скопировать 2FA код');
+          tb.onclick = () => copySecret(tp.code, '2FA');
+          acts.appendChild(tb);
+        }
+      }
+      const mkB = (txt, title, cls, fn) => {
+        const b = document.createElement('button');
+        b.type = 'button'; b.className = 'btn sm' + (cls ? ' ' + cls : '');
+        b.textContent = txt; b.title = title; b.onclick = fn;
+        return b;
+      };
+      if (e.username) acts.appendChild(mkB('👤', tr('Copy Username', 'Копировать логин'), '', () => copySecret(e.username, tr('Username', 'Логин'))));
+      if (e.password) acts.appendChild(mkB('🔑', tr('Copy Password', 'Копировать пароль'), '', () => copySecret(e.password, tr('Password', 'Пароль'))));
+      acts.appendChild(mkB('✎', tr('Edit', 'Изменить'), '', () => openVaultEntryModal(e)));
+      acts.appendChild(mkB('✕', tr('Delete', 'Удалить'), 'danger', () => {
+        if (!confirm(tr(`Delete "${e.title}"?`, `Удалить запись «${e.title}»?`))) return;
+        vaultState.data.entries = vaultState.data.entries.filter((x) => x.uuid !== e.uuid);
+        vaultState.dirty = true;
+        touchVaultActivity();
+        updateVaultHeader(); renderVaultGroups(); renderVaultEntries();
+      }));
+      row.append(main, acts);
+      wrap.appendChild(row);
+    }
+  }
+
+  function startVaultTicker() {
+    if (vaultState.timer) clearInterval(vaultState.timer);
+    vaultState.timer = setInterval(async () => {
+      if (!vaultState.open) return;
+      const remMs = vaultState.lockAt - Date.now();
+      if (remMs <= 0) {
+        lockVault(tr('Vault auto-locked after 5 minutes of inactivity.', 'База автоматически заблокирована после 5 минут бездействия.'));
+        return;
+      }
+      const sec = Math.ceil(remMs / 1000);
+      $('vault-pill-timer').textContent = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
+      // Refresh visible TOTP pills every second
+      const pills = document.querySelectorAll('.vault-totp-pill[data-totp-spec]');
+      if (pills.length && window.KorraKdbx) {
+        for (const p of pills) {
+          const tp = await window.KorraKdbx.totp(p.dataset.totpSpec).catch(() => null);
+          if (tp) {
+            p.textContent = `${tp.code.slice(0, 3)} ${tp.code.slice(3)} (${tp.remaining}s)`;
+            p.onclick = () => copySecret(tp.code, '2FA');
+          }
+        }
+      }
+    }, 1000);
+  }
+
+  function davUrlForRel(rel) {
+    const clean = rel.startsWith('/') ? rel : ('/' + rel);
+    return '/dav' + clean.split('/').map((seg) => encodeURIComponent(seg)).join('/');
+  }
+
+  $('vault-unlock-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const rel = $('vault-path').value.trim();
+    const pw = $('vault-pass').value;
+    const kfInput = $('vault-keyfile');
+    let kfBytes = null;
+    if (kfInput.files && kfInput.files[0]) {
+      kfBytes = new Uint8Array(await kfInput.files[0].arrayBuffer());
+    }
+    $('vault-unlock-btn').disabled = true;
+    $('vault-unlock-msg').textContent = tr('Decrypting locally (Argon2)...', 'Расшифровка локально (Argon2)...');
+    try {
+      const K = await loadKdbx();
+      const resp = await fetch(davUrlForRel(rel), { credentials: 'same-origin' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status} (${rel})`);
+      const etag = resp.headers.get('ETag') || '';
+      const buf = await resp.arrayBuffer();
+      const data = await K.open(buf, pw, kfBytes);
+      vaultState.open = true;
+      vaultState.path = rel.startsWith('/') ? rel : ('/' + rel);
+      vaultState.etag = etag;
+      vaultState.password = pw;
+      vaultState.keyFile = kfBytes;
+      vaultState.data = data;
+      vaultState.dirty = false;
+      vaultState.groupUuid = '__all__';
+      touchVaultActivity();
+      $('vault-pass').value = '';
+      $('vault-unlock-msg').textContent = '';
+      $('vault-msg').textContent = `${data.dbName} · KDBX ${data.version}`;
+      $('vault-locked-view').classList.add('hidden');
+      $('vault-unlocked-view').classList.remove('hidden');
+      updateVaultHeader(); renderVaultGroups(); renderVaultEntries(); startVaultTicker();
+    } catch (e) {
+      $('vault-unlock-msg').textContent = String(e.message || e);
+    } finally {
+      $('vault-unlock-btn').disabled = false;
+    }
+  };
+
+  async function saveActiveVault(forceOverwrite) {
+    if (!vaultState.open || !vaultState.data) return;
+    $('vault-btn-save').disabled = true;
+    $('vault-msg').textContent = tr('Encrypting & saving atomically...', 'Шифрование и атомарное сохранение...');
+    try {
+      const K = await loadKdbx();
+      const blob = await K.save(vaultState.data, vaultState.password, vaultState.keyFile);
+      const headers = { 'Content-Type': 'application/octet-stream' };
+      if (vaultState.etag && !forceOverwrite) headers['If-Match'] = vaultState.etag;
+      const resp = await fetch(davUrlForRel(vaultState.path), {
+        method: 'PUT', credentials: 'same-origin', headers, body: blob
+      });
+      if (resp.status === 412) {
+        if (confirm(tr('This vault was modified on another device (ETag conflict). Overwrite anyway?',
+            'База была изменена с другого устройства (конфликт ETag). Перезаписать принудительно?'))) {
+          return await saveActiveVault(true);
+        }
+        $('vault-msg').textContent = tr('Save cancelled (conflict).', 'Сохранение отменено (конфликт).');
+        return;
+      }
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      vaultState.etag = resp.headers.get('ETag') || '';
+      vaultState.dirty = false;
+      touchVaultActivity();
+      updateVaultHeader();
+      $('vault-msg').textContent = tr('Vault saved & encrypted (KDBX 4.0 Argon2id).', 'База сохранена и зашифрована (KDBX 4.0 Argon2id).');
+    } catch (e) {
+      $('vault-msg').textContent = tr('Save failed: ', 'Ошибка сохранения: ') + String(e.message || e);
+    } finally {
+      $('vault-btn-save').disabled = false;
+    }
+  }
+
+  $('vault-btn-save').onclick = () => saveActiveVault(false);
+  $('vault-btn-lock').onclick = () => lockVault(tr('Vault locked.', 'База заблокирована.'));
+  $('vault-btn-refresh').onclick = () => { if (!vaultState.open) refreshVaultList(); else renderVaultEntries(); };
+  $('vault-search').oninput = () => { touchVaultActivity(); renderVaultEntries(); };
+
+  function openVaultEntryModal(e) {
+    touchVaultActivity();
+    const sel = $('ve-group');
+    sel.textContent = '';
+    (vaultState.data.groups || []).forEach((g) => {
+      const opt = document.createElement('option');
+      opt.value = g.uuid; opt.textContent = '  '.repeat(g.depth || 0) + g.name;
+      sel.appendChild(opt);
+    });
+    const defGrp = (vaultState.groupUuid !== '__all__') ? vaultState.groupUuid
+      : ((vaultState.data.groups[1] && vaultState.data.groups[1].uuid) || vaultState.data.groups[0].uuid);
+    $('ve-mtitle').textContent = e ? tr('Edit Entry', 'Изменить запись') : tr('New Entry', 'Новая запись');
+    $('ve-uuid').value = e ? e.uuid : '';
+    sel.value = (e && e.groupUuid) ? e.groupUuid : defGrp;
+    $('ve-title').value = e ? e.title : '';
+    $('ve-user').value = e ? e.username : '';
+    $('ve-pass').value = e ? e.password : '';
+    $('ve-pass').type = 'password';
+    $('ve-url').value = e ? e.url : '';
+    $('ve-totp').value = e ? e.totp : '';
+    $('ve-notes').value = e ? e.notes : '';
+    $('vault-entry-modal').classList.remove('hidden');
+  }
+
+  $('vault-add-entry').onclick = () => openVaultEntryModal(null);
+  $('ve-mclose').onclick = $('ve-mcancel').onclick = () => $('vault-entry-modal').classList.add('hidden');
+  $('ve-pass-eye').onclick = () => { $('ve-pass').type = ($('ve-pass').type === 'password') ? 'text' : 'password'; };
+  $('ve-pass-gen').onclick = async () => {
+    const K = await loadKdbx();
+    $('ve-pass').value = K.generatePassword({ length: 20, upper: true, lower: true, digits: true, symbols: true }).password;
+    $('ve-pass').type = 'text';
+  };
+  $('vault-entry-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const K = await loadKdbx();
+    const uuid = $('ve-uuid').value || K.newUuid();
+    const rec = {
+      uuid,
+      groupUuid: $('ve-group').value,
+      title: $('ve-title').value.trim(),
+      username: $('ve-user').value.trim(),
+      password: $('ve-pass').value,
+      url: $('ve-url').value.trim(),
+      totp: $('ve-totp').value.trim(),
+      notes: $('ve-notes').value,
+      mtime: new Date().toISOString().replace(/\.\d+Z$/, 'Z')
+    };
+    const idx = vaultState.data.entries.findIndex((x) => x.uuid === uuid);
+    if (idx >= 0) vaultState.data.entries[idx] = { ...vaultState.data.entries[idx], ...rec };
+    else vaultState.data.entries.unshift(rec);
+    vaultState.dirty = true;
+    touchVaultActivity();
+    $('vault-entry-modal').classList.add('hidden');
+    updateVaultHeader(); renderVaultGroups(); renderVaultEntries();
+  };
+
+  $('vault-btn-new').onclick = () => {
+    $('vn-pass1').value = ''; $('vn-pass2').value = '';
+    $('vn-err').classList.add('hidden');
+    $('vault-new-modal').classList.remove('hidden');
+  };
+  $('vn-mclose').onclick = $('vn-mcancel').onclick = () => $('vault-new-modal').classList.add('hidden');
+  $('vault-new-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const p1 = $('vn-pass1').value, p2 = $('vn-pass2').value;
+    if (p1 !== p2) {
+      $('vn-err').textContent = tr('Passwords do not match', 'Пароли не совпадают');
+      $('vn-err').classList.remove('hidden');
+      return;
+    }
+    let rel = $('vn-path').value.trim();
+    if (!rel.startsWith('/')) rel = '/' + rel;
+    if (!/\.kdbx$/i.test(rel)) rel += '.kdbx';
+    const name = $('vn-name').value.trim() || 'My Passwords';
+    $('vn-err').classList.add('hidden');
+    try {
+      const K = await loadKdbx();
+      // Ensure parent directories exist via MKCOL
+      const parts = rel.split('/').filter(Boolean);
+      for (let i = 1; i < parts.length; i++) {
+        const dirRel = '/' + parts.slice(0, i).join('/');
+        await fetch(davUrlForRel(dirRel), { method: 'MKCOL', credentials: 'same-origin' }).catch(() => {});
+      }
+      const empty = K.createEmptyVault(name);
+      const blob = await K.save(empty, p1, null);
+      const resp = await fetch(davUrlForRel(rel), {
+        method: 'PUT', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/octet-stream', 'If-None-Match': '*' },
+        body: blob
+      });
+      if (resp.status === 412) throw new Error(tr('File already exists at this path', 'Файл по этому пути уже существует'));
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      $('vault-new-modal').classList.add('hidden');
+      $('vault-path').value = rel;
+      // Unlock newly created vault immediately
+      vaultState.open = true; vaultState.path = rel;
+      vaultState.etag = resp.headers.get('ETag') || '';
+      vaultState.password = p1; vaultState.keyFile = null;
+      vaultState.data = empty; vaultState.dirty = false; vaultState.groupUuid = '__all__';
+      touchVaultActivity();
+      $('vault-locked-view').classList.add('hidden');
+      $('vault-unlocked-view').classList.remove('hidden');
+      $('vault-msg').textContent = tr('New KDBX 4.0 vault created!', 'Новая база KDBX 4.0 создана!');
+      updateVaultHeader(); renderVaultGroups(); renderVaultEntries(); startVaultTicker();
+    } catch (e) {
+      $('vn-err').textContent = String(e.message || e);
+      $('vn-err').classList.remove('hidden');
+    }
+  };
+
+  async function runVaultGen() {
+    try {
+      const K = await loadKdbx();
+      const len = Number($('vgen-len').value) || 20;
+      $('vgen-len-lbl').textContent = `${tr('Length', 'Длина')}: ${len}`;
+      const r = K.generatePassword({
+        length: len, upper: $('vgen-up').checked, lower: $('vgen-lo').checked,
+        digits: $('vgen-num').checked, symbols: $('vgen-sym').checked, noAmbiguous: $('vgen-noamb').checked
+      });
+      $('vgen-out').textContent = r.password;
+      $('vgen-entropy').textContent = `${tr('Entropy', 'Энтропия')}: ~${r.entropy} ${tr('bits', 'бит')}`;
+    } catch (_) {}
+  }
+  ['vgen-len','vgen-up','vgen-lo','vgen-num','vgen-sym','vgen-noamb'].forEach((id) => {
+    if ($(id)) $(id).oninput = runVaultGen;
+  });
+  if ($('vgen-regen')) $('vgen-regen').onclick = runVaultGen;
+  if ($('vgen-copy')) $('vgen-copy').onclick = () => {
+    const val = $('vgen-out').textContent;
+    if (navigator.clipboard) navigator.clipboard.writeText(val).catch(() => {});
+    const btn = $('vgen-copy');
+    btn.textContent = tr('✓ Copied', '✓ Скопировано');
+    setTimeout(() => { btn.textContent = tr('Copy', 'Копировать'); }, 1500);
+  };
+  if ($('vault-dav-copy')) $('vault-dav-copy').onclick = () => {
+    const url = `${location.origin}/dav/`;
+    if (navigator.clipboard) navigator.clipboard.writeText(url).catch(() => {});
+    const btn = $('vault-dav-copy');
+    btn.textContent = tr('✓ Copied', '✓ Скопировано');
+    setTimeout(() => { btn.textContent = tr('Copy WebDAV URL', 'Скопировать URL WebDAV'); }, 1500);
   };
 
   $('btn-reboot').onclick = async () => {

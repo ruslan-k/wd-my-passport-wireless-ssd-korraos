@@ -43,6 +43,7 @@
 #endif
 #include "korra_books.h"
 #include "korra_music.h"
+#include "korra_syncthing.h"
 
 #define MAX_REQ_HDR   16384
 #define IO_BUF_SZ     65536
@@ -733,14 +734,15 @@ static bool is_pidfile_alive(const char *pidfile) {
 static void handle_services(int fd) {
     char out[512];
     snprintf(out, sizeof(out),
-        "{\"korra_hwd\":%s,\"korra_webd\":true,\"dropbear\":%s,\"hostapd\":%s,\"dnsmasq\":%s,\"smbd\":%s,\"korra_slskd\":%s,\"korra_mdnsd\":%s}",
+        "{\"korra_hwd\":%s,\"korra_webd\":true,\"dropbear\":%s,\"hostapd\":%s,\"dnsmasq\":%s,\"smbd\":%s,\"korra_slskd\":%s,\"korra_mdnsd\":%s,\"syncthing\":%s}",
         is_pidfile_alive("/run/korra-hwd.pid") ? "true" : "false",
         is_pidfile_alive("/var/run/dropbear.pid") || is_pidfile_alive("/run/dropbear.pid") ? "true" : "false",
         is_pidfile_alive("/run/hostapd-5g.pid") || is_pidfile_alive("/run/hostapd-2g.pid") || is_pidfile_alive("/run/hostapd.pid") ? "true" : "false",
         is_pidfile_alive("/run/dnsmasq.pid") ? "true" : "false",
         is_pidfile_alive("/run/samba/smbd.pid") || is_pidfile_alive("/var/run/smbd.pid") ? "true" : "false",
         is_pidfile_alive("/run/korra-slskd.pid") ? "true" : "false",
-        is_pidfile_alive("/run/korra-mdnsd.pid") ? "true" : "false");
+        is_pidfile_alive("/run/korra-mdnsd.pid") ? "true" : "false",
+        is_pidfile_alive("/run/korra-syncthing.pid") ? "true" : "false");
     send_json(fd, 200, "OK", out);
 }
 
@@ -816,6 +818,68 @@ static void handle_smb_set(int fd, const char *body) {
         return;
     }
     handle_smb_status(fd);
+}
+
+static bool webdav_load_enabled(void) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/services.conf", g_cfg_dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return true;
+    bool en = true;
+    char line[128];
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "ENABLE_WEBDAV=0", 15) == 0) en = false;
+        else if (strncmp(line, "ENABLE_WEBDAV=1", 15) == 0) en = true;
+    }
+    fclose(f);
+    return en;
+}
+
+static bool webdav_save_enabled(bool enabled) {
+    char path[PATH_MAX], tmp[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/services.conf", g_cfg_dir);
+    snprintf(tmp, sizeof(tmp), "%s/.services.conf.tmp", g_cfg_dir);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    FILE *orig = fopen(path, "r");
+    bool ok = true;
+    if (orig) {
+        char line[256];
+        while (fgets(line, sizeof(line), orig)) {
+            if (strncmp(line, "ENABLE_WEBDAV=", 14) == 0) continue;
+            size_t len = strlen(line);
+            if (len > 0 && write_all(fd, line, len) != (ssize_t)len) { ok = false; break; }
+        }
+        fclose(orig);
+    }
+    const char *s = enabled ? "ENABLE_WEBDAV=1\n" : "ENABLE_WEBDAV=0\n";
+    if (ok && write_all(fd, s, strlen(s)) != (ssize_t)strlen(s)) ok = false;
+    (void)fsync(fd);
+    close(fd);
+    if (!ok || rename(tmp, path) != 0) { unlink(tmp); return false; }
+    chmod(path, 0600);
+    return true;
+}
+
+static void handle_webdav_status(int fd) {
+    char out[256];
+    snprintf(out, sizeof(out),
+        "{\"ok\":true,\"enabled\":%s,\"path\":\"/dav/\",\"auth\":\"basic\"}",
+        webdav_load_enabled() ? "true" : "false");
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_webdav_set(int fd, const char *body) {
+    long en = 1;
+    if (!json_get_int(body, "enabled", &en)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_enabled\"}");
+        return;
+    }
+    if (!webdav_save_enabled(en != 0)) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
+        return;
+    }
+    handle_webdav_status(fd);
 }
 
 static void handle_ssh_set(int fd, const char *body) {
@@ -1917,10 +1981,10 @@ static void handle_system_backup(int fd) {
     fchmod(tfd, 0600);
     close(tfd);
 
-    /* Exclude private host keys, TLS private keys, Soulseek/Debrid/Music credentials, password hashes, Samba secret DB, and OTA staging */
+    /* Exclude private host keys, TLS private keys, Syncthing/Soulseek/Debrid/Music credentials, password hashes, Samba secret DB, and OTA staging */
     char *argv[] = {
         "/bin/sh", "-c",
-        "umask 077; tar -cf - -C \"$1\" --exclude=ota --exclude=tls --exclude=slsk --exclude=debrid --exclude=music --exclude=books/kosync_users.conf --exclude=dropbear --exclude=samba --exclude=auth.hash --exclude=.auth.hash.tmp --exclude=msg.sock . 2>/dev/null | gzip -c > \"$2\"",
+        "umask 077; tar -cf - -C \"$1\" --exclude=ota --exclude=tls --exclude=syncthing --exclude=slsk --exclude=debrid --exclude=music --exclude=books/kosync_users.conf --exclude=dropbear --exclude=samba --exclude=auth.hash --exclude=.auth.hash.tmp --exclude=msg.sock . 2>/dev/null | gzip -c > \"$2\"",
         "_", g_cfg_dir, tmp, NULL
     };
     char dummy[64];
@@ -4188,6 +4252,565 @@ static void handle_music_lookup(int fd, const char *body) {
     free(buf);
 }
 
+/* ---- KeePass Vault Discovery (/api/vault/list) & RFC 4918 WebDAV (/dav/...) ---- */
+
+static void dav_make_etag(const struct stat *st, char *out, size_t osz) {
+    snprintf(out, osz, "\"%llx-%llx-%llx\"",
+             (unsigned long long)st->st_ino,
+             (unsigned long long)st->st_size,
+             (unsigned long long)st->st_mtime);
+}
+
+static void dav_http_date(time_t t, char *out, size_t osz) {
+    struct tm tm;
+    gmtime_r(&t, &tm);
+    strftime(out, osz, "%a, %d %b %Y %H:%M:%S GMT", &tm);
+}
+
+static void dav_encode_href(const char *rel, bool is_dir, char *out, size_t osz) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t w = (size_t)snprintf(out, osz, "/dav");
+    if (!rel || !rel[0] || strcmp(rel, "/") == 0) {
+        if (w + 2 < osz) { out[w++] = '/'; out[w] = '\0'; }
+        return;
+    }
+    const unsigned char *p = (const unsigned char *)rel;
+    if (*p != '/' && w + 2 < osz) out[w++] = '/';
+    for (; *p && w + 5 < osz; p++) {
+        if (*p == '/' || isalnum(*p) || *p == '-' || *p == '_' || *p == '.' || *p == '~') {
+            out[w++] = (char)*p;
+        } else {
+            out[w++] = '%';
+            out[w++] = hex[*p >> 4];
+            out[w++] = hex[*p & 0x0F];
+        }
+    }
+    if (is_dir && w > 0 && out[w - 1] != '/' && w + 2 < osz) out[w++] = '/';
+    out[w] = '\0';
+}
+
+static bool dav_is_forbidden_rel(const char *rel) {
+    if (!rel) return true;
+    const char *p = rel;
+    while (*p == '/') p++;
+    if (strncmp(p, ".korra-syncthing", 16) == 0 && (p[16] == '\0' || p[16] == '/'))
+        return true;
+    if (strstr(p, "/.korra-syncthing") != NULL) return true;
+    if (strstr(p, ".korra-dav-tmp-") != NULL) return true;
+    return false;
+}
+
+typedef struct {
+    char  *buf;
+    size_t len;
+    size_t cap;
+    int    count;
+    time_t deadline;
+} vault_scan_t;
+
+static void vault_scan_dir(vault_scan_t *vs, const char *abs_dir, const char *rel_dir, int depth) {
+    if (depth > 6 || vs->count >= 64 || time(NULL) > vs->deadline) return;
+    DIR *d = opendir(abs_dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && vs->count < 64 && time(NULL) <= vs->deadline) {
+        if (de->d_name[0] == '.') continue; /* skip hidden dirs/files */
+        char abs_ch[PATH_MAX], rel_ch[PATH_MAX];
+        int an = snprintf(abs_ch, sizeof(abs_ch), "%s/%s", abs_dir, de->d_name);
+        int rn = (rel_dir[0] == '/' && rel_dir[1] == '\0')
+            ? snprintf(rel_ch, sizeof(rel_ch), "/%s", de->d_name)
+            : snprintf(rel_ch, sizeof(rel_ch), "%s/%s", rel_dir, de->d_name);
+        if (an <= 0 || (size_t)an >= sizeof(abs_ch) || rn <= 0 || (size_t)rn >= sizeof(rel_ch)) continue;
+        struct stat st;
+        if (lstat(abs_ch, &st) != 0 || S_ISLNK(st.st_mode)) continue;
+        if (S_ISDIR(st.st_mode)) {
+            vault_scan_dir(vs, abs_ch, rel_ch, depth + 1);
+        } else if (S_ISREG(st.st_mode)) {
+            const char *dot = strrchr(de->d_name, '.');
+            if (dot && strcasecmp(dot, ".kdbx") == 0) {
+                char ep[PATH_MAX * 2], en[NAME_MAX * 2], etag[96];
+                json_escape(rel_ch, ep, sizeof(ep));
+                json_escape(de->d_name, en, sizeof(en));
+                dav_make_etag(&st, etag, sizeof(etag));
+                char eet[128];
+                json_escape(etag, eet, sizeof(eet));
+                if (vs->len + 1024 >= vs->cap) {
+                    size_t ncap = vs->cap * 2;
+                    char *nb = realloc(vs->buf, ncap);
+                    if (!nb) break;
+                    vs->buf = nb; vs->cap = ncap;
+                }
+                vs->len += (size_t)snprintf(vs->buf + vs->len, vs->cap - vs->len,
+                    "%s{\"path\":\"%s\",\"name\":\"%s\",\"size\":%lld,\"mtime\":%lld,\"etag\":\"%s\"}",
+                    vs->count ? "," : "", ep, en, (long long)st.st_size, (long long)st.st_mtime, eet);
+                vs->count++;
+            }
+        }
+    }
+    closedir(d);
+}
+
+static void handle_vault_list(int fd) {
+    vault_scan_t vs;
+    vs.cap = 16384;
+    vs.buf = malloc(vs.cap);
+    if (!vs.buf) { send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    vs.count = 0;
+    vs.deadline = time(NULL) + 2;
+    vs.len = (size_t)snprintf(vs.buf, vs.cap, "{\"ok\":true,\"webdav_enabled\":%s,\"vaults\":[",
+                              webdav_load_enabled() ? "true" : "false");
+    char root_real[PATH_MAX];
+    if (realpath(g_data_root, root_real)) {
+        vault_scan_dir(&vs, root_real, "/", 0);
+    }
+    vs.len += (size_t)snprintf(vs.buf + vs.len, vs.cap - vs.len, "]}");
+    send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, vs.buf, vs.len);
+    free(vs.buf);
+}
+
+static void dav_append_xml_entry(char **bufp, size_t *lenp, size_t *capp,
+                                 const char *rel, const char *name, const struct stat *st) {
+    bool is_dir = S_ISDIR(st->st_mode);
+    char href[PATH_MAX * 2], href_xml[PATH_MAX * 2], name_xml[NAME_MAX * 2];
+    char date_s[64], etag[96];
+    dav_encode_href(rel, is_dir, href, sizeof(href));
+    korra_xml_escape(href, href_xml, sizeof(href_xml));
+    korra_xml_escape(name && name[0] ? name : "korraos", name_xml, sizeof(name_xml));
+    dav_http_date(st->st_mtime, date_s, sizeof(date_s));
+    dav_make_etag(st, etag, sizeof(etag));
+
+    if (*lenp + 2048 >= *capp) {
+        size_t ncap = (*capp) * 2;
+        if (ncap > 4 * 1024 * 1024) return;
+        char *nb = realloc(*bufp, ncap);
+        if (!nb) return;
+        *bufp = nb; *capp = ncap;
+    }
+    if (is_dir) {
+        *lenp += (size_t)snprintf(*bufp + *lenp, *capp - *lenp,
+            "<D:response><D:href>%s</D:href><D:propstat><D:prop>"
+            "<D:displayname>%s</D:displayname>"
+            "<D:resourcetype><D:collection/></D:resourcetype>"
+            "<D:getlastmodified>%s</D:getlastmodified>"
+            "<D:getetag>%s</D:getetag>"
+            "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+            href_xml, name_xml, date_s, etag);
+    } else {
+        const char *dot = strrchr(name ? name : "", '.');
+        const char *ct = (dot && strcasecmp(dot, ".kdbx") == 0)
+            ? "application/octet-stream"
+            : safe_preview_mime(name ? name : "");
+        *lenp += (size_t)snprintf(*bufp + *lenp, *capp - *lenp,
+            "<D:response><D:href>%s</D:href><D:propstat><D:prop>"
+            "<D:displayname>%s</D:displayname>"
+            "<D:resourcetype/>"
+            "<D:getcontentlength>%lld</D:getcontentlength>"
+            "<D:getcontenttype>%s</D:getcontenttype>"
+            "<D:getlastmodified>%s</D:getlastmodified>"
+            "<D:getetag>%s</D:getetag>"
+            "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
+            href_xml, name_xml, (long long)st->st_size, ct, date_s, etag);
+    }
+}
+
+static bool dav_parse_dest_rel(const char *hdrs, char *out_rel, size_t osz) {
+    char dest[PATH_MAX] = "";
+    if (!extract_header_val(hdrs, "Destination", dest, sizeof(dest))) return false;
+    const char *p = dest;
+    if (strncasecmp(p, "http://", 7) == 0) p += 7;
+    else if (strncasecmp(p, "https://", 8) == 0) p += 8;
+    if (p != dest) {
+        p = strchr(p, '/');
+        if (!p) return false;
+    }
+    if (strcmp(p, "/dav") == 0) { snprintf(out_rel, osz, "/"); return true; }
+    if (strncmp(p, "/dav/", 5) != 0) return false;
+    char raw[PATH_MAX];
+    snprintf(raw, sizeof(raw), "%s", p + 4);
+    char *q = strchr(raw, '?');
+    if (q) *q = '\0';
+    return url_decode(raw, out_rel, osz);
+}
+
+static void handle_webdav(int cfd, const char *method, const char *target, const char *hdrs,
+                          const uint8_t *body_init, size_t body_init_len, int64_t content_len,
+                          uint32_t peer_ip) {
+    if (!webdav_load_enabled()) {
+        send_http(cfd, 503, "Service Unavailable", "text/plain", NULL, "WebDAV disabled\n", 16);
+        return;
+    }
+
+    bool rate_limited = false;
+    if (!check_basic_or_cookie_auth(hdrs, peer_ip, &rate_limited)) {
+        if (rate_limited) {
+            send_http(cfd, 429, "Too Many Requests", "text/plain", "Retry-After: 60\r\n", "Too Many Requests\n", 18);
+        } else {
+            send_http(cfd, 401, "Unauthorized", "text/plain",
+                      "WWW-Authenticate: Basic realm=\"KorraOS WebDAV\"\r\n", "Unauthorized\n", 13);
+        }
+        return;
+    }
+    touch_web_activity();
+
+    const char *raw_rel = (strcmp(target, "/dav") == 0) ? "/" : (target + 4);
+    char rel[PATH_MAX] = "/";
+    if (!url_decode(raw_rel, rel, sizeof(rel)) || rel[0] != '/') {
+        send_http(cfd, 400, "Bad Request", "text/plain", NULL, "Bad path\n", 9);
+        return;
+    }
+    size_t rlen = strlen(rel);
+    while (rlen > 1 && rel[rlen - 1] == '/') rel[--rlen] = '\0';
+    if (dav_is_forbidden_rel(rel)) {
+        send_http(cfd, 403, "Forbidden", "text/plain", NULL, "Forbidden\n", 10);
+        return;
+    }
+
+    if (strcmp(method, "OPTIONS") == 0) {
+        send_http(cfd, 200, "OK", "text/plain",
+                  "DAV: 1, 2\r\nAllow: OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, MOVE, COPY, PROPFIND, LOCK, UNLOCK\r\nMS-Author-Via: DAV\r\n",
+                  "", 0);
+        return;
+    }
+
+    if (strcmp(method, "LOCK") == 0) {
+        uint8_t u[16];
+        if (!read_urandom(u, sizeof(u))) memset(u, 0x42, sizeof(u));
+        char tok[64];
+        snprintf(tok, sizeof(tok), "urn:uuid:%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                 u[0],u[1],u[2],u[3],u[4],u[5],(u[6]&0x0f)|0x40,u[7],(u[8]&0x3f)|0x80,u[9],
+                 u[10],u[11],u[12],u[13],u[14],u[15]);
+        char extra[160], xml[512];
+        snprintf(extra, sizeof(extra), "Lock-Token: <%s>\r\n", tok);
+        int xn = snprintf(xml, sizeof(xml),
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+            "<D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock>"
+            "<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope>"
+            "<D:depth>0</D:depth><D:timeout>Second-600</D:timeout>"
+            "<D:locktoken><D:href>%s</D:href></D:locktoken>"
+            "</D:activelock></D:lockdiscovery></D:prop>", tok);
+        send_http(cfd, 200, "OK", "application/xml; charset=utf-8", extra, xml, (size_t)xn);
+        return;
+    }
+
+    if (strcmp(method, "UNLOCK") == 0) {
+        send_http(cfd, 204, "No Content", "text/plain", NULL, "", 0);
+        return;
+    }
+
+    if (strcmp(method, "PROPFIND") == 0) {
+        char full[PATH_MAX];
+        if (!resolve_jailed_path(g_data_root, rel, full, sizeof(full), false)) {
+            send_http(cfd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
+            return;
+        }
+        struct stat st;
+        if (lstat(full, &st) != 0 || S_ISLNK(st.st_mode)) {
+            send_http(cfd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
+            return;
+        }
+        char depth_s[32] = "1";
+        (void)extract_header_val(hdrs, "Depth", depth_s, sizeof(depth_s));
+        int depth = (strcmp(depth_s, "0") == 0) ? 0 : 1;
+
+        size_t cap = 32768;
+        char *xml = malloc(cap);
+        if (!xml) { send_http(cfd, 500, "Error", "text/plain", NULL, "OOM\n", 4); return; }
+        size_t len = (size_t)snprintf(xml, cap,
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">");
+        const char *bname = strrchr(rel, '/');
+        bname = (bname && bname[1]) ? bname + 1 : "korraos";
+        dav_append_xml_entry(&xml, &len, &cap, rel, bname, &st);
+
+        if (depth >= 1 && S_ISDIR(st.st_mode)) {
+            DIR *d = opendir(full);
+            if (d) {
+                struct dirent *de;
+                int cnt = 0;
+                while ((de = readdir(d)) != NULL && cnt < 2000) {
+                    if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+                    if (strcmp(de->d_name, ".korra-syncthing") == 0) continue;
+                    if (strncmp(de->d_name, ".korra-dav-tmp-", 15) == 0) continue;
+                    char ep[PATH_MAX], erel[PATH_MAX];
+                    int an = snprintf(ep, sizeof(ep), "%s/%s", full, de->d_name);
+                    int rn = (strcmp(rel, "/") == 0)
+                        ? snprintf(erel, sizeof(erel), "/%s", de->d_name)
+                        : snprintf(erel, sizeof(erel), "%s/%s", rel, de->d_name);
+                    if (an <= 0 || (size_t)an >= sizeof(ep) || rn <= 0 || (size_t)rn >= sizeof(erel)) continue;
+                    struct stat cst;
+                    if (lstat(ep, &cst) != 0 || S_ISLNK(cst.st_mode)) continue;
+                    dav_append_xml_entry(&xml, &len, &cap, erel, de->d_name, &cst);
+                    cnt++;
+                }
+                closedir(d);
+            }
+        }
+        if (len + 32 < cap)
+            len += (size_t)snprintf(xml + len, cap - len, "</D:multistatus>");
+        send_http(cfd, 207, "Multi-Status", "application/xml; charset=utf-8", NULL, xml, len);
+        free(xml);
+        return;
+    }
+
+    if (strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0) {
+        char full[PATH_MAX];
+        if (!resolve_jailed_path(g_data_root, rel, full, sizeof(full), false)) {
+            send_http(cfd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
+            return;
+        }
+        int ffd = open(full, O_RDONLY | O_NOFOLLOW);
+        if (ffd < 0) {
+            send_http(cfd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
+            return;
+        }
+        struct stat st;
+        if (fstat(ffd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            close(ffd);
+            send_http(cfd, S_ISDIR(st.st_mode) ? 405 : 404,
+                      S_ISDIR(st.st_mode) ? "Method Not Allowed" : "Not Found",
+                      "text/plain", NULL, "Not a file\n", 11);
+            return;
+        }
+        char etag[96], date_s[64], inm[128] = "";
+        dav_make_etag(&st, etag, sizeof(etag));
+        dav_http_date(st.st_mtime, date_s, sizeof(date_s));
+        if (extract_header_val(hdrs, "If-None-Match", inm, sizeof(inm)) &&
+            (strcmp(inm, etag) == 0 || strcmp(inm, "*") == 0)) {
+            close(ffd);
+            char ex[220];
+            snprintf(ex, sizeof(ex), "ETag: %s\r\nLast-Modified: %s\r\n", etag, date_s);
+            send_http(cfd, 304, "Not Modified", "application/octet-stream", ex, "", 0);
+            return;
+        }
+        const char *dot = strrchr(full, '.');
+        const char *ct = (dot && strcasecmp(dot, ".kdbx") == 0)
+            ? "application/octet-stream"
+            : safe_preview_mime(full);
+
+        int64_t fsz = (int64_t)st.st_size;
+        int64_t rstart = 0, rend = fsz > 0 ? fsz - 1 : 0;
+        bool is_range = false;
+        char rng[128] = "";
+        if (fsz > 0 && extract_header_val(hdrs, "Range", rng, sizeof(rng)) &&
+            strncasecmp(rng, "bytes=", 6) == 0) {
+            const char *dash = strchr(rng + 6, '-');
+            if (dash) {
+                if (dash == rng + 6) {
+                    int64_t suf = strtoll(dash + 1, NULL, 10);
+                    if (suf > 0) { rstart = suf >= fsz ? 0 : fsz - suf; rend = fsz - 1; is_range = true; }
+                } else {
+                    rstart = strtoll(rng + 6, NULL, 10);
+                    rend = dash[1] ? strtoll(dash + 1, NULL, 10) : (fsz - 1);
+                    if (rend >= fsz) rend = fsz - 1;
+                    if (rstart >= 0 && rstart <= rend) is_range = true;
+                }
+            }
+        }
+        int64_t send_len = (fsz == 0) ? 0 : (rend - rstart + 1);
+        char hbuf[768];
+        int hn;
+        if (is_range) {
+            hn = snprintf(hbuf, sizeof(hbuf),
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: %s\r\nContent-Length: %lld\r\n"
+                "Content-Range: bytes %lld-%lld/%lld\r\nAccept-Ranges: bytes\r\n"
+                "ETag: %s\r\nLast-Modified: %s\r\nX-Content-Type-Options: nosniff\r\n"
+                "Connection: close\r\n\r\n",
+                ct, (long long)send_len, (long long)rstart, (long long)rend, (long long)fsz,
+                etag, date_s);
+        } else {
+            hn = snprintf(hbuf, sizeof(hbuf),
+                "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %lld\r\n"
+                "Accept-Ranges: bytes\r\nETag: %s\r\nLast-Modified: %s\r\n"
+                "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                ct, (long long)send_len, etag, date_s);
+        }
+        (void)net_write_all(cfd, hbuf, (size_t)hn);
+        if (strcmp(method, "HEAD") == 0 || send_len == 0) {
+            close(ffd);
+            return;
+        }
+        if (rstart > 0) (void)lseek(ffd, (off_t)rstart, SEEK_SET);
+        uint8_t *io = malloc(IO_BUF_SZ);
+        if (io) {
+            int64_t rem = send_len;
+            while (rem > 0) {
+                size_t chunk = (size_t)(rem > IO_BUF_SZ ? IO_BUF_SZ : rem);
+                ssize_t n = read(ffd, io, chunk);
+                if (n <= 0) break;
+                if (net_write_all(cfd, io, (size_t)n) < 0) break;
+                rem -= n;
+            }
+            free(io);
+        }
+        close(ffd);
+        return;
+    }
+
+    if (strcmp(method, "PUT") == 0) {
+        char full[PATH_MAX], root_real[PATH_MAX];
+        if (!realpath(g_data_root, root_real) ||
+            !resolve_jailed_path(g_data_root, rel, full, sizeof(full), true) ||
+            strcmp(full, root_real) == 0) {
+            send_http(cfd, 403, "Forbidden", "text/plain", NULL, "Forbidden\n", 10);
+            return;
+        }
+        struct stat existing;
+        bool existed = (lstat(full, &existing) == 0);
+        if (existed && S_ISDIR(existing.st_mode)) {
+            send_http(cfd, 405, "Method Not Allowed", "text/plain", NULL, "Is a directory\n", 15);
+            return;
+        }
+        char ifm[128] = "", ifnm[128] = "";
+        if (extract_header_val(hdrs, "If-Match", ifm, sizeof(ifm))) {
+            if (!existed) {
+                send_http(cfd, 412, "Precondition Failed", "text/plain", NULL, "Precondition Failed\n", 20);
+                return;
+            }
+            char cur_etag[96];
+            dav_make_etag(&existing, cur_etag, sizeof(cur_etag));
+            if (strcmp(ifm, "*") != 0 && strcmp(ifm, cur_etag) != 0) {
+                send_http(cfd, 412, "Precondition Failed", "text/plain", NULL, "ETag mismatch\n", 14);
+                return;
+            }
+        }
+        if (extract_header_val(hdrs, "If-None-Match", ifnm, sizeof(ifnm)) &&
+            strcmp(ifnm, "*") == 0 && existed) {
+            send_http(cfd, 412, "Precondition Failed", "text/plain", NULL, "Already exists\n", 15);
+            return;
+        }
+
+        /* Atomic temp file in target directory so dropped transfers never corrupt .kdbx vaults */
+        char dir[PATH_MAX], tmp[PATH_MAX];
+        snprintf(dir, sizeof(dir), "%s", full);
+        char *sl = strrchr(dir, '/');
+        if (!sl) { send_http(cfd, 500, "Error", "text/plain", NULL, "Bad dir\n", 8); return; }
+        *sl = '\0';
+        int tn = snprintf(tmp, sizeof(tmp), "%s/.korra-dav-tmp-XXXXXX", dir);
+        if (tn <= 0 || (size_t)tn >= sizeof(tmp)) {
+            send_http(cfd, 500, "Error", "text/plain", NULL, "Path too long\n", 14);
+            return;
+        }
+        int tfd = mkstemp(tmp);
+        if (tfd < 0) {
+            send_http(cfd, 409, "Conflict", "text/plain", NULL, "Parent missing\n", 15);
+            return;
+        }
+        fchmod(tfd, 0644);
+        int64_t written = 0;
+        bool ok = true;
+        if (body_init_len > 0 && content_len > 0) {
+            size_t to_w = (int64_t)body_init_len > content_len ? (size_t)content_len : body_init_len;
+            if (write_all(tfd, body_init, to_w) != (ssize_t)to_w) ok = false;
+            written += (int64_t)to_w;
+        }
+        uint8_t *io = malloc(IO_BUF_SZ);
+        if (!io) ok = false;
+        while (ok && written < content_len) {
+            size_t chunk = (size_t)((content_len - written) > IO_BUF_SZ ? IO_BUF_SZ : (content_len - written));
+            ssize_t n = net_read(cfd, io, chunk);
+            if (n <= 0) { ok = false; break; }
+            if (write_all(tfd, io, (size_t)n) != n) { ok = false; break; }
+            written += n;
+        }
+        free(io);
+        if (ok) (void)fsync(tfd);
+        close(tfd);
+        if (!ok || rename(tmp, full) != 0) {
+            unlink(tmp);
+            send_http(cfd, 500, "Error", "text/plain", NULL, "Write failed\n", 13);
+            return;
+        }
+        struct stat nst;
+        char extra[160] = "";
+        if (stat(full, &nst) == 0) {
+            char netag[96];
+            dav_make_etag(&nst, netag, sizeof(netag));
+            snprintf(extra, sizeof(extra), "ETag: %s\r\n", netag);
+        }
+        send_http(cfd, existed ? 204 : 201, existed ? "No Content" : "Created", "text/plain", extra, "", 0);
+        return;
+    }
+
+    if (strcmp(method, "MKCOL") == 0) {
+        char full[PATH_MAX];
+        if (!resolve_jailed_path(g_data_root, rel, full, sizeof(full), true)) {
+            send_http(cfd, 409, "Conflict", "text/plain", NULL, "Conflict\n", 9);
+            return;
+        }
+        struct stat st;
+        if (lstat(full, &st) == 0) {
+            send_http(cfd, 405, "Method Not Allowed", "text/plain", NULL, "Already exists\n", 15);
+            return;
+        }
+        if (mkdir(full, 0755) != 0) {
+            send_http(cfd, errno == ENOENT ? 409 : 403, errno == ENOENT ? "Conflict" : "Forbidden",
+                      "text/plain", NULL, "MKCOL failed\n", 13);
+            return;
+        }
+        send_http(cfd, 201, "Created", "text/plain", NULL, "", 0);
+        return;
+    }
+
+    if (strcmp(method, "DELETE") == 0) {
+        char full[PATH_MAX], root_real[PATH_MAX];
+        if (!realpath(g_data_root, root_real) ||
+            !resolve_jailed_path(g_data_root, rel, full, sizeof(full), false) ||
+            strcmp(full, root_real) == 0) {
+            send_http(cfd, 403, "Forbidden", "text/plain", NULL, "Forbidden\n", 10);
+            return;
+        }
+        struct stat st;
+        if (lstat(full, &st) != 0) {
+            send_http(cfd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
+            return;
+        }
+        if (remove_tree_jailed(full, 0) != 0) {
+            send_http(cfd, 500, "Error", "text/plain", NULL, "Delete failed\n", 14);
+            return;
+        }
+        send_http(cfd, 204, "No Content", "text/plain", NULL, "", 0);
+        return;
+    }
+
+    if (strcmp(method, "MOVE") == 0 || strcmp(method, "COPY") == 0) {
+        char dst_rel[PATH_MAX] = "";
+        if (!dav_parse_dest_rel(hdrs, dst_rel, sizeof(dst_rel)) || dav_is_forbidden_rel(dst_rel)) {
+            send_http(cfd, 400, "Bad Request", "text/plain", NULL, "Bad Destination\n", 16);
+            return;
+        }
+        char src_full[PATH_MAX], dst_full[PATH_MAX], root_real[PATH_MAX];
+        if (!realpath(g_data_root, root_real) ||
+            !resolve_jailed_path(g_data_root, rel, src_full, sizeof(src_full), false) ||
+            !resolve_jailed_path(g_data_root, dst_rel, dst_full, sizeof(dst_full), true) ||
+            strcmp(src_full, root_real) == 0 || strcmp(dst_full, root_real) == 0) {
+            send_http(cfd, 403, "Forbidden", "text/plain", NULL, "Forbidden\n", 10);
+            return;
+        }
+        char ov[16] = "T";
+        (void)extract_header_val(hdrs, "Overwrite", ov, sizeof(ov));
+        bool overwrite = !(ov[0] == 'F' || ov[0] == 'f');
+        struct stat dst_st;
+        bool dst_existed = (lstat(dst_full, &dst_st) == 0);
+        if (dst_existed && !overwrite) {
+            send_http(cfd, 412, "Precondition Failed", "text/plain", NULL, "Target exists\n", 14);
+            return;
+        }
+        if (dst_existed && (strcmp(method, "COPY") == 0 || S_ISDIR(dst_st.st_mode))) {
+            (void)remove_tree_jailed(dst_full, 0);
+        }
+        int rc = (strcmp(method, "MOVE") == 0)
+            ? rename(src_full, dst_full)
+            : copy_tree_jailed(src_full, dst_full, 0);
+        if (rc != 0) {
+            send_http(cfd, 409, "Conflict", "text/plain", NULL, "Operation failed\n", 17);
+            return;
+        }
+        send_http(cfd, dst_existed ? 204 : 201, dst_existed ? "No Content" : "Created", "text/plain", NULL, "", 0);
+        return;
+    }
+
+    send_http(cfd, 405, "Method Not Allowed", "text/plain", NULL, "Method Not Allowed\n", 19);
+}
+
 static void handle_music_rename(int fd, const char *body) {
     web_music_cfg_t c;
     web_music_cfg_load(&c);
@@ -4956,6 +5579,12 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     const uint8_t *body_init = buf + hdr_len;
     size_t body_init_len = got - hdr_len;
 
+    /* RFC 4918 WebDAV endpoint (/dav/...) — streaming PUT + Basic/Cookie Auth */
+    if (strcmp(target, "/dav") == 0 || strncmp(target, "/dav/", 5) == 0) {
+        handle_webdav(cfd, method, target, hdrs, body_init, body_init_len, content_len, peer_ip);
+        return;
+    }
+
     /* Streaming uploads skip buffering body in RAM */
     if (strcmp(method, "POST") == 0 && (strcmp(target, "/api/files/upload") == 0 ||
         strcmp(target, "/api/files/write") == 0 ||
@@ -5069,6 +5698,12 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_smb_status(cfd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/smb") == 0) {
         handle_smb_set(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/webdav") == 0) {
+        handle_webdav_status(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/webdav") == 0) {
+        handle_webdav_set(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/vault/list") == 0) {
+        handle_vault_list(cfd);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/slsk/status") == 0) {
         handle_slsk_status(cfd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/slsk/config") == 0) {
@@ -5236,6 +5871,36 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_exec_json(cfd, argv, "{\"ok\":true,\"local_time\":\"\",\"utc_time\":\"\",\"tz_abbr\":\"UTC\",\"epoch\":0,\"tz_name\":\"UTC\",\"tz_posix\":\"UTC0\",\"ntp_server\":\"pool.ntp.org\",\"ntp_enabled\":true,\"last_sync_ts\":0,\"last_sync_src\":\"\"}");
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/time") == 0) {
         handle_system_time_post(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/sync/status") == 0) {
+        korra_sync_resp_t sr = korra_sync_get_status(g_cfg_dir, g_data_root);
+        send_json(cfd, sr.status, sr.status == 200 ? "OK" : "Error", sr.json ? sr.json : "{\"ok\":false}");
+        free(sr.json);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/sync/config") == 0) {
+        korra_sync_resp_t sr = korra_sync_post_config(g_cfg_dir, g_data_root, body);
+        send_json(cfd, sr.status, sr.status == 200 ? "OK" : "Error", sr.json ? sr.json : "{\"ok\":false}");
+        free(sr.json);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/sync/device") == 0) {
+        korra_sync_resp_t sr = korra_sync_post_device(g_cfg_dir, body);
+        send_json(cfd, sr.status, sr.status == 200 ? "OK" : "Error", sr.json ? sr.json : "{\"ok\":false}");
+        free(sr.json);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/sync/folder") == 0) {
+        korra_sync_resp_t sr = korra_sync_post_folder(g_cfg_dir, g_data_root, body);
+        send_json(cfd, sr.status, sr.status == 200 ? "OK" : "Error", sr.json ? sr.json : "{\"ok\":false}");
+        free(sr.json);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/sync/ignores") == 0) {
+        char fid[96] = "";
+        (void)query_param(qs, "folder", fid, sizeof(fid));
+        korra_sync_resp_t sr = korra_sync_get_ignores(g_cfg_dir, fid);
+        send_json(cfd, sr.status, sr.status == 200 ? "OK" : "Error", sr.json ? sr.json : "{\"ok\":false}");
+        free(sr.json);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/sync/ignores") == 0) {
+        korra_sync_resp_t sr = korra_sync_post_ignores(g_cfg_dir, body);
+        send_json(cfd, sr.status, sr.status == 200 ? "OK" : "Error", sr.json ? sr.json : "{\"ok\":false}");
+        free(sr.json);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/sync/logs") == 0) {
+        korra_sync_resp_t sr = korra_sync_get_logs();
+        send_json(cfd, sr.status, sr.status == 200 ? "OK" : "Error", sr.json ? sr.json : "{\"ok\":false}");
+        free(sr.json);
     } else {
         send_json(cfd, 404, "Not Found", "{\"ok\":false,\"error\":\"unknown_endpoint\"}");
     }

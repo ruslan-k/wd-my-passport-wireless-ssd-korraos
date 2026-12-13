@@ -1,0 +1,3 @@
+# Verified against official Syncthing v2.2.0 GitHub release
+sha256  0a847131e3e4f7667c4b4850c92efd89956252173e6b10a8c214cd1fbf5a02aa  syncthing-linux-arm-v2.2.0.tar.gz
+sha256  3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04  LICENSE.txt

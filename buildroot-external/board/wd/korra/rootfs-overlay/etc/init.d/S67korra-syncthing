@@ -1,0 +1,228 @@
+#!/bin/sh
+# KorraOS Syncthing P2P synchronization daemon (low-RAM & SSD-friendly)
+
+BIN="/usr/bin/syncthing"
+CFG_DIR="/config/korraos/syncthing"
+KORRA_CFG="$CFG_DIR/korra.conf"
+DATA_DIR="/mnt/data/.korra-syncthing"
+PIDFILE="/run/korra-syncthing.pid"
+LOGFILE="/tmp/syncthing.log"
+API_ADDR="127.0.0.1:8384"
+
+ENABLED=0
+MEM_LIMIT_MIB=96
+CPU_PROCS=1
+NICE_LEVEL=15
+LAN_ONLY=0
+RESCAN_INTERVAL_S=21600
+WATCHER_DELAY_S=30
+MAX_SEND_KIBS=0
+MAX_RECV_KIBS=0
+API_KEY=""
+
+load_cfg() {
+    if [ -f "$KORRA_CFG" ]; then
+        while IFS='=' read -r k v; do
+            case "$k" in
+                ENABLED) ENABLED="$v" ;;
+                MEM_LIMIT_MIB) MEM_LIMIT_MIB="$v" ;;
+                CPU_PROCS) CPU_PROCS="$v" ;;
+                NICE_LEVEL) NICE_LEVEL="$v" ;;
+                LAN_ONLY) LAN_ONLY="$v" ;;
+                RESCAN_INTERVAL_S) RESCAN_INTERVAL_S="$v" ;;
+                WATCHER_DELAY_S) WATCHER_DELAY_S="$v" ;;
+                MAX_SEND_KIBS) MAX_SEND_KIBS="$v" ;;
+                MAX_RECV_KIBS) MAX_RECV_KIBS="$v" ;;
+                API_KEY) API_KEY="$v" ;;
+            esac
+        done < "$KORRA_CFG"
+    fi
+    # Clamp numeric bounds safely
+    case "$MEM_LIMIT_MIB" in ''|*[!0-9]*) MEM_LIMIT_MIB=96 ;; esac
+    [ "$MEM_LIMIT_MIB" -lt 48 ] && MEM_LIMIT_MIB=48
+    [ "$MEM_LIMIT_MIB" -gt 256 ] && MEM_LIMIT_MIB=256
+    case "$CPU_PROCS" in 1|2) ;; *) CPU_PROCS=1 ;; esac
+    case "$NICE_LEVEL" in ''|*[!0-9]*) NICE_LEVEL=15 ;; esac
+    [ "$NICE_LEVEL" -gt 19 ] && NICE_LEVEL=19
+    case "$LAN_ONLY" in 0|1) ;; *) LAN_ONLY=0 ;; esac
+    case "$RESCAN_INTERVAL_S" in ''|*[!0-9]*) RESCAN_INTERVAL_S=21600 ;; esac
+    [ "$RESCAN_INTERVAL_S" -lt 300 ] && RESCAN_INTERVAL_S=300
+    [ "$RESCAN_INTERVAL_S" -gt 604800 ] && RESCAN_INTERVAL_S=604800
+    case "$WATCHER_DELAY_S" in ''|*[!0-9]*) WATCHER_DELAY_S=30 ;; esac
+    [ "$WATCHER_DELAY_S" -lt 5 ] && WATCHER_DELAY_S=5
+    [ "$WATCHER_DELAY_S" -gt 600 ] && WATCHER_DELAY_S=600
+    case "$MAX_SEND_KIBS" in ''|*[!0-9]*) MAX_SEND_KIBS=0 ;; esac
+    case "$MAX_RECV_KIBS" in ''|*[!0-9]*) MAX_RECV_KIBS=0 ;; esac
+}
+
+save_cfg() {
+    mkdir -p "$CFG_DIR"
+    chmod 0700 "$CFG_DIR"
+    umask 077
+    cat > "${KORRA_CFG}.tmp" <<EOF
+ENABLED=$ENABLED
+MEM_LIMIT_MIB=$MEM_LIMIT_MIB
+CPU_PROCS=$CPU_PROCS
+NICE_LEVEL=$NICE_LEVEL
+LAN_ONLY=$LAN_ONLY
+RESCAN_INTERVAL_S=$RESCAN_INTERVAL_S
+WATCHER_DELAY_S=$WATCHER_DELAY_S
+MAX_SEND_KIBS=$MAX_SEND_KIBS
+MAX_RECV_KIBS=$MAX_RECV_KIBS
+API_KEY=$API_KEY
+EOF
+    chmod 0600 "${KORRA_CFG}.tmp"
+    mv -f "${KORRA_CFG}.tmp" "$KORRA_CFG"
+}
+
+ensure_api_key() {
+    if [ -z "$API_KEY" ]; then
+        if command -v hexdump >/dev/null 2>&1; then
+            API_KEY="$(hexdump -vn16 -e '16/1 "%02x"' /dev/urandom 2>/dev/null)"
+        fi
+        if [ -z "$API_KEY" ]; then
+            API_KEY="$(od -An -tx1 -N16 /dev/urandom 2>/dev/null | tr -d ' \n')"
+        fi
+        [ -z "$API_KEY" ] && API_KEY="korra$(date +%s)$$stkey"
+        save_cfg
+    fi
+}
+
+apply_tuning() {
+    command -v curl >/dev/null 2>&1 || return 0
+    i=0
+    while [ "$i" -lt 30 ]; do
+        if curl -fsS --max-time 2 "http://${API_ADDR}/rest/noauth/health" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.5 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+    [ "$i" -ge 30 ] && return 0
+
+    if [ "$LAN_ONLY" = "1" ]; then
+        WAN_BOOL="false"
+    else
+        WAN_BOOL="true"
+    fi
+
+    OPT_JSON="{\"globalAnnounceEnabled\":${WAN_BOOL},\"relaysEnabled\":${WAN_BOOL},\"natEnabled\":${WAN_BOOL},\"localAnnounceEnabled\":true,\"maxFolderConcurrency\":1,\"progressUpdateIntervalS\":-1,\"autoUpgradeIntervalH\":0,\"urAccepted\":-1,\"crashReportingEnabled\":false,\"maxSendKbps\":${MAX_SEND_KIBS},\"maxRecvKbps\":${MAX_RECV_KIBS},\"defaultFolderPath\":\"/mnt/data/Sync\"}"
+    curl -fsS --max-time 5 -X PATCH \
+        -H "X-API-Key: ${API_KEY}" \
+        -H "Content-Type: application/json" \
+        -d "$OPT_JSON" \
+        "http://${API_ADDR}/rest/config/options" >/dev/null 2>&1 || true
+
+    DEF_JSON="{\"rescanIntervalS\":${RESCAN_INTERVAL_S},\"fsWatcherEnabled\":true,\"fsWatcherDelayS\":${WATCHER_DELAY_S},\"copiers\":1,\"hashers\":1,\"pullerMaxPendingKiB\":16384,\"scanProgressIntervalS\":-1,\"minDiskFree\":{\"value\":1,\"unit\":\"%\"}}"
+    curl -fsS --max-time 5 -X PATCH \
+        -H "X-API-Key: ${API_KEY}" \
+        -H "Content-Type: application/json" \
+        -d "$DEF_JSON" \
+        "http://${API_ADDR}/rest/config/defaults/folder" >/dev/null 2>&1 || true
+}
+
+is_running() {
+    [ -f "$PIDFILE" ] || return 1
+    pid="$(cat "$PIDFILE" 2>/dev/null)"
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+case "$1" in
+  start)
+    [ -x "$BIN" ] || exit 0
+    load_cfg
+    if [ "$ENABLED" != "1" ]; then
+        exit 0
+    fi
+    if is_running; then
+        exit 0
+    fi
+    # Never write Syncthing's SQLite index onto internal system flash!
+    if ! mountpoint -q /mnt/data 2>/dev/null; then
+        echo "[korra] WARN: /mnt/data not mounted; skipping syncthing to protect internal flash" > "$LOGFILE"
+        exit 0
+    fi
+    ensure_api_key
+    mkdir -p /run "$CFG_DIR" "$DATA_DIR"
+    chmod 0700 "$CFG_DIR" "$DATA_DIR"
+    if [ -w /proc/sys/fs/inotify/max_user_watches ]; then
+        cur_w="$(cat /proc/sys/fs/inotify/max_user_watches 2>/dev/null || echo 0)"
+        [ "$cur_w" -lt 65536 ] 2>/dev/null && echo 65536 > /proc/sys/fs/inotify/max_user_watches 2>/dev/null || true
+    fi
+    # Ensure NTP sync has run in background so TLS certs & mtimes are sane
+    [ -x /usr/sbin/korra-timesync ] && (/usr/sbin/korra-timesync --wait >/dev/null 2>&1 &)
+    umask 022
+    echo "[korra] Starting syncthing (GOMEMLIMIT=${MEM_LIMIT_MIB}MiB, GOMAXPROCS=${CPU_PROCS}, LAN_ONLY=${LAN_ONLY})..."
+    : > "$LOGFILE"
+    IONICE_CMD=""
+    if command -v ionice >/dev/null 2>&1; then
+        IONICE_CMD="ionice -c 3"
+    fi
+    STCONFDIR="$CFG_DIR" \
+    STDATADIR="$DATA_DIR" \
+    STNODEFAULTFOLDER=1 \
+    STNOBROWSER=1 \
+    STNORESTART=1 \
+    STNOUPGRADE=1 \
+    GOMEMLIMIT="${MEM_LIMIT_MIB}MiB" \
+    GOGC=40 \
+    GOMAXPROCS="$CPU_PROCS" \
+    $IONICE_CMD nice -n "$NICE_LEVEL" "$BIN" serve \
+        --config="$CFG_DIR" \
+        --data="$DATA_DIR" \
+        --no-browser \
+        --no-restart \
+        --no-upgrade \
+        --gui-address="$API_ADDR" \
+        --gui-apikey="$API_KEY" \
+        >>"$LOGFILE" 2>&1 &
+    echo $! > "$PIDFILE"
+    (apply_tuning) >/dev/null 2>&1 &
+    ;;
+  stop)
+    if [ -f "$PIDFILE" ]; then
+        pid="$(cat "$PIDFILE" 2>/dev/null)"
+        [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
+    fi
+    # Wait up to 10s for SQLite index-v2 clean flush & exit
+    i=0
+    while [ "$i" -lt 50 ]; do
+        if [ -f "$PIDFILE" ]; then
+            pid="$(cat "$PIDFILE" 2>/dev/null)"
+            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+                sleep 0.2 2>/dev/null || sleep 1
+                i=$((i + 1))
+                continue
+            fi
+        fi
+        break
+    done
+    if [ -f "$PIDFILE" ]; then
+        pid="$(cat "$PIDFILE" 2>/dev/null)"
+        [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+    fi
+    rm -f "$PIDFILE"
+    ;;
+  restart)
+    "$0" stop
+    sleep 1
+    "$0" start
+    ;;
+  apply-tuning)
+    load_cfg
+    apply_tuning
+    ;;
+  status)
+    if is_running; then
+        echo "running ($(cat "$PIDFILE"))"
+        exit 0
+    else
+        echo "stopped"
+        exit 1
+    fi
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|restart|apply-tuning|status}"
+    exit 1
+    ;;
+esac

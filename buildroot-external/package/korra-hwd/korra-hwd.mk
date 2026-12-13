@@ -1,10 +1,11 @@
-KORRA_HWD_VERSION = 1.0.11
+KORRA_HWD_VERSION = 1.0.12
 KORRA_HWD_SITE = $(BR2_EXTERNAL_KORRAOS_PATH)/../src/korra-hwd
 KORRA_HWD_SITE_METHOD = local
 KORRA_HWD_LICENSE = MIT
 
 define KORRA_HWD_BUILD_CMDS
-	$(TARGET_MAKE_ENV) $(MAKE) -C $(@D) clean all CC="$(TARGET_CC)" CFLAGS="$(TARGET_CFLAGS) -O2 -Wall -Wextra -std=gnu11"
+	rm -f $(@D)/korra-hwd
+	$(TARGET_MAKE_ENV) $(MAKE) -C $(@D) all CC="$(TARGET_CC)" CFLAGS="$(TARGET_CFLAGS) -O2 -Wall -Wextra -std=gnu11"
 endef
 
 define KORRA_HWD_INSTALL_TARGET_CMDS

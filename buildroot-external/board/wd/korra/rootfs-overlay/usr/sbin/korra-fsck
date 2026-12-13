@@ -211,7 +211,11 @@ cmd_run_data() {
         save_meta "$RUN_STATE" "running" "manual" "$mode" "$dev" "0" "$now" "Stopping data services & unmounting /mnt/data..."
         printf '[korra-fsck] Stopping services using /mnt/data...\n' > "$RUN_LOG"
 
-        stopped_debrid=0; stopped_slsk=0; stopped_smb=0
+        stopped_sync=0; stopped_debrid=0; stopped_slsk=0; stopped_smb=0
+        if [ -f /run/korra-syncthing.pid ] && kill -0 "$(cat /run/korra-syncthing.pid 2>/dev/null)" 2>/dev/null; then
+            /etc/init.d/S67korra-syncthing stop >> "$RUN_LOG" 2>&1 || true
+            stopped_sync=1
+        fi
         if [ -f /run/korra-debridd.pid ] && kill -0 "$(cat /run/korra-debridd.pid 2>/dev/null)" 2>/dev/null; then
             /etc/init.d/S66korra-debridd stop >> "$RUN_LOG" 2>&1 || true
             stopped_debrid=1
@@ -258,6 +262,7 @@ cmd_run_data() {
         [ "$stopped_smb" = "1" ] && /etc/init.d/S60korra-samba start >> "$RUN_LOG" 2>&1 || true
         [ "$stopped_slsk" = "1" ] && /etc/init.d/S65korra-slskd start >> "$RUN_LOG" 2>&1 || true
         [ "$stopped_debrid" = "1" ] && /etc/init.d/S66korra-debridd start >> "$RUN_LOG" 2>&1 || true
+        [ "$stopped_sync" = "1" ] && /etc/init.d/S67korra-syncthing start >> "$RUN_LOG" 2>&1 || true
     ) </dev/null >/dev/null 2>&1 &
     echo "$!" > "$RUN_LOCK"
 

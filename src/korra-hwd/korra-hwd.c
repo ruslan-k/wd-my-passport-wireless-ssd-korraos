@@ -8,8 +8,10 @@
  * Copyright (c) 2026 Ruslan K. (MIT License)
  */
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -629,6 +631,92 @@ static void detect_system_activity(char *reason, size_t rsz) {
             strstr(qbuf, "\"state\":\"queued\"") != NULL) {
             snprintf(reason, rsz, "soulseek");
             return;
+        }
+    }
+
+    /* Active Syncthing transfer (ignore idle keepalives; flag busy only if >=32 KiB moved recently) */
+    {
+        static uint64_t s_last_st_bytes = 0;
+        static bool s_has_st_sample = false;
+        static time_t s_last_st_active = 0;
+        FILE *pf = fopen("/run/korra-syncthing.pid", "r");
+        long spid = 0;
+        bool st_alive = false;
+        if (pf) {
+            if (fscanf(pf, "%ld", &spid) == 1 && spid > 1 && kill((pid_t)spid, 0) == 0)
+                st_alive = true;
+            fclose(pf);
+        }
+        if (st_alive) {
+            char akey[96] = "";
+            FILE *cf = fopen("/config/korraos/syncthing/korra.conf", "r");
+            if (cf) {
+                char line[160];
+                while (fgets(line, sizeof(line), cf)) {
+                    if (strncmp(line, "API_KEY=", 8) == 0) {
+                        size_t l = strlen(line + 8);
+                        while (l > 0 && (line[8 + l - 1] == '\n' || line[8 + l - 1] == '\r')) l--;
+                        if (l < sizeof(akey)) { memcpy(akey, line + 8, l); akey[l] = '\0'; }
+                        break;
+                    }
+                }
+                fclose(cf);
+            }
+            if (akey[0]) {
+                int sfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+                if (sfd >= 0) {
+                    struct sockaddr_in sa;
+                    memset(&sa, 0, sizeof(sa));
+                    sa.sin_family = AF_INET;
+                    sa.sin_port = htons(8384);
+                    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                    if (connect(sfd, (struct sockaddr *)&sa, sizeof(sa)) == 0 || errno == EINPROGRESS) {
+                        struct pollfd pfd = { .fd = sfd, .events = POLLOUT };
+                        if (poll(&pfd, 1, 150) > 0) {
+                            char hreq[256];
+                            int rn = snprintf(hreq, sizeof(hreq),
+                                "GET /rest/system/connections HTTP/1.1\r\nHost: 127.0.0.1:8384\r\n"
+                                "X-API-Key: %s\r\nConnection: close\r\n\r\n", akey);
+                            if (rn > 0 && write(sfd, hreq, (size_t)rn) == rn) {
+                                size_t got = 0;
+                                pfd.events = POLLIN;
+                                while (got + 1 < sizeof(qbuf) && poll(&pfd, 1, 150) > 0) {
+                                    ssize_t n = read(sfd, qbuf + got, sizeof(qbuf) - 1 - got);
+                                    if (n <= 0) break;
+                                    got += (size_t)n;
+                                }
+                                qbuf[got] = '\0';
+                                const char *tot = strstr(qbuf, "\"total\"");
+                                if (tot) {
+                                    const char *ib = strstr(tot, "\"inBytesTotal\":");
+                                    const char *ob = strstr(tot, "\"outBytesTotal\":");
+                                    if (ib && ob) {
+                                        uint64_t cur = strtoull(ib + 15, NULL, 10) + strtoull(ob + 16, NULL, 10);
+                                        time_t now = time(NULL);
+                                        if (s_has_st_sample && cur >= s_last_st_bytes &&
+                                            (cur - s_last_st_bytes) >= 32768ULL) {
+                                            s_last_st_active = now;
+                                        }
+                                        s_last_st_bytes = cur;
+                                        s_has_st_sample = true;
+                                        if (s_last_st_active > 0 && now >= s_last_st_active &&
+                                            (now - s_last_st_active) < 90) {
+                                            close(sfd);
+                                            snprintf(reason, rsz, "syncthing");
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    close(sfd);
+                }
+            }
+        } else {
+            s_has_st_sample = false;
+            s_last_st_bytes = 0;
+            s_last_st_active = 0;
         }
     }
 }

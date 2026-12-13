@@ -34,6 +34,8 @@ jobs:
           make -C src/korra-debridd all
           make -C src/korra-webd all
           python3 tests/test_korra_webd.py
+          python3 tests/test_korra_syncthing.py
+          python3 tests/test_korra_webdav_vault.py
           python3 tests/test_korra_books.py
           python3 tests/test_korra_music.py
           python3 tests/test_korra_debridd.py

@@ -30,6 +30,8 @@
     <nav id="nav">
       <button data-tab="dashboard" class="active" data-i18n="nav_dashboard">Dashboard</button>
       <button data-tab="files" data-i18n="nav_files">Files</button>
+      <button data-tab="sync" data-i18n="nav_sync">Sync (P2P)</button>
+      <button data-tab="vault" data-i18n="nav_vault">Passwords</button>
       <button data-tab="storage" data-i18n="nav_storage">Storage</button>
       <button data-tab="network" data-i18n="nav_network">Network</button>
       <button data-tab="import" data-i18n="nav_import">SD / USB Import</button>
@@ -37,7 +39,7 @@
       <button data-tab="debrid" data-i18n="nav_debrid">Debrid</button>
       <button data-tab="music" data-i18n="nav_music">Music</button>
       <button data-tab="books" data-i18n="nav_books">Books &amp; OPDS</button>
-      <button data-tab="system" data-i18n="nav_system">System &amp; ZRAM</button>
+      <button data-tab="system" data-i18n="nav_system">System</button>
     </nav>
     <div class="sidebar-foot">
       <button id="btn-lang" class="btn ghost sm">RU / EN</button>
@@ -56,7 +58,7 @@
     </header>
 
     <section id="tab-dashboard" class="tab active">
-      <div class="grid">
+      <div class="grid-kpi">
         <div class="card">
           <div class="card-h" data-i18n="card_cpu">CPU &amp; Load</div>
           <div id="val-load" class="big">--</div>
@@ -216,7 +218,7 @@
           <div class="card-h" data-i18n="smart_title">SMART Health &amp; Endurance</div>
           <div id="st-smart-badge" class="big">—</div>
           <div id="smart-detail" class="kv">Loading...</div>
-          <div class="actions" style="margin-top:8px">
+          <div class="actions" style="margin-top:auto;padding-top:8px">
             <button id="btn-storage-refresh" class="btn sm" data-i18n="btn_refresh">Refresh</button>
           </div>
         </div>
@@ -860,140 +862,540 @@
       </div>
     </section>
 
+    <section id="tab-sync" class="tab">
+      <div class="slsk-bar">
+        <div class="top-pills">
+          <span id="sync-badge" class="pill">Stopped</span>
+          <span id="sync-val-ram" class="pill">0 MiB</span>
+          <span id="sync-val-peers" class="pill">0 peers</span>
+          <span id="sync-val-traffic" class="pill">↓ 0 B · ↑ 0 B</span>
+          <span id="sync-val-mode" class="pill">Internet P2P + LAN</span>
+        </div>
+        <div class="actions">
+          <span id="sync-msg" class="muted" style="font-size:12px"></span>
+          <button id="sync-toggle" type="button" class="btn primary sm" data-i18n="sync_enable">Enable &amp; Start</button>
+          <button id="sync-refresh" type="button" class="btn sm ghost" data-i18n="btn_refresh">Refresh</button>
+        </div>
+      </div>
+
+      <div id="sync-pending-card" class="card hidden" style="margin-bottom:12px;border-color:var(--accent)">
+        <div class="card-h" data-i18n="sync_pending_title">Incoming Pairing Requests</div>
+        <div id="sync-pending-list"></div>
+      </div>
+
+      <div id="sync-subtabs" class="subtabs">
+        <button type="button" class="subtab active" data-sync-tab="folders"><span data-i18n="sync_tab_folders">Folders</span><span id="sync-badge-folders" class="badge"></span></button>
+        <button type="button" class="subtab" data-sync-tab="devices"><span data-i18n="sync_tab_devices">Devices &amp; QR</span><span id="sync-badge-devices" class="badge"></span></button>
+        <button type="button" class="subtab" data-sync-tab="settings"><span data-i18n="slsk_tab_cfg">Settings</span></button>
+        <button type="button" class="subtab" data-sync-tab="logs"><span data-i18n="slsk_tab_logs">Logs</span></button>
+      </div>
+
+      <div id="sync-pane-folders" class="subpanel active">
+        <div class="card">
+          <div class="sync-head" style="margin-bottom:10px">
+            <div class="card-h" style="margin:0" data-i18n="sync_folders_title">Synchronized Folders</div>
+            <button id="sync-add-folder" class="btn primary sm" type="button" data-i18n="sync_add_folder">+ Add Folder</button>
+          </div>
+          <div id="sync-folders-list" class="muted">—</div>
+        </div>
+      </div>
+
+      <div id="sync-pane-devices" class="subpanel">
+        <div id="sync-id-box" class="card hidden" style="margin-bottom:12px">
+          <div class="sync-head" style="align-items:flex-start">
+            <div style="flex:1;min-width:220px">
+              <div class="card-h" style="margin-bottom:6px" data-i18n="sync_dev_id">This Device ID (scan or paste on phone / PC)</div>
+              <div class="sync-id-row">
+                <code id="sync-my-id" class="sync-id-code">—</code>
+                <button id="sync-copy-id" class="btn sm" type="button" data-i18n="sync_copy">Copy</button>
+                <button id="sync-qr-btn" class="btn sm" type="button" data-i18n="sync_qr">QR Code</button>
+              </div>
+            </div>
+            <div id="sync-qr-wrap" class="sync-qr-wrap hidden"></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="sync-head" style="margin-bottom:10px">
+            <div class="card-h" style="margin:0" data-i18n="sync_devices_title">Remote Devices</div>
+            <button id="sync-add-device" class="btn primary sm" type="button" data-i18n="sync_add_device">+ Add Device</button>
+          </div>
+          <div id="sync-devices-list" class="muted">—</div>
+        </div>
+      </div>
+
+      <div id="sync-pane-settings" class="subpanel">
+        <form id="sync-cfg-form" class="card">
+          <div class="card-h" data-i18n="sync_cfg_title">Performance &amp; SSD Protection</div>
+          <p class="muted" style="font-size:12px;margin:0 0 10px" data-i18n="sync_ssd_note">SQLite index is stored strictly on /mnt/data/.korra-syncthing and logs stay in RAM — internal flash is never worn down.</p>
+          <label class="row" style="margin-bottom:10px"><input id="sync-lan-only" type="checkbox"> <span data-i18n="sync_lan_only">LAN Only (disable Global Discovery &amp; Internet Relays)</span></label>
+          <div class="sync-cfg-grid">
+            <label class="field"><span data-i18n="sync_mem_lim">RAM Limit (GOMEMLIMIT)</span>
+              <select id="sync-mem-lim" class="fm-sel">
+                <option value="64">64 MiB</option>
+                <option value="96" selected>96 MiB (Recommended)</option>
+                <option value="128">128 MiB</option>
+                <option value="192">192 MiB</option>
+              </select>
+            </label>
+            <label class="field"><span data-i18n="sync_cpu_procs">CPU Threads (GOMAXPROCS)</span>
+              <select id="sync-cpu-procs" class="fm-sel">
+                <option value="1" selected>1 core (Recommended, low heat)</option>
+                <option value="2">2 cores (faster hashing)</option>
+              </select>
+            </label>
+            <label class="field"><span data-i18n="sync_rescan">Full Rescan Interval</span>
+              <select id="sync-rescan" class="fm-sel">
+                <option value="3600">1 hour</option>
+                <option value="21600" selected>6 hours (SSD-friendly)</option>
+                <option value="43200">12 hours</option>
+                <option value="86400">24 hours</option>
+              </select>
+            </label>
+            <label class="field"><span data-i18n="sync_watch_delay">Watcher Batch Delay</span>
+              <select id="sync-watch-delay" class="fm-sel">
+                <option value="10">10s</option>
+                <option value="30" selected>30s (SSD-friendly)</option>
+                <option value="60">60s</option>
+              </select>
+            </label>
+            <label class="field"><span data-i18n="sync_max_recv">Max Download (KiB/s, 0=unlim)</span><input id="sync-max-recv" type="number" min="0" max="1000000" value="0"></label>
+            <label class="field"><span data-i18n="sync_max_send">Max Upload (KiB/s, 0=unlim)</span><input id="sync-max-send" type="number" min="0" max="1000000" value="0"></label>
+          </div>
+          <div class="actions" style="margin-top:10px">
+            <button type="submit" class="btn primary sm" data-i18n="btn_save">Save &amp; Apply</button>
+            <span id="sync-cfg-msg" class="muted"></span>
+          </div>
+        </form>
+      </div>
+
+      <div id="sync-pane-logs" class="subpanel">
+        <div class="card">
+          <div class="sync-head" style="margin-bottom:8px">
+            <div class="card-h" style="margin:0" data-i18n="sync_logs_title">Syncthing Logs (RAM)</div>
+            <button id="sync-logs-refresh" class="btn sm" type="button" data-i18n="btn_refresh">Refresh</button>
+          </div>
+          <pre id="sync-logs-pre" class="sync-log-box" style="max-height:62vh">—</pre>
+        </div>
+      </div>
+
+      <!-- Folder Add/Edit Modal -->
+      <div id="sync-fld-modal" class="fm-modal hidden">
+        <form id="sync-fld-form" class="fm-modal-box" style="width:min(540px,95vw)">
+          <div class="fm-modal-head">
+            <span id="sync-fld-mtitle" class="fm-m-title">Add Sync Folder</span>
+            <button type="button" id="sync-fld-mclose" class="btn sm" style="margin-left:auto">✕</button>
+          </div>
+          <div style="padding:14px;overflow:auto;display:flex;flex-direction:column;gap:10px">
+            <input type="hidden" id="sync-fld-mode" value="add">
+            <label class="field"><span data-i18n="sync_fld_label">Label</span><input id="sync-fld-label" type="text" placeholder="Photos" required></label>
+            <label class="field"><span data-i18n="sync_fld_id">Folder ID (must match remote peer)</span><input id="sync-fld-id" type="text" placeholder="photos-backup" pattern="[A-Za-z0-9._-]+" required></label>
+            <label class="field"><span data-i18n="sync_fld_path">Path on SSD (/mnt/data/...)</span><input id="sync-fld-path" type="text" placeholder="/mnt/data/Sync/Photos" required></label>
+            <label class="field"><span data-i18n="sync_fld_type">Sync Mode</span>
+              <select id="sync-fld-type" class="fm-sel">
+                <option value="sendreceive">Send &amp; Receive (2-way)</option>
+                <option value="receiveonly">Receive Only (Backup to WD)</option>
+                <option value="sendonly">Send Only (WD is master)</option>
+              </select>
+            </label>
+            <div class="sync-cfg-grid">
+              <label class="row"><input id="sync-fld-watch" type="checkbox" checked> <span data-i18n="sync_fld_watch">Watch for Changes (inotify)</span></label>
+              <label class="field"><span data-i18n="sync_rescan">Rescan (sec)</span><input id="sync-fld-rescan" type="number" min="300" max="604800" value="21600"></label>
+            </div>
+            <div>
+              <div class="muted" style="font-size:12px;margin-bottom:6px" data-i18n="sync_fld_share">Share With Devices</div>
+              <div id="sync-fld-devs" class="sync-chk-list"></div>
+            </div>
+            <div class="actions" style="justify-content:flex-end;margin-top:4px">
+              <span id="sync-fld-err" class="err-msg hidden" style="margin-right:auto"></span>
+              <button type="button" id="sync-fld-mcancel" class="btn sm" data-i18n="btn_cancel">Cancel</button>
+              <button type="submit" class="btn primary sm" data-i18n="btn_save">Save</button>
+            </div>
+          </div>
+        </form>
+      </div>
+
+      <!-- Device Add Modal -->
+      <div id="sync-dev-modal" class="fm-modal hidden">
+        <form id="sync-dev-form" class="fm-modal-box" style="width:min(500px,95vw)">
+          <div class="fm-modal-head">
+            <span class="fm-m-title" data-i18n="sync_add_device">+ Add Device</span>
+            <button type="button" id="sync-dev-mclose" class="btn sm" style="margin-left:auto">✕</button>
+          </div>
+          <div style="padding:14px;display:flex;flex-direction:column;gap:10px">
+            <label class="field"><span data-i18n="sync_dev_id_lbl">Remote Device ID</span><input id="sync-dev-id" type="text" placeholder="XXXXXXX-XXXXXXX-..." required></label>
+            <label class="field"><span data-i18n="sync_dev_name">Device Name</span><input id="sync-dev-name" type="text" placeholder="My Phone / MacBook"></label>
+            <label class="row"><input id="sync-dev-auto" type="checkbox"> <span data-i18n="sync_dev_auto">Auto-accept folders shared by this device</span></label>
+            <div class="actions" style="justify-content:flex-end;margin-top:4px">
+              <span id="sync-dev-err" class="err-msg hidden" style="margin-right:auto"></span>
+              <button type="button" id="sync-dev-mcancel" class="btn sm" data-i18n="btn_cancel">Cancel</button>
+              <button type="submit" class="btn primary sm" data-i18n="btn_save">Save</button>
+            </div>
+          </div>
+        </form>
+      </div>
+
+      <!-- Ignore Patterns Modal -->
+      <div id="sync-ign-modal" class="fm-modal hidden">
+        <form id="sync-ign-form" class="fm-modal-box" style="width:min(580px,95vw)">
+          <div class="fm-modal-head">
+            <span id="sync-ign-title" class="fm-m-title">.stignore</span>
+            <button type="button" id="sync-ign-mclose" class="btn sm" style="margin-left:auto">✕</button>
+          </div>
+          <div style="padding:14px;display:flex;flex-direction:column;gap:10px">
+            <input type="hidden" id="sync-ign-fid">
+            <p class="muted" style="font-size:12px;margin:0">One pattern per line, e.g. <code>(?d).DS_Store</code>, <code>(?d)Thumbs.db</code>, <code>*.tmp</code></p>
+            <textarea id="sync-ign-text" class="fm-editor" style="height:220px" spellcheck="false"></textarea>
+            <div class="actions" style="justify-content:flex-end">
+              <span id="sync-ign-err" class="err-msg hidden" style="margin-right:auto"></span>
+              <button type="button" id="sync-ign-mcancel" class="btn sm" data-i18n="btn_cancel">Cancel</button>
+              <button type="submit" class="btn primary sm" data-i18n="btn_save">Save</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <section id="tab-vault" class="tab">
+      <div class="slsk-bar">
+        <div class="top-pills">
+          <span id="vault-pill-state" class="pill">Locked</span>
+          <span id="vault-pill-file" class="pill">No vault</span>
+          <span id="vault-pill-count" class="pill">0 entries</span>
+          <span id="vault-pill-timer" class="pill hidden">5:00</span>
+        </div>
+        <div class="actions">
+          <span id="vault-msg" class="muted" style="font-size:12px"></span>
+          <button id="vault-btn-save" type="button" class="btn primary sm hidden" data-i18n="vault_save">Save Vault</button>
+          <button id="vault-btn-lock" type="button" class="btn danger sm hidden" data-i18n="vault_lock">Lock</button>
+          <button id="vault-btn-refresh" type="button" class="btn sm ghost" data-i18n="btn_refresh">Refresh</button>
+        </div>
+      </div>
+
+      <div id="vault-subtabs" class="subtabs">
+        <button type="button" class="subtab active" data-vault-tab="vault"><span data-i18n="vault_tab_vault">KeePass Vault</span></button>
+        <button type="button" class="subtab" data-vault-tab="gen"><span data-i18n="vault_tab_gen">Generator</span></button>
+        <button type="button" class="subtab" data-vault-tab="sync"><span data-i18n="vault_tab_sync">WebDAV &amp; Apps</span></button>
+      </div>
+
+      <div id="vault-pane-vault" class="subpanel active">
+        <div id="vault-locked-view" class="grid">
+          <div class="card">
+            <div class="sync-head" style="margin-bottom:10px">
+              <div class="card-h" style="margin:0" data-i18n="vault_files_title">KeePass Databases (.kdbx)</div>
+              <button id="vault-btn-new" type="button" class="btn primary sm" data-i18n="vault_new">+ New Vault</button>
+            </div>
+            <div id="vault-list" class="muted">Scanning /mnt/data...</div>
+          </div>
+
+          <form id="vault-unlock-form" class="card">
+            <div class="card-h" data-i18n="vault_unlock_title">Unlock Vault (Zero-Knowledge)</div>
+            <p class="muted" style="font-size:12px;margin:0 0 10px" data-i18n="vault_zk_hint">KDBX 3.1 &amp; 4.x (Argon2id / Argon2d / AES-KDF) decrypted 100% locally in your browser. Your master password is never sent to the WD.</p>
+            <label class="field"><span data-i18n="vault_path_lbl">Vault Path (/mnt/data/...)</span><input id="vault-path" type="text" placeholder="/Sync/Passwords/vault.kdbx" required></label>
+            <label class="field"><span data-i18n="vault_pass_lbl">Master Password</span><input id="vault-pass" type="password" autocomplete="off" placeholder="Master password"></label>
+            <label class="field"><span data-i18n="vault_keyfile_lbl">Key File (optional .keyx / .key)</span><input id="vault-keyfile" type="file"></label>
+            <div class="actions" style="margin-top:8px">
+              <button id="vault-unlock-btn" type="submit" class="btn primary sm" data-i18n="vault_unlock_btn">Unlock</button>
+              <span id="vault-unlock-msg" class="muted"></span>
+            </div>
+          </form>
+        </div>
+
+        <div id="vault-unlocked-view" class="hidden">
+          <div class="vault-layout">
+            <aside class="card vault-groups-card">
+              <div class="card-h" data-i18n="vault_groups">Groups</div>
+              <div id="vault-groups-list" class="vault-groups"></div>
+            </aside>
+            <div class="card" style="flex:1;min-width:0">
+              <div class="actions" style="margin-bottom:10px;justify-content:space-between">
+                <input id="vault-search" type="text" placeholder="Search title, username, URL..." style="flex:1;min-width:180px">
+                <button id="vault-add-entry" type="button" class="btn primary sm" data-i18n="vault_add_entry">+ Add Entry</button>
+              </div>
+              <div id="vault-entries-list" class="muted">—</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="vault-pane-gen" class="subpanel">
+        <div class="card card-narrow">
+          <div class="card-h" data-i18n="vault_gen_title">Password Generator</div>
+          <div class="vault-gen-out">
+            <code id="vgen-out" class="sync-id-code" style="font-size:15px">—</code>
+            <button id="vgen-copy" type="button" class="btn sm" data-i18n="sync_copy">Copy</button>
+            <button id="vgen-regen" type="button" class="btn primary sm" data-i18n="vault_regen">Generate</button>
+          </div>
+          <div class="muted" id="vgen-entropy" style="font-size:12px;margin:6px 0 12px">—</div>
+          <label class="field"><span id="vgen-len-lbl">Length: 20</span><input id="vgen-len" type="range" min="8" max="64" value="20"></label>
+          <div class="sync-cfg-grid" style="margin-top:8px">
+            <label class="row"><input id="vgen-up" type="checkbox" checked> <span>A–Z (Uppercase)</span></label>
+            <label class="row"><input id="vgen-lo" type="checkbox" checked> <span>a–z (Lowercase)</span></label>
+            <label class="row"><input id="vgen-num" type="checkbox" checked> <span>0–9 (Digits)</span></label>
+            <label class="row"><input id="vgen-sym" type="checkbox" checked> <span>!@#$%^&amp;* (Symbols)</span></label>
+            <label class="row"><input id="vgen-noamb" type="checkbox"> <span data-i18n="vault_noamb">Exclude ambiguous (0O1lI)</span></label>
+          </div>
+        </div>
+      </div>
+
+      <div id="vault-pane-sync" class="subpanel">
+        <div class="vault-sync-grid">
+          <div class="card">
+            <div class="card-h" data-i18n="vault_dav_title">WebDAV Sync Endpoint (HTTPS)</div>
+            <p class="muted" style="font-size:12.5px;margin:0 0 12px;line-height:1.5" data-i18n="vault_dav_hint">Built directly into korra-webd (0 extra RAM) with atomic writes &amp; ETag conflict protection. Use your KorraOS admin credentials.</p>
+            <div id="vault-dav-detail" style="margin-bottom:12px">—</div>
+            <div class="actions">
+              <button id="vault-dav-copy" type="button" class="btn primary sm" data-i18n="vault_copy_url">Copy WebDAV URL</button>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-h" data-i18n="vault_apps_title">Recommended KeePass Clients</div>
+            <div class="vault-sync-item"><span class="lbl">iOS / macOS</span><span class="val">KeePassium / Strongbox (WebDAV or Syncthing)</span></div>
+            <div class="vault-sync-item"><span class="lbl">Android</span><span class="val">KeePassDX + Syncthing-Fork (P2P Internet)</span></div>
+            <div class="vault-sync-item"><span class="lbl">Desktop (macOS / Linux / Windows)</span><span class="val">KeePassXC</span></div>
+            <div class="vault-sync-item"><span class="lbl">Syncthing P2P Path</span><code>/mnt/data/Sync/Passwords/vault.kdbx</code></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Entry Add/Edit Modal -->
+      <div id="vault-entry-modal" class="fm-modal hidden">
+        <form id="vault-entry-form" class="fm-modal-box" style="width:min(560px,95vw)">
+          <div class="fm-modal-head">
+            <span id="ve-mtitle" class="fm-m-title">Entry</span>
+            <button type="button" id="ve-mclose" class="btn sm" style="margin-left:auto">✕</button>
+          </div>
+          <div style="padding:14px;overflow:auto;display:flex;flex-direction:column;gap:10px">
+            <input type="hidden" id="ve-uuid">
+            <label class="field"><span data-i18n="vault_group_lbl">Group</span><select id="ve-group" class="fm-sel"></select></label>
+            <label class="field"><span data-i18n="vault_entry_title">Title</span><input id="ve-title" type="text" required></label>
+            <label class="field"><span data-i18n="vault_entry_user">Username / Email</span><input id="ve-user" type="text" autocomplete="off"></label>
+            <label class="field">
+              <span data-i18n="vault_entry_pass">Password</span>
+              <div class="actions" style="gap:6px">
+                <input id="ve-pass" type="password" autocomplete="new-password" style="flex:1">
+                <button type="button" id="ve-pass-eye" class="btn sm" title="Show/Hide">👁</button>
+                <button type="button" id="ve-pass-gen" class="btn sm" title="Generate">⚡</button>
+              </div>
+            </label>
+            <label class="field"><span data-i18n="vault_entry_url">URL</span><input id="ve-url" type="text" placeholder="https://example.com"></label>
+            <label class="field"><span data-i18n="vault_entry_totp">2FA TOTP Secret or otpauth:// URI (optional)</span><input id="ve-totp" type="text" autocomplete="off" placeholder="JBSWY3DPEHPK3PXP or otpauth://totp/..."></label>
+            <label class="field"><span data-i18n="vault_entry_notes">Notes</span><textarea id="ve-notes" class="fm-editor" style="height:84px"></textarea></label>
+            <div class="actions" style="justify-content:flex-end">
+              <button type="button" id="ve-mcancel" class="btn sm" data-i18n="btn_cancel">Cancel</button>
+              <button type="submit" class="btn primary sm" data-i18n="btn_save">Save</button>
+            </div>
+          </div>
+        </form>
+      </div>
+
+      <!-- Create New Vault Modal -->
+      <div id="vault-new-modal" class="fm-modal hidden">
+        <form id="vault-new-form" class="fm-modal-box" style="width:min(500px,95vw)">
+          <div class="fm-modal-head">
+            <span class="fm-m-title" data-i18n="vault_new">+ New KeePass Vault (.kdbx)</span>
+            <button type="button" id="vn-mclose" class="btn sm" style="margin-left:auto">✕</button>
+          </div>
+          <div style="padding:14px;display:flex;flex-direction:column;gap:10px">
+            <label class="field"><span data-i18n="vault_path_lbl">Path on SSD</span><input id="vn-path" type="text" value="/Sync/Passwords/vault.kdbx" required></label>
+            <label class="field"><span data-i18n="vault_name_lbl">Database Name</span><input id="vn-name" type="text" value="My Passwords" required></label>
+            <label class="field"><span data-i18n="vault_pass_lbl">Master Password (min 8 chars)</span><input id="vn-pass1" type="password" minlength="8" autocomplete="new-password" required></label>
+            <label class="field"><span data-i18n="vault_pass2_lbl">Confirm Master Password</span><input id="vn-pass2" type="password" minlength="8" autocomplete="new-password" required></label>
+            <div class="actions" style="justify-content:flex-end">
+              <span id="vn-err" class="err-msg hidden" style="margin-right:auto"></span>
+              <button type="button" id="vn-mcancel" class="btn sm" data-i18n="btn_cancel">Cancel</button>
+              <button type="submit" class="btn primary sm" data-i18n="vault_create_btn">Create Vault</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </section>
+
     <section id="tab-system" class="tab">
-      <div class="grid">
-        <form id="zram-form" class="card">
+      <div id="sys-subtabs" class="subtabs">
+        <button type="button" class="subtab active" data-sys-tab="general"><span data-i18n="sys_tab_general">Power &amp; Time</span></button>
+        <button type="button" class="subtab" data-sys-tab="memory"><span data-i18n="sys_tab_memory">Memory &amp; ZRAM</span></button>
+        <button type="button" class="subtab" data-sys-tab="services"><span data-i18n="sys_tab_services">SSH, SMB &amp; WebDAV</span></button>
+        <button type="button" class="subtab" data-sys-tab="security"><span data-i18n="sys_tab_security">Security &amp; TLS</span></button>
+        <button type="button" class="subtab" data-sys-tab="ota"><span data-i18n="sys_tab_ota">Backup &amp; OTA</span></button>
+      </div>
+
+      <div id="sys-pane-general" class="subpanel active">
+        <div class="grid">
+          <div class="card">
+            <div class="card-h" data-i18n="batp_title">Battery Protection (Hardware MCU)</div>
+            <p class="muted" data-i18n="batp_hint">Stops Li-Ion charging via TI BQ2419x NVDC Power Path while keeping USB wall power active to extend battery lifespan.</p>
+            <div id="batp-detail" class="kv">Loading...</div>
+            <form id="batp-form" style="margin-top:8px">
+              <label class="field">
+                <span data-i18n="batp_mode_lbl">Protection Mode</span>
+                <select id="batp-mode" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+                  <option value="0" data-i18n="batp_off">Off — Charge to 100%</option>
+                  <option value="1" data-i18n="batp_basic">Basic — Stop at 100%, resume at 95%</option>
+                  <option value="2" data-i18n="batp_max">Maximum — Stop at 80%, resume at 75% (Recommended 24/7)</option>
+                  <option value="custom" data-i18n="batp_custom">Custom limit (50–99%)</option>
+                </select>
+              </label>
+              <label id="batp-custom-wrap" class="field" style="display:none">
+                <span data-i18n="batp_custom_lbl">Stop Charging At (%) — resumes at −5%</span>
+                <input id="batp-custom-val" type="number" min="50" max="99" value="80">
+              </label>
+              <div class="actions">
+                <button type="submit" class="btn primary sm" data-i18n="btn_apply">Apply</button>
+                <span id="batp-msg" class="muted"></span>
+              </div>
+            </form>
+          </div>
+          <div class="card">
+            <div class="card-h" data-i18n="time_title">Date, Time &amp; Timezone</div>
+            <p class="muted" data-i18n="time_hint">Syncs via SNTP (UDP 123) with HTTP fallback every 6 hours, or set directly from your browser when offline.</p>
+            <div id="time-detail" class="kv">Loading...</div>
+            <form id="time-form" style="margin-top:8px">
+              <label class="field">
+                <span data-i18n="time_tz_lbl">Timezone</span>
+                <select id="time-tz" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px"></select>
+              </label>
+              <label class="field">
+                <span data-i18n="time_ntp_lbl">NTP Server</span>
+                <input id="time-ntp" type="text" value="pool.ntp.org" placeholder="pool.ntp.org">
+              </label>
+              <label class="row"><input id="time-ntp-en" type="checkbox" checked> <span data-i18n="time_ntp_en_lbl">Auto-sync time via NTP / HTTP (every 6h)</span></label>
+              <div class="actions" style="margin-top:8px">
+                <button type="submit" class="btn primary sm" data-i18n="btn_time_save">Save Time Settings</button>
+                <button id="btn-time-sync" type="button" class="btn sm" data-i18n="btn_time_sync">Sync Now (NTP)</button>
+                <button id="btn-time-browser" type="button" class="btn sm ghost" data-i18n="btn_time_browser">Use Browser Time</button>
+              </div>
+              <div id="time-msg" class="muted" style="margin-top:6px"></div>
+            </form>
+          </div>
+          <div class="card">
+            <div class="card-h" data-i18n="services_title">System Services</div>
+            <div id="services-detail" class="kv">Loading...</div>
+            <div class="card-h" style="margin-top:12px" data-i18n="idle_po_title">Battery Idle Auto-Poweroff</div>
+            <p class="muted" style="margin:2px 0 8px;font-size:12.5px" data-i18n="idle_po_hint">Safely unmounts SSD and powers off when running on battery with no active SMB, SSH, Web, Music, Debrid, or Soulseek sessions. Never triggers while on USB power.</p>
+            <div id="idle-po-detail" class="kv" style="margin-bottom:8px">—</div>
+            <form id="idle-po-form" class="actions" style="align-items:center;margin-bottom:10px">
+              <select id="idle-po-min" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+                <option value="0" data-i18n="idle_po_off">Disabled</option>
+                <option value="15" data-i18n="idle_po_15">15 minutes</option>
+                <option value="30" data-i18n="idle_po_30">30 minutes</option>
+                <option value="60" data-i18n="idle_po_60">60 minutes</option>
+                <option value="120" data-i18n="idle_po_120">2 hours</option>
+              </select>
+              <button type="submit" class="btn primary sm" data-i18n="btn_apply">Apply</button>
+              <span id="idle-po-msg" class="muted"></span>
+            </form>
+            <div class="card-h" style="margin-top:12px" data-i18n="power_title">Device Power Control</div>
+            <p class="muted" data-i18n="power_hint">Safe sync + MCU power rail control.</p>
+            <div class="actions">
+              <button id="btn-reboot" class="btn" data-i18n="btn_reboot">Reboot</button>
+              <button id="btn-poweroff" class="btn danger" data-i18n="btn_poweroff">Power Off</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="sys-pane-memory" class="subpanel">
+        <form id="zram-form" class="card card-narrow">
           <div class="card-h" data-i18n="zram_title">ZRAM &amp; Swap Configuration</div>
           <label class="row"><input id="z-en" type="checkbox" checked> <span data-i18n="zram_enable">Enable ZRAM</span></label>
           <label class="field"><span data-i18n="zram_size">ZRAM Size (MiB)</span><input id="z-mb" type="number" min="0" max="512" value="256"></label>
           <label class="field"><span>Swappiness (0–100)</span><input id="z-swap" type="number" min="0" max="100" value="20"></label>
           <label class="row"><input id="d-en" type="checkbox"> <span data-i18n="dswap_enable">Enable SSD Swap File</span></label>
           <label class="field"><span data-i18n="dswap_size">SSD Swap Size (MiB)</span><input id="d-mb" type="number" min="0" max="4096" value="0"></label>
-          <button type="submit" class="btn primary" data-i18n="btn_apply">Apply</button>
-          <div id="zram-msg" class="muted"></div>
-        </form>
-        <div class="card">
-          <div class="card-h" data-i18n="ssh_title">SSH &amp; SFTP Access</div>
-          <p class="muted" data-i18n="ssh_hint">Connect: ssh root@192.168.60.1 (port 22). Keys are saved persistently on /config.</p>
-          <form id="ssh-form">
-            <label class="row"><input id="ssh-en" type="checkbox" checked> <span data-i18n="ssh_enable">Enable SSH &amp; SFTP (port 22)</span></label>
-            <label class="row"><input id="ssh-pw" type="checkbox"> <span data-i18n="ssh_pw_auth">Allow password authentication</span></label>
-            <button type="submit" class="btn primary sm" data-i18n="btn_ssh_save">Save SSH Settings</button>
-            <span id="ssh-msg" class="muted"></span>
-          </form>
-          <div id="ssh-keys-list" class="mono" style="margin:8px 0"></div>
-          <form id="ssh-key-form">
-            <label class="field"><span data-i18n="ssh_add_key">Add Public Key (ssh-ed25519 / ssh-rsa)</span><input id="ssh-key-in" type="text" placeholder="ssh-ed25519 AAAA... user@host" required></label>
-            <button type="submit" class="btn sm" data-i18n="btn_add_key">Add Key</button>
-          </form>
-        </div>
-        <div class="card">
-          <div class="card-h" data-i18n="tls_title">HTTPS / TLS Encryption</div>
-          <p class="muted" data-i18n="tls_hint">Native GnuTLS TLS 1.2/1.3 on port 443. Custom cert/key supported in /config/korraos/tls/.</p>
-          <div id="tls-detail" class="kv">Loading...</div>
-          <form id="tls-form" style="margin-top:8px">
-            <label class="row"><input id="tls-force" type="checkbox"> <span data-i18n="tls_force_lbl">Redirect HTTP (80) → HTTPS (443)</span></label>
-            <button type="submit" class="btn primary sm" data-i18n="btn_tls_save">Save TLS Settings</button>
-            <span id="tls-msg" class="muted"></span>
-          </form>
-        </div>
-        <div class="card">
-          <div class="card-h" data-i18n="smb_title">SMB3 File Server (Samba)</div>
-          <p class="muted" data-i18n="smb_hint">SMB2/SMB3 only on port 445 (SMB1 and guest disabled). Disable when using SFTP/Web UI only.</p>
-          <div id="smb-detail" class="kv">Loading...</div>
-          <form id="smb-form" style="margin-top:8px">
-            <label class="row"><input id="smb-en" type="checkbox"> <span data-i18n="smb_enable_lbl">Enable SMB3 File Sharing (port 445)</span></label>
-            <button type="submit" class="btn primary sm" data-i18n="btn_smb_save">Save SMB Settings</button>
-            <span id="smb-msg" class="muted"></span>
-          </form>
-        </div>
-        <div class="card">
-          <div class="card-h" data-i18n="batp_title">Battery Protection (Hardware MCU)</div>
-          <p class="muted" data-i18n="batp_hint">Stops Li-Ion charging via TI BQ2419x NVDC Power Path while keeping USB wall power active to extend battery lifespan.</p>
-          <div id="batp-detail" class="kv">Loading...</div>
-          <form id="batp-form" style="margin-top:8px">
-            <label class="field">
-              <span data-i18n="batp_mode_lbl">Protection Mode</span>
-              <select id="batp-mode" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
-                <option value="0" data-i18n="batp_off">Off — Charge to 100%</option>
-                <option value="1" data-i18n="batp_basic">Basic — Stop at 100%, resume at 95%</option>
-                <option value="2" data-i18n="batp_max">Maximum — Stop at 80%, resume at 75% (Recommended 24/7)</option>
-                <option value="custom" data-i18n="batp_custom">Custom limit (50–99%)</option>
-              </select>
-            </label>
-            <label id="batp-custom-wrap" class="field" style="display:none">
-              <span data-i18n="batp_custom_lbl">Stop Charging At (%) — resumes at −5%</span>
-              <input id="batp-custom-val" type="number" min="50" max="99" value="80">
-            </label>
-            <button type="submit" class="btn primary sm" data-i18n="btn_apply">Apply</button>
-            <span id="batp-msg" class="muted"></span>
-          </form>
-        </div>
-        <div class="card">
-          <div class="card-h" data-i18n="time_title">Date, Time &amp; Timezone</div>
-          <p class="muted" data-i18n="time_hint">Syncs via SNTP (UDP 123) with HTTP fallback every 6 hours, or set directly from your browser when offline.</p>
-          <div id="time-detail" class="kv">Loading...</div>
-          <form id="time-form" style="margin-top:8px">
-            <label class="field">
-              <span data-i18n="time_tz_lbl">Timezone</span>
-              <select id="time-tz" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px"></select>
-            </label>
-            <label class="field">
-              <span data-i18n="time_ntp_lbl">NTP Server</span>
-              <input id="time-ntp" type="text" value="pool.ntp.org" placeholder="pool.ntp.org">
-            </label>
-            <label class="row"><input id="time-ntp-en" type="checkbox" checked> <span data-i18n="time_ntp_en_lbl">Auto-sync time via NTP / HTTP (every 6h)</span></label>
-            <div class="actions" style="margin-top:8px">
-              <button type="submit" class="btn primary sm" data-i18n="btn_time_save">Save Time Settings</button>
-              <button id="btn-time-sync" type="button" class="btn sm" data-i18n="btn_time_sync">Sync Now (NTP)</button>
-              <button id="btn-time-browser" type="button" class="btn sm ghost" data-i18n="btn_time_browser">Use Browser Time</button>
-            </div>
-            <div id="time-msg" class="muted" style="margin-top:6px"></div>
-          </form>
-        </div>
-        <div class="card">
-          <div class="card-h" data-i18n="services_title">System Services</div>
-          <div id="services-detail" class="kv">Loading...</div>
-          <div class="card-h" style="margin-top:12px" data-i18n="idle_po_title">Battery Idle Auto-Poweroff</div>
-          <p class="muted" style="margin:2px 0 8px;font-size:12.5px" data-i18n="idle_po_hint">Safely unmounts SSD and powers off when running on battery with no active SMB, SSH, Web, Music, Debrid, or Soulseek sessions. Never triggers while on USB power.</p>
-          <div id="idle-po-detail" class="kv" style="margin-bottom:8px">—</div>
-          <form id="idle-po-form" class="actions" style="align-items:center;margin-bottom:10px">
-            <select id="idle-po-min" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
-              <option value="0" data-i18n="idle_po_off">Disabled</option>
-              <option value="15" data-i18n="idle_po_15">15 minutes</option>
-              <option value="30" data-i18n="idle_po_30">30 minutes</option>
-              <option value="60" data-i18n="idle_po_60">60 minutes</option>
-              <option value="120" data-i18n="idle_po_120">2 hours</option>
-            </select>
-            <button type="submit" class="btn primary sm" data-i18n="btn_apply">Apply</button>
-            <span id="idle-po-msg" class="muted"></span>
-          </form>
-          <div class="card-h" style="margin-top:12px" data-i18n="power_title">Device Power Control</div>
-          <p class="muted" data-i18n="power_hint">Safe sync + MCU power rail control.</p>
           <div class="actions">
-            <button id="btn-reboot" class="btn" data-i18n="btn_reboot">Reboot</button>
-            <button id="btn-poweroff" class="btn danger" data-i18n="btn_poweroff">Power Off</button>
+            <button type="submit" class="btn primary sm" data-i18n="btn_apply">Apply</button>
+            <span id="zram-msg" class="muted"></span>
+          </div>
+        </form>
+      </div>
+
+      <div id="sys-pane-services" class="subpanel">
+        <div class="grid">
+          <div class="card">
+            <div class="card-h" data-i18n="ssh_title">SSH &amp; SFTP Access</div>
+            <p class="muted" data-i18n="ssh_hint">Connect: ssh root@192.168.60.1 (port 22). Keys are saved persistently on /config.</p>
+            <form id="ssh-form">
+              <label class="row"><input id="ssh-en" type="checkbox" checked> <span data-i18n="ssh_enable">Enable SSH &amp; SFTP (port 22)</span></label>
+              <label class="row"><input id="ssh-pw" type="checkbox"> <span data-i18n="ssh_pw_auth">Allow password authentication</span></label>
+              <div class="actions">
+                <button type="submit" class="btn primary sm" data-i18n="btn_ssh_save">Save SSH Settings</button>
+                <span id="ssh-msg" class="muted"></span>
+              </div>
+            </form>
+            <div id="ssh-keys-list" class="mono" style="margin:8px 0"></div>
+            <form id="ssh-key-form">
+              <label class="field"><span data-i18n="ssh_add_key">Add Public Key (ssh-ed25519 / ssh-rsa)</span><input id="ssh-key-in" type="text" placeholder="ssh-ed25519 AAAA... user@host" required></label>
+              <button type="submit" class="btn sm" data-i18n="btn_add_key">Add Key</button>
+            </form>
+          </div>
+          <div class="card">
+            <div class="card-h" data-i18n="smb_title">SMB3 File Server (Samba)</div>
+            <p class="muted" data-i18n="smb_hint">SMB2/SMB3 only on port 445 (SMB1 and guest disabled). Disable when using SFTP/Web UI only.</p>
+            <div id="smb-detail" class="kv">Loading...</div>
+            <form id="smb-form" style="margin-top:8px">
+              <label class="row"><input id="smb-en" type="checkbox"> <span data-i18n="smb_enable_lbl">Enable SMB3 File Sharing (port 445)</span></label>
+              <div class="actions">
+                <button type="submit" class="btn primary sm" data-i18n="btn_smb_save">Save SMB Settings</button>
+                <span id="smb-msg" class="muted"></span>
+              </div>
+            </form>
+          </div>
+          <div class="card">
+            <div class="card-h" data-i18n="dav_title">WebDAV File Server (/dav/)</div>
+            <p class="muted" data-i18n="dav_hint">RFC 4918 WebDAV over HTTPS for KeePassium, Strongbox, macOS Finder &amp; FolderSync (0 extra RAM, atomic writes).</p>
+            <div id="dav-detail" class="kv">Loading...</div>
+            <form id="dav-form" style="margin-top:8px">
+              <label class="row"><input id="dav-en" type="checkbox" checked> <span data-i18n="dav_enable_lbl">Enable WebDAV (/dav/)</span></label>
+              <div class="actions">
+                <button type="submit" class="btn primary sm" data-i18n="btn_dav_save">Save WebDAV Settings</button>
+                <span id="dav-msg" class="muted"></span>
+              </div>
+            </form>
           </div>
         </div>
-        <form id="pw-form" class="card">
-          <div class="card-h" data-i18n="pw_title">Admin Password</div>
-          <label class="field"><span data-i18n="pw_cur">Current Password</span><input id="pw-cur" type="password" required></label>
-          <label class="field"><span data-i18n="pw_new">New Password (min 6)</span><input id="pw-new" type="password" minlength="6" required></label>
-          <button type="submit" class="btn primary sm" data-i18n="btn_save">Save Password</button>
-          <div id="pw-msg" class="muted"></div>
-        </form>
-        <div class="card">
+      </div>
+
+      <div id="sys-pane-security" class="subpanel">
+        <div class="grid">
+          <div class="card">
+            <div class="card-h" data-i18n="tls_title">HTTPS / TLS Encryption</div>
+            <p class="muted" data-i18n="tls_hint">Native GnuTLS TLS 1.2/1.3 on port 443. Custom cert/key supported in /config/korraos/tls/.</p>
+            <div id="tls-detail" class="kv">Loading...</div>
+            <form id="tls-form" style="margin-top:8px">
+              <label class="row"><input id="tls-force" type="checkbox"> <span data-i18n="tls_force_lbl">Redirect HTTP (80) → HTTPS (443)</span></label>
+              <div class="actions">
+                <button type="submit" class="btn primary sm" data-i18n="btn_tls_save">Save TLS Settings</button>
+                <span id="tls-msg" class="muted"></span>
+              </div>
+            </form>
+          </div>
+          <form id="pw-form" class="card">
+            <div class="card-h" data-i18n="pw_title">Admin Password</div>
+            <label class="field"><span data-i18n="pw_cur">Current Password</span><input id="pw-cur" type="password" required></label>
+            <label class="field"><span data-i18n="pw_new">New Password (min 6)</span><input id="pw-new" type="password" minlength="6" required></label>
+            <div class="actions">
+              <button type="submit" class="btn primary sm" data-i18n="btn_save">Save Password</button>
+              <span id="pw-msg" class="muted"></span>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <div id="sys-pane-ota" class="subpanel">
+        <div class="card card-narrow">
           <div class="card-h" data-i18n="ota_title">Backup &amp; Firmware Update (OTA)</div>
           <p class="muted" data-i18n="ota_hint">Download /config/korraos backup or stage a verified rootfs.tar.gz for transactional Slot-B update.</p>
-          <div class="actions" style="margin-bottom:10px">
+          <div class="actions">
             <a href="/api/system/backup" class="btn sm" data-i18n="btn_backup">Download Config Backup (.tar.gz)</a>
           </div>
           <form id="ota-form">
             <label class="field"><span data-i18n="ota_file">Firmware Image (rootfs.tar.gz)</span><input id="ota-file" type="file" accept=".gz,.tar.gz" required></label>
             <label class="field"><span data-i18n="ota_sha">Expected SHA-256 (optional)</span><input id="ota-sha" type="text" placeholder="64-hex SHA-256 checksum"></label>
             <div id="ota-prog" class="bar hidden"><div id="ota-prog-fill" class="fill accent"></div></div>
-            <button type="submit" class="btn primary sm" data-i18n="btn_ota_stage">Upload &amp; Stage OTA</button>
-            <div id="ota-msg" class="muted" style="margin-top:6px"></div>
+            <div class="actions">
+              <button type="submit" class="btn primary sm" data-i18n="btn_ota_stage">Upload &amp; Stage OTA</button>
+              <span id="ota-msg" class="muted"></span>
+            </div>
           </form>
         </div>
       </div>
