@@ -2,6 +2,19 @@
 
 All notable changes to KorraOS are documented here.
 
+## [1.0.10] — 2026-12-13 (Native C mDNS / Bonjour `korraos.local` & Battery Idle Auto-Poweroff)
+
+### Added
+- **Native C mDNS / Bonjour Responder (`korra-mdnsd`, `18 KiB` binary, `~632 KiB` RAM, zero external dependencies):**
+  - Advertises `korraos.local` (A & reverse PTR) with `IP_PKTINFO` per-interface IPv4 scoping (returns home LAN IP on `wlan0` and `192.168.60.1` on local AP `br0`) plus DNS-SD service discovery (`_https._tcp`, `_http._tcp`, `_ssh._tcp`, `_sftp-ssh._tcp`, and `_smb._tcp` when Samba is running).
+  - Automatically tracks interface changes, sends RFC 6762 unsolicited announcements on startup/IP change, and emits TTL=0 goodbye packets on shutdown (`S45korra-mdns`).
+  - Added `tests/test_korra_mdnsd.py` (5/5 protocol tests wired into CI) and surfaced `korraos.local` / `korra-mdnsd` status in the **Network** and **System** Web UI tabs.
+- **Battery Idle Auto-Poweroff (`korra-hwd` + `POST /api/system/idle-poweroff` + System UI):**
+  - Configurable idle timeout (**Disabled**, **15m**, **30m**, **60m**, **2h**) persisted `0600` in `/config/korraos/power.conf` alongside `BAT_PROTECT_MODE`.
+  - Safely syncs, unmounts `/mnt/data`, clears the unclean-shutdown marker, and cuts power via MCU `0x19` only when running strictly on battery with zero active sessions (`SMB3`, `SSH/SFTP`, active `Web UI / Music / OPDS` requests, `Debrid`, `Soulseek`, `SD/USB Import`, or `korra-fsck`).
+  - Never triggers while on USB wall power (including when Hardware Battery Protection `bat_protect_paused` is active) and guards against cold-boot NTP clock jumps.
+  - Expanded `tests/test_korra_hwd.c` to **8/8** unit test groups.
+
 ## [1.0.9] — 2026-12-12 (EXT4 Filesystem Check, Fail-Safe AP Auto-Off, Midnight Commander & Music/Files UX)
 
 ### Added
