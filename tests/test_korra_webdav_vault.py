@@ -104,11 +104,29 @@ def main():
         assert b".korra-syncthing" not in xml_root
         print("4. PROPFIND 207 Multi-Status XML & hides .korra-syncthing: PASS")
 
-        # 5. LOCK / UNLOCK / COPY / MOVE / DELETE
+        # 5. Real LOCK conflict enforcement (423 Locked, If token, 409 wrong UNLOCK), UNLOCK, COPY, MOVE & DELETE
         st, hl, lbody = dav_req("LOCK", "/dav/Sync/Passwords/demo.kdbx")
         assert st == 200 and "urn:uuid:" in hl.get("lock-token", "") and b"activelock" in lbody
-        st, _, _ = dav_req("UNLOCK", "/dav/Sync/Passwords/demo.kdbx", headers={"Lock-Token": hl["lock-token"]})
-        assert st == 204
+        ltok = hl["lock-token"]
+        # Conflicting LOCK without token -> 423 Locked
+        st, _, _ = dav_req("LOCK", "/dav/Sync/Passwords/demo.kdbx")
+        assert st == 423, st
+        # PUT / DELETE / MOVE without lock token -> 423 Locked
+        st, _, _ = dav_req("PUT", "/dav/Sync/Passwords/demo.kdbx", body=b"hijack")
+        assert st == 423, st
+        st, _, _ = dav_req("DELETE", "/dav/Sync/Passwords/demo.kdbx")
+        assert st == 423, st
+        st, _, _ = dav_req("MOVE", "/dav/Sync/Passwords/demo.kdbx", headers={"Destination": "/dav/Sync/Passwords/stolen.kdbx"})
+        assert st == 423, st
+        # PUT WITH valid If: (<token>) succeeds (204)
+        st, h_lk, _ = dav_req("PUT", "/dav/Sync/Passwords/demo.kdbx", headers={"If": f"({ltok})"}, body=payload2)
+        assert st == 204 and h_lk.get("etag"), (st, h_lk)
+        # UNLOCK with wrong token -> 409 Conflict
+        st, _, _ = dav_req("UNLOCK", "/dav/Sync/Passwords/demo.kdbx", headers={"Lock-Token": "<urn:uuid:00000000-0000-4000-8000-000000000000>"})
+        assert st == 409, st
+        # UNLOCK with matching token -> 204
+        st, _, _ = dav_req("UNLOCK", "/dav/Sync/Passwords/demo.kdbx", headers={"Lock-Token": ltok})
+        assert st == 204, st
         st, _, _ = dav_req("COPY", "/dav/Sync/Passwords/demo.kdbx", headers={"Destination": f"http://127.0.0.1:{PORT}/dav/Sync/Passwords/copy.kdbx"})
         assert st == 201
         st, _, _ = dav_req("MOVE", "/dav/Sync/Passwords/copy.kdbx", headers={"Destination": "/dav/Sync/Passwords/demo.kdbx", "Overwrite": "F"})
@@ -117,7 +135,7 @@ def main():
         assert st == 201
         st, _, _ = dav_req("DELETE", "/dav/Sync/Passwords/moved.kdbx")
         assert st == 204
-        print("5. LOCK/UNLOCK, COPY, MOVE (Overwrite F=412) & DELETE: PASS")
+        print("5. Real LOCK/UNLOCK (423 Locked, If token, 409 conflict), COPY, MOVE & DELETE: PASS")
 
         # 6. Security: block .korra-syncthing, root DELETE, traversal, chunked PUT 411, copy-into-self 400, CSRF 403, CSP sandbox, '+' literal
         st, _, _ = dav_req("GET", "/dav/.korra-syncthing/secret.db")

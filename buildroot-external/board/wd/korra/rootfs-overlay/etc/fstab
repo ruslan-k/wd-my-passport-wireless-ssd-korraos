@@ -2,5 +2,5 @@
 proc            /proc           proc    defaults                0 0
 sysfs           /sys            sysfs   defaults                0 0
 devpts          /dev/pts        devpts  defaults,gid=5,mode=620 0 0
-tmpfs           /tmp            tmpfs   defaults,size=32m       0 0
-tmpfs           /run            tmpfs   defaults,size=16m,mode=0755 0 0
+tmpfs           /tmp            tmpfs   defaults,nosuid,nodev,size=32m 0 0
+tmpfs           /run            tmpfs   defaults,nosuid,nodev,noexec,size=16m,mode=0755 0 0

@@ -64,9 +64,9 @@ case "$1" in
         if [ -x /usr/sbin/korra-fsck ]; then
             /usr/sbin/korra-fsck boot-check-data "$DEV" || true
         fi
-        # SSD-friendly mount: noatime + 60s journal commit to minimize QLC write amplification;
-        # TRIM is performed periodically/on-demand rather than continuous discard on every unlink.
-        mount -t ext4 -o noatime,nodiratime,commit=60 "$DEV" "$DATA_MNT" || \
+        # SSD-friendly & hardened mount: noatime + 15s journal commit (balances endurance & battery-cut safety)
+        # + nosuid,nodev,noexec on user data; TRIM is performed periodically/on-demand rather than continuous discard.
+        mount -t ext4 -o noatime,nodiratime,nosuid,nodev,noexec,commit=15 "$DEV" "$DATA_MNT" || \
             echo "[korra] WARN: ext4 mount failed on ${DEV}"
         ;;
       exfat)

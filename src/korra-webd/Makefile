@@ -9,7 +9,7 @@ endif
 
 all: korra-webd
 
-korra-webd: korra-webd.c korra_books.c korra_books.h korra_music.c korra_music.h korra_syncthing.c korra_syncthing.h
+korra-webd: korra-webd.c korra_books.c korra_books.h korra_music.c korra_music.h korra_syncthing.c korra_syncthing.h korra_exif.h
 	$(CC) $(CFLAGS) $(TLS_CFLAGS) -o $@ korra-webd.c korra_books.c korra_music.c korra_syncthing.c $(LDFLAGS) $(TLS_LDFLAGS)
 
 clean:

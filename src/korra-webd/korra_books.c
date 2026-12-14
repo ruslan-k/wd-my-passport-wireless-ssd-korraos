@@ -248,7 +248,7 @@ static bool zip_open_file(const char *path, zip_ctx_t *z) {
     if (!z->ents) { free(cd); zip_close(z); return false; }
 
     size_t pos = 0;
-    while (pos + 46 <= cd_size && z->cnt < cap) {
+    while (cd_size - pos >= 46 && z->cnt < cap) {
         if (rd32(cd + pos) != 0x02014b50U) break;
         uint16_t method = rd16(cd + pos + 10);
         uint32_t csz = rd32(cd + pos + 20);
@@ -257,7 +257,8 @@ static bool zip_open_file(const char *path, zip_ctx_t *z) {
         uint16_t elen = rd16(cd + pos + 30);
         uint16_t clen = rd16(cd + pos + 32);
         uint32_t lfh = rd32(cd + pos + 42);
-        if (pos + 46 + nlen + elen + clen > cd_size) break;
+        size_t rec = 46 + (size_t)nlen + (size_t)elen + (size_t)clen;
+        if (rec > cd_size - pos) break;
         zip_ent_t *e = &z->ents[z->cnt++];
         size_t cp = nlen < sizeof(e->name) - 1 ? nlen : sizeof(e->name) - 1;
         memcpy(e->name, cd + pos + 46, cp);
@@ -266,7 +267,7 @@ static bool zip_open_file(const char *path, zip_ctx_t *z) {
         e->comp_size = csz;
         e->uncomp_size = usz;
         e->lfh_off = lfh;
-        pos += 46 + nlen + elen + clen;
+        pos += rec;
     }
     free(cd);
     return z->cnt > 0;
@@ -509,7 +510,7 @@ static void parse_epub(const char *full_path, const char *covers_dir, korra_book
                     xml_attr_val(mp, gt, "content", mcontent, sizeof(mcontent));
                     xml_attr_val(mp, gt, "property", mprop, sizeof(mprop));
                     if (strcasecmp(mname, "cover") == 0 && mcontent[0]) {
-                        snprintf(cover_id, sizeof(cover_id), "%s", mcontent);
+                        snprintf(cover_id, sizeof(cover_id), "%.127s", mcontent);
                     } else if (strcasecmp(mname, "calibre:series") == 0 && mcontent[0] && !b->series[0]) {
                         snprintf(b->series, sizeof(b->series), "%s", mcontent);
                     } else if (strcasecmp(mprop, "belongs-to-collection") == 0 && !b->series[0]) {

@@ -1,0 +1,257 @@
+/*
+ * KorraOS 32-bit / ARMv7 Integer-Overflow & Malformed Binary Parser Regression Tests
+ *
+ * Tests EXIF JPEG, MP3 ID3v2.3, FLAC (VORBIS_COMMENT + PICTURE), OGG/OPUS,
+ * M4A/MP4 atoms, and (optionally with -DTEST_WITH_BOOKS) ZIP/EPUB parsers
+ * against adversarial 32-bit wrap-around offsets (0xFFFFFFFE, 0xFFFFFE00, etc.).
+ *
+ * Build on host with ASan/UBSan:
+ *   cc -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror -std=gnu11 \
+ *      -D_FILE_OFFSET_BITS=64 -DTEST_WITH_BOOKS -Isrc/korra-webd \
+ *      tests/test_parsers_32bit.c src/korra-webd/korra_music.c src/korra-webd/korra_books.c -lz -o test_parsers
+ *
+ * Cross-compile for 32-bit ARMv7 + QEMU:
+ *   arm-linux-gnueabihf-gcc -O2 -Wall -Wextra -Werror -std=gnu11 -D_FILE_OFFSET_BITS=64 -static \
+ *      -Isrc/korra-webd tests/test_parsers_32bit.c src/korra-webd/korra_music.c -o test_parsers_arm32
+ *   qemu-arm-static ./test_parsers_arm32
+ */
+#define _GNU_SOURCE
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "korra_exif.h"
+#include "korra_music.h"
+#ifdef TEST_WITH_BOOKS
+#include "korra_books.h"
+#endif
+
+static void wr_be16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)(v & 0xFF); }
+static void wr_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)(v & 0xFF);
+}
+static void wr_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v & 0xFF); p[1] = (uint8_t)(v >> 8); }
+static void wr_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFF); p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);  p[3] = (uint8_t)(v >> 24);
+}
+static void wr_synch32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)((v >> 21) & 0x7F);
+    p[1] = (uint8_t)((v >> 14) & 0x7F);
+    p[2] = (uint8_t)((v >> 7) & 0x7F);
+    p[3] = (uint8_t)(v & 0x7F);
+}
+
+static void write_file(const char *path, const uint8_t *data, size_t len) {
+    FILE *f = fopen(path, "wb");
+    assert(f != NULL);
+    assert(fwrite(data, 1, len, f) == len);
+    fclose(f);
+}
+
+static void test_exif_overflows(void) {
+    size_t toff = 0, tlen = 0;
+
+    /* 1. ifd0 = 0xFFFFFFFE (wraps (size_t)ifd0 + 2 == 0 on 32-bit ARMv7!) */
+    uint8_t j1[64];
+    memset(j1, 0, sizeof(j1));
+    j1[0] = 0xFF; j1[1] = 0xD8; j1[2] = 0xFF; j1[3] = 0xE1;
+    wr_be16(j1 + 4, 48);
+    memcpy(j1 + 6, "Exif\0\0", 6);
+    j1[12] = 'I'; j1[13] = 'I'; wr_le16(j1 + 14, 42);
+    wr_le32(j1 + 16, 0xFFFFFFFEU);
+    assert(!extract_jpeg_exif_thumb(j1, sizeof(j1), &toff, &tlen));
+
+    /* 2. ifd1 = 0xFFFFFFFE */
+    uint8_t j2[80];
+    memset(j2, 0, sizeof(j2));
+    j2[0] = 0xFF; j2[1] = 0xD8; j2[2] = 0xFF; j2[3] = 0xE1;
+    wr_be16(j2 + 4, 60);
+    memcpy(j2 + 6, "Exif\0\0", 6);
+    j2[12] = 'I'; j2[13] = 'I'; wr_le16(j2 + 14, 42);
+    wr_le32(j2 + 16, 8);          /* ifd0 = 8 */
+    wr_le16(j2 + 20, 0);          /* n0 = 0 */
+    wr_le32(j2 + 22, 0xFFFFFFFEU);/* ifd1 wraps! */
+    assert(!extract_jpeg_exif_thumb(j2, sizeof(j2), &toff, &tlen));
+
+    /* 3. th_off = 0xFFFFFE00, th_len = 512 (wraps th_off + th_len == 0 on 32-bit!) */
+    uint8_t j3[128];
+    memset(j3, 0, sizeof(j3));
+    j3[0] = 0xFF; j3[1] = 0xD8; j3[2] = 0xFF; j3[3] = 0xE1;
+    wr_be16(j3 + 4, 100);
+    memcpy(j3 + 6, "Exif\0\0", 6);
+    uint8_t *tiff = j3 + 12;
+    tiff[0] = 'I'; tiff[1] = 'I'; wr_le16(tiff + 2, 42);
+    wr_le32(tiff + 4, 8);         /* ifd0 = 8 */
+    wr_le16(tiff + 8, 0);         /* n0 = 0 */
+    wr_le32(tiff + 10, 16);       /* ifd1 = 16 */
+    wr_le16(tiff + 16, 2);        /* n1 = 2 */
+    /* tag 0x0201 = th_off = 0xFFFFFE00 */
+    wr_le16(tiff + 18, 0x0201); wr_le16(tiff + 20, 4); wr_le32(tiff + 22, 1); wr_le32(tiff + 26, 0xFFFFFE00U);
+    /* tag 0x0202 = th_len = 512 */
+    wr_le16(tiff + 30, 0x0202); wr_le16(tiff + 32, 4); wr_le32(tiff + 34, 1); wr_le32(tiff + 38, 512);
+    assert(!extract_jpeg_exif_thumb(j3, sizeof(j3), &toff, &tlen));
+
+    /* 4. Valid EXIF thumbnail positive test */
+    uint8_t j4[1024];
+    memset(j4, 0, sizeof(j4));
+    j4[0] = 0xFF; j4[1] = 0xD8; j4[2] = 0xFF; j4[3] = 0xE1;
+    wr_be16(j4 + 4, 700);
+    memcpy(j4 + 6, "Exif\0\0", 6);
+    uint8_t *t4 = j4 + 12;
+    t4[0] = 'I'; t4[1] = 'I'; wr_le16(t4 + 2, 42);
+    wr_le32(t4 + 4, 8);
+    wr_le16(t4 + 8, 0);
+    wr_le32(t4 + 10, 16);
+    wr_le16(t4 + 16, 2);
+    wr_le16(t4 + 18, 0x0201); wr_le16(t4 + 20, 4); wr_le32(t4 + 22, 1); wr_le32(t4 + 26, 64);
+    wr_le16(t4 + 30, 0x0202); wr_le16(t4 + 32, 4); wr_le32(t4 + 34, 1); wr_le32(t4 + 38, 600);
+    t4[64] = 0xFF; t4[65] = 0xD8; t4[66] = 0xFF; t4[67] = 0xE0;
+    assert(extract_jpeg_exif_thumb(j4, sizeof(j4), &toff, &tlen));
+    assert(toff == 12 + 64 && tlen == 600);
+
+    printf("  [PASS] EXIF JPEG 32-bit overflow & valid thumbnail checks (sizeof(size_t)=%zu)\n", sizeof(size_t));
+}
+
+static void test_music_parsers_overflow(void) {
+    char tmp[] = "/tmp/korra_parse32_XXXXXX";
+    assert(mkdtemp(tmp) != NULL);
+
+    char mdir[256], cdir[256], p[320];
+    snprintf(mdir, sizeof(mdir), "%s/music", tmp);
+    snprintf(cdir, sizeof(cdir), "%s/cache", tmp);
+    assert(mkdir(mdir, 0755) == 0);
+    assert(mkdir(cdir, 0755) == 0);
+
+    /* 1. MP3 ID3v2.3 with extended header wrap (0xFFFFFFFC) + frame size wrap (0xFFFFFFF6) */
+    uint8_t mp3_eh[1536];
+    memset(mp3_eh, 0, sizeof(mp3_eh));
+    memcpy(mp3_eh, "ID3", 3);
+    mp3_eh[3] = 3; mp3_eh[4] = 0; mp3_eh[5] = 0x40; /* extended header flag */
+    wr_synch32(mp3_eh + 6, 40);
+    wr_be32(mp3_eh + 10, 0xFFFFFFFCU); /* raw_eh + 4 wraps to 0 on 32-bit! */
+    snprintf(p, sizeof(p), "%s/bad_id3_eh.mp3", mdir);
+    write_file(p, mp3_eh, sizeof(mp3_eh));
+
+    uint8_t mp3_fsz[1536];
+    memset(mp3_fsz, 0, sizeof(mp3_fsz));
+    memcpy(mp3_fsz, "ID3", 3);
+    mp3_fsz[3] = 3; mp3_fsz[4] = 0; mp3_fsz[5] = 0;
+    wr_synch32(mp3_fsz + 6, 40);
+    memcpy(mp3_fsz + 10, "TIT2", 4);
+    wr_be32(mp3_fsz + 14, 0xFFFFFFF6U); /* pos(10) + fsz wraps to 0 on 32-bit! */
+    snprintf(p, sizeof(p), "%s/bad_id3_fsz.mp3", mdir);
+    write_file(p, mp3_fsz, sizeof(mp3_fsz));
+
+    /* 2. FLAC with VORBIS_COMMENT vlen/clen wrap + PICTURE ml/dl/ilen wrap */
+    uint8_t flac[1536];
+    memset(flac, 0, sizeof(flac));
+    size_t fp = 0;
+    memcpy(flac + fp, "fLaC", 4); fp += 4;
+    /* Block 4: VORBIS_COMMENT (blen = 32) */
+    flac[fp++] = 4; flac[fp++] = 0; flac[fp++] = 0; flac[fp++] = 32;
+    wr_le32(flac + fp, 0xFFFFFFFCU); /* vlen wraps pos + vlen + 4! */
+    fp += 32;
+    /* Block 4 again: valid vlen=0, cnt=1, clen=0xFFFFFFF4 */
+    flac[fp++] = 4; flac[fp++] = 0; flac[fp++] = 0; flac[fp++] = 32;
+    wr_le32(flac + fp, 0);
+    wr_le32(flac + fp + 4, 1);
+    wr_le32(flac + fp + 8, 0xFFFFFFF4U);
+    fp += 32;
+    /* Block 6 (last): PICTURE (blen = 48) with ml = 0xFFFFFFFC */
+    flac[fp++] = 0x80 | 6; flac[fp++] = 0; flac[fp++] = 0; flac[fp++] = 48;
+    wr_be32(flac + fp, 3); /* picture type */
+    wr_be32(flac + fp + 4, 0xFFFFFFFCU); /* ml wraps p += 4 + ml! */
+    snprintf(p, sizeof(p), "%s/bad_flac.flac", mdir);
+    write_file(p, flac, sizeof(flac));
+
+    /* 3. OGG with Vorbis comment vlen wrap */
+    uint8_t ogg[1536];
+    memset(ogg, 0, sizeof(ogg));
+    memcpy(ogg + 8, "\x03vorbis", 7);
+    wr_le32(ogg + 15, 0xFFFFFFF8U);
+    snprintf(p, sizeof(p), "%s/bad_ogg.ogg", mdir);
+    write_file(p, ogg, sizeof(ogg));
+
+    /* 4. M4A with moov -> ilst -> atom size wrap (0xFFFFFFF8) */
+    uint8_t m4a[1536];
+    memset(m4a, 0, sizeof(m4a));
+    wr_be32(m4a + 0, 96); memcpy(m4a + 4, "moov", 4);
+    wr_be32(m4a + 8, 88); memcpy(m4a + 12, "ilst", 4);
+    wr_be32(m4a + 16, 40); memcpy(m4a + 20, "\xA9" "nam", 4);
+    wr_be32(m4a + 24, 0xFFFFFFF0U); memcpy(m4a + 28, "data", 4); /* dsz wraps! */
+    wr_be32(m4a + 56, 0xFFFFFFC8U); memcpy(m4a + 60, "\xA9" "ART", 4); /* asz wraps! */
+    snprintf(p, sizeof(p), "%s/bad_m4a.m4a", mdir);
+    write_file(p, m4a, sizeof(m4a));
+
+    assert(korra_music_scan_build(mdir, NULL, cdir));
+    korra_music_stats_t st;
+    assert(korra_music_get_stats(cdir, &st));
+    assert(st.total_tracks == 5);
+
+    /* Also exercise ID3v2.3 rewrite path on bad_id3_fsz.mp3 */
+    korra_track_t tracks[8];
+    size_t matched = 0;
+    size_t got = korra_music_query(cdir, -1, NULL, "bad_id3_fsz", 0, 8, tracks, &matched);
+    assert(got == 1);
+    korra_tag_edit_t edit;
+    memset(&edit, 0, sizeof(edit));
+    edit.set_title = true;
+    snprintf(edit.title, sizeof(edit.title), "Safe Title");
+    char err[128] = "";
+    assert(korra_music_write_tags(mdir, NULL, cdir, tracks[0].id, &edit, NULL, 0, NULL, err, sizeof(err)));
+
+    /* Clean up */
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmp);
+    assert(system(cmd) == 0);
+    printf("  [PASS] Music parsers (ID3v2.3 / FLAC / Vorbis / OGG / MP4) 32-bit overflow checks\n");
+}
+
+#ifdef TEST_WITH_BOOKS
+static void test_books_zip_overflow(void) {
+    char tmp[] = "/tmp/korra_books32_XXXXXX";
+    assert(mkdtemp(tmp) != NULL);
+    char bdir[256], cdir[256], p[320];
+    snprintf(bdir, sizeof(bdir), "%s/books", tmp);
+    snprintf(cdir, sizeof(cdir), "%s/cache", tmp);
+    assert(mkdir(bdir, 0755) == 0);
+    assert(mkdir(cdir, 0755) == 0);
+
+    /* Crafted EPUB (ZIP) with EOCD cd_off=0xFFFFFFF0, cd_size=0x20 */
+    uint8_t epub[1024];
+    memset(epub, 0, sizeof(epub));
+    wr_le32(epub + 1002, 0x06054b50U);
+    wr_le16(epub + 1012, 1);
+    wr_le32(epub + 1014, 0x20U);
+    wr_le32(epub + 1018, 0xFFFFFFF0U);
+    snprintf(p, sizeof(p), "%s/bad.epub", bdir);
+    write_file(p, epub, sizeof(epub));
+
+    assert(korra_books_scan_build(bdir, cdir));
+    korra_books_stats_t st;
+    assert(korra_books_get_stats(cdir, &st));
+    assert(st.total_books == 1);
+
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmp);
+    assert(system(cmd) == 0);
+    printf("  [PASS] Books ZIP/EPUB boundary & 32-bit overflow checks\n");
+}
+#endif
+
+int main(void) {
+    printf("Running KorraOS 32-bit/ARMv7 parser security tests (sizeof(size_t)=%zu)...\n", sizeof(size_t));
+    test_exif_overflows();
+    test_music_parsers_overflow();
+#ifdef TEST_WITH_BOOKS
+    test_books_zip_overflow();
+#endif
+    printf("ALL 32-BIT PARSER SECURITY TESTS PASSED!\n");
+    return 0;
+}

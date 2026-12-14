@@ -353,7 +353,7 @@ static void cfg_defaults(void) {
     snprintf(g_cfg.hwd_state, sizeof(g_cfg.hwd_state), "/run/korra-hwd.json");
     g_cfg.upload_slots = 2;
     g_cfg.pause_on_battery = true;
-    g_cfg.upnp = true;
+    g_cfg.upnp = false;
 }
 
 static void cfg_load(void) {
@@ -2364,7 +2364,7 @@ void trigger_upnp_map(void) {
                         } else if (ctrl[0] == '/') {
                             snprintf(cpath, sizeof(cpath), "%s", ctrl);
                         } else {
-                            snprintf(cpath, sizeof(cpath), "/%s", ctrl);
+                            snprintf(cpath, sizeof(cpath), "/%.190s", ctrl);
                         }
                         /* Discover our own LAN IP toward the router */
                         char lan_ip[32] = "";

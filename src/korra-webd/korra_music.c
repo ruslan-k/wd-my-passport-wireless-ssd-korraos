@@ -354,14 +354,20 @@ static void parse_mp3_meta(const char *full_path, korra_track_t *t, const char *
             if (got > 0) {
                 size_t pos = 0, lim = (size_t)got;
                 if ((hdr[5] & 0x40) && lim >= 4) { /* extended header */
-                    uint32_t eh = (ver == 4) ? synchsafe32(buf) : (be32(buf) + 4);
+                    uint32_t eh = 0;
+                    if (ver == 4) {
+                        eh = synchsafe32(buf);
+                    } else {
+                        uint32_t raw_eh = be32(buf);
+                        eh = (raw_eh <= lim - 4) ? (raw_eh + 4) : (uint32_t)lim;
+                    }
                     if (eh < lim) pos += eh;
                 }
-                while (pos + (ver == 2 ? 6 : 10) <= lim) {
+                size_t fhdr = (ver == 2) ? 6 : 10;
+                while (lim - pos >= fhdr) {
                     if (buf[pos] == 0) break;
                     char fid[5] = {0};
                     uint32_t fsz = 0;
-                    size_t fhdr = (ver == 2) ? 6 : 10;
                     if (ver == 2) {
                         memcpy(fid, buf + pos, 3);
                         fsz = be24(buf + pos + 3);
@@ -370,7 +376,7 @@ static void parse_mp3_meta(const char *full_path, korra_track_t *t, const char *
                         fsz = (ver == 4) ? synchsafe32(buf + pos + 4) : be32(buf + pos + 4);
                     }
                     pos += fhdr;
-                    if (fsz == 0 || pos + fsz > lim) break;
+                    if (fsz == 0 || fsz > lim - pos) break;
                     const uint8_t *fp = buf + pos;
                     char tmp[256];
                     if (strcmp(fid, "TIT2") == 0 || strcmp(fid, "TT2") == 0) {
@@ -505,12 +511,12 @@ static void parse_vorbis_comments_buf(const uint8_t *buf, size_t len, korra_trac
     if (len < 8) return;
     size_t pos = 0;
     uint32_t vlen = le32(buf + pos); pos += 4;
-    if (pos + vlen + 4 > len) return;
+    if (vlen > len - pos || (len - pos - vlen) < 4) return;
     pos += vlen;
     uint32_t cnt = le32(buf + pos); pos += 4;
-    for (uint32_t i = 0; i < cnt && i < 256 && pos + 4 <= len; i++) {
+    for (uint32_t i = 0; i < cnt && i < 256 && len - pos >= 4; i++) {
         uint32_t clen = le32(buf + pos); pos += 4;
-        if (pos + clen > len) break;
+        if (clen > len - pos) break;
         if (clen > 0 && clen < 4096) {
             char *kv = malloc(clen + 1);
             if (kv) {
@@ -566,12 +572,19 @@ static void parse_flac_meta(const char *full_path, korra_track_t *t, const char 
             if (pic) {
                 if (read(fd, pic, blen) == (ssize_t)blen) {
                     size_t p = 4; /* picture type */
-                    if (p + 4 <= blen) { uint32_t ml = be32(pic + p); p += 4 + ml; }
-                    if (p + 4 <= blen) { uint32_t dl = be32(pic + p); p += 4 + dl; }
-                    p += 16; /* width, height, depth, colors */
-                    if (p + 4 <= blen) {
+                    bool ok = true;
+                    if (blen - p >= 4) {
+                        uint32_t ml = be32(pic + p); p += 4;
+                        if (ml > blen - p) ok = false; else p += ml;
+                    } else ok = false;
+                    if (ok && blen - p >= 4) {
+                        uint32_t dl = be32(pic + p); p += 4;
+                        if (dl > blen - p) ok = false; else p += dl;
+                    } else ok = false;
+                    if (ok && blen - p >= 20) {
+                        p += 16; /* width, height, depth, colors */
                         uint32_t ilen = be32(pic + p); p += 4;
-                        if (p + ilen <= blen)
+                        if (ilen > 0 && ilen <= blen - p)
                             save_cover_file(cache_dir, t->folder_id, pic + p, ilen, t->cover_id, t->cover_ext);
                     }
                 }
@@ -589,15 +602,16 @@ static void parse_flac_meta(const char *full_path, korra_track_t *t, const char 
 
 static void parse_m4a_ilst(const uint8_t *buf, size_t len, korra_track_t *t, const char *cache_dir, bool want_cover) {
     size_t pos = 0;
-    while (pos + 8 <= len) {
+    while (len - pos >= 8) {
         uint32_t asz = be32(buf + pos);
-        if (asz < 8 || pos + asz > len) break;
+        if (asz < 8 || asz > len - pos) break;
         const uint8_t *nm = buf + pos + 4;
         /* Look for child 'data' atom */
         size_t dp = pos + 8;
-        while (dp + 16 <= pos + asz) {
+        size_t end_a = pos + asz;
+        while (end_a - dp >= 16) {
             uint32_t dsz = be32(buf + dp);
-            if (dsz < 16 || dp + dsz > pos + asz) break;
+            if (dsz < 16 || dsz > end_a - dp) break;
             if (memcmp(buf + dp + 4, "data", 4) == 0) {
                 const uint8_t *val = buf + dp + 16;
                 size_t vlen = dsz - 16;
@@ -623,9 +637,9 @@ static void parse_m4a_ilst(const uint8_t *buf, size_t len, korra_track_t *t, con
 static void walk_mp4_atoms(const uint8_t *buf, size_t len, korra_track_t *t, const char *cache_dir, bool want_cover, int depth) {
     if (depth > 6) return;
     size_t pos = 0;
-    while (pos + 8 <= len) {
+    while (len - pos >= 8) {
         uint32_t asz = be32(buf + pos);
-        if (asz < 8 || pos + asz > len) break;
+        if (asz < 8 || asz > len - pos) break;
         const uint8_t *tp = buf + pos + 4;
         if (memcmp(tp, "mvhd", 4) == 0 && asz >= 28) {
             uint8_t ver = buf[pos + 8];
@@ -649,11 +663,11 @@ static void parse_m4a_meta(const char *full_path, korra_track_t *t, const char *
     if (fd < 0) return;
     /* Read top-level atoms to locate moov (can be at start or end of file) */
     off_t off = 0;
-    for (int i = 0; i < 32 && (uint64_t)off + 8 <= t->size; i++) {
+    for (int i = 0; i < 32 && (uint64_t)off <= t->size && t->size - (uint64_t)off >= 8; i++) {
         uint8_t ah[8];
         if (pread(fd, ah, 8, off) != 8) break;
         uint32_t asz = be32(ah);
-        if (asz < 8) break;
+        if (asz < 8 || (uint64_t)asz > t->size - (uint64_t)off) break;
         if (memcmp(ah + 4, "moov", 4) == 0 && asz <= 4 * 1024 * 1024) {
             uint8_t *mb = malloc(asz);
             if (mb) {
@@ -1444,18 +1458,24 @@ static bool write_mp3_tags(const char *full_path, const korra_track_t *t,
                 if (read(sfd, old, tag_sz) == (ssize_t)tag_sz) {
                     size_t pos = 0;
                     if ((hdr[5] & 0x40) && tag_sz >= 4) {
-                        uint32_t eh = (ver == 4) ? synchsafe32(old) : (be32(old) + 4);
+                        uint32_t eh = 0;
+                        if (ver == 4) {
+                            eh = synchsafe32(old);
+                        } else {
+                            uint32_t raw_eh = be32(old);
+                            eh = (raw_eh <= tag_sz - 4) ? (raw_eh + 4) : tag_sz;
+                        }
                         if (eh < tag_sz) pos += eh;
                     }
-                    while (pos + (ver == 2 ? 6 : 10) <= tag_sz) {
+                    size_t fhdr = (ver == 2) ? 6 : 10;
+                    while (tag_sz - pos >= fhdr) {
                         if (old[pos] == 0) break;
                         char fid[5] = {0};
                         uint32_t fsz = 0;
-                        size_t fhdr = (ver == 2) ? 6 : 10;
                         if (ver == 2) { memcpy(fid, old + pos, 3); fsz = be24(old + pos + 3); }
                         else { memcpy(fid, old + pos, 4); fsz = (ver == 4) ? synchsafe32(old + pos + 4) : be32(old + pos + 4); }
                         pos += fhdr;
-                        if (fsz == 0 || pos + fsz > tag_sz) break;
+                        if (fsz == 0 || fsz > tag_sz - pos) break;
                         if (strcmp(fid, "APIC") == 0 && fsz > 16) {
                             const uint8_t *fp = old + pos;
                             uint8_t enc = fp[0];
@@ -1735,7 +1755,11 @@ static void sanitize_fs_segment(const char *in, char *out, size_t osz) {
     while (out[0] == '.') memmove(out, out + 1, strlen(out));
     trim_inplace(out);
     /* Collapse empty leading/trailing " - " artifacts when e.g. {year} is blank */
-    while (strncmp(out, "- ", 2) == 0) { memmove(out, out + 2, strlen(out + 2) + 1); trim_inplace(out); }
+    while (out[0] == '-' && out[1] == ' ') {
+        size_t sl = strlen(out);
+        memmove(out, out + 2, sl - 1);
+        trim_inplace(out);
+    }
     size_t n = strlen(out);
     while (n >= 2 && strcmp(out + n - 2, " -") == 0) { out[n - 2] = '\0'; trim_inplace(out); n = strlen(out); }
 }
@@ -2724,11 +2748,11 @@ size_t korra_music_lookup(const char *source, const char *mode, const char *quer
                     snprintf(m.album_artist, sizeof(m.album_artist), "%s", bname);
 
                     if (rtype[0] == 'a') {
-                        snprintf(m.album, sizeof(m.album), "%s", name);
+                        snprintf(m.album, sizeof(m.album), "%.159s", name);
                         aid = iid;
                     } else {
-                        snprintf(m.album, sizeof(m.album), "%s", aname[0] ? aname : name);
-                        if (!album_mode) snprintf(m.title, sizeof(m.title), "%s", name);
+                        snprintf(m.album, sizeof(m.album), "%.159s", aname[0] ? aname : name);
+                        if (!album_mode) snprintf(m.title, sizeof(m.title), "%.191s", name);
                     }
 
                     if ((m.title[0] || m.album[0]) && !match_is_dup(pool, pcnt, &m, album_mode)) {
@@ -2988,11 +3012,11 @@ size_t korra_music_lookup(const char *source, const char *mode, const char *quer
                 char *sep = strstr(full_t, " - ");
                 if (sep) {
                     *sep = '\0';
-                    snprintf(m.artist, sizeof(m.artist), "%s", full_t);
-                    snprintf(m.album_artist, sizeof(m.album_artist), "%s", full_t);
-                    snprintf(m.album, sizeof(m.album), "%s", sep + 3);
+                    snprintf(m.artist, sizeof(m.artist), "%.127s", full_t);
+                    snprintf(m.album_artist, sizeof(m.album_artist), "%.127s", full_t);
+                    snprintf(m.album, sizeof(m.album), "%.159s", sep + 3);
                 } else {
-                    snprintf(m.album, sizeof(m.album), "%s", full_t);
+                    snprintf(m.album, sizeof(m.album), "%.159s", full_t);
                 }
                 char yr[16] = "";
                 if (j_str_in(p, end, "year", yr, sizeof(yr))) extract_year(yr, m.year);

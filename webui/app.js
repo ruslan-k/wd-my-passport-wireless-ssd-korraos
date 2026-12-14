@@ -365,9 +365,29 @@
     $('login-screen').classList.remove('hidden');
   }
 
+  let secBannerDismissed = false;
+  function updateDefaultCredBanner(st) {
+    const el = $('sec-default-banner');
+    const msg = $('sec-default-msg');
+    if (!el || !msg) return;
+    if (secBannerDismissed || !st || (!st.default_password && !st.default_ap_pass)) {
+      el.classList.add('hidden');
+      return;
+    }
+    const parts = [];
+    if (st.default_password) parts.push(tr('Admin password is still default ("korra") — change it in System', 'Пароль администратора всё ещё стандартный («korra») — смените его в Системе'));
+    if (st.default_ap_pass) parts.push(tr('Wi-Fi AP passphrase is still default ("korraos1234") — change it in Network', 'Пароль Wi-Fi AP всё ещё стандартный («korraos1234») — смените его в Сети'));
+    msg.textContent = '⚠ ' + parts.join(' · ');
+    el.classList.remove('hidden');
+  }
+  function checkDefaultCredStatus() {
+    fetch('/api/auth/status').then((r) => r.json()).then(updateDefaultCredBanner).catch(() => {});
+  }
+
   function showApp() {
     $('login-screen').classList.add('hidden');
     $('app').classList.remove('hidden');
+    checkDefaultCredStatus();
     refreshOverview(true);
     refreshMemory();
     if (timer) clearInterval(timer);
@@ -2186,7 +2206,7 @@
       body: JSON.stringify({ current_password: $('pw-cur').value, new_password: $('pw-new').value })
     });
     $('pw-msg').textContent = res.ok ? 'Password updated.' : `Error: ${res.error || 'failed'}`;
-    if (res.ok) { $('pw-cur').value = ''; $('pw-new').value = ''; }
+    if (res.ok) { $('pw-cur').value = ''; $('pw-new').value = ''; checkDefaultCredStatus(); }
   };
   $('ssh-form').onsubmit = async (ev) => {
     ev.preventDefault();
@@ -6317,6 +6337,15 @@
     }
   };
 
+  if ($('sec-default-dismiss')) {
+    $('sec-default-dismiss').onclick = () => {
+      secBannerDismissed = true;
+      $('sec-default-banner').classList.add('hidden');
+    };
+  }
   applyI18n();
-  fetch('/api/auth/status').then((r) => r.json()).then((d) => d.authenticated ? showApp() : showLogin()).catch(showLogin);
+  fetch('/api/auth/status').then((r) => r.json()).then((d) => {
+    if (d.authenticated) { showApp(); updateDefaultCredBanner(d); }
+    else showLogin();
+  }).catch(showLogin);
 })();

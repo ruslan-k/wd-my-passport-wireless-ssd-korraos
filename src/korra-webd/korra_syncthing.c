@@ -744,9 +744,14 @@ static bool resolve_folder_path(const char *data_root, const char *in, char *out
     if (in[0] == '/') {
         if (strncmp(in, data_root, drlen) != 0) return false;
         if (in[drlen] != '\0' && in[drlen] != '/') return false;
-        snprintf(tmp, sizeof(tmp), "%s", in);
+        if (strlen(in) >= sizeof(tmp)) return false;
+        memcpy(tmp, in, strlen(in) + 1);
     } else {
-        snprintf(tmp, sizeof(tmp), "%.*s/%s", (int)drlen, data_root, in);
+        size_t inlen = strlen(in);
+        if (drlen + 1 + inlen >= sizeof(tmp)) return false;
+        memcpy(tmp, data_root, drlen);
+        tmp[drlen] = '/';
+        memcpy(tmp + drlen + 1, in, inlen + 1);
     }
 
     /* Strip trailing slashes except root */
@@ -1199,7 +1204,7 @@ korra_sync_resp_t korra_sync_post_folder(const char *cfg_dir, const char *data_r
         char dev_id[96] = "";
         if (!j_get_str(body, "device_id", dev_id, sizeof(dev_id)) || !valid_device_id(dev_id))
             return make_err(400, "invalid_device_id");
-        snprintf(ep, sizeof(ep), "/rest/cluster/pending/folders?folder=%s&device=%s", enc_id, dev_id);
+        snprintf(ep, sizeof(ep), "/rest/cluster/pending/folders?folder=%.160s&device=%.95s", enc_id, dev_id);
         code = st_http_req(c.api_key, "DELETE", ep, NULL, &resp, NULL);
     } else {
         return make_err(400, "unknown_action");

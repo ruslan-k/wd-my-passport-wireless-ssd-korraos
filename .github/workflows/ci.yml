@@ -42,15 +42,55 @@ jobs:
           python3 tests/test_korra_debridd.py
           make -C src/korra-webd clean
           make -C src/korra-debridd clean
-      - name: Validate shell scripts syntax
+      - name: Run 32-bit/ARMv7 parser security tests (ASan/UBSan + QEMU ARMv7)
         run: |
+          sudo apt-get install -y gcc-arm-linux-gnueabihf qemu-user-static
+          cc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror \
+             -std=gnu11 -D_FILE_OFFSET_BITS=64 -DTEST_WITH_BOOKS -Isrc/korra-webd \
+             tests/test_parsers_32bit.c src/korra-webd/korra_music.c src/korra-webd/korra_books.c \
+             -lz -o /tmp/test_parsers_asan
+          /tmp/test_parsers_asan
+          arm-linux-gnueabihf-gcc -O2 -Wall -Wextra -Werror -std=gnu11 -D_FILE_OFFSET_BITS=64 -static \
+             -Isrc/korra-webd tests/test_parsers_32bit.c src/korra-webd/korra_music.c \
+             -o /tmp/test_parsers_arm32
+          qemu-arm-static /tmp/test_parsers_arm32
+          rm -f /tmp/test_parsers_asan /tmp/test_parsers_arm32
+      - name: Run ASan + UBSan host daemon tests
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          SAN_FLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -std=gnu11 -D_FILE_OFFSET_BITS=64"
+          make -C src/korra-hwd test CFLAGS="$SAN_FLAGS"
+          make -C src/korra-mdnsd all CFLAGS="$SAN_FLAGS"
+          python3 tests/test_korra_mdnsd.py
+          make -C src/korra-mdnsd clean
+          make -C src/korra-sntp all CFLAGS="$SAN_FLAGS"
+          python3 tests/test_korra_sntp.py
+          make -C src/korra-sntp clean
+          make -C src/korra-debridd all CFLAGS="$SAN_FLAGS"
+          make -C src/korra-webd all CFLAGS="$SAN_FLAGS"
+          python3 tests/test_korra_webd.py
+          python3 tests/test_korra_webdav_vault.py
+          python3 tests/test_korra_books.py
+          python3 tests/test_korra_audiobooks.py
+          python3 tests/test_korra_music.py
+          python3 tests/test_korra_debridd.py
+          make -C src/korra-webd clean
+          make -C src/korra-debridd clean
+          make -C src/korra-hwd clean
+      - name: Validate shell scripts syntax & ShellCheck
+        run: |
+          sudo apt-get install -y shellcheck
           bash -n scripts/build.sh
           bash -n scripts/extract-vendor-modules.sh
           sh -n scripts/korra-install.sh
           sh -n buildroot-external/board/wd/korra/post-build.sh
+          shellcheck -S error scripts/build.sh scripts/extract-vendor-modules.sh scripts/korra-install.sh buildroot-external/board/wd/korra/post-build.sh
           for s in buildroot-external/board/wd/korra/rootfs-overlay/etc/init.d/S* \
                    buildroot-external/board/wd/korra/rootfs-overlay/usr/sbin/korra-*; do
             sh -n "$s"
+            shellcheck -S error "$s"
           done
       - name: Verify frontend asset size budget (< 1 MiB)
         run: |

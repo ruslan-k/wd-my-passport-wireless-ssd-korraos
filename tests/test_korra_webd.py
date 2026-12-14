@@ -328,14 +328,22 @@ def main():
             assert e.code == 403, e.code
         print("12. Cross-origin CSRF POST rejected 403: PASS")
 
-        # 13. Config backup excludes private keys (SSH, TLS) & password hashes
+        # 13. Config backup uses strict allowlist (excludes Wi-Fi, SSH/TLS keys, Samba, Music tokens & auth.hash)
         os.makedirs(os.path.join(tmpd, "cfg", "dropbear"), exist_ok=True)
         os.makedirs(os.path.join(tmpd, "cfg", "samba"), exist_ok=True)
         os.makedirs(os.path.join(tmpd, "cfg", "tls"), exist_ok=True)
+        os.makedirs(os.path.join(tmpd, "cfg", "network"), exist_ok=True)
+        os.makedirs(os.path.join(tmpd, "cfg", "music"), exist_ok=True)
         with open(os.path.join(tmpd, "cfg", "dropbear", "dropbear_ed25519_host_key"), "wb") as f:
             f.write(b"PRIVATE_KEY_MATERIAL")
         with open(os.path.join(tmpd, "cfg", "samba", "passdb.tdb"), "wb") as f:
             f.write(b"SAMBA_HASH_DB")
+        with open(os.path.join(tmpd, "cfg", "network", "wifi.conf"), "wb") as f:
+            f.write(b"AP_PASS='supersecretwifi'\nSTA_PASS='homewifipass'\n")
+        with open(os.path.join(tmpd, "cfg", "music", "music.conf"), "wb") as f:
+            f.write(b"MUSIC_DISCOGS_TOKEN=secret_discogs_tok\n")
+        with open(os.path.join(tmpd, "cfg", "power.conf"), "wb") as f:
+            f.write(b"BAT_PROTECT=1\n")
         key_p = os.path.join(tmpd, "cfg", "tls", "key.pem")
         if not os.path.exists(key_p):
             with open(key_p, "wb") as f:
@@ -344,9 +352,11 @@ def main():
         bak2 = op2.open(f"{base}/api/system/backup").read()
         with tarfile.open(fileobj=io.BytesIO(bak2), mode="r:gz") as tf:
             names = tf.getnames()
-            for secret in ("auth.hash", "dropbear_ed25519_host_key", "passdb.tdb", "key.pem"):
+            for secret in ("auth.hash", "dropbear_ed25519_host_key", "passdb.tdb", "key.pem", "wifi.conf", "music.conf"):
                 assert not any(secret in n for n in names), (secret, names)
-        print("13. Config backup excludes auth.hash/dropbear/samba/tls secrets: PASS")
+            assert any("power.conf" in n for n in names), names
+            assert any("MANIFEST.txt" in n for n in names), names
+        print("13. Allowlist backup excludes wifi.conf/music.conf/auth.hash/keys & keeps power.conf: PASS")
 
         # 14. TLS status / HTTPS (TLS 1.2/1.3, auto ECDSA cert, Secure cookie, HTTP->HTTPS 301)
         tls_st = json.loads(op2.open(f"{base}/api/system/tls").read())
@@ -437,6 +447,7 @@ def main():
             method="POST",
         )).read())
         assert slsk_cfg["ok"] is True and slsk_cfg["username"] == "testuser" and slsk_cfg["has_password"] is True, slsk_cfg
+        assert slsk_cfg["upnp"] is False, slsk_cfg
         assert slsk_cfg["incomplete_dir"] == "/mnt/data/Downloads/Soulseek/.incomplete", slsk_cfg
         assert "topsecret" not in json.dumps(slsk_cfg), slsk_cfg
         slsk_conf_p = os.path.join(tmpd, "cfg", "slsk", "slsk.conf")
@@ -524,7 +535,15 @@ def main():
         assert r_spng.status == 200
         assert "image/png" in (r_spng.headers.get("Content-Type") or "")
         assert r_spng.read() == small_png
-        print("14c2. EXIF JPEG thumbnail extractor (/api/files/thumb) + 304 + 204: PASS")
+
+        # Malicious 32-bit overflow EXIF payload (ifd0=0xFFFFFFFE) must return 204 cleanly, never crash
+        evil_app1 = b"Exif\x00\x00II" + struct.pack("<HI", 42, 0xFFFFFFFE) + (b"\x00" * 32)
+        evil_jpg = b"\xff\xd8\xff\xe1" + struct.pack(">H", len(evil_app1) + 2) + evil_app1 + b"\xff\xda" + (b"\x00" * 600000) + b"\xff\xd9"
+        with open(os.path.join(tmpd, "data", "evil_exif.jpg"), "wb") as f:
+            f.write(evil_jpg)
+        r_evil = op2.open(f"{base}/api/files/thumb?path=/evil_exif.jpg")
+        assert r_evil.status == 204, r_evil.status
+        print("14c2. EXIF JPEG thumbnail extractor (/api/files/thumb) + 304 + 204 + overflow guard: PASS")
 
         # 14c3. Video playback progress (/api/files/video-state) stored in .korraos/video, never in video dir
         vdir = os.path.join(tmpd, "data", "Videos")
@@ -582,6 +601,54 @@ def main():
         except urllib.error.HTTPError as e:
             assert e.code == 401, e.code
         print("14. Oversized JSON 413, NUL-byte URL block & logout: PASS")
+
+        # 14e. Auth status posture & fail-closed auth.hash (unreadable / deleted never falls back to 'korra')
+        st_unauth = json.loads(urllib.request.urlopen(f"{base}/api/auth/status").read())
+        assert st_unauth == {"authenticated": False}, st_unauth
+
+        auth_hash_p = os.path.join(tmpd, "cfg", "auth.hash")
+        auth_hash_bak = open(auth_hash_p, "rb").read()
+        # 14e1: unreadable auth.hash (EACCES) must fail closed even with "korra"
+        os.chmod(auth_hash_p, 0o000)
+        try:
+            try:
+                urllib.request.urlopen(urllib.request.Request(
+                    f"{base}/api/auth/login",
+                    data=b'{"username":"admin","password":"korra"}',
+                    method="POST",
+                ))
+                raise AssertionError("Expected 401 fail-closed on unreadable auth.hash")
+            except urllib.error.HTTPError as e:
+                assert e.code == 401, e.code
+        finally:
+            os.chmod(auth_hash_p, 0o600)
+        # 14e2: deleted auth.hash after initialization must ALSO fail closed (no fallback to "korra")
+        os.unlink(auth_hash_p)
+        try:
+            try:
+                urllib.request.urlopen(urllib.request.Request(
+                    f"{base}/api/auth/login",
+                    data=b'{"username":"admin","password":"korra"}',
+                    method="POST",
+                ))
+                raise AssertionError("Expected 401 fail-closed after auth.hash deletion")
+            except urllib.error.HTTPError as e:
+                assert e.code == 401, e.code
+        finally:
+            with open(auth_hash_p, "wb") as f:
+                f.write(auth_hash_bak)
+            os.chmod(auth_hash_p, 0o600)
+        # Clear login rate slot with valid login and verify authenticated /api/auth/status posture
+        cj_ok = http.cookiejar.CookieJar()
+        op_ok = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj_ok))
+        assert json.loads(op_ok.open(urllib.request.Request(
+            f"{base}/api/auth/login",
+            data=b'{"username":"admin","password":"newpass123"}',
+            method="POST",
+        )).read())["ok"] is True
+        st_auth = json.loads(op_ok.open(f"{base}/api/auth/status").read())
+        assert st_auth["authenticated"] is True and st_auth["default_password"] is False, st_auth
+        print("14e. Fail-closed auth.hash (EACCES & post-init delete never revert to 'korra'): PASS")
 
         # 15. Login brute-force rate limiting (5 fails -> 429)
         cj_bf = http.cookiejar.CookieJar()

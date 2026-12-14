@@ -49,6 +49,7 @@
 #include "korra_books.h"
 #include "korra_music.h"
 #include "korra_syncthing.h"
+#include "korra_exif.h"
 
 #define MAX_REQ_HDR   16384
 #define IO_BUF_SZ     65536
@@ -87,7 +88,9 @@ typedef struct {
 static volatile sig_atomic_t g_running = 1;
 static int  g_sigchld_pipe[2]      = { -1, -1 };
 static int  g_active_workers       = 0;
-#define MAX_STREAM_WORKERS 6
+#define MAX_STREAM_WORKERS 8
+static pid_t g_worker_pids[MAX_STREAM_WORKERS];
+static bool g_auth_ever_configured = false;
 static char g_web_root[512]   = "/usr/share/korraos/webui";
 static char g_data_root[512]  = "/mnt/data";
 static char g_cfg_dir[512]    = "/config/korraos";
@@ -121,6 +124,42 @@ static void on_sigchld(int s) {
         ssize_t r = write(g_sigchld_pipe[1], &b, 1);
         (void)r;
     }
+}
+
+static int64_t mono_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void reap_workers(void) {
+    for (int i = 0; i < MAX_STREAM_WORKERS; i++) {
+        if (g_worker_pids[i] > 0) {
+            pid_t r = waitpid(g_worker_pids[i], NULL, WNOHANG);
+            if (r == g_worker_pids[i] || (r < 0 && errno == ECHILD)) {
+                g_worker_pids[i] = 0;
+                if (g_active_workers > 0) g_active_workers--;
+            }
+        }
+    }
+}
+
+static void register_worker_pid(pid_t pid) {
+    for (int i = 0; i < MAX_STREAM_WORKERS; i++) {
+        if (g_worker_pids[i] <= 0) {
+            g_worker_pids[i] = pid;
+            g_active_workers++;
+            return;
+        }
+    }
+    g_active_workers++;
+}
+
+static void close_worker_inherited_fds(void) {
+    if (g_http_sfd >= 0) close(g_http_sfd);
+    if (g_tls_sfd >= 0) close(g_tls_sfd);
+    if (g_sigchld_pipe[0] >= 0) close(g_sigchld_pipe[0]);
+    if (g_sigchld_pipe[1] >= 0) close(g_sigchld_pipe[1]);
 }
 
 static bool gzip_compress_buf_level(const void *in, size_t in_len, int level, uint8_t **out, size_t *out_len);
@@ -614,18 +653,57 @@ static bool gen_token(char out[65]) {
     return true;
 }
 
+static bool is_default_admin_password(void) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/auth.hash", g_cfg_dir);
+    struct stat st;
+    if (lstat(path, &st) == 0) {
+        g_auth_ever_configured = true;
+        return false;
+    }
+    return (errno == ENOENT && !g_auth_ever_configured);
+}
+
+static bool is_default_ap_pass(void) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/network/wifi.conf", g_cfg_dir);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return (errno == ENOENT);
+    char buf[2048];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    bool def = (strstr(buf, "AP_PASS='korraos1234'") != NULL ||
+                strstr(buf, "AP_PASS=\"korraos1234\"") != NULL ||
+                strstr(buf, "AP_PASS=korraos1234\n") != NULL);
+    secure_zero(buf, sizeof(buf));
+    return def;
+}
+
 static bool verify_password(const char *pw) {
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/auth.hash", g_cfg_dir);
-    FILE *f = fopen(path, "r");
-    if (!f) {
-        /* First-boot default password: "korra" until user sets one */
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+        int err = errno;
+        struct stat cst;
+        /* Fail closed on any I/O, permission, symlink, or post-initialization missing-file error */
+        if (err != ENOENT || g_auth_ever_configured ||
+            stat(g_cfg_dir, &cst) != 0 || !S_ISDIR(cst.st_mode)) {
+            return false;
+        }
+        /* Clean first-boot default password until admin sets one */
         return ct_streq(pw, "korra");
     }
+    FILE *f = fdopen(fd, "r");
+    if (!f) { close(fd); return false; }
     char stored[256] = {0};
     if (!fgets(stored, sizeof(stored), f)) { fclose(f); return false; }
     fclose(f);
     stored[strcspn(stored, "\r\n")] = '\0';
+    if (!stored[0]) return false;
+    g_auth_ever_configured = true;
     char *hashed = crypt(pw, stored);
     bool ok = hashed && ct_streq(hashed, stored);
     secure_zero(stored, sizeof(stored));
@@ -846,6 +924,7 @@ static void handle_change_password(int fd, const char *hdrs, const char *body) {
         return;
     }
     chmod(path, 0600);
+    g_auth_ever_configured = true;
     basic_auth_cache_clear();
 
     /* Invalidate all other active sessions on password change */
@@ -1403,14 +1482,18 @@ static void handle_files_download(int fd, const char *qs) {
         "Connection: close\r\n\r\n",
         safe_name, (long long)st.st_size);
 
-    /* Offload large downloads (>256 KiB) to a child process so Web UI stays 100% responsive */
-    if (st.st_size > 262144 && g_active_workers < MAX_STREAM_WORKERS) {
+    /* Offload large downloads (>256 KiB) to a child process; return 503 if worker pool is saturated */
+    if (st.st_size > 262144) {
+        reap_workers();
+        if (g_active_workers >= MAX_STREAM_WORKERS) {
+            close(ffd);
+            send_http(fd, 503, "Service Unavailable", "application/json; charset=utf-8",
+                      "Retry-After: 5\r\n", "{\"ok\":false,\"error\":\"server_busy\"}", 35);
+            return;
+        }
         pid_t pid = fork();
         if (pid == 0) {
-            if (g_http_sfd >= 0) close(g_http_sfd);
-            if (g_tls_sfd >= 0) close(g_tls_sfd);
-            if (g_sigchld_pipe[0] >= 0) close(g_sigchld_pipe[0]);
-            if (g_sigchld_pipe[1] >= 0) close(g_sigchld_pipe[1]);
+            close_worker_inherited_fds();
             struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
             if (hn > 0 && (size_t)hn < sizeof(hdr) && net_write_all(fd, hdr, (size_t)hn) == hn) {
@@ -1426,11 +1509,15 @@ static void handle_files_download(int fd, const char *qs) {
             graceful_close_fd(fd);
             _exit(0);
         } else if (pid > 0) {
-            g_active_workers++;
+            register_worker_pid(pid);
             close(ffd);
             g_client_conn.handed_off = true;
             return;
         }
+        close(ffd);
+        send_http(fd, 503, "Service Unavailable", "application/json; charset=utf-8",
+                  "Retry-After: 5\r\n", "{\"ok\":false,\"error\":\"server_busy\"}", 35);
+        return;
     }
 
     if (hn > 0 && (size_t)hn < sizeof(hdr)) (void)net_write_all(fd, hdr, (size_t)hn);
@@ -1502,14 +1589,19 @@ static void handle_files_upload(int fd, const char *qs, const uint8_t *initial, 
         send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"create_failed\"}");
         return;
     }
-    /* Offload large uploads (>256 KiB) to a worker child so Web UI stays responsive */
-    if (content_len > 262144 && (int64_t)init_len < content_len && g_active_workers < MAX_STREAM_WORKERS) {
+    /* Offload large uploads (>256 KiB) to a worker child; reject 503 if worker pool is saturated */
+    if (content_len > 262144 && (int64_t)init_len < content_len) {
+        reap_workers();
+        if (g_active_workers >= MAX_STREAM_WORKERS) {
+            close(ffd);
+            unlink(full);
+            send_http(fd, 503, "Service Unavailable", "application/json; charset=utf-8",
+                      "Retry-After: 5\r\n", "{\"ok\":false,\"error\":\"server_busy\"}", 35);
+            return;
+        }
         pid_t pid = fork();
         if (pid == 0) {
-            if (g_http_sfd >= 0) close(g_http_sfd);
-            if (g_tls_sfd >= 0) close(g_tls_sfd);
-            if (g_sigchld_pipe[0] >= 0) close(g_sigchld_pipe[0]);
-            if (g_sigchld_pipe[1] >= 0) close(g_sigchld_pipe[1]);
+            close_worker_inherited_fds();
             g_client_conn.allow_keep_alive = false;
             struct timeval tv = { .tv_sec = 30, .tv_usec = 0 };
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -1533,11 +1625,16 @@ static void handle_files_upload(int fd, const char *qs, const uint8_t *initial, 
             graceful_close_fd(fd);
             _exit(0);
         } else if (pid > 0) {
-            g_active_workers++;
+            register_worker_pid(pid);
             close(ffd);
             g_client_conn.handed_off = true;
             return;
         }
+        close(ffd);
+        unlink(full);
+        send_http(fd, 503, "Service Unavailable", "application/json; charset=utf-8",
+                  "Retry-After: 5\r\n", "{\"ok\":false,\"error\":\"server_busy\"}", 35);
+        return;
     }
     int64_t written = 0;
     bool ok = recv_stream_to_fd(fd, ffd, initial, init_len, content_len, &written);
@@ -1850,14 +1947,17 @@ static void handle_files_raw(int fd, const char *qs, const char *hdrs) {
             mime, (long long)send_len);
     }
 
-    /* Fork offload for media/PDF (>64 KiB or Range requests) so Web UI never stalls */
-    if ((send_len > 65536 || partial) && g_active_workers < MAX_STREAM_WORKERS) {
+    /* Fork offload for media/PDF (>64 KiB or Range requests); return 503 if worker pool is saturated */
+    if (send_len > 65536 || partial) {
+        reap_workers();
+        if (g_active_workers >= MAX_STREAM_WORKERS) {
+            close(ffd);
+            send_http(fd, 503, "Service Unavailable", "text/plain", "Retry-After: 5\r\n", "Server busy\n", 12);
+            return;
+        }
         pid_t pid = fork();
         if (pid == 0) {
-            if (g_http_sfd >= 0) close(g_http_sfd);
-            if (g_tls_sfd >= 0) close(g_tls_sfd);
-            if (g_sigchld_pipe[0] >= 0) close(g_sigchld_pipe[0]);
-            if (g_sigchld_pipe[1] >= 0) close(g_sigchld_pipe[1]);
+            close_worker_inherited_fds();
             struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
             if (hn > 0 && (size_t)hn < sizeof(hdr) && net_write_all(fd, hdr, (size_t)hn) == hn) {
@@ -1873,11 +1973,14 @@ static void handle_files_raw(int fd, const char *qs, const char *hdrs) {
             graceful_close_fd(fd);
             _exit(0);
         } else if (pid > 0) {
-            g_active_workers++;
+            register_worker_pid(pid);
             close(ffd);
             g_client_conn.handed_off = true;
             return;
         }
+        close(ffd);
+        send_http(fd, 503, "Service Unavailable", "text/plain", "Retry-After: 5\r\n", "Server busy\n", 12);
+        return;
     }
 
     if (hn > 0 && (size_t)hn < sizeof(hdr)) (void)net_write_all(fd, hdr, (size_t)hn);
@@ -1885,67 +1988,7 @@ static void handle_files_raw(int fd, const char *qs, const char *hdrs) {
     close(ffd);
 }
 
-static uint16_t exif_u16(const uint8_t *p, bool le) {
-    return le ? (uint16_t)(p[0] | ((uint16_t)p[1] << 8))
-              : (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
-}
-
-static uint32_t exif_u32(const uint8_t *p, bool le) {
-    return le ? ((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24))
-              : (((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]);
-}
-
-/* Extract embedded EXIF IFD1 JPEG thumbnail from first 128 KiB without full image decode */
-static bool extract_jpeg_exif_thumb(const uint8_t *buf, size_t len, size_t *t_off, size_t *t_len) {
-    if (len < 32 || buf[0] != 0xFF || buf[1] != 0xD8) return false;
-    size_t pos = 2;
-    while (pos + 4 <= len) {
-        if (buf[pos] != 0xFF) break;
-        while (pos < len && buf[pos] == 0xFF) pos++;
-        if (pos >= len) break;
-        uint8_t marker = buf[pos++];
-        if (marker == 0xDA || marker == 0xD9) break; /* SOS / EOI */
-        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
-        if (pos + 2 > len) break;
-        uint16_t seglen = (uint16_t)(((uint16_t)buf[pos] << 8) | buf[pos + 1]);
-        if (seglen < 2 || pos + seglen > len) break;
-        if (marker == 0xE1 && seglen > 16 && memcmp(buf + pos + 2, "Exif\0\0", 6) == 0) {
-            const uint8_t *tiff = buf + pos + 8;
-            size_t tsz = (size_t)seglen - 8;
-            if (tsz < 16) return false;
-            bool le = (tiff[0] == 'I' && tiff[1] == 'I');
-            if (!le && !(tiff[0] == 'M' && tiff[1] == 'M')) return false;
-            if (exif_u16(tiff + 2, le) != 42) return false;
-            uint32_t ifd0 = exif_u32(tiff + 4, le);
-            if ((size_t)ifd0 + 2 > tsz) return false;
-            uint16_t n0 = exif_u16(tiff + ifd0, le);
-            size_t next_ptr = (size_t)ifd0 + 2 + (size_t)n0 * 12;
-            if (next_ptr + 4 > tsz) return false;
-            uint32_t ifd1 = exif_u32(tiff + next_ptr, le);
-            if (ifd1 == 0 || (size_t)ifd1 + 2 > tsz) return false;
-            uint16_t n1 = exif_u16(tiff + ifd1, le);
-            if ((size_t)ifd1 + 2 + (size_t)n1 * 12 > tsz) return false;
-            uint32_t th_off = 0, th_len = 0;
-            for (uint16_t i = 0; i < n1; i++) {
-                const uint8_t *ent = tiff + ifd1 + 2 + (size_t)i * 12;
-                uint16_t tag = exif_u16(ent, le);
-                uint16_t typ = exif_u16(ent + 2, le);
-                uint32_t val = (typ == 3) ? exif_u16(ent + 8, le) : exif_u32(ent + 8, le);
-                if (tag == 0x0201) th_off = val;
-                else if (tag == 0x0202) th_len = val;
-            }
-            if (th_len >= 512 && th_len <= 131072 && (size_t)th_off + th_len <= tsz &&
-                tiff[th_off] == 0xFF && tiff[th_off + 1] == 0xD8) {
-                *t_off = (size_t)((tiff + th_off) - buf);
-                *t_len = th_len;
-                return true;
-            }
-            return false;
-        }
-        pos += seglen;
-    }
-    return false;
-}
+/* EXIF thumbnail extractor is defined in korra_exif.h (shared with 32-bit parser tests) */
 
 static bool header_contains_ci(const char *hdrs, const char *name, const char *needle);
 
@@ -2382,10 +2425,20 @@ static void handle_system_backup(int fd) {
     fchmod(tfd, 0600);
     close(tfd);
 
-    /* Exclude private host keys, TLS private keys, Syncthing/Soulseek/Debrid/Music credentials, password hashes, Samba secret DB, and OTA staging */
+    /* Strict allowlist of non-secret configuration files (never includes wifi.conf, auth.hash, TLS/SSH private keys, samba/debrid/slsk/syncthing/music tokens, or kosync hashes) */
     char *argv[] = {
         "/bin/sh", "-c",
-        "umask 077; tar -cf - -C \"$1\" --exclude=ota --exclude=tls --exclude=syncthing --exclude=slsk --exclude=debrid --exclude=music --exclude=books/kosync_users.conf --exclude=dropbear --exclude=samba --exclude=auth.hash --exclude=.auth.hash.tmp --exclude=msg.sock . 2>/dev/null | gzip -c > \"$2\"",
+        "umask 077; stg=\"$2.dir\"; mkdir -p \"$stg\" || exit 1; "
+        "trap 'rm -rf \"$stg\"' EXIT; "
+        "printf 'KorraOS config backup (allowlist, secrets excluded)\\n' > \"$stg/MANIFEST.txt\"; "
+        "for f in services.conf memory.conf power.conf time.conf import-history.jsonl "
+        "tls/tls.conf ssh/ssh.conf ssh/authorized_keys books/books.conf slsk/wishlist.conf; do "
+        "src=\"$1/$f\"; "
+        "if [ -f \"$src\" ] && [ ! -L \"$src\" ]; then "
+        "d=\"$(dirname \"$f\")\"; [ \"$d\" != '.' ] && mkdir -p \"$stg/$d\"; "
+        "cp -p \"$src\" \"$stg/$f\" 2>/dev/null || true; "
+        "fi; done; "
+        "tar -cf - -C \"$stg\" . 2>/dev/null | gzip -c > \"$2\"",
         "_", g_cfg_dir, tmp, NULL
     };
     char dummy[64];
@@ -2883,7 +2936,7 @@ static void web_slsk_cfg_load(web_slsk_cfg_t *c) {
     snprintf(c->incomplete_dir, sizeof(c->incomplete_dir), "/mnt/data/Downloads/Soulseek/.incomplete");
     c->upload_slots = 2;
     c->pause_on_battery = 1;
-    c->upnp = 1;
+    c->upnp = 0;
 
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/slsk/slsk.conf", g_cfg_dir);
@@ -4475,13 +4528,16 @@ static void handle_books_download(int fd, const char *qs) {
         "Content-Length: %lld\r\n"
         "Connection: close\r\n\r\n",
         korra_books_mime(b.fmt), safe_name, (long long)st.st_size);
-    if (st.st_size > 262144 && g_active_workers < MAX_STREAM_WORKERS) {
+    if (st.st_size > 262144) {
+        reap_workers();
+        if (g_active_workers >= MAX_STREAM_WORKERS) {
+            close(ffd);
+            send_http(fd, 503, "Service Unavailable", "text/plain", "Retry-After: 5\r\n", "Server busy\n", 12);
+            return;
+        }
         pid_t pid = fork();
         if (pid == 0) {
-            if (g_http_sfd >= 0) close(g_http_sfd);
-            if (g_tls_sfd >= 0) close(g_tls_sfd);
-            if (g_sigchld_pipe[0] >= 0) close(g_sigchld_pipe[0]);
-            if (g_sigchld_pipe[1] >= 0) close(g_sigchld_pipe[1]);
+            close_worker_inherited_fds();
             struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
             if (hn > 0 && (size_t)hn < sizeof(hdr) && net_write_all(fd, hdr, (size_t)hn) == hn) {
@@ -4497,11 +4553,14 @@ static void handle_books_download(int fd, const char *qs) {
             graceful_close_fd(fd);
             _exit(0);
         } else if (pid > 0) {
-            g_active_workers++;
+            register_worker_pid(pid);
             close(ffd);
             g_client_conn.handed_off = true;
             return;
         }
+        close(ffd);
+        send_http(fd, 503, "Service Unavailable", "text/plain", "Retry-After: 5\r\n", "Server busy\n", 12);
+        return;
     }
     if (hn > 0 && (size_t)hn < sizeof(hdr)) (void)net_write_all(fd, hdr, (size_t)hn);
     stream_fd_to_client(fd, ffd, 0, (int64_t)st.st_size);
@@ -5146,9 +5205,15 @@ static void handle_music_cover_proxy(int fd, const char *qs) {
         send_http(fd, 403, "Forbidden", "text/plain", NULL, "Forbidden\n", 10);
         return;
     }
-    if (fd == g_client_conn.fd && g_active_workers < MAX_STREAM_WORKERS) {
+    if (fd == g_client_conn.fd) {
+        reap_workers();
+        if (g_active_workers >= MAX_STREAM_WORKERS) {
+            send_http(fd, 503, "Service Unavailable", "text/plain", "Retry-After: 5\r\n", "Server busy\n", 12);
+            return;
+        }
         pid_t pid = fork();
         if (pid == 0) {
+            close_worker_inherited_fds();
             g_client_conn.allow_keep_alive = false;
             g_client_conn.keep_alive = false;
             char mime[64] = "";
@@ -5170,10 +5235,12 @@ static void handle_music_cover_proxy(int fd, const char *qs) {
             graceful_close_fd(fd);
             _exit(0);
         } else if (pid > 0) {
-            g_active_workers++;
+            register_worker_pid(pid);
             g_client_conn.handed_off = true;
             return;
         }
+        send_http(fd, 503, "Service Unavailable", "text/plain", "Retry-After: 5\r\n", "Server busy\n", 12);
+        return;
     }
     char mime[64] = "";
     size_t len = 0;
@@ -5258,14 +5325,17 @@ static void handle_music_stream(int fd, const char *qs, const char *hdrs) {
             "Connection: close\r\n\r\n",
             korra_music_mime(t.fmt), (long long)send_len);
 
-    /* Offload audio streaming to a forked child so Web UI stays 100% responsive */
-    if (g_active_workers < MAX_STREAM_WORKERS) {
+    /* Offload audio streaming to a forked child; reject 503 if worker pool is saturated */
+    if (send_len > 65536 || is_range) {
+        reap_workers();
+        if (g_active_workers >= MAX_STREAM_WORKERS) {
+            close(afd);
+            send_http(fd, 503, "Service Unavailable", "text/plain", "Retry-After: 5\r\n", "Server busy\n", 12);
+            return;
+        }
         pid_t pid = fork();
         if (pid == 0) {
-            if (g_http_sfd >= 0) close(g_http_sfd);
-            if (g_tls_sfd >= 0) close(g_tls_sfd);
-            if (g_sigchld_pipe[0] >= 0) close(g_sigchld_pipe[0]);
-            if (g_sigchld_pipe[1] >= 0) close(g_sigchld_pipe[1]);
+            close_worker_inherited_fds();
             struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
             if (hn > 0 && net_write_all(fd, rhdr, (size_t)hn) == hn) {
@@ -5281,14 +5351,17 @@ static void handle_music_stream(int fd, const char *qs, const char *hdrs) {
             graceful_close_fd(fd);
             _exit(0);
         } else if (pid > 0) {
-            g_active_workers++;
+            register_worker_pid(pid);
             close(afd);
             g_client_conn.handed_off = true;
             return;
         }
+        close(afd);
+        send_http(fd, 503, "Service Unavailable", "text/plain", "Retry-After: 5\r\n", "Server busy\n", 12);
+        return;
     }
 
-    /* Fallback inline if fork fails or worker cap reached */
+    /* Small non-range file served inline */
     if (hn > 0 && net_write_all(fd, rhdr, (size_t)hn) == hn) {
         stream_fd_to_client(fd, afd, start, send_len);
     }
@@ -6001,13 +6074,16 @@ static void handle_audiobooks_stream(int fd, const char *qs, const char *hdrs) {
             "Connection: close\r\n\r\n",
             ab_audio_mime(fmt), (long long)send_len);
 
-    if (g_active_workers < MAX_STREAM_WORKERS) {
+    if (send_len > 65536 || is_range) {
+        reap_workers();
+        if (g_active_workers >= MAX_STREAM_WORKERS) {
+            close(afd);
+            send_http(fd, 503, "Service Unavailable", "text/plain", "Retry-After: 5\r\n", "Server busy\n", 12);
+            return;
+        }
         pid_t pid = fork();
         if (pid == 0) {
-            if (g_http_sfd >= 0) close(g_http_sfd);
-            if (g_tls_sfd >= 0) close(g_tls_sfd);
-            if (g_sigchld_pipe[0] >= 0) close(g_sigchld_pipe[0]);
-            if (g_sigchld_pipe[1] >= 0) close(g_sigchld_pipe[1]);
+            close_worker_inherited_fds();
             struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
             if (hn > 0 && net_write_all(fd, rhdr, (size_t)hn) == hn) {
@@ -6023,11 +6099,14 @@ static void handle_audiobooks_stream(int fd, const char *qs, const char *hdrs) {
             graceful_close_fd(fd);
             _exit(0);
         } else if (pid > 0) {
-            g_active_workers++;
+            register_worker_pid(pid);
             close(afd);
             g_client_conn.handed_off = true;
             return;
         }
+        close(afd);
+        send_http(fd, 503, "Service Unavailable", "text/plain", "Retry-After: 5\r\n", "Server busy\n", 12);
+        return;
     }
 
     if (hn > 0 && net_write_all(fd, rhdr, (size_t)hn) == hn) {
@@ -6661,6 +6740,55 @@ static bool dav_parse_dest_rel(const char *hdrs, char *out_rel, size_t osz) {
     return url_decode_path(raw, out_rel, osz);
 }
 
+#define MAX_DAV_LOCKS 32
+#define DAV_LOCK_TTL_S 600
+typedef struct {
+    char   rel[512];
+    char   token[64];
+    time_t expires;
+} dav_lock_t;
+static dav_lock_t g_dav_locks[MAX_DAV_LOCKS];
+
+static void dav_locks_gc(time_t now) {
+    for (int i = 0; i < MAX_DAV_LOCKS; i++) {
+        if (g_dav_locks[i].expires > 0 && g_dav_locks[i].expires <= now) {
+            memset(&g_dav_locks[i], 0, sizeof(g_dav_locks[i]));
+        }
+    }
+}
+
+static dav_lock_t *dav_lock_find(const char *rel, time_t now) {
+    dav_locks_gc(now);
+    for (int i = 0; i < MAX_DAV_LOCKS; i++) {
+        if (g_dav_locks[i].expires > now && strcmp(g_dav_locks[i].rel, rel) == 0) {
+            return &g_dav_locks[i];
+        }
+    }
+    return NULL;
+}
+
+static void dav_lock_clear(const char *rel) {
+    for (int i = 0; i < MAX_DAV_LOCKS; i++) {
+        if (g_dav_locks[i].expires > 0 && strcmp(g_dav_locks[i].rel, rel) == 0) {
+            memset(&g_dav_locks[i], 0, sizeof(g_dav_locks[i]));
+        }
+    }
+}
+
+static bool dav_hdr_matches_token(const char *hdrs, const char *tok) {
+    char val[512] = "";
+    if (extract_header_val(hdrs, "If", val, sizeof(val)) && strstr(val, tok) != NULL) return true;
+    val[0] = '\0';
+    if (extract_header_val(hdrs, "Lock-Token", val, sizeof(val)) && strstr(val, tok) != NULL) return true;
+    return false;
+}
+
+static bool dav_check_lock_conflict(const char *rel, const char *hdrs) {
+    dav_lock_t *lk = dav_lock_find(rel, time(NULL));
+    if (!lk) return false;
+    return !dav_hdr_matches_token(hdrs, lk->token);
+}
+
 static void handle_webdav(int cfd, const char *method, const char *target, const char *hdrs,
                           const uint8_t *body_init, size_t body_init_len, int64_t content_len,
                           uint32_t peer_ip) {
@@ -6702,12 +6830,42 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
     }
 
     if (strcmp(method, "LOCK") == 0) {
-        uint8_t u[16];
-        if (!read_urandom(u, sizeof(u))) memset(u, 0x42, sizeof(u));
+        time_t now = time(NULL);
+        dav_lock_t *existing = dav_lock_find(rel, now);
         char tok[64];
-        snprintf(tok, sizeof(tok), "urn:uuid:%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-                 u[0],u[1],u[2],u[3],u[4],u[5],(u[6]&0x0f)|0x40,u[7],(u[8]&0x3f)|0x80,u[9],
-                 u[10],u[11],u[12],u[13],u[14],u[15]);
+        if (existing) {
+            if (!dav_hdr_matches_token(hdrs, existing->token)) {
+                send_http(cfd, 423, "Locked", "text/plain", NULL, "Resource locked\n", 16);
+                return;
+            }
+            existing->expires = now + DAV_LOCK_TTL_S;
+            snprintf(tok, sizeof(tok), "%s", existing->token);
+        } else {
+            if (strlen(rel) >= sizeof(g_dav_locks[0].rel)) {
+                send_http(cfd, 414, "URI Too Long", "text/plain", NULL, "Path too long\n", 14);
+                return;
+            }
+            int free_slot = -1;
+            for (int i = 0; i < MAX_DAV_LOCKS; i++) {
+                if (g_dav_locks[i].expires == 0) { free_slot = i; break; }
+            }
+            if (free_slot < 0) {
+                send_http(cfd, 503, "Service Unavailable", "text/plain", "Retry-After: 5\r\n", "Lock table full\n", 16);
+                return;
+            }
+            uint8_t u[16];
+            if (!read_urandom(u, sizeof(u))) {
+                send_http(cfd, 500, "Error", "text/plain", NULL, "RNG unavailable\n", 16);
+                return;
+            }
+            snprintf(tok, sizeof(tok), "urn:uuid:%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                     u[0],u[1],u[2],u[3],u[4],u[5],(u[6]&0x0f)|0x40,u[7],(u[8]&0x3f)|0x80,u[9],
+                     u[10],u[11],u[12],u[13],u[14],u[15]);
+            secure_zero(u, sizeof(u));
+            snprintf(g_dav_locks[free_slot].rel, sizeof(g_dav_locks[free_slot].rel), "%.511s", rel);
+            snprintf(g_dav_locks[free_slot].token, sizeof(g_dav_locks[free_slot].token), "%s", tok);
+            g_dav_locks[free_slot].expires = now + DAV_LOCK_TTL_S;
+        }
         char extra[160], xml[512];
         snprintf(extra, sizeof(extra), "Lock-Token: <%s>\r\n", tok);
         int xn = snprintf(xml, sizeof(xml),
@@ -6722,6 +6880,15 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
     }
 
     if (strcmp(method, "UNLOCK") == 0) {
+        time_t now = time(NULL);
+        dav_lock_t *existing = dav_lock_find(rel, now);
+        if (existing) {
+            if (!dav_hdr_matches_token(hdrs, existing->token)) {
+                send_http(cfd, 409, "Conflict", "text/plain", NULL, "Lock token mismatch\n", 20);
+                return;
+            }
+            memset(existing, 0, sizeof(*existing));
+        }
         send_http(cfd, 204, "No Content", "text/plain", NULL, "", 0);
         return;
     }
@@ -6862,13 +7029,16 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
             close(ffd);
             return;
         }
-        if (send_len > 262144 && g_active_workers < MAX_STREAM_WORKERS) {
+        if (send_len > 262144) {
+            reap_workers();
+            if (g_active_workers >= MAX_STREAM_WORKERS) {
+                close(ffd);
+                send_http(cfd, 503, "Service Unavailable", "text/plain", "Retry-After: 5\r\n", "Server busy\n", 12);
+                return;
+            }
             pid_t pid = fork();
             if (pid == 0) {
-                if (g_http_sfd >= 0) close(g_http_sfd);
-                if (g_tls_sfd >= 0) close(g_tls_sfd);
-                if (g_sigchld_pipe[0] >= 0) close(g_sigchld_pipe[0]);
-                if (g_sigchld_pipe[1] >= 0) close(g_sigchld_pipe[1]);
+                close_worker_inherited_fds();
                 struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
                 setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
                 if (hn > 0 && net_write_all(cfd, hbuf, (size_t)hn) == hn) {
@@ -6884,11 +7054,14 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
                 graceful_close_fd(cfd);
                 _exit(0);
             } else if (pid > 0) {
-                g_active_workers++;
+                register_worker_pid(pid);
                 close(ffd);
                 g_client_conn.handed_off = true;
                 return;
             }
+            close(ffd);
+            send_http(cfd, 503, "Service Unavailable", "text/plain", "Retry-After: 5\r\n", "Server busy\n", 12);
+            return;
         }
         (void)net_write_all(cfd, hbuf, (size_t)hn);
         stream_fd_to_client(cfd, ffd, rstart, send_len);
@@ -6897,6 +7070,10 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
     }
 
     if (strcmp(method, "PUT") == 0) {
+        if (dav_check_lock_conflict(rel, hdrs)) {
+            send_http(cfd, 423, "Locked", "text/plain", NULL, "Resource locked\n", 16);
+            return;
+        }
         /* Reject Transfer-Encoding: chunked or missing Content-Length so vaults are never truncated to 0 bytes */
         if (strcasestr(hdrs, "\r\nTransfer-Encoding:") != NULL ||
             strcasestr(hdrs, "\r\nContent-Length:") == NULL) {
@@ -6952,13 +7129,17 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
             return;
         }
         fchmod(tfd, 0644);
-        if (content_len > 262144 && (int64_t)body_init_len < content_len && g_active_workers < MAX_STREAM_WORKERS) {
+        if (content_len > 262144 && (int64_t)body_init_len < content_len) {
+            reap_workers();
+            if (g_active_workers >= MAX_STREAM_WORKERS) {
+                close(tfd);
+                unlink(tmp);
+                send_http(cfd, 503, "Service Unavailable", "text/plain", "Retry-After: 5\r\n", "Server busy\n", 12);
+                return;
+            }
             pid_t pid = fork();
             if (pid == 0) {
-                if (g_http_sfd >= 0) close(g_http_sfd);
-                if (g_tls_sfd >= 0) close(g_tls_sfd);
-                if (g_sigchld_pipe[0] >= 0) close(g_sigchld_pipe[0]);
-                if (g_sigchld_pipe[1] >= 0) close(g_sigchld_pipe[1]);
+                close_worker_inherited_fds();
                 g_client_conn.allow_keep_alive = false;
                 struct timeval tv = { .tv_sec = 30, .tv_usec = 0 };
                 setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -6988,11 +7169,15 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
                 graceful_close_fd(cfd);
                 _exit(0);
             } else if (pid > 0) {
-                g_active_workers++;
+                register_worker_pid(pid);
                 close(tfd);
                 g_client_conn.handed_off = true;
                 return;
             }
+            close(tfd);
+            unlink(tmp);
+            send_http(cfd, 503, "Service Unavailable", "text/plain", "Retry-After: 5\r\n", "Server busy\n", 12);
+            return;
         }
         int64_t written = 0;
         bool ok = recv_stream_to_fd(cfd, tfd, body_init, body_init_len, content_len, &written);
@@ -7015,6 +7200,10 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
     }
 
     if (strcmp(method, "MKCOL") == 0) {
+        if (dav_check_lock_conflict(rel, hdrs)) {
+            send_http(cfd, 423, "Locked", "text/plain", NULL, "Resource locked\n", 16);
+            return;
+        }
         char full[PATH_MAX];
         if (!resolve_jailed_path(g_data_root, rel, full, sizeof(full), true)) {
             send_http(cfd, 409, "Conflict", "text/plain", NULL, "Conflict\n", 9);
@@ -7035,6 +7224,10 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
     }
 
     if (strcmp(method, "DELETE") == 0) {
+        if (dav_check_lock_conflict(rel, hdrs)) {
+            send_http(cfd, 423, "Locked", "text/plain", NULL, "Resource locked\n", 16);
+            return;
+        }
         char full[PATH_MAX], root_real[PATH_MAX];
         if (!realpath(g_data_root, root_real) ||
             !resolve_jailed_path(g_data_root, rel, full, sizeof(full), false) ||
@@ -7051,6 +7244,7 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
             send_http(cfd, 500, "Error", "text/plain", NULL, "Delete failed\n", 14);
             return;
         }
+        dav_lock_clear(rel);
         send_http(cfd, 204, "No Content", "text/plain", NULL, "", 0);
         return;
     }
@@ -7059,6 +7253,11 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
         char dst_rel[PATH_MAX] = "";
         if (!dav_parse_dest_rel(hdrs, dst_rel, sizeof(dst_rel)) || dav_is_forbidden_rel(dst_rel)) {
             send_http(cfd, 400, "Bad Request", "text/plain", NULL, "Bad Destination\n", 16);
+            return;
+        }
+        if ((strcmp(method, "MOVE") == 0 && dav_check_lock_conflict(rel, hdrs)) ||
+            dav_check_lock_conflict(dst_rel, hdrs)) {
+            send_http(cfd, 423, "Locked", "text/plain", NULL, "Resource locked\n", 16);
             return;
         }
         char src_full[PATH_MAX], dst_full[PATH_MAX], root_real[PATH_MAX];
@@ -7094,6 +7293,7 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
             send_http(cfd, 409, "Conflict", "text/plain", NULL, "Operation failed\n", 17);
             return;
         }
+        if (strcmp(method, "MOVE") == 0) dav_lock_clear(rel);
         send_http(cfd, dst_existed ? 204 : 201, dst_existed ? "No Content" : "Created", "text/plain", NULL, "", 0);
         return;
     }
@@ -7554,7 +7754,7 @@ static void handle_koreader_sync(int fd, const char *method, const char *target,
             "{\"document\":\"%s\",\"progress\":\"%s\",\"percentage\":%.6f,"
             "\"device\":\"%s\",\"device_id\":\"%s\",\"timestamp\":%lld}",
             doc, ep, pct, edev, edid, (long long)now);
-        char ppath[780], ptmp[800];
+        char ppath[840], ptmp[840];
         snprintf(ppath, sizeof(ppath), "%s/%s_%s.json", ks_dir, user, doc);
         snprintf(ptmp, sizeof(ptmp), "%s/.%s_%s.tmp", ks_dir, user, doc);
         int pfd = open(ptmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
@@ -7832,14 +8032,20 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     g_client_conn.keep_alive = false;
     g_client_conn.accepts_gzip = false;
 
-    struct timeval tv = { .tv_sec = 15, .tv_usec = 0 };
+    struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     uint8_t buf[MAX_REQ_HDR + 1];
     size_t got = 0;
     uint8_t *hdr_end = NULL;
+    int64_t hdr_deadline = mono_now_ms() + 10000;
     while (got < MAX_REQ_HDR) {
+        int64_t rem_ms = hdr_deadline - mono_now_ms();
+        if (rem_ms <= 0) return;
+        struct timeval rtv = { .tv_sec = (time_t)(rem_ms / 1000), .tv_usec = (suseconds_t)((rem_ms % 1000) * 1000) };
+        if (rtv.tv_sec == 0 && rtv.tv_usec < 50000) rtv.tv_usec = 50000;
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
         ssize_t n = net_read(cfd, buf + got, MAX_REQ_HDR - got);
         if (n <= 0) break;
         got += (size_t)n;
@@ -7848,6 +8054,10 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         if (hdr_end) break;
     }
     if (!hdr_end) return;
+    /* Restore standard I/O timeout for body/response handling */
+    tv.tv_sec = 15; tv.tv_usec = 0;
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     size_t hdr_len = (size_t)(hdr_end - buf) + 4;
     *hdr_end = '\0';
@@ -7971,7 +8181,16 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         return;
     }
     if (strcmp(method, "GET") == 0 && strcmp(target, "/api/auth/status") == 0) {
-        send_json(cfd, 200, "OK", is_authenticated(hdrs) ? "{\"authenticated\":true}" : "{\"authenticated\":false}");
+        if (is_authenticated(hdrs)) {
+            char stbuf[160];
+            snprintf(stbuf, sizeof(stbuf),
+                     "{\"authenticated\":true,\"default_password\":%s,\"default_ap_pass\":%s}",
+                     is_default_admin_password() ? "true" : "false",
+                     is_default_ap_pass() ? "true" : "false");
+            send_json(cfd, 200, "OK", stbuf);
+        } else {
+            send_json(cfd, 200, "OK", "{\"authenticated\":false}");
+        }
         return;
     }
 
@@ -8399,9 +8618,7 @@ int main(int argc, char **argv) {
     while (g_running) {
         (void)books_is_scanning();
         (void)music_is_scanning();
-        while (waitpid(-1, NULL, WNOHANG) > 0) {
-            if (g_active_workers > 0) g_active_workers--;
-        }
+        reap_workers();
         if (g_music_rescan_at > 0) {
             time_t now = time(NULL);
             if (now >= g_music_rescan_at) {
@@ -8516,10 +8733,12 @@ int main(int argc, char **argv) {
                     if (g_tls_ticket_ok) (void)gnutls_session_ticket_enable_server(tls, &g_tls_ticket_key);
                     gnutls_transport_set_int(tls, cfd);
                     gnutls_handshake_set_timeout(tls, 10000);
+                    int64_t hs_deadline = mono_now_ms() + 10000;
                     int hrc;
                     do {
                         hrc = gnutls_handshake(tls);
-                    } while (hrc < 0 && gnutls_error_is_fatal(hrc) == 0);
+                    } while (hrc < 0 && gnutls_error_is_fatal(hrc) == 0 && mono_now_ms() < hs_deadline);
+                    if (hrc < 0 && mono_now_ms() >= hs_deadline) hrc = GNUTLS_E_TIMEDOUT;
                     if (hrc == GNUTLS_E_SUCCESS) {
                         memset(&g_client_conn, 0, sizeof(g_client_conn));
                         g_client_conn.fd = cfd;
