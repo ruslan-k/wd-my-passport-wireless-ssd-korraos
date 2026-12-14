@@ -2,7 +2,7 @@
   const I18N = {
     en: {
       login_sub: 'Portable NAS · WD My Passport Wireless SSD', sign_in: 'Sign In',
-      nav_dashboard: 'Dashboard', nav_files: 'Files', nav_sync: 'Sync (P2P)', nav_vault: 'Passwords', nav_storage: 'Storage',
+      nav_dashboard: 'Dashboard', nav_files: 'Files', nav_sync: 'Syncthing', nav_vault: 'Passwords', nav_storage: 'Storage',
       vault_save: 'Save Vault', vault_lock: 'Lock', vault_tab_vault: 'KeePass Vault', vault_tab_gen: 'Generator', vault_tab_sync: 'WebDAV & Apps',
       vault_files_title: 'KeePass Databases (.kdbx)', vault_new: '+ New Vault', vault_unlock_title: 'Unlock Vault (Zero-Knowledge)',
       vault_zk_hint: 'KDBX 3.1 & 4.x (Argon2id / Argon2d / AES-KDF) decrypted 100% locally in your browser. Your master password is never sent to the WD.',
@@ -150,7 +150,7 @@
     },
     ru: {
       login_sub: 'Портативный NAS · WD My Passport Wireless SSD', sign_in: 'Войти',
-      nav_dashboard: 'Панель', nav_files: 'Файлы', nav_sync: 'Синхронизация', nav_vault: 'Пароли', nav_storage: 'Накопитель',
+      nav_dashboard: 'Панель', nav_files: 'Файлы', nav_sync: 'Syncthing', nav_vault: 'Пароли', nav_storage: 'Накопитель',
       vault_save: 'Сохранить базу', vault_lock: 'Заблокировать', vault_tab_vault: 'Хранилище KeePass', vault_tab_gen: 'Генератор', vault_tab_sync: 'WebDAV и клиенты',
       vault_files_title: 'Базы KeePass (.kdbx)', vault_new: '+ Новая база', vault_unlock_title: 'Открыть базу (Zero-Knowledge)',
       vault_zk_hint: 'KDBX 3.1 и 4.x (Argon2id / Argon2d / AES-KDF) расшифровываются на 100% локально в браузере. Мастер-пароль никогда не отправляется на WD.',
