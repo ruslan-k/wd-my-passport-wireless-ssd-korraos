@@ -171,7 +171,9 @@ static bool extract_header_val(const char *hdrs, const char *name, char *out, si
 
 static void chown_to_korra_user(const char *path) {
     struct passwd *pw = getpwnam("korra");
-    if (pw) (void)chown(path, pw->pw_uid, pw->pw_gid);
+    if (pw) {
+        if (chown(path, pw->pw_uid, pw->pw_gid) != 0) { /* best effort */ }
+    }
 }
 
 static void secure_zero(void *p, size_t n) {

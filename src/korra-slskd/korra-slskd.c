@@ -3186,7 +3186,7 @@ static bool drop_privileges(const char *user, const char *sock_path) {
         return false;
     }
     if (sock_path && sock_path[0]) {
-        (void)chown(sock_path, pw->pw_uid, pw->pw_gid);
+        if (chown(sock_path, pw->pw_uid, pw->pw_gid) != 0) { /* best effort */ }
         (void)chmod(sock_path, 0660);
     }
     if (setgroups(0, NULL) != 0 || setgid(pw->pw_gid) != 0 || setuid(pw->pw_uid) != 0) {
