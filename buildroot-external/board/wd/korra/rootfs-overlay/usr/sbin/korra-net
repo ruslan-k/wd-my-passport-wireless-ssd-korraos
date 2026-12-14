@@ -306,6 +306,8 @@ network={
 EOF
     fi
     chmod 0600 /run/wpa_supplicant.conf
+    # Restore 022 umask before launching udhcpc so /tmp/resolv.conf is 0644 (readable by non-root daemons)
+    umask 022
 
     wpa_supplicant -B -i "$iface" -D nl80211 -c /run/wpa_supplicant.conf -P /run/wpa.pid >/dev/null 2>&1 || true
     udhcpc -i "$iface" -s /usr/share/udhcpc/default.script -b -p /run/udhcpc.pid -x hostname:korraos >/dev/null 2>&1 || true
