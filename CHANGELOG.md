@@ -29,6 +29,15 @@ All notable changes to KorraOS are documented here.
   - Hardened `/mnt/data` mount (`nosuid,nodev,noexec,commit=15`), `/tmp` (`nosuid,nodev`), `/run` (`nosuid,nodev,noexec`), absolute `vm.dirty_background_bytes=8M` / `vm.dirty_bytes=24M`, and Samba bounds (`aio max threads=6`, `max smbd processes=8`).
   - Expanded GitHub Actions CI with `ASan + UBSan` daemon runs, 32-bit ARMv7 QEMU parser & Ed25519 tests, `ShellCheck`, and official RFC 9106 / RFC 8439 ChaCha20 / Salsa20 / RFC 4231 HMAC-SHA256 / RFC 6238 TOTP / KDBX 4.0 HMAC-tamper test vectors.
 
+### Added (Web UI & Diagnostics)
+- **System → Logs Viewer (`GET /api/system/logs`):**
+  - Added **Logs** sub-tab inside **System** with strict source allowlist (**System Log** with rotated `/var/log/messages.2 → messages` merge, **Kernel (`dmesg`)** read directly via `klogctl` without forking, and **Samba (`smbd`)**), Realtek DVFS/I2C noise filter toggle (with hidden-line counter), case-insensitive text filter, line count selector (`100`–`1000`), visibility-aware 5s auto-refresh, Copy, and `.log` download.
+  - Added `-l 7` to `S01syslogd` (`SYSLOGD_ARGS="-s 256 -b 2 -l 7"`) to prevent `kern.debug` PMIC spam from rotating out SSH/Wi-Fi/daemon syslog history.
+- **Audiobooks Single-Track Delete (`POST /api/audiobooks/delete-track`):**
+  - Added `×` delete button alongside `▶` in the track **Actions** column with confirmation dialog, strict audio-only/symlink/traversal guards, seamless queue/playback & saved-state adjustment, and scroll-position preservation on long audiobooks.
+- **Browser Tab & Mobile Favicons:**
+  - Added KorraOS `favicon.svg` (pre-compressed `gzip -9` RAM-cached), multi-size `favicon.ico` (`image/x-icon` MIME support), `apple-touch-icon.png` (`180×180`), and `theme-color` metadata.
+
 ## [1.0.13] — 2026-12-14 (Full 3-Wave Cortex-A7 Optimization, Thumb-2 + zlib-ng NEON, Incremental inotify Music & KDBX Worker)
 
 ### Performance & Toolchain (Waves 1–3)
