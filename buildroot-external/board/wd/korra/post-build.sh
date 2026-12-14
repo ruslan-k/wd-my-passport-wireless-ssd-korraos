@@ -11,7 +11,7 @@ if [ -x "${TARGET_DIR}/usr/libexec/gesftpserver" ]; then
 fi
 
 # Remove stock Buildroot daemon init scripts that conflict with KorraOS scripts
-rm -f "${TARGET_DIR}/etc/init.d/S80dnsmasq" "${TARGET_DIR}/etc/init.d/S91smb" "${TARGET_DIR}/etc/init.d/S50dropbear"
+rm -f "${TARGET_DIR}/etc/init.d/S80dnsmasq" "${TARGET_DIR}/etc/init.d/S91smb" "${TARGET_DIR}/etc/init.d/S50dropbear" "${TARGET_DIR}/etc/init.d/S35iptables" "${TARGET_DIR}/etc/iptables.conf"
 chmod +x "${TARGET_DIR}"/etc/init.d/S* "${TARGET_DIR}"/usr/sbin/korra-* 2>/dev/null || true
 
 # Limit syslogd ring buffer / file rotation to prevent RAM/flash growth
