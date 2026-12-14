@@ -2771,6 +2771,7 @@ static const char *mime_for(const char *path) {
     if (strcmp(ext, ".css") == 0)  return "text/css; charset=utf-8";
     if (strcmp(ext, ".js") == 0)   return "application/javascript; charset=utf-8";
     if (strcmp(ext, ".svg") == 0)  return "image/svg+xml";
+    if (strcmp(ext, ".ico") == 0)  return "image/x-icon";
     if (strcmp(ext, ".json") == 0) return "application/json; charset=utf-8";
     if (strcmp(ext, ".png") == 0)  return "image/png";
     return "application/octet-stream";

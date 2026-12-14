@@ -27,7 +27,8 @@ if [ -d "${TARGET_DIR}/usr/share/korraos/webui" ]; then
     fi
     for f in "${TARGET_DIR}/usr/share/korraos/webui"/*.html \
              "${TARGET_DIR}/usr/share/korraos/webui"/*.js \
-             "${TARGET_DIR}/usr/share/korraos/webui"/*.css; do
+             "${TARGET_DIR}/usr/share/korraos/webui"/*.css \
+             "${TARGET_DIR}/usr/share/korraos/webui"/*.svg; do
         [ -f "$f" ] || continue
         gzip -9 -c -n "$f" > "${f}.gz"
         touch -r "$f" "${f}.gz"

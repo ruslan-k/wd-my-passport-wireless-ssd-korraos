@@ -57,10 +57,18 @@ def main():
             assert e.code == 401, e.code
         print("1. Unauth 401: PASS")
 
-        # 2. Static UI serves index.html, app.css, app.js + gzip + ETag/304 + non-blocking Keep-Alive
+        # 2. Static UI serves index.html, app.css, app.js, favicons + gzip + ETag/304 + non-blocking Keep-Alive
         for asset in ("/", "/app.css", "/app.js"):
             r = op.open(f"{base}{asset}")
             assert r.status == 200 and len(r.read()) > 100
+        for fav_path, fav_mime in (
+            ("/favicon.svg", "image/svg+xml"),
+            ("/favicon.ico", "image/x-icon"),
+            ("/apple-touch-icon.png", "image/png"),
+        ):
+            r = op.open(f"{base}{fav_path}")
+            assert r.status == 200 and len(r.read()) > 100, fav_path
+            assert (r.headers.get("Content-Type") or "").startswith(fav_mime), (fav_path, r.headers.get("Content-Type"))
         # 2b. Verify gzip compression, ETag, Cache-Control: no-cache, Vary, and 304 Not Modified
         raw_js = open(os.path.join(REPO, "webui", "app.js"), "rb").read()
         r_gz = op.open(urllib.request.Request(f"{base}/app.js", headers={"Accept-Encoding": "gzip"}))
