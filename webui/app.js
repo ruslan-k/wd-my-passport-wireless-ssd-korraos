@@ -3309,7 +3309,7 @@
     });
   }
 
-  function brAttachDocScroll(totalChapters, onChapterChange) {
+  function brAttachDocScroll(totalChapters) {
     const st = $('br-stage');
     st.onscroll = () => {
       const maxS = Math.max(0, st.scrollHeight - st.clientHeight);
@@ -3325,23 +3325,6 @@
       );
       brSaveProgress(false);
     };
-    const doc = st.querySelector('.br-doc');
-    if (doc && totalChapters > 1) {
-      const nav = document.createElement('div');
-      nav.className = 'br-ch-nav';
-      const pb = document.createElement('button');
-      pb.type = 'button'; pb.className = 'btn sm ghost';
-      pb.textContent = '← ' + tr('Previous chapter', 'Предыдущая глава');
-      pb.disabled = br.chapter <= 0;
-      pb.onclick = () => onChapterChange(br.chapter - 1, 0);
-      const nb = document.createElement('button');
-      nb.type = 'button'; nb.className = 'btn sm primary';
-      nb.textContent = tr('Next chapter', 'Следующая глава') + ' →';
-      nb.disabled = br.chapter >= totalChapters - 1;
-      nb.onclick = () => onChapterChange(br.chapter + 1, 0);
-      nav.append(pb, nb);
-      doc.appendChild(nav);
-    }
   }
 
   /* ---- EPUB Reader ---- */
@@ -3376,7 +3359,7 @@
       }));
       st.appendChild(doc);
       brBuildToc(br.epubToc, chIdx, (it) => brLoadEpubChapter(it.chapter, 0, it.frag || ''));
-      brAttachDocScroll(br.epubChapters.length, (ni, rp) => brLoadEpubChapter(ni, rp, ''));
+      brAttachDocScroll(br.epubChapters.length);
 
       requestAnimationFrame(() => {
         if (anchorId) {
@@ -3555,7 +3538,7 @@
 
     const tocItems = br.fb2Sections.map((s, i) => ({ title: s.title, chapter: i }));
     brBuildToc(tocItems, chIdx, (it) => brRenderFb2Chapter(it.chapter, 0));
-    brAttachDocScroll(br.fb2Sections.length, (ni, rp) => brRenderFb2Chapter(ni, rp));
+    brAttachDocScroll(br.fb2Sections.length);
 
     requestAnimationFrame(() => {
       if (restorePos > 0) {
@@ -3688,7 +3671,7 @@
     } else {
       brBuildToc([], 0, () => {});
     }
-    brAttachDocScroll(br.mobiSections.length, (ni, rp) => brRenderMobiSection(ni, rp));
+    brAttachDocScroll(br.mobiSections.length);
 
     requestAnimationFrame(() => {
       if (restorePos > 0) {
