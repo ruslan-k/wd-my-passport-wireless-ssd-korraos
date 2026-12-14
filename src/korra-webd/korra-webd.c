@@ -6242,6 +6242,55 @@ static void handle_audiobooks_state_post(int fd, const char *body) {
     ab_state_send(fd, &st);
 }
 
+static void handle_audiobooks_delete(int fd, const char *body) {
+    char book[300] = "";
+    if (!json_get_str(body, "book", book, sizeof(book)) || !ab_valid_book_name(book)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_book\"}");
+        return;
+    }
+    char ab_root[540], ab_real[PATH_MAX], full[PATH_MAX];
+    web_audiobooks_dir(ab_root, sizeof(ab_root));
+    if (!realpath(ab_root, ab_real) ||
+        !resolve_jailed_path(ab_root, book, full, sizeof(full), false) ||
+        strcmp(full, ab_real) == 0) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"book_not_found\"}");
+        return;
+    }
+    struct stat st;
+    if (lstat(full, &st) != 0) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"book_not_found\"}");
+        return;
+    }
+    if (S_ISLNK(st.st_mode)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"symlink_forbidden\"}");
+        return;
+    }
+    if (remove_tree_jailed(full, 0) != 0) {
+        send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"delete_failed\"}");
+        return;
+    }
+
+    /* Clean up saved playback state for the deleted audiobook */
+    ab_state_t abst;
+    ab_state_load(&abst);
+    bool changed = false;
+    if (strcmp(abst.last_book, book) == 0) {
+        abst.last_book[0] = '\0';
+        changed = true;
+    }
+    for (size_t i = 0; i < abst.nbooks; i++) {
+        if (strcmp(abst.books[i].book, book) == 0) {
+            for (size_t j = i + 1; j < abst.nbooks; j++) abst.books[j - 1] = abst.books[j];
+            abst.nbooks--;
+            changed = true;
+            break;
+        }
+    }
+    if (changed) (void)ab_state_save(&abst);
+
+    send_json(fd, 200, "OK", "{\"ok\":true}");
+}
+
 /* ---- KeePass Vault Discovery (/api/vault/list) & RFC 4918 WebDAV (/dav/...) ---- */
 
 static void dav_make_etag(const struct stat *st, char *out, size_t osz) {
@@ -7911,6 +7960,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_audiobooks_state_get(cfd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/audiobooks/state") == 0) {
         handle_audiobooks_state_post(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/audiobooks/delete") == 0) {
+        handle_audiobooks_delete(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/backup") == 0) {
         handle_system_backup(cfd);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/ssh") == 0) {

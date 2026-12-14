@@ -5868,6 +5868,43 @@
     $('ab-detail').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
 
+  async function deleteAudiobook(bookName, tracksCnt, sizeBytes) {
+    const info = tracksCnt ? ` (${tracksCnt} ${tr('tracks', 'треков')}, ${fmtBytes(sizeBytes || 0)})` : '';
+    const msg = tr(
+      `Are you sure you want to permanently delete audiobook "${bookName}"${info} from disk?`,
+      `Вы точно хотите безвозвратно удалить аудиокнигу "${bookName}"${info} с диска?`
+    );
+    if (!confirm(msg)) return;
+    const r = await api('/api/audiobooks/delete', { method: 'POST', body: JSON.stringify({ book: bookName }) });
+    if (!r || !r.ok) {
+      alert(tr('Failed to delete audiobook: ', 'Не удалось удалить аудиокнигу: ') + ((r && r.error) || 'error'));
+      return;
+    }
+    if (abCurBook === bookName) {
+      abAudio.pause();
+      abAudio.removeAttribute('src');
+      abAudio.load();
+      abCurBook = '';
+      abCurBookObj = null;
+      abQueue = [];
+      abIdx = -1;
+      abPendingSeek = null;
+      $('ab-t-cur').textContent = '0:00';
+      $('ab-t-dur').textContent = '0:00';
+      $('ab-seek').value = '0';
+      renderAbNowPlaying();
+    }
+    if (abDetailBook === bookName) {
+      $('ab-detail').classList.add('hidden');
+      abDetailBook = '';
+      abDetailTracks = [];
+    }
+    if (abState.last_book === bookName) abState.last_book = '';
+    if (abState.books && abState.books[bookName]) delete abState.books[bookName];
+    try { localStorage.setItem('korra_ab_state', JSON.stringify(abState)); } catch (_) {}
+    await loadAudiobooks();
+  }
+
   function renderAbGrid() {
     const grid = $('ab-grid');
     if (!grid) return;
@@ -5944,6 +5981,9 @@
       const meta = document.createElement('div');
       meta.className = 'muted';
       meta.style.fontSize = '12px';
+      meta.style.overflow = 'hidden';
+      meta.style.textOverflow = 'ellipsis';
+      meta.style.whiteSpace = 'nowrap';
       const saved = abState.books && abState.books[b.name];
       if (saved && saved.total > 0) {
         const idxNum = Math.min(saved.total, (saved.idx || 0) + 1);
@@ -5951,7 +5991,20 @@
       } else {
         meta.textContent = fmtBytes(b.size || 0);
       }
-      info.append(ttl, meta);
+
+      const foot = document.createElement('div');
+      foot.className = 'book-foot';
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn ghost sm';
+      delBtn.textContent = '×';
+      delBtn.title = tr('Delete audiobook', 'Удалить аудиокнигу');
+      delBtn.onclick = (ev) => {
+        ev.stopPropagation();
+        deleteAudiobook(b.name, b.tracks, b.size);
+      };
+      foot.append(meta, delBtn);
+      info.append(ttl, foot);
 
       if (saved && saved.total > 0) {
         const pct = Math.min(100, Math.max(2, Math.round((((saved.idx || 0) + (saved.dur > 0 ? Math.min(1, (saved.pos || 0) / saved.dur) : 0)) / saved.total) * 100)));
@@ -6134,6 +6187,11 @@
   };
   $('btn-ab-play-start').onclick = () => {
     if (abDetailBook) selectAbBookAndPlay(abDetailBook, true, true);
+  };
+  $('btn-ab-det-del').onclick = () => {
+    if (!abDetailBook) return;
+    const b = abBooks.find((x) => x.name === abDetailBook);
+    deleteAudiobook(abDetailBook, b ? b.tracks : abDetailTracks.length, b ? b.size : 0);
   };
   $('btn-ab-refresh').onclick = () => loadAudiobooks();
   $('ab-search').oninput = () => {

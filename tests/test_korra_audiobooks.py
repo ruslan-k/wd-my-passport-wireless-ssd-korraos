@@ -229,11 +229,37 @@ def main():
             assert abs(d["books"]["Dune"]["pos"] - 342.75) < 1e-2
             assert abs(d["books"]["Стругацкие - Пикник"]["pos"] - 88.5) < 1e-2
             print("7. State persistence (last_book, position, repeat_one, rate, multi-book, restart): PASS")
+
+            # 8. Delete audiobook (unauth 401, traversal 400, missing 404, recursive dir + loose file + state cleanup)
+            st, _, _ = req(port2, "POST", "/api/audiobooks/delete", {"book": "Dune"})
+            assert st == 401, st
+            for bad_b in ["../etc", ".", "..", "Dune/CD1", ".hidden"]:
+                st, _, _ = req(port2, "POST", "/api/audiobooks/delete", {"book": bad_b}, headers={"Cookie": cookie2})
+                assert st == 400, (bad_b, st)
+            st, _, _ = req(port2, "POST", "/api/audiobooks/delete", {"book": "NoSuchBook"}, headers={"Cookie": cookie2})
+            assert st == 404, st
+
+            st, _, body = req(port2, "POST", "/api/audiobooks/delete", {"book": "Dune"}, headers={"Cookie": cookie2})
+            assert st == 200 and json.loads(body)["ok"] is True, (st, body)
+            assert not os.path.exists(os.path.join(data_root, "Audiobooks", "Dune"))
+
+            st, _, body = req(port2, "POST", "/api/audiobooks/delete", {"book": "Standalone.m4b"}, headers={"Cookie": cookie2})
+            assert st == 200 and json.loads(body)["ok"] is True
+            assert not os.path.exists(os.path.join(data_root, "Audiobooks", "Standalone.m4b"))
+
+            st, _, body = req(port2, "GET", "/api/audiobooks/list", headers={"Cookie": cookie2})
+            names = [b["name"] for b in json.loads(body)["books"]]
+            assert names == ["Стругацкие - Пикник"], names
+
+            st, _, body = req(port2, "GET", "/api/audiobooks/state", headers={"Cookie": cookie2})
+            d = json.loads(body)
+            assert "Dune" not in d["books"] and "Стругацкие - Пикник" in d["books"], d
+            print("8. Recursive audiobook delete + single-file delete + state cleanup & guards: PASS")
         finally:
             proc2.terminate()
             proc2.wait(timeout=5)
 
-        print("ALL 7 KORRA-AUDIOBOOKS TESTS PASSED!")
+        print("ALL 8 KORRA-AUDIOBOOKS TESTS PASSED!")
     finally:
         shutil.rmtree(tmpd, ignore_errors=True)
 
