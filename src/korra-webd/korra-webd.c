@@ -320,7 +320,9 @@ static bool is_compressible_api_ctype(const char *ctype) {
     if (!ctype) return false;
     return (strncmp(ctype, "application/json", 16) == 0 ||
             strncmp(ctype, "application/xml", 15) == 0 ||
+            strncmp(ctype, "application/xhtml+xml", 21) == 0 ||
             strncmp(ctype, "application/atom+xml", 20) == 0 ||
+            strncmp(ctype, "text/html", 9) == 0 ||
             strncmp(ctype, "text/xml", 8) == 0 ||
             strncmp(ctype, "text/plain", 10) == 0);
 }
@@ -362,10 +364,13 @@ static void send_http(int fd, int code, const char *status, const char *ctype,
     const char *hsts = (g_client_conn.is_tls && g_force_https)
         ? "Strict-Transport-Security: max-age=31536000\r\n" : "";
     bool has_cc = (extra_hdr && strcasestr(extra_hdr, "Cache-Control:") != NULL);
+    bool has_csp = (extra_hdr && strcasestr(extra_hdr, "Content-Security-Policy:") != NULL);
     bool use_ka = (fd == g_client_conn.fd && g_client_conn.allow_keep_alive &&
                    !g_client_conn.handed_off && code < 400);
     if (fd == g_client_conn.fd) g_client_conn.keep_alive = use_ka;
     const char *cc = has_cc ? "" : "Cache-Control: no-store\r\n";
+    const char *csp = has_csp ? ""
+        : "Content-Security-Policy: default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'\r\n";
     const char *conn_hdr = use_ka
         ? "Connection: keep-alive\r\nKeep-Alive: timeout=2, max=16\r\n"
         : "Connection: close\r\n";
@@ -384,13 +389,13 @@ static void send_http(int fd, int code, const char *status, const char *ctype,
         "X-Content-Type-Options: nosniff\r\n"
         "X-Frame-Options: DENY\r\n"
         "Referrer-Policy: no-referrer\r\n"
-        "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'\r\n"
+        "%s"
         "%s"
         "%s"
         "%s"
         "%s"
         "%s\r\n",
-        code, status, ctype, cl_hdr, hsts, cc, conn_hdr, gz_hdr, extra_hdr ? extra_hdr : "");
+        code, status, ctype, cl_hdr, csp, hsts, cc, conn_hdr, gz_hdr, extra_hdr ? extra_hdr : "");
     if (n > 0 && (size_t)n < sizeof(hdr)) (void)net_write_all(fd, hdr, (size_t)n);
     if (body && blen > 0) (void)net_write_all(fd, body, blen);
     if (dyn_gz) free(dyn_gz);
@@ -2521,7 +2526,7 @@ static void handle_system_backup(int fd) {
         "trap 'rm -rf \"$stg\"' EXIT; "
         "printf 'KorraOS config backup (allowlist, secrets excluded)\\n' > \"$stg/MANIFEST.txt\"; "
         "for f in services.conf memory.conf power.conf pause-low time.conf firewall.conf import-history.jsonl "
-        "tls/tls.conf ssh/ssh.conf ssh/authorized_keys books/books.conf slsk/wishlist.conf; do "
+        "tls/tls.conf ssh/ssh.conf ssh/authorized_keys books/books.conf books/progress.json slsk/wishlist.conf; do "
         "src=\"$1/$f\"; "
         "if [ -f \"$src\" ] && [ ! -L \"$src\" ]; then "
         "d=\"$(dirname \"$f\")\"; [ \"$d\" != '.' ] && mkdir -p \"$stg/$d\"; "
@@ -2989,8 +2994,8 @@ static void serve_static(int fd, const char *url_path, const char *hdrs) {
         return;
     }
 
-    /* Fast path: serve gzipped static Web UI assets directly from in-RAM cache (~103 KiB total) */
-    if (want_gz && st.st_size <= 1024 * 1024) {
+    /* Fast path: serve gzipped static Web UI assets directly from in-RAM cache (includes lazy PDF.js worker) */
+    if (want_gz && st.st_size <= 2 * 1024 * 1024) {
         static_gz_slot_t *hit = static_gz_lookup(full, &st);
         if (!hit) {
             /* Prefer build-time pre-compressed <file>.gz (gzip -9) if present and up to date */
@@ -3035,13 +3040,13 @@ static void serve_static(int fd, const char *url_path, const char *hdrs) {
         uint8_t *gz = NULL;
         size_t gz_len = 0;
         if (want_gz && gzip_compress_buf_level(data, (size_t)n,
-                (st.st_size <= 1024 * 1024) ? Z_BEST_COMPRESSION : Z_BEST_SPEED, &gz, &gz_len)) {
+                (st.st_size <= 2 * 1024 * 1024) ? Z_BEST_COMPRESSION : Z_BEST_SPEED, &gz, &gz_len)) {
             char extra[300];
             snprintf(extra, sizeof(extra),
                      "Content-Encoding: gzip\r\nETag: %s\r\nCache-Control: no-cache\r\nVary: Accept-Encoding\r\n",
                      etag);
             send_http(fd, 200, "OK", mime_for(full), extra, gz, gz_len);
-            if (st.st_size <= 1024 * 1024) {
+            if (st.st_size <= 2 * 1024 * 1024) {
                 (void)static_gz_store(full, &st, etag, gz, gz_len);
             } else {
                 free(gz);
@@ -4692,7 +4697,7 @@ static bool sb_append(char **buf, size_t *len, size_t *cap, const char *s, size_
     if (*len + slen + 1 > *cap) {
         size_t nc = *cap ? *cap * 2 : 8192;
         while (nc < *len + slen + 1) nc *= 2;
-        if (nc > 512 * 1024) return false;
+        if (nc > 2 * 1024 * 1024) return false;
         char *nb = realloc(*buf, nc);
         if (!nb) return false;
         *buf = nb;
@@ -4708,6 +4713,357 @@ static void sb_puts(char **buf, size_t *len, size_t *cap, const char *s) {
     (void)sb_append(buf, len, cap, s, strlen(s));
 }
 
+/* ---- Book Reading Progress Store (<cfg_dir>/books/progress.json) ---- */
+
+#define BOOKS_MAX_PROGRESS 4096
+
+typedef struct {
+    char   id[17];
+    double pct;
+    double pos;
+    int    page;
+    int    total;
+    int    chapter;
+    bool   finished;
+    long   updated_at;
+} book_prog_t;
+
+static book_prog_t *g_book_progs = NULL;
+static size_t       g_book_progs_cnt = 0;
+static size_t       g_book_progs_cap = 0;
+static bool         g_book_progs_loaded = false;
+static ino_t        g_book_progs_ino = 0;
+static time_t       g_book_progs_mtime = 0;
+static off_t        g_book_progs_size = 0;
+
+static bool books_valid_id16(const char *id) {
+    if (!id || strlen(id) != 16) return false;
+    for (int i = 0; i < 16; i++) {
+        if (!isxdigit((unsigned char)id[i])) return false;
+    }
+    return true;
+}
+
+static bool book_json_get_double(const char *json, const char *key, double *out) {
+    char pat[80];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == ':') p++;
+    if (!*p || (*p != '-' && *p != '+' && *p != '.' && !isdigit((unsigned char)*p))) return false;
+    char *endp = NULL;
+    double v = strtod(p, &endp);
+    if (endp == p) return false;
+    *out = v;
+    return true;
+}
+
+static bool book_json_get_bool(const char *json, const char *key, bool *out) {
+    char pat[80];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == ':') p++;
+    if (strncmp(p, "true", 4) == 0) { *out = true; return true; }
+    if (strncmp(p, "false", 5) == 0) { *out = false; return true; }
+    if (*p == '1') { *out = true; return true; }
+    if (*p == '0') { *out = false; return true; }
+    return false;
+}
+
+static int cmp_book_prog(const void *a, const void *b) {
+    return strcmp(((const book_prog_t *)a)->id, ((const book_prog_t *)b)->id);
+}
+
+static void books_prog_path(char *out, size_t osz) {
+    snprintf(out, osz, "%s/books/progress.json", g_cfg_dir);
+}
+
+static void books_prog_ensure_loaded(void) {
+    char path[600];
+    books_prog_path(path, sizeof(path));
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        g_book_progs_cnt = 0;
+        g_book_progs_ino = 0;
+        g_book_progs_mtime = 0;
+        g_book_progs_size = 0;
+        g_book_progs_loaded = true;
+        return;
+    }
+    if (g_book_progs_loaded && g_book_progs_ino == st.st_ino &&
+        g_book_progs_mtime == st.st_mtime && g_book_progs_size == st.st_size) {
+        return;
+    }
+    g_book_progs_cnt = 0;
+    g_book_progs_loaded = true;
+    g_book_progs_ino = st.st_ino;
+    g_book_progs_mtime = st.st_mtime;
+    g_book_progs_size = st.st_size;
+    if (st.st_size <= 0 || st.st_size > 2 * 1024 * 1024) return;
+
+    int pfd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (pfd < 0) return;
+    char *raw = malloc((size_t)st.st_size + 1);
+    if (!raw) { close(pfd); return; }
+    ssize_t n = read(pfd, raw, (size_t)st.st_size);
+    close(pfd);
+    if (n <= 0) { free(raw); return; }
+    raw[n] = '\0';
+
+    const char *arr = strstr(raw, "\"items\"");
+    const char *p = arr ? strchr(arr, '[') : strchr(raw, '[');
+    while (p && g_book_progs_cnt < BOOKS_MAX_PROGRESS) {
+        const char *ob = strchr(p, '{');
+        if (!ob) break;
+        const char *cb = strchr(ob, '}');
+        if (!cb) break;
+        size_t olen = (size_t)(cb - ob + 1);
+        if (olen < 512) {
+            char obj[512];
+            memcpy(obj, ob, olen);
+            obj[olen] = '\0';
+            book_prog_t rec;
+            memset(&rec, 0, sizeof(rec));
+            if (json_get_str(obj, "id", rec.id, sizeof(rec.id)) && books_valid_id16(rec.id)) {
+                (void)book_json_get_double(obj, "pct", &rec.pct);
+                (void)book_json_get_double(obj, "pos", &rec.pos);
+                long lv = 0;
+                if (json_get_int(obj, "page", &lv)) rec.page = (int)lv;
+                if (json_get_int(obj, "total", &lv)) rec.total = (int)lv;
+                if (json_get_int(obj, "chapter", &lv)) rec.chapter = (int)lv;
+                if (json_get_int(obj, "updated_at", &lv)) rec.updated_at = lv;
+                (void)book_json_get_bool(obj, "finished", &rec.finished);
+                if (rec.pct < 0.0) rec.pct = 0.0;
+                if (rec.pct > 1.0) rec.pct = 1.0;
+                if (rec.pos < 0.0) rec.pos = 0.0;
+                if (rec.pos > 1.0) rec.pos = 1.0;
+                if (g_book_progs_cnt >= g_book_progs_cap) {
+                    size_t nc = g_book_progs_cap ? g_book_progs_cap * 2 : 64;
+                    if (nc > BOOKS_MAX_PROGRESS) nc = BOOKS_MAX_PROGRESS;
+                    book_prog_t *na = realloc(g_book_progs, nc * sizeof(*na));
+                    if (!na) break;
+                    g_book_progs = na;
+                    g_book_progs_cap = nc;
+                }
+                g_book_progs[g_book_progs_cnt++] = rec;
+            }
+        }
+        p = cb + 1;
+    }
+    free(raw);
+    if (g_book_progs_cnt > 1) qsort(g_book_progs, g_book_progs_cnt, sizeof(*g_book_progs), cmp_book_prog);
+}
+
+static book_prog_t *books_prog_find(const char *id) {
+    if (!id || !g_book_progs || g_book_progs_cnt == 0) return NULL;
+    book_prog_t key;
+    memset(&key, 0, sizeof(key));
+    snprintf(key.id, sizeof(key.id), "%.16s", id);
+    return bsearch(&key, g_book_progs, g_book_progs_cnt, sizeof(*g_book_progs), cmp_book_prog);
+}
+
+static bool books_prog_save(void) {
+    char dir[560], path[600], tmp[630];
+    snprintf(dir, sizeof(dir), "%s/books", g_cfg_dir);
+    mkdir(dir, 0700);
+    chmod(dir, 0700);
+    books_prog_path(path, sizeof(path));
+    snprintf(tmp, sizeof(tmp), "%s/.progress.json.tmp.%d", dir, (int)getpid());
+
+    char *out = NULL;
+    size_t olen = 0, ocap = 0;
+    sb_puts(&out, &olen, &ocap, "{\"items\":[");
+    for (size_t i = 0; i < g_book_progs_cnt; i++) {
+        const book_prog_t *p = &g_book_progs[i];
+        char row[256];
+        snprintf(row, sizeof(row),
+                 "%s{\"id\":\"%s\",\"pct\":%.4f,\"pos\":%.4f,\"page\":%d,\"total\":%d,"
+                 "\"chapter\":%d,\"finished\":%s,\"updated_at\":%ld}",
+                 i ? "," : "", p->id, p->pct, p->pos, p->page, p->total,
+                 p->chapter, p->finished ? "true" : "false", p->updated_at);
+        sb_puts(&out, &olen, &ocap, row);
+    }
+    sb_puts(&out, &olen, &ocap, "]}\n");
+    if (!out) return false;
+
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) { free(out); return false; }
+    bool ok = (write_all(fd, out, olen) == (ssize_t)olen);
+    (void)fsync(fd);
+    close(fd);
+    free(out);
+    if (!ok || rename(tmp, path) != 0) { unlink(tmp); return false; }
+    chmod(path, 0600);
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        g_book_progs_ino = st.st_ino;
+        g_book_progs_mtime = st.st_mtime;
+        g_book_progs_size = st.st_size;
+    }
+    return true;
+}
+
+static void books_prog_remove(const char *id) {
+    books_prog_ensure_loaded();
+    book_prog_t *hit = books_prog_find(id);
+    if (!hit) return;
+    size_t idx = (size_t)(hit - g_book_progs);
+    if (idx + 1 < g_book_progs_cnt) {
+        memmove(&g_book_progs[idx], &g_book_progs[idx + 1],
+                (g_book_progs_cnt - idx - 1) * sizeof(*g_book_progs));
+    }
+    g_book_progs_cnt--;
+    (void)books_prog_save();
+}
+
+static double books_prog_cb(const char *book_id, bool *finished_out, void *ud) {
+    (void)ud;
+    const book_prog_t *p = books_prog_find(book_id);
+    if (!p) {
+        if (finished_out) *finished_out = false;
+        return 0.0;
+    }
+    if (finished_out) *finished_out = p->finished;
+    return p->finished ? 1.0 : p->pct;
+}
+
+static void books_prog_fmt_json(const book_prog_t *p, char *buf, size_t bsz) {
+    if (!p) {
+        snprintf(buf, bsz, "null");
+        return;
+    }
+    snprintf(buf, bsz,
+             "{\"pct\":%.4f,\"pos\":%.4f,\"page\":%d,\"total\":%d,\"chapter\":%d,\"finished\":%s,\"updated_at\":%ld}",
+             p->pct, p->pos, p->page, p->total, p->chapter, p->finished ? "true" : "false", p->updated_at);
+}
+
+static void handle_books_progress_get(int fd, const char *qs) {
+    books_prog_ensure_loaded();
+    char id[32] = "";
+    if (query_param(qs, "id", id, sizeof(id)) && id[0]) {
+        if (!books_valid_id16(id)) {
+            send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_id\"}");
+            return;
+        }
+        char pbuf[256], out[384];
+        books_prog_fmt_json(books_prog_find(id), pbuf, sizeof(pbuf));
+        snprintf(out, sizeof(out), "{\"ok\":true,\"progress\":%s}", pbuf);
+        send_json(fd, 200, "OK", out);
+        return;
+    }
+    char *out = NULL;
+    size_t olen = 0, ocap = 0;
+    sb_puts(&out, &olen, &ocap, "{\"ok\":true,\"items\":{");
+    for (size_t i = 0; i < g_book_progs_cnt; i++) {
+        char pbuf[256], row[320];
+        books_prog_fmt_json(&g_book_progs[i], pbuf, sizeof(pbuf));
+        snprintf(row, sizeof(row), "%s\"%s\":%s", i ? "," : "", g_book_progs[i].id, pbuf);
+        sb_puts(&out, &olen, &ocap, row);
+    }
+    sb_puts(&out, &olen, &ocap, "}}");
+    if (out) { send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, out, olen); free(out); }
+    else send_json(fd, 500, "Error", "{\"ok\":false}");
+}
+
+static void handle_books_progress_post(int fd, const char *body) {
+    char id[32] = "";
+    if (!json_get_str(body, "id", id, sizeof(id)) || !books_valid_id16(id)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_id\"}");
+        return;
+    }
+    for (int i = 0; i < 16; i++) id[i] = (char)tolower((unsigned char)id[i]);
+    books_prog_ensure_loaded();
+
+    bool reset = false;
+    if (book_json_get_bool(body, "reset", &reset) && reset) {
+        books_prog_remove(id);
+        send_json(fd, 200, "OK", "{\"ok\":true,\"progress\":null}");
+        return;
+    }
+
+    book_prog_t *existing = books_prog_find(id);
+    book_prog_t rec;
+    if (existing) {
+        rec = *existing;
+    } else {
+        memset(&rec, 0, sizeof(rec));
+        snprintf(rec.id, sizeof(rec.id), "%.16s", id);
+    }
+
+    double dv = 0.0;
+    long lv = 0;
+    bool has_fin = false, fin_val = false;
+    if (book_json_get_double(body, "pct", &dv)) rec.pct = dv;
+    if (book_json_get_double(body, "pos", &dv)) rec.pos = dv;
+    if (json_get_int(body, "page", &lv) && lv >= 0 && lv <= 100000) rec.page = (int)lv;
+    if (json_get_int(body, "total", &lv) && lv >= 0 && lv <= 100000) rec.total = (int)lv;
+    if (json_get_int(body, "chapter", &lv) && lv >= 0 && lv <= 100000) rec.chapter = (int)lv;
+    has_fin = book_json_get_bool(body, "finished", &fin_val);
+
+    if (rec.pct < 0.0) rec.pct = 0.0;
+    if (rec.pct > 1.0) rec.pct = 1.0;
+    if (rec.pos < 0.0) rec.pos = 0.0;
+    if (rec.pos > 1.0) rec.pos = 1.0;
+
+    if (has_fin) {
+        rec.finished = fin_val;
+        if (fin_val) rec.pct = 1.0;
+    } else {
+        rec.finished = (rec.pct >= 0.98);
+    }
+    rec.updated_at = (long)time(NULL);
+
+    if (existing) {
+        *existing = rec;
+    } else {
+        if (g_book_progs_cnt >= BOOKS_MAX_PROGRESS) {
+            /* Evict oldest updated_at entry */
+            size_t oldest = 0;
+            for (size_t i = 1; i < g_book_progs_cnt; i++) {
+                if (g_book_progs[i].updated_at < g_book_progs[oldest].updated_at) oldest = i;
+            }
+            g_book_progs[oldest] = rec;
+        } else {
+            if (g_book_progs_cnt >= g_book_progs_cap) {
+                size_t nc = g_book_progs_cap ? g_book_progs_cap * 2 : 64;
+                if (nc > BOOKS_MAX_PROGRESS) nc = BOOKS_MAX_PROGRESS;
+                book_prog_t *na = realloc(g_book_progs, nc * sizeof(*na));
+                if (!na) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"oom\"}"); return; }
+                g_book_progs = na;
+                g_book_progs_cap = nc;
+            }
+            g_book_progs[g_book_progs_cnt++] = rec;
+        }
+        qsort(g_book_progs, g_book_progs_cnt, sizeof(*g_book_progs), cmp_book_prog);
+    }
+
+    if (!books_prog_save()) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
+        return;
+    }
+    char pbuf[256], resp[384];
+    books_prog_fmt_json(&rec, pbuf, sizeof(pbuf));
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"progress\":%s}", pbuf);
+    send_json(fd, 200, "OK", resp);
+}
+
+static bool books_resolve_by_id(const char *qs, korra_book_t *b_out, char *full_out, size_t fsz, int *err_code) {
+    *err_code = 400;
+    char id[32] = "";
+    if (!query_param(qs, "id", id, sizeof(id)) || !books_valid_id16(id)) return false;
+    web_books_cfg_t c;
+    web_books_cfg_load(&c);
+    char cache_dir[540];
+    web_books_cache_dir(cache_dir, sizeof(cache_dir));
+    if (!korra_books_get_by_id(cache_dir, id, b_out)) { *err_code = 404; return false; }
+    if (!resolve_jailed_path(c.books_dir, b_out->rel_path, full_out, fsz, false)) { *err_code = 403; return false; }
+    *err_code = 200;
+    return true;
+}
+
 static void handle_books_status(int fd) {
     if (g_books_watch_overflow && access("/run/korra-on-battery", F_OK) && !books_is_scanning() && time(NULL) - g_books_last_auto_scan >= 10) {
         books_trigger_scan();
@@ -4719,15 +5075,15 @@ static void handle_books_status(int fd) {
     korra_books_stats_t st;
     (void)korra_books_get_stats(cache_dir, &st);
     json_escape(c.books_dir, ed, sizeof(ed));
-    char out[1280];
+    char out[1400];
     snprintf(out, sizeof(out),
         "{\"ok\":true,\"books_dir\":\"%s\",\"opds_enabled\":%s,\"kosync_enabled\":%s,"
         "\"scanning\":%s,\"total_books\":%u,\"total_authors\":%u,\"total_bytes\":%llu,"
-        "\"built_at\":%lld,\"formats\":{\"epub\":%u,\"fb2\":%u,\"pdf\":%u,\"cbz\":%u,\"other\":%u}}",
+        "\"built_at\":%lld,\"formats\":{\"epub\":%u,\"fb2\":%u,\"pdf\":%u,\"cbz\":%u,\"cbr\":%u,\"mobi\":%u,\"other\":%u}}",
         ed, c.opds_enabled ? "true" : "false", c.kosync_enabled ? "true" : "false",
         books_is_scanning() ? "true" : "false",
         st.total_books, st.total_authors, (unsigned long long)st.total_bytes, (long long)st.built_at,
-        st.fmt_epub, st.fmt_fb2, st.fmt_pdf, st.fmt_cbz, st.fmt_other);
+        st.fmt_epub, st.fmt_fb2, st.fmt_pdf, st.fmt_cbz, st.fmt_cbr, st.fmt_mobi, st.fmt_other);
     send_json(fd, 200, "OK", out);
 }
 
@@ -4780,6 +5136,7 @@ static void handle_books_list(int fd, const char *qs) {
     if (limit == 0 || limit > 100) limit = 48;
     bool recent = (strcmp(sort_s, "recent") == 0);
 
+    books_prog_ensure_loaded();
     char cache_dir[540];
     web_books_cache_dir(cache_dir, sizeof(cache_dir));
     korra_book_t *items = calloc(limit, sizeof(korra_book_t));
@@ -4794,23 +5151,314 @@ static void handle_books_list(int fd, const char *qs) {
     sb_puts(&out, &olen, &ocap, hdr);
     for (size_t i = 0; i < got; i++) {
         const korra_book_t *b = &items[i];
-        char et[520], ea[340], es[340], el[40];
+        char et[520], ea[340], es[340], el[40], er[1040], ep[256];
         json_escape(b->title, et, sizeof(et));
         json_escape(b->author, ea, sizeof(ea));
         json_escape(b->series, es, sizeof(es));
         json_escape(b->lang, el, sizeof(el));
-        char row[1536];
+        json_escape(b->rel_path, er, sizeof(er));
+        books_prog_fmt_json(books_prog_find(b->id), ep, sizeof(ep));
+        char row[2900];
         snprintf(row, sizeof(row),
-            "%s{\"id\":\"%s\",\"title\":\"%s\",\"author\":\"%s\",\"series\":\"%s\","
-            "\"lang\":\"%s\",\"fmt\":\"%s\",\"size\":%llu,\"mtime\":%lld,\"has_cover\":%s}",
-            i ? "," : "", b->id, et, ea, es, el, b->fmt,
-            (unsigned long long)b->size, (long long)b->mtime, b->cover_ext[0] ? "true" : "false");
+            "%s{\"id\":\"%s\",\"rel_path\":\"%s\",\"title\":\"%s\",\"author\":\"%s\",\"series\":\"%s\","
+            "\"lang\":\"%s\",\"fmt\":\"%s\",\"size\":%llu,\"mtime\":%lld,\"has_cover\":%s,\"progress\":%s}",
+            i ? "," : "", b->id, er, et, ea, es, el, b->fmt,
+            (unsigned long long)b->size, (long long)b->mtime, b->cover_ext[0] ? "true" : "false", ep);
         sb_puts(&out, &olen, &ocap, row);
     }
     sb_puts(&out, &olen, &ocap, "]}");
     free(items);
     if (out) { send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, out, olen); free(out); }
     else send_json(fd, 500, "Error", "{\"ok\":false}");
+}
+
+static void handle_books_browse(int fd, const char *qs) {
+    char dir[512] = "", sort_s[16] = "";
+    (void)query_param(qs, "dir", dir, sizeof(dir));
+    (void)query_param(qs, "sort", sort_s, sizeof(sort_s));
+    bool recent = (strcmp(sort_s, "recent") == 0);
+
+    /* Normalize leading/trailing slashes */
+    char *dp = dir;
+    while (*dp == '/') dp++;
+    size_t dl = strlen(dp);
+    while (dl > 0 && dp[dl - 1] == '/') dp[--dl] = '\0';
+    if (strstr(dp, "..") != NULL) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_dir\"}");
+        return;
+    }
+
+    books_prog_ensure_loaded();
+    char cache_dir[540];
+    web_books_cache_dir(cache_dir, sizeof(cache_dir));
+
+    korra_book_folder_t *folders = NULL;
+    size_t fcnt = 0;
+    korra_book_t *books = NULL;
+    size_t bcnt = 0;
+    if (!korra_books_browse(cache_dir, dp, recent, books_prog_cb, NULL, &folders, &fcnt, &books, &bcnt)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_dir\"}");
+        return;
+    }
+
+    char *out = NULL;
+    size_t olen = 0, ocap = 0;
+    char edir[1040], hdr[1200];
+    json_escape(dp, edir, sizeof(edir));
+    snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"dir\":\"%s\",\"folders\":[", edir);
+    sb_puts(&out, &olen, &ocap, hdr);
+
+    for (size_t i = 0; i < fcnt; i++) {
+        const korra_book_folder_t *f = &folders[i];
+        char en[520], epath[1040], row[2048];
+        json_escape(f->name, en, sizeof(en));
+        json_escape(f->path, epath, sizeof(epath));
+        int pct_int = f->book_count ? (int)((f->progress_sum * 100.0) / (double)f->book_count + 0.5) : 0;
+        if (pct_int > 100) pct_int = 100;
+        bool all_fin = (f->book_count > 0 && f->finished_count >= f->book_count);
+        if (all_fin) pct_int = 100;
+        snprintf(row, sizeof(row),
+            "%s{\"name\":\"%s\",\"path\":\"%s\",\"book_count\":%u,\"finished_count\":%u,"
+            "\"all_finished\":%s,\"progress_pct\":%d,\"total_bytes\":%llu,\"latest_mtime\":%lld,"
+            "\"cover_book_id\":\"%s\",\"has_subdirs\":%s}",
+            i ? "," : "", en, epath, f->book_count, f->finished_count,
+            all_fin ? "true" : "false", pct_int, (unsigned long long)f->total_bytes,
+            (long long)f->latest_mtime, f->cover_book_id, f->has_subdirs ? "true" : "false");
+        sb_puts(&out, &olen, &ocap, row);
+    }
+
+    sb_puts(&out, &olen, &ocap, "],\"books\":[");
+    for (size_t i = 0; i < bcnt; i++) {
+        const korra_book_t *b = &books[i];
+        char et[520], ea[340], es[340], el[40], er[1040], ep[256];
+        json_escape(b->title, et, sizeof(et));
+        json_escape(b->author, ea, sizeof(ea));
+        json_escape(b->series, es, sizeof(es));
+        json_escape(b->lang, el, sizeof(el));
+        json_escape(b->rel_path, er, sizeof(er));
+        books_prog_fmt_json(books_prog_find(b->id), ep, sizeof(ep));
+        char row[2900];
+        snprintf(row, sizeof(row),
+            "%s{\"id\":\"%s\",\"rel_path\":\"%s\",\"title\":\"%s\",\"author\":\"%s\",\"series\":\"%s\","
+            "\"lang\":\"%s\",\"fmt\":\"%s\",\"size\":%llu,\"mtime\":%lld,\"has_cover\":%s,\"progress\":%s}",
+            i ? "," : "", b->id, er, et, ea, es, el, b->fmt,
+            (unsigned long long)b->size, (long long)b->mtime, b->cover_ext[0] ? "true" : "false", ep);
+        sb_puts(&out, &olen, &ocap, row);
+    }
+    sb_puts(&out, &olen, &ocap, "]}");
+
+    free(folders);
+    free(books);
+    if (out) { send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, out, olen); free(out); }
+    else send_json(fd, 500, "Error", "{\"ok\":false}");
+}
+
+static void handle_books_epub_meta(int fd, const char *qs) {
+    korra_book_t b;
+    char full[PATH_MAX];
+    int ec = 0;
+    if (!books_resolve_by_id(qs, &b, full, sizeof(full), &ec)) {
+        send_json(fd, ec, ec == 404 ? "Not Found" : (ec == 403 ? "Forbidden" : "Bad Request"),
+                  "{\"ok\":false,\"error\":\"not_found\"}");
+        return;
+    }
+    if (strcasecmp(b.fmt, "epub") != 0) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"not_epub\"}");
+        return;
+    }
+    char *json = NULL;
+    size_t jlen = 0;
+    if (!korra_books_epub_meta(full, &json, &jlen) || !json) {
+        send_json(fd, 422, "Unprocessable Entity", "{\"ok\":false,\"error\":\"epub_parse_failed\"}");
+        return;
+    }
+    send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, json, jlen);
+    free(json);
+}
+
+static void handle_books_epub_asset(int fd, const char *qs) {
+    korra_book_t b;
+    char full[PATH_MAX];
+    int ec = 0;
+    if (!books_resolve_by_id(qs, &b, full, sizeof(full), &ec)) {
+        send_http(fd, ec, ec == 404 ? "Not Found" : "Bad Request", "text/plain", NULL, "Not Found\n", 10);
+        return;
+    }
+    if (strcasecmp(b.fmt, "epub") != 0) {
+        send_http(fd, 400, "Bad Request", "text/plain", NULL, "Bad Request\n", 12);
+        return;
+    }
+    char apath[512] = "";
+    if (!query_param(qs, "path", apath, sizeof(apath)) || !apath[0]) {
+        send_http(fd, 400, "Bad Request", "text/plain", NULL, "Missing path\n", 13);
+        return;
+    }
+    uint8_t *data = NULL;
+    size_t dlen = 0;
+    char mime[96] = "";
+    if (!korra_books_epub_asset(full, apath, &data, &dlen, mime, sizeof(mime)) || !data) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "Asset Not Found\n", 16);
+        return;
+    }
+    send_http(fd, 200, "OK", mime,
+              "Content-Security-Policy: default-src 'none'; sandbox\r\nCache-Control: private, max-age=3600\r\n",
+              data, dlen);
+    free(data);
+}
+
+static void handle_books_fb2_content(int fd, const char *qs) {
+    korra_book_t b;
+    char full[PATH_MAX];
+    int ec = 0;
+    if (!books_resolve_by_id(qs, &b, full, sizeof(full), &ec)) {
+        send_json(fd, ec, ec == 404 ? "Not Found" : "Bad Request", "{\"ok\":false,\"error\":\"not_found\"}");
+        return;
+    }
+    if (strcasecmp(b.fmt, "fb2") != 0) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"not_fb2\"}");
+        return;
+    }
+    char *xml = NULL;
+    size_t xlen = 0;
+    if (!korra_books_fb2_content(full, &xml, &xlen) || !xml) {
+        send_json(fd, 422, "Unprocessable Entity", "{\"ok\":false,\"error\":\"fb2_parse_failed\"}");
+        return;
+    }
+    send_http(fd, 200, "OK", "application/xml; charset=utf-8",
+              "Content-Security-Policy: default-src 'none'; sandbox\r\nCache-Control: private, max-age=300\r\n",
+              xml, xlen);
+    free(xml);
+}
+
+static void handle_books_comic_pages(int fd, const char *qs) {
+    korra_book_t b;
+    char full[PATH_MAX];
+    int ec = 0;
+    if (!books_resolve_by_id(qs, &b, full, sizeof(full), &ec)) {
+        send_json(fd, ec, ec == 404 ? "Not Found" : "Bad Request", "{\"ok\":false,\"error\":\"not_found\"}");
+        return;
+    }
+    bool is_cbr = (strcasecmp(b.fmt, "cbr") == 0);
+    bool is_cbz = (strcasecmp(b.fmt, "cbz") == 0);
+    if (!is_cbz && !is_cbr) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"not_comic\"}");
+        return;
+    }
+    char **names = NULL;
+    size_t cnt = 0;
+    if (!korra_books_comic_list(full, is_cbr, &names, &cnt)) {
+        send_json(fd, 422, "Unprocessable Entity", "{\"ok\":false,\"error\":\"comic_parse_failed\"}");
+        return;
+    }
+    char *out = NULL;
+    size_t olen = 0, ocap = 0;
+    char hdr[96];
+    snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"total\":%zu,\"pages\":[", cnt);
+    sb_puts(&out, &olen, &ocap, hdr);
+    for (size_t i = 0; i < cnt; i++) {
+        char en[540], row[560];
+        json_escape(names[i], en, sizeof(en));
+        snprintf(row, sizeof(row), "%s\"%s\"", i ? "," : "", en);
+        sb_puts(&out, &olen, &ocap, row);
+        free(names[i]);
+    }
+    free(names);
+    sb_puts(&out, &olen, &ocap, "]}");
+    if (out) { send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, out, olen); free(out); }
+    else send_json(fd, 500, "Error", "{\"ok\":false}");
+}
+
+static void handle_books_comic_page(int fd, const char *qs) {
+    korra_book_t b;
+    char full[PATH_MAX];
+    int ec = 0;
+    if (!books_resolve_by_id(qs, &b, full, sizeof(full), &ec)) {
+        send_http(fd, ec, ec == 404 ? "Not Found" : "Bad Request", "text/plain", NULL, "Not Found\n", 10);
+        return;
+    }
+    bool is_cbr = (strcasecmp(b.fmt, "cbr") == 0);
+    bool is_cbz = (strcasecmp(b.fmt, "cbz") == 0);
+    if (!is_cbz && !is_cbr) {
+        send_http(fd, 400, "Bad Request", "text/plain", NULL, "Bad Request\n", 12);
+        return;
+    }
+    char idx_s[16] = "";
+    if (!query_param(qs, "idx", idx_s, sizeof(idx_s)) || !isdigit((unsigned char)idx_s[0])) {
+        send_http(fd, 400, "Bad Request", "text/plain", NULL, "Bad Index\n", 10);
+        return;
+    }
+    size_t pidx = (size_t)strtoul(idx_s, NULL, 10);
+    uint8_t *data = NULL;
+    size_t dlen = 0;
+    char mime[64] = "";
+    if (!korra_books_comic_page(full, is_cbr, pidx, &data, &dlen, mime, sizeof(mime)) || !data) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "Page Not Found\n", 15);
+        return;
+    }
+    send_http(fd, 200, "OK", mime, "Cache-Control: private, max-age=3600\r\n", data, dlen);
+    free(data);
+}
+
+static void handle_books_mobi_content(int fd, const char *qs) {
+    korra_book_t b;
+    char full[PATH_MAX];
+    int ec = 0;
+    if (!books_resolve_by_id(qs, &b, full, sizeof(full), &ec)) {
+        send_json(fd, ec, ec == 404 ? "Not Found" : "Bad Request", "{\"ok\":false,\"error\":\"not_found\"}");
+        return;
+    }
+    if (strcasecmp(b.fmt, "mobi") != 0) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"not_mobi\"}");
+        return;
+    }
+    char *html = NULL;
+    size_t hlen = 0;
+    int rc = korra_books_mobi_content(full, &html, &hlen);
+    if (rc == -2) {
+        send_json(fd, 422, "Unprocessable Entity", "{\"ok\":false,\"error\":\"drm_protected\"}");
+        return;
+    }
+    if (rc == -3) {
+        send_json(fd, 422, "Unprocessable Entity", "{\"ok\":false,\"error\":\"unsupported_compression\"}");
+        return;
+    }
+    if (rc != 0 || !html) {
+        send_json(fd, 422, "Unprocessable Entity", "{\"ok\":false,\"error\":\"mobi_parse_failed\"}");
+        return;
+    }
+    send_http(fd, 200, "OK", "text/html; charset=utf-8",
+              "Content-Security-Policy: default-src 'none'; sandbox\r\nCache-Control: private, max-age=300\r\n",
+              html, hlen);
+    free(html);
+}
+
+static void handle_books_mobi_image(int fd, const char *qs) {
+    korra_book_t b;
+    char full[PATH_MAX];
+    int ec = 0;
+    if (!books_resolve_by_id(qs, &b, full, sizeof(full), &ec)) {
+        send_http(fd, ec, ec == 404 ? "Not Found" : "Bad Request", "text/plain", NULL, "Not Found\n", 10);
+        return;
+    }
+    if (strcasecmp(b.fmt, "mobi") != 0) {
+        send_http(fd, 400, "Bad Request", "text/plain", NULL, "Bad Request\n", 12);
+        return;
+    }
+    char idx_s[16] = "";
+    if (!query_param(qs, "idx", idx_s, sizeof(idx_s)) || !isdigit((unsigned char)idx_s[0])) {
+        send_http(fd, 400, "Bad Request", "text/plain", NULL, "Bad Index\n", 10);
+        return;
+    }
+    uint32_t ridx = (uint32_t)strtoul(idx_s, NULL, 10);
+    uint8_t *data = NULL;
+    size_t dlen = 0;
+    char mime[64] = "";
+    if (!korra_books_mobi_image(full, ridx, &data, &dlen, mime, sizeof(mime)) || !data) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "Image Not Found\n", 16);
+        return;
+    }
+    send_http(fd, 200, "OK", mime, "Cache-Control: private, max-age=3600\r\n", data, dlen);
+    free(data);
 }
 
 static void handle_books_cover(int fd, const char *qs) {
@@ -4848,12 +5496,14 @@ static void handle_books_cover(int fd, const char *qs) {
     free(buf);
 }
 
-static void handle_books_download(int fd, const char *qs) {
+static void handle_books_download(int fd, const char *qs, const char *hdrs) {
     char id[32] = "";
     if (!query_param(qs, "id", id, sizeof(id)) || strlen(id) != 16) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_id\"}");
         return;
     }
+    char inl_s[8] = "";
+    bool is_inline = (query_param(qs, "inline", inl_s, sizeof(inl_s)) && strcmp(inl_s, "1") == 0);
     web_books_cfg_t c;
     web_books_cfg_load(&c);
     char cache_dir[540];
@@ -4886,17 +5536,66 @@ static void handle_books_download(int fd, const char *qs) {
     }
     if (sj == 0) strcpy(safe_name, "book.epub"); else safe_name[sj] = '\0';
 
-    char hdr[768];
-    int hn = snprintf(hdr, sizeof(hdr),
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: %s\r\n"
-        "Content-Disposition: attachment; filename=\"%s\"\r\n"
-        "X-Content-Type-Options: nosniff\r\n"
-        "Cache-Control: no-store\r\n"
-        "Content-Length: %lld\r\n"
-        "Connection: close\r\n\r\n",
-        korra_books_mime(b.fmt), safe_name, (long long)st.st_size);
-    if (st.st_size > 262144) {
+    int64_t total = (int64_t)st.st_size;
+    int64_t start = 0, end = total > 0 ? total - 1 : 0;
+    bool partial = false;
+    const char *rng = hdrs ? strcasestr(hdrs, "\r\nRange:") : NULL;
+    if (rng) {
+        const char *eq = strstr(rng, "bytes=");
+        if (eq) {
+            eq += 6;
+            const char *dash = strchr(eq, '-');
+            if (dash) {
+                if (dash == eq) {
+                    int64_t suf = strtoll(dash + 1, NULL, 10);
+                    if (suf > 0) { start = total > suf ? total - suf : 0; partial = true; }
+                } else {
+                    start = strtoll(eq, NULL, 10);
+                    if (isdigit((unsigned char)dash[1])) end = strtoll(dash + 1, NULL, 10);
+                    partial = true;
+                }
+            }
+        }
+    }
+    if (partial && (start < 0 || start >= total || end < start)) {
+        close(ffd);
+        char r416[256];
+        int n = snprintf(r416, sizeof(r416),
+            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */%lld\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            (long long)total);
+        if (n > 0) (void)net_write_all(fd, r416, (size_t)n);
+        return;
+    }
+    if (end >= total && total > 0) end = total - 1;
+    int64_t send_len = (total == 0) ? 0 : (end - start + 1);
+    const char *disp = is_inline ? "inline" : "attachment";
+
+    char hdr[896];
+    int hn = partial
+        ? snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 206 Partial Content\r\n"
+            "Content-Type: %s\r\n"
+            "Content-Disposition: %s; filename=\"%s\"\r\n"
+            "Content-Range: bytes %lld-%lld/%lld\r\n"
+            "Accept-Ranges: bytes\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "Cache-Control: no-store\r\n"
+            "Content-Length: %lld\r\n"
+            "Connection: close\r\n\r\n",
+            korra_books_mime(b.fmt), disp, safe_name,
+            (long long)start, (long long)end, (long long)total, (long long)send_len)
+        : snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: %s\r\n"
+            "Content-Disposition: %s; filename=\"%s\"\r\n"
+            "Accept-Ranges: bytes\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "Cache-Control: no-store\r\n"
+            "Content-Length: %lld\r\n"
+            "Connection: close\r\n\r\n",
+            korra_books_mime(b.fmt), disp, safe_name, (long long)send_len);
+
+    if (send_len > 262144 || partial) {
         reap_workers();
         if (g_active_workers >= MAX_STREAM_WORKERS) {
             close(ffd);
@@ -4909,7 +5608,7 @@ static void handle_books_download(int fd, const char *qs) {
             struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
             if (hn > 0 && (size_t)hn < sizeof(hdr) && net_write_all(fd, hdr, (size_t)hn) == hn) {
-                stream_fd_to_client(fd, ffd, 0, (int64_t)st.st_size);
+                stream_fd_to_client(fd, ffd, start, send_len);
             }
             close(ffd);
 #ifdef KORRA_TLS
@@ -4931,7 +5630,7 @@ static void handle_books_download(int fd, const char *qs) {
         return;
     }
     if (hn > 0 && (size_t)hn < sizeof(hdr)) (void)net_write_all(fd, hdr, (size_t)hn);
-    stream_fd_to_client(fd, ffd, 0, (int64_t)st.st_size);
+    stream_fd_to_client(fd, ffd, start, send_len);
     close(ffd);
 }
 
@@ -4945,8 +5644,8 @@ static bool valid_book_upload_name(const char *name) {
     if (!dot) return false;
     return strcasecmp(dot, ".epub") == 0 || strcasecmp(dot, ".fb2") == 0 ||
            strcasecmp(dot, ".pdf") == 0 || strcasecmp(dot, ".cbz") == 0 ||
-           strcasecmp(dot, ".mobi") == 0 || strcasecmp(dot, ".azw3") == 0 ||
-           strcasecmp(dot, ".djvu") == 0;
+           strcasecmp(dot, ".cbr") == 0 || strcasecmp(dot, ".mobi") == 0 ||
+           strcasecmp(dot, ".azw3") == 0 || strcasecmp(dot, ".djvu") == 0;
 }
 
 static void handle_books_upload(int fd, const char *qs, const uint8_t *initial, size_t init_len, int64_t content_len) {
@@ -5015,6 +5714,7 @@ static void handle_books_delete(int fd, const char *body) {
         snprintf(cpath, sizeof(cpath), "%s/covers/%s.%s", cache_dir, b.id, b.cover_ext);
         unlink(cpath);
     }
+    books_prog_remove(b.id);
     books_trigger_scan();
     send_json(fd, 200, "OK", "{\"ok\":true}");
 }
@@ -8936,7 +9636,7 @@ static void handle_client(int cfd, uint32_t peer_ip) {
             return;
         }
         if (strcmp(target, "/api/books/cover") == 0) handle_books_cover(cfd, qs);
-        else handle_books_download(cfd, qs);
+        else handle_books_download(cfd, qs, hdrs);
         return;
     }
 
@@ -9048,6 +9748,26 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         send_json(cfd, 200, "OK", "{\"ok\":true,\"scanning\":true}");
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/books/list") == 0) {
         handle_books_list(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/books/browse") == 0) {
+        handle_books_browse(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/books/progress") == 0) {
+        handle_books_progress_get(cfd, qs);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/books/progress") == 0) {
+        handle_books_progress_post(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/books/epub/meta") == 0) {
+        handle_books_epub_meta(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/books/epub/asset") == 0) {
+        handle_books_epub_asset(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/books/fb2/content") == 0) {
+        handle_books_fb2_content(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/books/comic/pages") == 0) {
+        handle_books_comic_pages(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/books/comic/page") == 0) {
+        handle_books_comic_page(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/books/mobi/content") == 0) {
+        handle_books_mobi_content(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/books/mobi/image") == 0) {
+        handle_books_mobi_image(cfd, qs);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/books/delete") == 0) {
         handle_books_delete(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/status") == 0) {
@@ -9322,14 +10042,14 @@ int main(int argc, char **argv) {
 #endif
     fprintf(stderr, "[korra-webd] Listening on :%d (web=%s data=%s)\n", port, g_web_root, g_data_root);
 
-    /* Initial Books index check + zero-idle inotify auto-watcher */
+    /* Initial Books index check (also auto-migrates older KBOOK01 index) + zero-idle inotify auto-watcher */
     {
         web_books_cfg_t bc;
         web_books_cfg_load(&bc);
-        char bcache[540], bidx[600];
+        char bcache[540];
         web_books_cache_dir(bcache, sizeof(bcache));
-        snprintf(bidx, sizeof(bidx), "%s/books.idx", bcache);
-        if (access(bc.books_dir, R_OK) == 0 && access(bidx, R_OK) != 0) {
+        korra_books_stats_t bst;
+        if (access(bc.books_dir, R_OK) == 0 && !korra_books_get_stats(bcache, &bst)) {
             if (!access("/run/korra-on-battery", F_OK)) g_books_rescan_at = time(NULL) + 60;
             else books_trigger_scan();
         }

@@ -238,10 +238,53 @@ static void test_books_zip_overflow(void) {
     assert(korra_books_get_stats(cdir, &st));
     assert(st.total_books == 1);
 
+    /* Crafted MOBI with 32-bit overflow fields (full_name_off=0xFFFFFFFE, exth_len=0xFFFFFFFF) */
+    uint8_t mobi[512];
+    memset(mobi, 0, sizeof(mobi));
+    memcpy(mobi, "BadMobi", 7);
+    memcpy(mobi + 60, "BOOKMOBI", 8);
+    wr_be16(mobi + 76, 2);           /* 2 records */
+    wr_be32(mobi + 78, 96);          /* rec 0 at 96 */
+    wr_be32(mobi + 86, 400);         /* rec 1 at 400 */
+    wr_be16(mobi + 96 + 0, 2);       /* PalmDOC LZ77 */
+    wr_be32(mobi + 96 + 4, 100);
+    wr_be16(mobi + 96 + 8, 1);
+    memcpy(mobi + 96 + 16, "MOBI", 4);
+    wr_be32(mobi + 96 + 20, 232);    /* mobi_hdr_len */
+    wr_be32(mobi + 96 + 28, 65001);  /* UTF-8 */
+    wr_be32(mobi + 96 + 84, 0xFFFFFFFEU); /* full_name_offset wraps! */
+    wr_be32(mobi + 96 + 88, 32);
+    wr_be32(mobi + 96 + 108, 0xFFFFFFFEU); /* first_img_idx wraps! */
+    wr_be32(mobi + 96 + 128, 0x40U); /* EXTH present */
+    memcpy(mobi + 96 + 16 + 232, "EXTH", 4);
+    wr_be32(mobi + 96 + 16 + 232 + 8, 1);
+    wr_be32(mobi + 96 + 16 + 232 + 12, 100);
+    wr_be32(mobi + 96 + 16 + 232 + 16, 0xFFFFFFFFU); /* wraps! */
+    /* Rec 1: adversarial LZ77 back-reference with huge distance */
+    mobi[400] = 0x80; mobi[401] = 0xFF; mobi[402] = 'A';
+    snprintf(p, sizeof(p), "%s/bad.mobi", bdir);
+    write_file(p, mobi, sizeof(mobi));
+
+    assert(korra_books_scan_build(bdir, cdir));
+    char *mhtml = NULL;
+    size_t mlen = 0;
+    (void)korra_books_mobi_content(p, &mhtml, &mlen);
+    free(mhtml);
+    uint8_t *mimg = NULL;
+    size_t milen = 0;
+    char mmime[64];
+    assert(!korra_books_mobi_image(p, 1, &mimg, &milen, mmime, sizeof(mmime)));
+
+    /* Path traversal check on EPUB asset extractor */
+    snprintf(p, sizeof(p), "%s/bad.epub", bdir);
+    uint8_t *asset = NULL;
+    size_t alen = 0;
+    assert(!korra_books_epub_asset(p, "../etc/passwd", &asset, &alen, mmime, sizeof(mmime)));
+
     char cmd[512];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmp);
     assert(system(cmd) == 0);
-    printf("  [PASS] Books ZIP/EPUB boundary & 32-bit overflow checks\n");
+    printf("  [PASS] Books ZIP/EPUB & MOBI boundary & 32-bit overflow checks\n");
 }
 #endif
 

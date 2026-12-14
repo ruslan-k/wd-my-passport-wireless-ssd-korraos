@@ -101,11 +101,13 @@ jobs:
             sh -n "$s"
             shellcheck -S error "$s"
           done
-      - name: Verify frontend asset size budget (< 1 MiB)
+      - name: Verify frontend asset size budget (core < 1 MiB, total < 3 MiB)
         run: |
+          CORE_SZ=$(find webui -maxdepth 1 -type f ! -name 'pdf*.min.js' -printf '%s\n' | awk '{s+=$1} END{print s+0}')
           SZ=$(du -sb webui | awk '{print $1}')
-          echo "webui total bytes: $SZ"
-          test "$SZ" -lt 1048576
+          echo "webui core bytes: $CORE_SZ, total bytes (with lazy PDF.js): $SZ"
+          test "$CORE_SZ" -lt 1048576
+          test "$SZ" -lt 3145728
       - name: Check for accidental secrets / private identifiers
         run: |
           ! grep -rnE "welc0me|B1801260|S5SSNJ|1820B180" . --exclude-dir=.git --exclude-dir=.github

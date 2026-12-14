@@ -43,7 +43,7 @@
       <button data-tab="debrid" data-i18n="nav_debrid">Debrid</button>
       <button data-tab="music" data-i18n="nav_music">Music</button>
       <button data-tab="audiobooks" data-i18n="nav_audiobooks">Audiobooks</button>
-      <button data-tab="books" data-i18n="nav_books">Books &amp; OPDS</button>
+      <button data-tab="books" data-i18n="nav_books">Books</button>
       <button data-tab="system" data-i18n="nav_system">System</button>
     </nav>
     <div class="sidebar-foot">
@@ -981,7 +981,7 @@
           <span id="books-pill-opds" class="pill">OPDS</span>
         </div>
         <div class="actions">
-          <label class="btn primary sm"><span data-i18n="btn_books_upload">Upload Book</span><input id="books-upload" type="file" accept=".epub,.fb2,.zip,.pdf,.cbz,.mobi,.azw3,.djvu" hidden></label>
+          <label class="btn primary sm"><span data-i18n="btn_books_upload">Upload Book</span><input id="books-upload" type="file" accept=".epub,.fb2,.zip,.pdf,.cbz,.cbr,.mobi,.azw3,.djvu" hidden></label>
           <button id="btn-books-rescan" type="button" class="btn sm" data-i18n="btn_books_rescan">Rescan</button>
           <button id="btn-books-cfg-toggle" type="button" class="btn sm ghost" data-i18n="btn_books_settings">OPDS &amp; Settings</button>
         </div>
@@ -1010,6 +1010,7 @@
             <option value="fb2">FB2</option>
             <option value="pdf">PDF</option>
             <option value="cbz">CBZ</option>
+            <option value="cbr">CBR</option>
             <option value="mobi">MOBI</option>
           </select>
           <select id="books-sort" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
@@ -1018,6 +1019,7 @@
           </select>
           <span id="books-msg" class="muted"></span>
         </div>
+        <div id="books-crumbs" class="books-crumbs hidden"></div>
         <div id="books-grid" class="book-grid"></div>
         <div id="books-pager" class="actions" style="margin-top:12px;justify-content:center"></div>
       </div>
@@ -1631,6 +1633,56 @@
       </div>
     </section>
   </main>
+</div>
+<div id="book-reader-modal" class="br-modal hidden" role="dialog" aria-modal="true">
+  <div class="br-head">
+    <div class="br-head-l">
+      <button id="br-toc-btn" type="button" class="btn ghost sm hidden" title="Table of Contents">☰</button>
+      <div class="br-meta">
+        <div id="br-title" class="br-title">Book</div>
+        <div id="br-sub" class="br-sub"></div>
+      </div>
+    </div>
+    <div class="br-head-r">
+      <div id="br-ctrl-text" class="br-ctrl-grp hidden">
+        <select id="br-theme-sel" class="br-sel" title="Theme">
+          <option value="dark">Dark</option>
+          <option value="sepia">Sepia</option>
+          <option value="light">Light</option>
+        </select>
+        <button id="br-font-dec" type="button" class="btn ghost sm" title="Smaller font">A-</button>
+        <button id="br-font-inc" type="button" class="btn ghost sm" title="Larger font">A+</button>
+      </div>
+      <div id="br-ctrl-comic" class="br-ctrl-grp hidden">
+        <select id="br-comic-mode" class="br-sel" title="Page layout">
+          <option value="single">1 Page</option>
+          <option value="double">2 Pages</option>
+          <option value="webtoon">Webtoon</option>
+        </select>
+        <button id="br-comic-rtl" type="button" class="btn ghost sm" title="Reading direction">LTR</button>
+        <button id="br-comic-fit" type="button" class="btn ghost sm" title="Image fit">Fit</button>
+      </div>
+      <div id="br-ctrl-pdf" class="br-ctrl-grp hidden">
+        <button id="br-pdf-zout" type="button" class="btn ghost sm" title="Zoom out">−</button>
+        <button id="br-pdf-fit" type="button" class="btn ghost sm" title="Fit width / page">Fit</button>
+        <button id="br-pdf-zin" type="button" class="btn ghost sm" title="Zoom in">+</button>
+      </div>
+      <button id="br-read-btn" type="button" class="btn ghost sm" title="Mark as read">✓</button>
+      <a id="br-dl" href="#" class="btn ghost sm" title="Download">↓</a>
+      <button id="br-close" type="button" class="btn sm" title="Close">✕</button>
+    </div>
+  </div>
+  <div class="br-main">
+    <aside id="br-toc-drawer" class="br-toc hidden"></aside>
+    <div id="br-stage" class="br-stage"></div>
+  </div>
+  <div class="br-foot">
+    <button id="br-prev" type="button" class="btn sm ghost">←</button>
+    <span id="br-pos-lbl" class="br-pos-lbl">—</span>
+    <input id="br-slider" type="range" class="br-slider" min="0" max="100" value="0">
+    <span id="br-pct-lbl" class="br-pct-lbl">0%</span>
+    <button id="br-next" type="button" class="btn sm ghost">→</button>
+  </div>
 </div>
 <script src="/app.js"></script>
 </body>

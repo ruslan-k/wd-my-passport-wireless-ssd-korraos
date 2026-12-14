@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -51,9 +52,89 @@ def make_epub(path: str, title: str, author: str, series: str):
             f"</metadata>"
             f"<manifest>"
             f'<item id="cov-img" href="images/cover.png" media-type="image/png" properties="cover-image"/>'
-            f"</manifest></package>",
+            f'<item id="ch1" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/>'
+            f'<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>'
+            f"</manifest>"
+            f'<spine toc="ncx"><itemref idref="ch1"/></spine>'
+            f"</package>",
+        )
+        zf.writestr(
+            "OEBPS/toc.ncx",
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<ncx><navMap><navPoint id="np1"><navLabel><text>Chapter One</text></navLabel>'
+            '<content src="Text/ch1.xhtml"/></navPoint></navMap></ncx>',
+        )
+        zf.writestr(
+            "OEBPS/Text/ch1.xhtml",
+            '<?xml version="1.0" encoding="utf-8"?><html xmlns="http://www.w3.org/1999/xhtml">'
+            '<body><h1>Chapter One</h1><p>Arrakis desert planet.</p><img src="../images/cover.png"/></body></html>',
         )
         zf.writestr("OEBPS/images/cover.png", FAKE_PNG)
+
+
+def make_cbz(path: str):
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("__MACOSX/._page1.png", b"junk")
+        zf.writestr("page10.jpg", FAKE_JPG)
+        zf.writestr("page2.jpg", FAKE_JPG)
+        zf.writestr("page1.png", FAKE_PNG)
+
+
+def make_fb2_cp1251_zip(path: str, title: str, first: str, last: str):
+    xml = (
+        '<?xml version="1.0" encoding="windows-1251"?>'
+        '<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">'
+        "<description><title-info>"
+        f"<author><first-name>{first}</first-name><last-name>{last}</last-name></author>"
+        f"<book-title>{title}</book-title><lang>ru</lang>"
+        "</title-info></description>"
+        "<body><section><title><p>Глава 1</p></title><p>Привет, Корра!</p></section></body>"
+        "</FictionBook>"
+    ).encode("cp1251")
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("book.fb2", xml)
+
+
+def make_mobi(path: str, title: str, author: str, html_bytes: bytes, encrypted: bool = False):
+    t_bytes = title.encode("utf-8")
+    a_bytes = author.encode("utf-8")
+    exth_recs = [
+        struct.pack(">II", 100, 8 + len(a_bytes)) + a_bytes,
+        struct.pack(">II", 503, 8 + len(t_bytes)) + t_bytes,
+        struct.pack(">II", 201, 12) + struct.pack(">I", 0),
+    ]
+    exth_body = b"".join(exth_recs)
+    exth = b"EXTH" + struct.pack(">II", 12 + len(exth_body), len(exth_recs)) + exth_body
+
+    rec1 = html_bytes
+    comp_type = 1
+    if not encrypted and b" World" in html_bytes:
+        comp_type = 2
+        idx = html_bytes.index(b" World")
+        rec1 = html_bytes[:idx] + bytes([0x80 | ord("W")]) + html_bytes[idx + 2:]
+
+    palmdoc = struct.pack(">HHIHHH", comp_type, 0, len(html_bytes), 1, 4096, 2 if encrypted else 0) + b"\x00\x00"
+    mobi_hdr = bytearray(232)
+    mobi_hdr[0:4] = b"MOBI"
+    struct.pack_into(">I", mobi_hdr, 4, 232)
+    struct.pack_into(">I", mobi_hdr, 12, 65001)
+    struct.pack_into(">I", mobi_hdr, 92, 2)
+    struct.pack_into(">I", mobi_hdr, 112, 0x40)
+    rec0 = palmdoc + bytes(mobi_hdr) + exth
+    rec2 = FAKE_PNG
+
+    recs = [rec0, rec1, rec2]
+    pdb = bytearray(78)
+    pdb[0:10] = b"KorraMobi\x00"
+    pdb[60:68] = b"BOOKMOBI"
+    struct.pack_into(">H", pdb, 76, len(recs))
+    off = 78 + len(recs) * 8
+    tbl = bytearray()
+    for i, r in enumerate(recs):
+        tbl += struct.pack(">IB3s", off, 0, bytes([0, 0, i]))
+        off += len(r)
+    with open(path, "wb") as f:
+        f.write(pdb + tbl + b"".join(recs))
 
 
 def make_fb2(path: str, title: str, first: str, last: str, series: str):
@@ -295,7 +376,154 @@ def main():
             assert st == 200 and len(json.loads(body)["books"]) == 1
             print("6. Books inotify auto-rescan (create + delete) & incremental cache hit: PASS")
 
-            print("ALL 6 KORRA-BOOKS / OPDS 1.2 / KOREADER SYNC TESTS PASSED!")
+            # 7. Hierarchical folder browsing (recursive counts, 1-book folder card, subdirs, traversal guard)
+            os.makedirs(os.path.join(books_dir, "SciFi", "SeriesA"), exist_ok=True)
+            os.makedirs(os.path.join(books_dir, "SoloFolder"), exist_ok=True)
+            os.makedirs(os.path.join(books_dir, "OneBookFolder"), exist_ok=True)
+            make_epub(os.path.join(books_dir, "SciFi", "SeriesA", "Book1.epub"), "Series Book 1", "Author S", "SeriesA")
+            make_fb2_cp1251_zip(os.path.join(books_dir, "SciFi", "SeriesA", "Book2.fb2.zip"), "Мастер и Маргарита", "Михаил", "Булгаков")
+            make_pdf(os.path.join(books_dir, "SciFi", "Standalone.pdf"), "SciFi Standalone", "Author P")
+            make_cbz(os.path.join(books_dir, "SoloFolder", "Comic1.cbz"))
+            make_cbz(os.path.join(books_dir, "SoloFolder", "ComicZip.cbr"))
+            make_pdf(os.path.join(books_dir, "OneBookFolder", "Single.pdf"), "Single Folder Book", "Solo Author")
+            make_mobi(os.path.join(books_dir, "MobiNovel.mobi"), "Kindle Test", "Mobi Author",
+                      b'<html><body><h1>Hi</h1><p>Hello World!</p><img recindex="00001"/></body></html>')
+            make_mobi(os.path.join(books_dir, "MobiDrm.mobi"), "Locked Book", "DRM Author",
+                      b"<html><body>Secret</body></html>", encrypted=True)
+
+            st, _, _ = req(port, "POST", "/api/books/rescan", {}, headers={"Cookie": cookie})
+            assert st == 200
+            for _ in range(50):
+                st, _, body = req(port, "GET", "/api/books/status", headers={"Cookie": cookie})
+                bst = json.loads(body)
+                if not bst["scanning"] and bst["total_books"] == 11:
+                    break
+                time.sleep(0.1)
+            assert bst["total_books"] == 11, bst
+            assert bst["formats"]["cbz"] == 1 and bst["formats"]["cbr"] == 1 and bst["formats"]["mobi"] == 2, bst
+
+            st, _, body = req(port, "GET", "/api/books/browse", headers={"Cookie": cookie})
+            assert st == 200
+            br_root = json.loads(body)
+            fmap = {f["name"]: f for f in br_root["folders"]}
+            assert "SciFi" in fmap and fmap["SciFi"]["book_count"] == 3 and fmap["SciFi"]["has_subdirs"] is True, fmap
+            assert "SoloFolder" in fmap and fmap["SoloFolder"]["book_count"] == 2, fmap
+            assert "OneBookFolder" in fmap and fmap["OneBookFolder"]["book_count"] == 1, fmap
+            assert fmap["SciFi"]["cover_book_id"], fmap["SciFi"]
+
+            # Navigate into SciFi -> shows child folder SeriesA (2 books) + direct Standalone.pdf
+            st, _, body = req(port, "GET", "/api/books/browse?dir=SciFi", headers={"Cookie": cookie})
+            assert st == 200
+            br_scifi = json.loads(body)
+            assert len(br_scifi["folders"]) == 1 and br_scifi["folders"][0]["name"] == "SeriesA"
+            assert br_scifi["folders"][0]["book_count"] == 2
+            assert len(br_scifi["books"]) == 1 and br_scifi["books"][0]["title"] == "SciFi Standalone"
+
+            # Navigate into SciFi/SeriesA -> shows direct books
+            st, _, body = req(port, "GET", "/api/books/browse?dir=SciFi/SeriesA", headers={"Cookie": cookie})
+            assert st == 200
+            br_ser = json.loads(body)
+            assert len(br_ser["folders"]) == 0 and len(br_ser["books"]) == 2
+            ser_by_fmt = {b["fmt"]: b for b in br_ser["books"]}
+            assert ser_by_fmt["fb2"]["title"] == "Мастер и Маргарита", ser_by_fmt["fb2"]
+
+            # Path traversal rejected
+            st, _, _ = req(port, "GET", "/api/books/browse?dir=../etc", headers={"Cookie": cookie})
+            assert st == 400
+            print("7. Hierarchical folder browsing (recursive counts, 1-book folder, CP1251/CBR/MOBI scan): PASS")
+
+            # 8. Reading progress persistence + folder aggregate + all_finished + backup inclusion
+            b1_id = ser_by_fmt["epub"]["id"]
+            b2_id = ser_by_fmt["fb2"]["id"]
+            b3_id = br_scifi["books"][0]["id"]
+            st, _, body = req(port, "POST", "/api/books/progress",
+                              {"id": b1_id, "pct": 0.5, "chapter": 1, "pos": 0.4}, headers={"Cookie": cookie})
+            assert st == 200 and abs(json.loads(body)["progress"]["pct"] - 0.5) < 1e-3
+            st, _, body = req(port, "POST", "/api/books/progress",
+                              {"id": b2_id, "pct": 1.0, "finished": True}, headers={"Cookie": cookie})
+            assert st == 200 and json.loads(body)["progress"]["finished"] is True
+
+            # SeriesA should now be 75% (0.5 + 1.0)/2, finished_count=1, all_finished=False
+            st, _, body = req(port, "GET", "/api/books/browse?dir=SciFi", headers={"Cookie": cookie})
+            ser_f = json.loads(body)["folders"][0]
+            assert ser_f["progress_pct"] == 75 and ser_f["finished_count"] == 1 and ser_f["all_finished"] is False, ser_f
+
+            # Finish Book1 and Standalone.pdf -> both SeriesA and root SciFi become all_finished=True (100%)
+            req(port, "POST", "/api/books/progress", {"id": b1_id, "pct": 0.99}, headers={"Cookie": cookie})
+            req(port, "POST", "/api/books/progress", {"id": b3_id, "pct": 1.0, "finished": True}, headers={"Cookie": cookie})
+            st, _, body = req(port, "GET", "/api/books/browse", headers={"Cookie": cookie})
+            scifi_f = {f["name"]: f for f in json.loads(body)["folders"]}["SciFi"]
+            assert scifi_f["all_finished"] is True and scifi_f["progress_pct"] == 100 and scifi_f["finished_count"] == 3, scifi_f
+
+            # Verify progress.json is 0600 and included in config backup
+            prog_file = os.path.join(cfg_dir, "books", "progress.json")
+            assert (os.stat(prog_file).st_mode & 0o777) == 0o600
+            st, _, bak2 = req(port, "GET", "/api/system/backup", headers={"Cookie": cookie})
+            assert st == 200
+            with tarfile.open(fileobj=io.BytesIO(bak2), mode="r:gz") as tf:
+                assert any("progress.json" in n for n in tf.getnames()), tf.getnames()
+
+            # Reset clears progress & all_finished
+            st, _, body = req(port, "POST", "/api/books/progress", {"id": b1_id, "reset": True}, headers={"Cookie": cookie})
+            assert st == 200 and json.loads(body)["progress"] is None
+            st, _, body = req(port, "GET", "/api/books/browse", headers={"Cookie": cookie})
+            scifi_f = {f["name"]: f for f in json.loads(body)["folders"]}["SciFi"]
+            assert scifi_f["all_finished"] is False and scifi_f["finished_count"] == 2, scifi_f
+            print("8. Reading progress API, folder aggregate progress, all_finished & backup: PASS")
+
+            # 9. EPUB reader endpoints + traversal rejection + sandbox CSP
+            st, _, body = req(port, "GET", f"/api/books/epub/meta?id={b1_id}", headers={"Cookie": cookie})
+            assert st == 200
+            emeta = json.loads(body)
+            assert len(emeta["chapters"]) == 1 and emeta["chapters"][0]["path"] == "OEBPS/Text/ch1.xhtml", emeta
+            assert emeta["toc"][0]["title"] == "Chapter One" and emeta["toc"][0]["chapter"] == 0, emeta
+            st, ehdrs, ebody = req(port, "GET", f"/api/books/epub/asset?id={b1_id}&path=OEBPS/Text/ch1.xhtml", headers={"Cookie": cookie})
+            assert st == 200 and b"Arrakis desert planet" in ebody
+            assert "sandbox" in ehdrs.get("content-security-policy", ""), ehdrs
+            st, _, _ = req(port, "GET", f"/api/books/epub/asset?id={b1_id}&path=../etc/passwd", headers={"Cookie": cookie})
+            assert st == 404
+            print("9. EPUB reader meta, sandboxed chapter asset & traversal guard: PASS")
+
+            # 10. FB2.zip CP1251 -> UTF-8 reader content endpoint
+            st, fhdrs, fbody = req(port, "GET", f"/api/books/fb2/content?id={b2_id}", headers={"Cookie": cookie})
+            assert st == 200 and "Привет, Корра!" in fbody.decode("utf-8") and 'encoding="utf-8"' in fbody.decode("utf-8")
+            assert "sandbox" in fhdrs.get("content-security-policy", "")
+            print("10. FB2.zip Windows-1251 -> UTF-8 reader transcoding: PASS")
+
+            # 11. CBZ & CBR comic page list (natural sort + __MACOSX filtered) + page fetch
+            st, _, body = req(port, "GET", "/api/books/browse?dir=SoloFolder", headers={"Cookie": cookie})
+            solo_by_fmt = {b["fmt"]: b for b in json.loads(body)["books"]}
+            for cfmt in ("cbz", "cbr"):
+                cid = solo_by_fmt[cfmt]["id"]
+                st, _, body = req(port, "GET", f"/api/books/comic/pages?id={cid}", headers={"Cookie": cookie})
+                assert st == 200
+                pgs = json.loads(body)["pages"]
+                assert pgs == ["page1.png", "page2.jpg", "page10.jpg"], (cfmt, pgs)
+                st, chdrs, cdata = req(port, "GET", f"/api/books/comic/page?id={cid}&idx=0", headers={"Cookie": cookie})
+                assert st == 200 and chdrs["content-type"] == "image/png" and cdata == FAKE_PNG
+            print("11. CBZ & CBR comic natural-sorted page listing & image extraction: PASS")
+
+            # 12. MOBI PalmDOC LZ77 decompression, embedded image, DRM rejection & PDF inline Range streaming
+            root_books = {b["title"]: b for b in br_root["books"]}
+            mobi_id = root_books["Kindle Test"]["id"]
+            drm_id = root_books["Locked Book"]["id"]
+            assert root_books["Kindle Test"]["author"] == "Mobi Author" and root_books["Kindle Test"]["has_cover"] is True
+            st, mhdrs, mbody = req(port, "GET", f"/api/books/mobi/content?id={mobi_id}", headers={"Cookie": cookie})
+            assert st == 200 and b"Hello World!" in mbody and "sandbox" in mhdrs.get("content-security-policy", ""), (st, mbody)
+            st, mihdrs, midata = req(port, "GET", f"/api/books/mobi/image?id={mobi_id}&idx=1", headers={"Cookie": cookie})
+            assert st == 200 and mihdrs["content-type"] == "image/png" and midata == FAKE_PNG
+            st, _, drm_body = req(port, "GET", f"/api/books/mobi/content?id={drm_id}", headers={"Cookie": cookie})
+            assert st == 422 and json.loads(drm_body)["error"] == "drm_protected", (st, drm_body)
+
+            # PDF inline + Range streaming (for PDF.js)
+            st, phdrs, pdata = req(port, "GET", f"/api/books/download?id={b3_id}&inline=1",
+                                   headers={"Cookie": cookie, "Range": "bytes=0-7"})
+            assert st == 206 and pdata == b"%PDF-1.4", (st, pdata)
+            assert phdrs.get("content-disposition", "").startswith("inline;"), phdrs
+            assert phdrs.get("accept-ranges") == "bytes" and phdrs.get("content-range", "").startswith("bytes 0-7/"), phdrs
+            print("12. MOBI PalmDOC LZ77, embedded image, DRM 422 & PDF inline Range 206: PASS")
+
+            print("ALL 12 KORRA-BOOKS / READER / FOLDERS / PROGRESS / OPDS / KOREADER TESTS PASSED!")
         finally:
             proc.terminate()
             proc.wait(timeout=5)
