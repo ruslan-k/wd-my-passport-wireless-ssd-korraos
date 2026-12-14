@@ -87,6 +87,7 @@ class MockSyncthing:
                 elif u.path == "/rest/config/devices":
                     self._send(200, list(st.devices.values()))
                 elif u.path == "/rest/config/folders":
+                    st.folder_gets = getattr(st, "folder_gets", 0) + 1
                     if getattr(st, "chunked_folders", False):
                         raw = json.dumps(list(st.folders.values()), indent=2).encode()
                         self.send_response(200)
@@ -360,6 +361,10 @@ def main():
         st2 = json.loads(op.open(f"{base}/api/sync/status").read())
         assert st2["folder_stats"]["photos"]["state"] == "idle"
         assert st2["folder_stats"]["photos"]["localFiles"] == 3
+        count = mock.folder_gets
+        poll = json.loads(op.open(f"{base}/api/sync/status?poll=1").read())
+        assert poll['folders'] == st2['folders'] and mock.folder_gets == count
+        assert poll['folder_stats']['photos']['localFiles'] == 3
 
         op.open(urllib.request.Request(
             f"{base}/api/sync/folder",

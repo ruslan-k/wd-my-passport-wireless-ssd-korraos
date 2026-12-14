@@ -4608,7 +4608,7 @@
     stopSyncAuto();
     syncTimer = setInterval(() => {
       if (document.hidden) return;
-      if ($('tab-sync') && $('tab-sync').classList.contains('active')) refreshSyncStatus(false);
+      if ($('tab-sync') && $('tab-sync').classList.contains('active')) refreshSyncStatus(false, true);
     }, 5000);
   }
 
@@ -4982,9 +4982,9 @@
     }
   }
 
-  async function refreshSyncStatus(fillForm) {
+  async function refreshSyncStatus(fillForm, poll = false) {
     try {
-      const st = await api('/api/sync/status');
+      const st = await api('/api/sync/status' + (poll ? '?poll=1' : ''));
       if (st && st.ok) renderSync(st, fillForm);
     } catch (e) {
       $('sync-msg').textContent = String(e.message || e);

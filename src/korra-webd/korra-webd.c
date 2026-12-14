@@ -8867,7 +8867,9 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         send_json(cfd, 401, "Unauthorized", "{\"ok\":false,\"error\":\"auth_required\"}");
         return;
     }
-    if (strcmp(target, "/api/system/overview") != 0 && strcmp(target, "/api/system/services") != 0) {
+    if (!strcmp(method, "POST") && !strncmp(target, "/api/sync/", 10)) korra_sync_invalidate();
+    if (strcmp(target, "/api/system/overview") && strcmp(target, "/api/system/services") &&
+        strcmp(target, "/api/system/resources") && strcmp(target, "/api/sync/status")) {
         touch_web_activity();
     }
 
@@ -9100,7 +9102,7 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/logs") == 0) {
         handle_system_logs(cfd, qs);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/sync/status") == 0) {
-        korra_sync_resp_t sr = korra_sync_get_status(g_cfg_dir, g_data_root);
+        korra_sync_resp_t sr = korra_sync_get_status(g_cfg_dir, g_data_root, qs && !strcmp(qs, "poll=1"));
         send_json(cfd, sr.status, sr.status == 200 ? "OK" : "Error", sr.json ? sr.json : "{\"ok\":false}");
         free(sr.json);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/sync/config") == 0) {

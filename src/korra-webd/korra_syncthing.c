@@ -20,6 +20,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <time.h>
 
 #define ST_MAX_RESP_SZ  (512 * 1024)
 #define ST_MAX_FOLDERS  32
@@ -902,7 +903,17 @@ static bool looks_like_json(const char *s, char open_ch) {
     return (n >= 2 && s[n - 1] == close_ch);
 }
 
-korra_sync_resp_t korra_sync_get_status(const char *cfg_dir, const char *data_root) {
+static char *devices, *folders, *pending_devices, *pending_folders;
+static time_t expires;
+static int owner_pid;
+
+void korra_sync_invalidate(void) {
+    free(devices); free(folders); free(pending_devices); free(pending_folders);
+    devices = folders = pending_devices = pending_folders = NULL;
+    expires = 0;
+}
+
+korra_sync_resp_t korra_sync_get_status(const char *cfg_dir, const char *data_root, bool poll) {
     st_cfg_t c;
     st_cfg_load(cfg_dir, &c);
     bool installed = (access(st_get_bin(), X_OK) == 0);
@@ -910,8 +921,10 @@ korra_sync_resp_t korra_sync_get_status(const char *cfg_dir, const char *data_ro
     long rss_kb = 0;
     int pid = st_get_pid_and_rss(&rss_kb);
 
-    char *sys_json = NULL, *conn_json = NULL, *devs_json = NULL;
-    char *flds_json = NULL, *pdev_json = NULL, *pfld_json = NULL;
+    char *sys_json = NULL, *conn_json = NULL;
+    struct timespec now = {0};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (!poll || owner_pid != pid || now.tv_sec >= expires) korra_sync_invalidate();
     bool api_up = false;
 
     /* Probe REST API if daemon PID is alive OR custom mock addr is configured */
@@ -921,10 +934,16 @@ korra_sync_resp_t korra_sync_get_status(const char *cfg_dir, const char *data_ro
         if (code == 200 && looks_like_json(sys_json, '{')) {
             api_up = true;
             st_http_req(c.api_key, "GET", "/rest/system/connections", NULL, &conn_json, NULL);
-            st_http_req(c.api_key, "GET", "/rest/config/devices", NULL, &devs_json, NULL);
-            st_http_req(c.api_key, "GET", "/rest/config/folders", NULL, &flds_json, NULL);
-            st_http_req(c.api_key, "GET", "/rest/cluster/pending/devices", NULL, &pdev_json, NULL);
-            st_http_req(c.api_key, "GET", "/rest/cluster/pending/folders", NULL, &pfld_json, NULL);
+            if (!expires) {
+                owner_pid = pid;
+                st_http_req(c.api_key, "GET", "/rest/config/devices", NULL, &devices, NULL);
+                st_http_req(c.api_key, "GET", "/rest/config/folders", NULL, &folders, NULL);
+                st_http_req(c.api_key, "GET", "/rest/cluster/pending/devices", NULL, &pending_devices, NULL);
+                st_http_req(c.api_key, "GET", "/rest/cluster/pending/folders", NULL, &pending_folders, NULL);
+                if (looks_like_json(devices, '[') && looks_like_json(folders, '[') &&
+                    looks_like_json(pending_devices, '{') && looks_like_json(pending_folders, '{'))
+                    expires = now.tv_sec + 30;
+            }
         } else {
             free(sys_json);
             sys_json = NULL;
@@ -954,6 +973,8 @@ korra_sync_resp_t korra_sync_get_status(const char *cfg_dir, const char *data_ro
     sb_append(&sb, looks_like_json(sys_json, '{') ? sys_json : "null");
     sb_append(&sb, ",\"connections\":");
     sb_append(&sb, looks_like_json(conn_json, '{') ? conn_json : "null");
+    if (!api_up) korra_sync_invalidate();
+    char *devs_json = devices, *flds_json = folders, *pdev_json = pending_devices, *pfld_json = pending_folders;
     sb_append(&sb, ",\"devices\":");
     sb_append(&sb, looks_like_json(devs_json, '[') ? devs_json : "[]");
     sb_append(&sb, ",\"folders\":");
@@ -986,8 +1007,7 @@ korra_sync_resp_t korra_sync_get_status(const char *cfg_dir, const char *data_ro
     }
     sb_append(&sb, "}}");
 
-    free(sys_json); free(conn_json); free(devs_json);
-    free(flds_json); free(pdev_json); free(pfld_json);
+    free(sys_json); free(conn_json);
 
     korra_sync_resp_t r = { 200, sb.buf };
     return r;
@@ -1034,7 +1054,7 @@ korra_sync_resp_t korra_sync_post_config(const char *cfg_dir, const char *data_r
         st_apply_live_tuning(&c);
     }
 
-    return korra_sync_get_status(cfg_dir, data_root);
+    return korra_sync_get_status(cfg_dir, data_root, false);
 }
 
 korra_sync_resp_t korra_sync_post_device(const char *cfg_dir, const char *body) {
