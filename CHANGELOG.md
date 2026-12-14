@@ -2,6 +2,28 @@
 
 All notable changes to KorraOS are documented here.
 
+## [1.2.0] — 2026-12-14 (Adaptive Battery Power Profile, Live Resource Telemetry, Boot Health Checks & Deferred TRIM)
+
+### Added & Improved
+- **Adaptive Battery Power Profile (`korra-hwd` + `korra-slskd` + `korra-debridd` + `korra-webd`):**
+  - Automatically switches between **USB / normal** and **Battery saver** profiles via `/run/korra-on-battery` (respecting `ac_present` and STM32F0 `bat_protect_paused`, plus instant `MCU_CMD_BAT_PROTECT_GET` refresh on USB unplug).
+  - On battery: widens CPUfreq `ondemand` `sampling_rate` (`50 ms → 150 ms`), pins Syncthing worker threads to CPU 0 (keeping CPU 1 free) while reporting active local hashing (`local_scan`) so idle auto-poweroff does not interrupt a scan, defers background `inotify` Music/Books rescans until USB power, and lowers Soulseek concurrent connecting-peer cap (`16 → 4`).
+  - Added opt-in **Hold new Debrid downloads and Soulseek requests at ≤20% on battery** (`/config/korraos/pause-low`, `/run/korra-pause-low`, included in config backups) exposed in **System → Power & Time** (`POST /api/system/resources`).
+- **Live Telemetry & Diagnostics (Dashboard, Storage, Network, Syncthing & Soulseek):**
+  - Added `GET`/`POST /api/system/resources` returning cumulative CPU ticks, per-process RSS/CPU, SoC temperature (`thermal_zone0`), SSD read/write counters, and power profile state, rendered on **Dashboard** with a live battery trend sparkline, estimated remaining runtime, SSD throughput, and collapsible process list.
+  - Added Wi-Fi link **RSSI / PHY bitrate / channel width** (`20/40/80 MHz` from `chbw_info`) and system **TCP retransmits** in **Network** (`korra-net status`).
+  - Added hourly RAM-only SMART sampling (`korra-storage sample`, cron `:05`) showing **24h bytes written** and **6h temp/wear history** plus **Last successful TRIM** timestamp in **Storage**.
+  - Added **Syncthing** 30s static-config caching on `?poll=1` auto-polls (keeping connection/transfer stats live), live `↓`/`↑` transfer rates, remaining bytes/files, opt-in `scanProgressIntervalS` hash progress (`FolderScanProgress`), and `ignorePerms` folder toggle; exempted `/api/system/resources` and `/api/sync/status` from resetting battery idle auto-poweroff.
+- **Boot Health Rollback Guard & Weekly Deferred TRIM (`S99korra-ready` + `korra-trim`):**
+  - `S99korra-ready` now verifies `/config/korraos` writability, live `korra-hwd` & `korra-webd` PIDs + `/proc/<pid>/comm`, and HTTP(S) `/api/auth/status` before atomically writing `boot-ok` and clearing `boot-pending` (with `S99korra-ready check` CLI mode).
+  - Upgraded `korra-trim` to weekly-cooldown with hourly catch-up (`--due`, `--check`, `flock`, boot +90s catch-up), running `nice -n 19 fstrim -v /mnt/data` strictly on external power when time is synced, SSD is unlocked (`das_locked:false`), `discard_max_bytes > 0`, and `fsck` is idle.
+  - Added `tests/test_korra_maintenance.py` to GitHub Actions CI.
+- **Reliability & Hardening (`korra-slskd`, `korra_music`, `S67korra-syncthing`, `korra-webd`):**
+  - `korra-slskd`: bounded peer handshakes with 10s monotonic connect timeouts (`connecting_peers` / `connect_timeouts` telemetry), exponential download retry backoff (`15s/30s/60s`), atomic `sendmsg` CLI commands (fixing EPIPE), and fixed `g_have_dparent` handling.
+  - `korra_music`: skips rewriting `music.idx` when unchanged (`memcmp`), filters `inotify` to audio/cover extensions, coalesces bursts up to 30s, validates `music.idx` payload size, checks `fsync`/`close`, and releases stale `mmap` after scan.
+  - `S67korra-syncthing` & `korra_syncthing.c`: descriptor-walking `prepare_folder()` (`openat(..., O_NOFOLLOW)`) blocking symlinked parent traversal, one-time directory-only `g+rwx,g+s` migration preserving regular file permissions.
+  - `korra-webd --no-auth` binds strictly to `127.0.0.1`.
+
 ## [1.1.0] — 2026-12-14 (Security Hardening, Ed25519 Signed OTA, Default-Deny Firewall & Non-Root Isolation)
 
 ### Security Hardening (Wave A & Wave B)

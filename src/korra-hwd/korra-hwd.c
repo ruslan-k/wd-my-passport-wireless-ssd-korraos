@@ -1091,10 +1091,14 @@ int main(int argc, char **argv) {
             ssize_t r = read(g_uart_fd, rxbuf + rxlen, sizeof(rxbuf) - rxlen);
             if (r > 0) {
                 rxlen += (size_t)r;
+                bool was_charging = st.charging;
                 size_t used = korra_mcu_parse_rx(&st, &ops, rxbuf, rxlen);
                 if (used > 0) {
                     memmove(rxbuf, rxbuf + used, rxlen - used);
                     rxlen -= used;
+                    if (was_charging && !st.charging && st.bat_protect_supported && st.bat_protect_paused) {
+                        korra_mcu_send_cmd(&ops, MCU_CMD_BAT_PROTECT_GET, 0);
+                    }
                     sync_wifi_powersave(&st);
                     write_state_file(state_path, &st);
                 }

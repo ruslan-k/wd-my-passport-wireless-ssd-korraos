@@ -486,11 +486,11 @@
     $('pause-label').textContent = tr('Hold new Debrid downloads and Soulseek requests at ≤20% on battery', 'При заряде ≤20% отложить новые загрузки Debrid и запросы Soulseek');
     const level = hw.battery_percent;
     if (dt < 0 || batterySamples.at(-1)?.power !== r.battery) batterySamples = [];
-    const first = batterySamples[0];
-    if (level >= 0 && (!first || r.uptime-batterySamples.at(-1).t >= 60)) {
+    if (level >= 0 && (!batterySamples.length || r.uptime-batterySamples.at(-1).t >= 60)) {
       batterySamples.push({t:r.uptime,v:level,power:r.battery});
       if (batterySamples.length > 720) batterySamples.shift();
     }
+    const first = batterySamples[0];
     const graph = $('battery-trend'), ctx = graph.getContext('2d');
     graph.hidden = batterySamples.length < 2;
     ctx.clearRect(0,0,640,76); ctx.beginPath(); ctx.lineWidth=3; ctx.strokeStyle='#39bf99';
@@ -1245,7 +1245,7 @@
       if (tab === 'audiobooks') loadAudiobooks();
       if (tab === 'books') { refreshBooksStatus(); loadBooks(0); }
       if (tab === 'system') {
-        if (lastOverviewHw) renderBatProtect(lastOverviewHw);
+        if (lastOverviewHw) { renderBatProtect(lastOverviewHw); refreshResources(lastOverviewHw); }
         const activeSys = document.querySelector('#sys-subtabs .subtab.active');
         const k = (activeSys && activeSys.dataset.sysTab) || 'general';
         if (k === 'general') { refreshServices(); refreshTime(); }
