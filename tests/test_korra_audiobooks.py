@@ -230,7 +230,35 @@ def main():
             assert abs(d["books"]["Стругацкие - Пикник"]["pos"] - 88.5) < 1e-2
             print("7. State persistence (last_book, position, repeat_one, rate, multi-book, restart): PASS")
 
-            # 8. Delete audiobook (unauth 401, traversal 400, missing 404, recursive dir + loose file + state cleanup)
+            # 8. Delete single track (unauth 401, traversal/hidden/non-audio/symlink/dir guards, missing 404, state cleanup)
+            st, _, _ = req(port2, "POST", "/api/audiobooks/delete-track", {"path": "Dune/CD1/2.mp3"})
+            assert st == 401, st
+            for bad_p in ["../etc/passwd", "/etc/passwd", ".hidden.mp3", "Dune/.hidden.mp3", "Dune/CD1/../01.mp3"]:
+                st, _, _ = req(port2, "POST", "/api/audiobooks/delete-track", {"path": bad_p}, headers={"Cookie": cookie2})
+                assert st == 400, (bad_p, st)
+            for forbidden_p in ["Dune/notes.txt", "Dune/Cover.jpg", "Dune/CD1"]:
+                st, _, _ = req(port2, "POST", "/api/audiobooks/delete-track", {"path": forbidden_p}, headers={"Cookie": cookie2})
+                assert st == 403, (forbidden_p, st)
+            st, _, _ = req(port2, "POST", "/api/audiobooks/delete-track", {"path": "Dune/evil.mp3"}, headers={"Cookie": cookie2})
+            assert st in (403, 404) and os.path.lexists(os.path.join(dune, "evil.mp3")), st
+            st, _, _ = req(port2, "POST", "/api/audiobooks/delete-track", {"path": "Dune/CD1/missing.mp3"}, headers={"Cookie": cookie2})
+            assert st == 404, st
+
+            st, _, body = req(port2, "POST", "/api/audiobooks/delete-track", {"path": "Dune/CD1/2.mp3"}, headers={"Cookie": cookie2})
+            assert st == 200 and json.loads(body)["ok"] is True, (st, body)
+            assert not os.path.exists(os.path.join(data_root, "Audiobooks", "Dune", "CD1", "2.mp3"))
+            assert os.path.exists(os.path.join(data_root, "Audiobooks", "Dune", "CD1", "01.mp3"))
+
+            st, _, body = req(port2, "GET", "/api/audiobooks/tracks?book=Dune", headers={"Cookie": cookie2})
+            rels_after = [t["rel"] for t in json.loads(body)["tracks"]]
+            assert rels_after == ["00 Intro.mp3", "CD1/01.mp3", "CD1/10.mp3", "CD2/01.mp3", "CD10/01.mp3"], rels_after
+
+            st, _, body = req(port2, "GET", "/api/audiobooks/state", headers={"Cookie": cookie2})
+            d = json.loads(body)
+            assert "Dune" not in d["books"] and "Стругацкие - Пикник" in d["books"], d
+            print("8. Single track delete + state cleanup & security guards: PASS")
+
+            # 9. Delete audiobook (unauth 401, traversal 400, missing 404, recursive dir + loose file + state cleanup)
             st, _, _ = req(port2, "POST", "/api/audiobooks/delete", {"book": "Dune"})
             assert st == 401, st
             for bad_b in ["../etc", ".", "..", "Dune/CD1", ".hidden"]:
@@ -254,12 +282,12 @@ def main():
             st, _, body = req(port2, "GET", "/api/audiobooks/state", headers={"Cookie": cookie2})
             d = json.loads(body)
             assert "Dune" not in d["books"] and "Стругацкие - Пикник" in d["books"], d
-            print("8. Recursive audiobook delete + single-file delete + state cleanup & guards: PASS")
+            print("9. Recursive audiobook delete + single-file delete + state cleanup & guards: PASS")
         finally:
             proc2.terminate()
             proc2.wait(timeout=5)
 
-        print("ALL 8 KORRA-AUDIOBOOKS TESTS PASSED!")
+        print("ALL 9 KORRA-AUDIOBOOKS TESTS PASSED!")
     finally:
         shutil.rmtree(tmpd, ignore_errors=True)
 

@@ -5967,11 +5967,23 @@
     loadAbTrack(startIdx, startPos, autoplay);
   }
 
-  async function openAbDetail(bookName) {
+  async function openAbDetail(bookName, opts) {
     const r = await api(`/api/audiobooks/tracks?book=${encodeURIComponent(bookName)}`);
-    if (!r || !r.ok) return;
+    if (!r || !r.ok) {
+      if (abDetailBook === bookName) {
+        $('ab-detail').classList.add('hidden');
+        abDetailBook = '';
+        abDetailTracks = [];
+      }
+      return;
+    }
     abDetailBook = r.book;
     abDetailTracks = r.tracks || [];
+    if (!abDetailTracks.length) {
+      $('ab-detail').classList.add('hidden');
+      abDetailBook = '';
+      return;
+    }
     $('ab-detail').classList.remove('hidden');
     $('ab-det-title').textContent = r.book;
     $('ab-det-sub').textContent = `${abDetailTracks.length} ${tr('tracks', 'треков')} · ${fmtBytes(r.total_size || 0)}`;
@@ -6030,6 +6042,8 @@
       tdSz.textContent = fmtBytes(t.size || 0);
 
       const tdAct = document.createElement('td');
+      const actWrap = document.createElement('div');
+      actWrap.className = 'actions';
       const btnP = document.createElement('button');
       btnP.type = 'button';
       btnP.className = 'btn sm ghost';
@@ -6042,7 +6056,17 @@
         abQueue = abDetailTracks.slice();
         loadAbTrack(i, 0, true);
       };
-      tdAct.appendChild(btnP);
+      const btnDel = document.createElement('button');
+      btnDel.type = 'button';
+      btnDel.className = 'btn sm ghost';
+      btnDel.textContent = '×';
+      btnDel.title = tr('Delete track', 'Удалить трек');
+      btnDel.onclick = (ev) => {
+        ev.stopPropagation();
+        deleteAbTrack(r.book, t);
+      };
+      actWrap.append(btnP, btnDel);
+      tdAct.appendChild(actWrap);
 
       row.style.cursor = 'pointer';
       row.onclick = () => {
@@ -6057,7 +6081,71 @@
     });
     tbody.appendChild(frag);
     highlightAbDetailRows();
-    $('ab-detail').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    if (!opts || !opts.noScroll) {
+      $('ab-detail').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }
+
+  async function deleteAbTrack(bookName, trackObj) {
+    const label = trackObj.folder ? `${trackObj.folder}/${trackObj.name}` : trackObj.name;
+    const sz = trackObj.size ? ` (${fmtBytes(trackObj.size)})` : '';
+    const msg = tr(
+      `Are you sure you want to permanently delete track "${label}"${sz} from disk?`,
+      `Вы точно хотите безвозвратно удалить трек "${label}"${sz} с диска?`
+    );
+    if (!confirm(msg)) return;
+    const r = await api('/api/audiobooks/delete-track', {
+      method: 'POST',
+      body: JSON.stringify({ path: trackObj.path }),
+    });
+    if (!r || !r.ok) {
+      alert(tr('Failed to delete track: ', 'Не удалось удалить трек: ') + ((r && r.error) || 'error'));
+      return;
+    }
+
+    if (abState.books && abState.books[bookName] && abState.books[bookName].track === trackObj.rel) {
+      delete abState.books[bookName];
+      if (abState.last_book === bookName && !trackObj.path.includes('/')) abState.last_book = '';
+    }
+
+    if (abCurBook === bookName && abQueue.length) {
+      const qIdx = abQueue.findIndex((x) => x.path === trackObj.path);
+      if (qIdx >= 0) {
+        const wasPlaying = !abAudio.paused;
+        abQueue.splice(qIdx, 1);
+        if (abCurBookObj) {
+          abCurBookObj.tracks = abQueue.length;
+          abCurBookObj.size = Math.max(0, (abCurBookObj.size || 0) - (trackObj.size || 0));
+        }
+        if (!abQueue.length) {
+          abAudio.pause();
+          abAudio.removeAttribute('src');
+          abAudio.load();
+          abCurBook = '';
+          abCurBookObj = null;
+          abIdx = -1;
+          abPendingSeek = null;
+          $('ab-t-cur').textContent = '0:00';
+          $('ab-t-dur').textContent = '0:00';
+          $('ab-seek').value = '0';
+          renderAbNowPlaying();
+        } else if (qIdx === abIdx) {
+          loadAbTrack(Math.min(qIdx, abQueue.length - 1), 0, wasPlaying);
+        } else {
+          if (qIdx < abIdx) abIdx--;
+          renderAbNowPlaying();
+          saveAbState(true);
+        }
+      }
+    }
+
+    try { localStorage.setItem('korra_ab_state', JSON.stringify(abState)); } catch (_) {}
+    const prevScrollY = window.scrollY;
+    await loadAudiobooks();
+    if (abDetailBook === bookName) {
+      await openAbDetail(bookName, { noScroll: true });
+      window.scrollTo(0, prevScrollY);
+    }
   }
 
   async function deleteAudiobook(bookName, tracksCnt, sizeBytes) {

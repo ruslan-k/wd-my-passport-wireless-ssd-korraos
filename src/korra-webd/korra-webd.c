@@ -6675,6 +6675,90 @@ static void handle_audiobooks_delete(int fd, const char *body) {
     send_json(fd, 200, "OK", "{\"ok\":true}");
 }
 
+static bool ab_valid_track_path(const char *p) {
+    if (!p || !p[0] || p[0] == '/' || p[0] == '.') return false;
+    size_t n = strlen(p);
+    if (n >= 900) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c < 0x20 || c == 0x7f || c == '\\') return false;
+        if (p[i] == '/' && (p[i + 1] == '/' || p[i + 1] == '.' || p[i + 1] == '\0')) return false;
+    }
+    return true;
+}
+
+static void handle_audiobooks_delete_track(int fd, const char *body) {
+    char path[920] = "";
+    if (!json_get_str(body, "path", path, sizeof(path)) || !ab_valid_track_path(path)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+    if (!ab_audio_fmt(path)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"not_audio\"}");
+        return;
+    }
+    char ab_root[540], ab_real[PATH_MAX], full[PATH_MAX];
+    web_audiobooks_dir(ab_root, sizeof(ab_root));
+    if (!realpath(ab_root, ab_real) ||
+        !resolve_jailed_path(ab_root, path, full, sizeof(full), false) ||
+        strcmp(full, ab_real) == 0) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"track_not_found\"}");
+        return;
+    }
+    struct stat st;
+    if (lstat(full, &st) != 0) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"track_not_found\"}");
+        return;
+    }
+    if (S_ISLNK(st.st_mode)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"symlink_forbidden\"}");
+        return;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"not_file\"}");
+        return;
+    }
+    if (unlink(full) != 0) {
+        send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"delete_failed\"}");
+        return;
+    }
+
+    /* Clean up saved resume entry if it pointed directly to the deleted track */
+    char book[300] = "";
+    const char *rel = path;
+    const char *slash = strchr(path, '/');
+    if (slash) {
+        size_t blen = (size_t)(slash - path);
+        if (blen >= sizeof(book)) blen = sizeof(book) - 1;
+        memcpy(book, path, blen);
+        book[blen] = '\0';
+        rel = slash + 1;
+    } else {
+        snprintf(book, sizeof(book), "%.299s", path);
+    }
+
+    ab_state_t abst;
+    ab_state_load(&abst);
+    bool changed = false;
+    for (size_t i = 0; i < abst.nbooks; i++) {
+        if (strcmp(abst.books[i].book, book) == 0) {
+            if (strcmp(abst.books[i].track, rel) == 0) {
+                for (size_t j = i + 1; j < abst.nbooks; j++) abst.books[j - 1] = abst.books[j];
+                abst.nbooks--;
+                changed = true;
+            }
+            break;
+        }
+    }
+    if (!slash && strcmp(abst.last_book, book) == 0) {
+        abst.last_book[0] = '\0';
+        changed = true;
+    }
+    if (changed) (void)ab_state_save(&abst);
+
+    send_json(fd, 200, "OK", "{\"ok\":true}");
+}
+
 /* ---- Video Playback Progress (/api/files/video-state, stored in .korraos/video/state.conf) ---- */
 
 #define VID_MAX_STATE 256
@@ -8660,6 +8744,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_audiobooks_state_post(cfd, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/audiobooks/delete") == 0) {
         handle_audiobooks_delete(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/audiobooks/delete-track") == 0) {
+        handle_audiobooks_delete_track(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/backup") == 0) {
         handle_system_backup(cfd);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/ssh") == 0) {
