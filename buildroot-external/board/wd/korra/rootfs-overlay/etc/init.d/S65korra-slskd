@@ -14,12 +14,25 @@ case "$1" in
     if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then
         exit 0
     fi
-    umask 077
+    umask 002
     mkdir -p /run /config/korraos/slsk
     chmod 0700 /config/korraos/slsk
-    echo "[korra] Starting korra-slskd..."
-    korra-slskd --config "$CFG" --sock "$SOCK" >/tmp/korra-slskd.log 2>&1 &
+    USER_ARG=""
+    if id korra >/dev/null 2>&1; then
+        chown -R korra:korra /config/korraos/slsk 2>/dev/null || true
+        if mountpoint -q /mnt/data 2>/dev/null; then
+            mkdir -p /mnt/data/Downloads/Soulseek /mnt/data/Downloads/Soulseek/.incomplete /mnt/data/.korraos/slsk 2>/dev/null || true
+            chgrp korra /mnt/data/Downloads /mnt/data/Downloads/Soulseek /mnt/data/Downloads/Soulseek/.incomplete /mnt/data/.korraos /mnt/data/.korraos/slsk 2>/dev/null || true
+            chmod 2775 /mnt/data/Downloads /mnt/data/Downloads/Soulseek /mnt/data/Downloads/Soulseek/.incomplete /mnt/data/.korraos /mnt/data/.korraos/slsk 2>/dev/null || true
+            chown -R korra:korra /mnt/data/.korraos/slsk /mnt/data/Downloads/Soulseek/.incomplete 2>/dev/null || true
+        fi
+        USER_ARG="--user korra"
+    fi
+    echo "[korra] Starting korra-slskd (${USER_ARG:-root})..."
+    # shellcheck disable=SC2086
+    korra-slskd --config "$CFG" --sock "$SOCK" $USER_ARG >/tmp/korra-slskd.log 2>&1 &
     echo $! > "$PIDFILE"
+    [ -x /usr/sbin/korra-fw ] && /usr/sbin/korra-fw reload >/dev/null 2>&1 || true
     ;;
   stop)
     if [ -f "$PIDFILE" ]; then
@@ -32,6 +45,7 @@ case "$1" in
         i=$((i + 1))
     done
     rm -f "$PIDFILE" "$SOCK"
+    [ -x /usr/sbin/korra-fw ] && /usr/sbin/korra-fw reload >/dev/null 2>&1 || true
     ;;
   reload)
     if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then

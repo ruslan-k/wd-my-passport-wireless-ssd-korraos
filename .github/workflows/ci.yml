@@ -42,7 +42,12 @@ jobs:
           python3 tests/test_korra_debridd.py
           make -C src/korra-webd clean
           make -C src/korra-debridd clean
-      - name: Run 32-bit/ARMv7 parser security tests (ASan/UBSan + QEMU ARMv7)
+      - name: Build and test korra-ota-verify (Ed25519 + SHA-256 signed OTA)
+        run: |
+          make -C src/korra-ota-verify test all
+          python3 tests/test_korra_ota_verify.py
+          make -C src/korra-ota-verify clean
+      - name: Run 32-bit/ARMv7 parser & Ed25519 security tests (ASan/UBSan + QEMU ARMv7)
         run: |
           sudo apt-get install -y gcc-arm-linux-gnueabihf qemu-user
           cc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror \
@@ -54,7 +59,10 @@ jobs:
              -Isrc/korra-webd tests/test_parsers_32bit.c src/korra-webd/korra_music.c \
              -o /tmp/test_parsers_arm32
           qemu-arm /tmp/test_parsers_arm32
-          rm -f /tmp/test_parsers_asan /tmp/test_parsers_arm32
+          arm-linux-gnueabihf-gcc -O2 -Wall -Wextra -Werror -std=gnu11 -D_FILE_OFFSET_BITS=64 -static \
+             src/korra-ota-verify/korra-ota-verify.c -o /tmp/korra_ota_verify_arm32
+          qemu-arm /tmp/korra_ota_verify_arm32 --self-test
+          rm -f /tmp/test_parsers_asan /tmp/test_parsers_arm32 /tmp/korra_ota_verify_arm32
       - name: Run ASan + UBSan host daemon tests
         env:
           ASAN_OPTIONS: detect_leaks=0:halt_on_error=1

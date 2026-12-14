@@ -1198,7 +1198,7 @@
         if (k === 'general') { refreshServices(); refreshTime(); }
         else if (k === 'memory') refreshMemory();
         else if (k === 'services') { refreshSsh(); refreshSmb(); refreshWebdav(); }
-        else if (k === 'security') refreshTls();
+        else if (k === 'security') { refreshTls(); refreshFirewall(); refreshAppPasswords(); }
       }
     };
   });
@@ -1457,6 +1457,51 @@
   }
   async function refreshTls() {
     try { renderTls(await api('/api/system/tls')); } catch (_) {}
+  }
+  function renderFirewall(d) {
+    if (!d || !$('fw-detail')) return;
+    $('fw-en').checked = !!d.enabled;
+    $('fw-sta-http').checked = d.sta_allow_http !== false;
+    $('fw-sta-https').checked = d.sta_allow_https !== false;
+    $('fw-sta-ssh').checked = d.sta_allow_ssh !== false;
+    $('fw-sta-smb').checked = d.sta_allow_smb !== false;
+    renderKv('fw-detail', [
+      [tr('Firewall Status', 'Статус фаервола'), d.active ? `${tr('Active', 'Активен')} (${d.policy})` : (d.available ? tr('Disabled', 'Отключён') : tr('Unavailable', 'Недоступен')), d.active ? 'ok-txt' : ''],
+      [tr('INPUT Rules', 'Правил INPUT'), String(d.rules || 0), ''],
+    ]);
+  }
+  async function refreshFirewall() {
+    try { renderFirewall(await api('/api/system/firewall')); } catch (_) {}
+  }
+  async function refreshAppPasswords() {
+    const box = $('apw-list');
+    if (!box) return;
+    try {
+      const d = await api('/api/system/app-passwords');
+      const toks = (d && d.tokens) || [];
+      box.innerHTML = '';
+      if (!toks.length) {
+        box.textContent = tr('No app passwords created yet.', 'Пароли приложений пока не созданы.');
+        return;
+      }
+      toks.forEach((t) => {
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px solid var(--border)';
+        const info = document.createElement('span');
+        info.textContent = `${t.label} (${t.username}) · ${t.scope}`;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn danger sm';
+        btn.textContent = tr('Revoke', 'Отозвать');
+        btn.onclick = async () => {
+          await api('/api/system/app-passwords/revoke', { method: 'POST', body: JSON.stringify({ id: t.id }) });
+          refreshAppPasswords();
+        };
+        row.appendChild(info);
+        row.appendChild(btn);
+        box.appendChild(row);
+      });
+    } catch (_) {}
   }
   function renderSmb(d) {
     if (!d) return;
@@ -4102,10 +4147,16 @@
     }
   };
 
-  $('ota-form').onsubmit = (ev) => {
+  $('ota-form').onsubmit = async (ev) => {
     ev.preventDefault();
     const f = $('ota-file').files[0];
     if (!f) return;
+    const mf = $('ota-manifest') && $('ota-manifest').files[0];
+    let manB64 = '';
+    if (mf) {
+      const mtxt = await mf.text();
+      manB64 = btoa(unescape(encodeURIComponent(mtxt)));
+    }
     const sha = $('ota-sha').value.trim();
     const xhr = new XMLHttpRequest();
     $('ota-prog').classList.remove('hidden');
@@ -4125,8 +4176,42 @@
     xhr.onerror = () => { $('ota-prog').classList.add('hidden'); $('ota-msg').textContent = tr('Network error', 'Ошибка сети'); };
     const qs = sha ? `?sha256=${encodeURIComponent(sha)}` : '';
     xhr.open('POST', `/api/system/ota${qs}`);
+    if (manB64) xhr.setRequestHeader('X-Korra-OTA-Manifest', manB64);
     xhr.send(f);
   };
+  if ($('fw-form')) {
+    $('fw-form').onsubmit = async (ev) => {
+      ev.preventDefault();
+      const res = await api('/api/system/firewall', {
+        method: 'POST',
+        body: JSON.stringify({
+          enabled: $('fw-en').checked ? 1 : 0,
+          sta_allow_http: $('fw-sta-http').checked ? 1 : 0,
+          sta_allow_https: $('fw-sta-https').checked ? 1 : 0,
+          sta_allow_ssh: $('fw-sta-ssh').checked ? 1 : 0,
+          sta_allow_smb: $('fw-sta-smb').checked ? 1 : 0,
+        }),
+      });
+      $('fw-msg').textContent = res && res.ok ? tr('Applied.', 'Применено.') : `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
+      if (res && res.ok) renderFirewall(res);
+    };
+  }
+  if ($('apw-form')) {
+    $('apw-form').onsubmit = async (ev) => {
+      ev.preventDefault();
+      const res = await api('/api/system/app-passwords', {
+        method: 'POST',
+        body: JSON.stringify({ label: $('apw-label').value.trim(), scope: $('apw-scope').value }),
+      });
+      const box = $('apw-created');
+      if (res && res.ok && box) {
+        box.textContent = `${tr('Save now (shown once):', 'Сохраните сейчас (показывается 1 раз):')} ${res.username} : ${res.password} (${res.scope})`;
+        box.classList.remove('hidden');
+        $('apw-label').value = '';
+        refreshAppPasswords();
+      }
+    };
+  }
 
   $('btn-theme').onclick = () => {
     const cur = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
@@ -4158,7 +4243,7 @@
         if (k === 'general') { refreshServices(); refreshTime(); }
         else if (k === 'memory') refreshMemory();
         else if (k === 'services') { refreshSsh(); refreshSmb(); refreshWebdav(); }
-        else if (k === 'security') refreshTls();
+        else if (k === 'security') { refreshTls(); refreshFirewall(); refreshAppPasswords(); }
       }
     }
   };
@@ -4412,7 +4497,7 @@
       if (k === 'general') { refreshServices(); refreshTime(); }
       if (k === 'memory') refreshMemory();
       if (k === 'services') { refreshSsh(); refreshSmb(); refreshWebdav(); }
-      if (k === 'security') refreshTls();
+      if (k === 'security') { refreshTls(); refreshFirewall(); refreshAppPasswords(); }
     };
   });
 

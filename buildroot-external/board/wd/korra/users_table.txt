@@ -1,0 +1,1 @@
+korra 200 korra 200 * /nonexistent /bin/false - KorraOS unprivileged service user

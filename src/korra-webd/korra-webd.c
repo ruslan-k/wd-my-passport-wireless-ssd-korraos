@@ -25,6 +25,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -165,6 +166,13 @@ static void close_worker_inherited_fds(void) {
 static bool gzip_compress_buf_level(const void *in, size_t in_len, int level, uint8_t **out, size_t *out_len);
 static void basic_auth_cache_clear(void);
 static ssize_t net_write_all(int fd, const void *buf, size_t len);
+static size_t web_b64_decode(const char *in, char *out, size_t osz);
+static bool extract_header_val(const char *hdrs, const char *name, char *out, size_t osz);
+
+static void chown_to_korra_user(const char *path) {
+    struct passwd *pw = getpwnam("korra");
+    if (pw) (void)chown(path, pw->pw_uid, pw->pw_gid);
+}
 
 static void secure_zero(void *p, size_t n) {
     volatile unsigned char *v = (volatile unsigned char *)p;
@@ -2431,7 +2439,7 @@ static void handle_system_backup(int fd) {
         "umask 077; stg=\"$2.dir\"; mkdir -p \"$stg\" || exit 1; "
         "trap 'rm -rf \"$stg\"' EXIT; "
         "printf 'KorraOS config backup (allowlist, secrets excluded)\\n' > \"$stg/MANIFEST.txt\"; "
-        "for f in services.conf memory.conf power.conf time.conf import-history.jsonl "
+        "for f in services.conf memory.conf power.conf time.conf firewall.conf import-history.jsonl "
         "tls/tls.conf ssh/ssh.conf ssh/authorized_keys books/books.conf slsk/wishlist.conf; do "
         "src=\"$1/$f\"; "
         "if [ -f \"$src\" ] && [ ! -L \"$src\" ]; then "
@@ -2467,7 +2475,7 @@ static void handle_system_backup(int fd) {
     unlink(tmp);
 }
 
-static void handle_system_ota(int fd, const char *qs, const uint8_t *init, size_t init_len, int64_t content_len) {
+static void handle_system_ota(int fd, const char *qs, const char *hdrs, const uint8_t *init, size_t init_len, int64_t content_len) {
     if (content_len <= 0 || content_len > (128LL * 1024 * 1024)) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"bad_ota_size\"}");
         return;
@@ -2488,7 +2496,18 @@ static void handle_system_ota(int fd, const char *qs, const uint8_t *init, size_
             return;
         }
     }
-    char ota_dir[544], tmp[600];
+    char man_b64[1400] = "";
+    char man_dec[1024] = "";
+    size_t man_len = 0;
+    if (extract_header_val(hdrs, "X-Korra-OTA-Manifest", man_b64, sizeof(man_b64)) && man_b64[0]) {
+        man_len = web_b64_decode(man_b64, man_dec, sizeof(man_dec));
+    }
+    bool require_sig = (access("/usr/sbin/korra-ota-verify", X_OK) == 0);
+    if (require_sig && man_len < 32) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"ota_manifest_required\"}");
+        return;
+    }
+    char ota_dir[544], tmp[600], man_tmp[620] = "";
     snprintf(ota_dir, sizeof(ota_dir), "%s/ota", g_cfg_dir);
     mkdir(ota_dir, 0700);
     chmod(ota_dir, 0700);
@@ -2524,27 +2543,77 @@ static void handle_system_ota(int fd, const char *qs, const uint8_t *init, size_
         send_json(fd, 200, "OK", "{\"ok\":true,\"staged\":false,\"note\":\"host_mode\"}");
         return;
     }
-    if (!sha[0]) {
-        char sum_out[128] = "";
-        char *sargv[] = { "/usr/bin/sha256sum", tmp, NULL };
-        if (access(sargv[0], X_OK) != 0) sargv[0] = "/bin/sha256sum";
-        if (run_exec_capture(sargv, sum_out, sizeof(sum_out)) != 0 || strlen(sum_out) < 64) {
+    char out[512];
+    int rc = -1;
+    if (man_len >= 32) {
+        snprintf(man_tmp, sizeof(man_tmp), "%s.manifest", tmp);
+        int mfd = open(man_tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+        if (mfd < 0 || write_all(mfd, man_dec, man_len) != (ssize_t)man_len) {
+            if (mfd >= 0) close(mfd);
             unlink(tmp);
-            send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"sha256_calc_failed\"}");
+            unlink(man_tmp);
+            send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"ota_manifest_write_failed\"}");
             return;
         }
-        memcpy(sha, sum_out, 64);
-        sha[64] = '\0';
+        close(mfd);
+        char *argv_sig[] = { "/usr/sbin/korra-ota", tmp, man_tmp, NULL };
+        rc = run_exec_capture(argv_sig, out, sizeof(out));
+        unlink(man_tmp);
+    } else {
+        if (!sha[0]) {
+            char sum_out[128] = "";
+            char *sargv[] = { "/usr/bin/sha256sum", tmp, NULL };
+            if (access(sargv[0], X_OK) != 0) sargv[0] = "/bin/sha256sum";
+            if (run_exec_capture(sargv, sum_out, sizeof(sum_out)) != 0 || strlen(sum_out) < 64) {
+                unlink(tmp);
+                send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"sha256_calc_failed\"}");
+                return;
+            }
+            memcpy(sha, sum_out, 64);
+            sha[64] = '\0';
+        }
+        char *argv_sha[] = { "/usr/sbin/korra-ota", "--allow-unsigned", tmp, sha, NULL };
+        rc = run_exec_capture(argv_sha, out, sizeof(out));
     }
-    char out[512];
-    char *argv_sha[] = { "/usr/sbin/korra-ota", tmp, sha, NULL };
-    int rc = run_exec_capture(argv_sha, out, sizeof(out));
     unlink(tmp);
     if (rc == 0) {
         send_json(fd, 200, "OK", "{\"ok\":true,\"staged\":true}");
     } else {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"ota_verification_failed\"}");
     }
+}
+
+static void handle_firewall_status(int fd) {
+    char *argv[] = { "/usr/sbin/korra-fw", "status", NULL };
+    handle_exec_json(fd, argv,
+        "{\"ok\":true,\"available\":false,\"enabled\":false,\"active\":false,\"policy\":\"UNKNOWN\",\"rules\":0,"
+        "\"sta_allow_http\":true,\"sta_allow_https\":true,\"sta_allow_ssh\":true,\"sta_allow_smb\":true}");
+}
+
+static void handle_firewall_set(int fd, const char *body) {
+    long en = -1, s_http = -1, s_https = -1, s_ssh = -1, s_smb = -1;
+    (void)json_get_int(body, "enabled", &en);
+    (void)json_get_int(body, "sta_allow_http", &s_http);
+    (void)json_get_int(body, "sta_allow_https", &s_https);
+    (void)json_get_int(body, "sta_allow_ssh", &s_ssh);
+    (void)json_get_int(body, "sta_allow_smb", &s_smb);
+
+    char a_en[24], a_http[24], a_https[24], a_ssh[24], a_smb[24];
+    char *argv[10];
+    int argc = 0;
+    argv[argc++] = "/usr/sbin/korra-fw";
+    argv[argc++] = "set";
+    if (en == 0 || en == 1) { snprintf(a_en, sizeof(a_en), "enabled=%ld", en); argv[argc++] = a_en; }
+    if (s_http == 0 || s_http == 1) { snprintf(a_http, sizeof(a_http), "sta_http=%ld", s_http); argv[argc++] = a_http; }
+    if (s_https == 0 || s_https == 1) { snprintf(a_https, sizeof(a_https), "sta_https=%ld", s_https); argv[argc++] = a_https; }
+    if (s_ssh == 0 || s_ssh == 1) { snprintf(a_ssh, sizeof(a_ssh), "sta_ssh=%ld", s_ssh); argv[argc++] = a_ssh; }
+    if (s_smb == 0 || s_smb == 1) { snprintf(a_smb, sizeof(a_smb), "sta_smb=%ld", s_smb); argv[argc++] = a_smb; }
+    argv[argc] = NULL;
+    if (argc <= 2) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"no_valid_fields\"}");
+        return;
+    }
+    handle_exec_json(fd, argv, "{\"ok\":false,\"error\":\"firewall_unavailable\"}");
 }
 
 static void handle_storage_fsck(int fd, const char *body) {
@@ -3116,6 +3185,7 @@ static void handle_slsk_config(int fd, const char *body) {
         return;
     }
     chmod(path, 0600);
+    chown_to_korra_user(path);
 
     if (access("/etc/init.d/S65korra-slskd", X_OK) == 0) {
         char dummy[128];
@@ -3266,7 +3336,7 @@ static void handle_slsk_wishlist_post(int fd, const char *body) {
             (void)fsync(tfd);
         }
         if (f) fclose(f);
-        if (tfd >= 0) { close(tfd); rename(tmp, path); chmod(path, 0600); }
+        if (tfd >= 0) { close(tfd); rename(tmp, path); chmod(path, 0600); chown_to_korra_user(path); }
         handle_slsk_wishlist_get(fd);
         return;
     }
@@ -3608,6 +3678,7 @@ static void handle_debrid_config(int fd, const char *body) {
         return;
     }
     chmod(path, 0600);
+    chown_to_korra_user(path);
 
     char *resp = NULL;
     size_t rlen = 0;
@@ -4207,9 +4278,13 @@ typedef struct {
     ino_t   hash_ino;
     time_t  hash_mtime;
     off_t   hash_size;
+    ino_t   tok_ino;
+    time_t  tok_mtime;
+    off_t   tok_size;
 } basic_auth_slot_t;
 
-#define BASIC_AUTH_CACHE_SLOTS 4
+#define BASIC_AUTH_CACHE_SLOTS 8
+#define MAX_APP_TOKENS 16
 static basic_auth_slot_t g_basic_cache[BASIC_AUTH_CACHE_SLOTS];
 static uint8_t g_basic_nonce[32];
 static bool g_basic_nonce_ok = false;
@@ -4225,9 +4300,7 @@ static bool ct_memeq32(const uint8_t a[32], const uint8_t b[32]) {
     return diff == 0;
 }
 
-static void basic_auth_hash_stat(ino_t *ino, time_t *mtime, off_t *sz) {
-    char p[PATH_MAX];
-    snprintf(p, sizeof(p), "%s/auth.hash", g_cfg_dir);
+static void stat_file_meta(const char *p, ino_t *ino, time_t *mtime, off_t *sz) {
     struct stat st;
     if (stat(p, &st) == 0) {
         *ino = st.st_ino; *mtime = st.st_mtime; *sz = st.st_size;
@@ -4236,7 +4309,210 @@ static void basic_auth_hash_stat(ino_t *ino, time_t *mtime, off_t *sz) {
     }
 }
 
-static bool check_basic_or_cookie_auth(const char *hdrs, uint32_t peer_ip, bool *rate_limited) {
+static void basic_auth_hash_stat(ino_t *ino, time_t *mtime, off_t *sz,
+                                 ino_t *t_ino, time_t *t_mtime, off_t *t_sz) {
+    char p[PATH_MAX];
+    snprintf(p, sizeof(p), "%s/auth.hash", g_cfg_dir);
+    stat_file_meta(p, ino, mtime, sz);
+    snprintf(p, sizeof(p), "%s/app_tokens.conf", g_cfg_dir);
+    stat_file_meta(p, t_ino, t_mtime, t_sz);
+}
+
+typedef struct {
+    char   id[20];
+    char   scope[16];
+    char   label[64];
+    char   hash[160];
+    long   created_at;
+} app_token_rec_t;
+
+static int load_app_tokens(app_token_rec_t *out, int max_n) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/app_tokens.conf", g_cfg_dir);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    FILE *f = fdopen(fd, "r");
+    if (!f) { close(fd); return 0; }
+    int cnt = 0;
+    char line[384];
+    while (cnt < max_n && fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (!line[0] || line[0] == '#') continue;
+        char *p1 = strchr(line, '|'); if (!p1) continue; *p1++ = '\0';
+        char *p2 = strchr(p1, '|');   if (!p2) continue; *p2++ = '\0';
+        char *p3 = strchr(p2, '|');   if (!p3) continue; *p3++ = '\0';
+        char *p4 = strchr(p3, '|');   if (!p4) continue; *p4++ = '\0';
+        memset(&out[cnt], 0, sizeof(out[cnt]));
+        snprintf(out[cnt].id, sizeof(out[cnt].id), "%.19s", line);
+        snprintf(out[cnt].scope, sizeof(out[cnt].scope), "%.15s", p1);
+        snprintf(out[cnt].label, sizeof(out[cnt].label), "%.63s", p2);
+        snprintf(out[cnt].hash, sizeof(out[cnt].hash), "%.159s", p3);
+        out[cnt].created_at = atol(p4);
+        if (out[cnt].id[0] && out[cnt].scope[0] && out[cnt].hash[0]) cnt++;
+    }
+    fclose(f);
+    secure_zero(line, sizeof(line));
+    return cnt;
+}
+
+static bool save_app_tokens(const app_token_rec_t *arr, int cnt) {
+    char path[PATH_MAX], tmp[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/app_tokens.conf", g_cfg_dir);
+    snprintf(tmp, sizeof(tmp), "%s/.app_tokens.conf.tmp", g_cfg_dir);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    bool ok = true;
+    for (int i = 0; i < cnt && ok; i++) {
+        char line[384];
+        int n = snprintf(line, sizeof(line), "%s|%s|%s|%s|%ld\n",
+                         arr[i].id, arr[i].scope, arr[i].label, arr[i].hash, arr[i].created_at);
+        if (n <= 0 || write_all(fd, line, (size_t)n) != n) ok = false;
+        secure_zero(line, sizeof(line));
+    }
+    (void)fsync(fd);
+    close(fd);
+    if (!ok || rename(tmp, path) != 0) { unlink(tmp); return false; }
+    chmod(path, 0600);
+    basic_auth_cache_clear();
+    return true;
+}
+
+static bool verify_app_token(const char *user, const char *pw, const char *req_scope) {
+    if (!user || strncmp(user, "korra-", 6) != 0 || !pw || !pw[0] || !req_scope) return false;
+    const char *want_id = user + 6;
+    if (strlen(want_id) < 6) return false;
+    app_token_rec_t arr[MAX_APP_TOKENS];
+    int cnt = load_app_tokens(arr, MAX_APP_TOKENS);
+    bool matched = false;
+    for (int i = 0; i < cnt; i++) {
+        if (strcmp(arr[i].id, want_id) == 0) {
+            bool scope_ok = (strcmp(arr[i].scope, "all") == 0 || strcmp(arr[i].scope, req_scope) == 0);
+            if (scope_ok) {
+                char *h = crypt(pw, arr[i].hash);
+                if (h && ct_streq(h, arr[i].hash)) matched = true;
+            }
+            break;
+        }
+    }
+    secure_zero(arr, sizeof(arr));
+    return matched;
+}
+
+static void handle_app_passwords_list(int fd) {
+    app_token_rec_t arr[MAX_APP_TOKENS];
+    int cnt = load_app_tokens(arr, MAX_APP_TOKENS);
+    char out[4096];
+    int pos = snprintf(out, sizeof(out), "{\"ok\":true,\"tokens\":[");
+    for (int i = 0; i < cnt && pos > 0 && (size_t)pos + 256 < sizeof(out); i++) {
+        char elab[128];
+        json_escape(arr[i].label, elab, sizeof(elab));
+        pos += snprintf(out + pos, sizeof(out) - (size_t)pos,
+                        "%s{\"id\":\"%s\",\"username\":\"korra-%s\",\"scope\":\"%s\",\"label\":\"%s\",\"created_at\":%ld}",
+                        i ? "," : "", arr[i].id, arr[i].id, arr[i].scope, elab, arr[i].created_at);
+    }
+    secure_zero(arr, sizeof(arr));
+    snprintf(out + pos, sizeof(out) - (size_t)pos, "]}");
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_app_passwords_create(int fd, const char *body) {
+    char label[64] = "", scope[16] = "opds";
+    (void)json_get_str(body, "label", label, sizeof(label));
+    (void)json_get_str(body, "scope", scope, sizeof(scope));
+    if (strcmp(scope, "opds") != 0 && strcmp(scope, "webdav") != 0 && strcmp(scope, "all") != 0) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_scope\"}");
+        return;
+    }
+    /* Sanitize label (no delimiter/control chars) */
+    size_t w = 0;
+    for (size_t i = 0; label[i] && w < 48; i++) {
+        unsigned char c = (unsigned char)label[i];
+        if (c >= 0x20 && c < 0x7f && c != '|' && c != '\r' && c != '\n') label[w++] = (char)c;
+    }
+    label[w] = '\0';
+    if (!label[0]) snprintf(label, sizeof(label), "%s-client", scope);
+
+    app_token_rec_t arr[MAX_APP_TOKENS];
+    int cnt = load_app_tokens(arr, MAX_APP_TOKENS);
+    if (cnt >= MAX_APP_TOKENS) {
+        secure_zero(arr, sizeof(arr));
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"too_many_tokens\"}");
+        return;
+    }
+
+    static const char alpha[] = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+    static const char b64[]   = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    uint8_t rnd[4 + 24 + 16];
+    if (!read_urandom(rnd, sizeof(rnd))) {
+        secure_zero(arr, sizeof(arr));
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"rng_failed\"}");
+        return;
+    }
+    char tid[16], plain[32], salt[24] = "$6$";
+    snprintf(tid, sizeof(tid), "%02x%02x%02x%02x", rnd[0], rnd[1], rnd[2], rnd[3]);
+    for (int i = 0; i < 24; i++) plain[i] = alpha[rnd[4 + i] % (sizeof(alpha) - 1)];
+    plain[24] = '\0';
+    for (int i = 0; i < 16; i++) salt[3 + i] = b64[rnd[28 + i] & 63];
+    salt[19] = '$'; salt[20] = '\0';
+    secure_zero(rnd, sizeof(rnd));
+
+    char *h = crypt(plain, salt);
+    if (!h) {
+        secure_zero(plain, sizeof(plain));
+        secure_zero(arr, sizeof(arr));
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"crypt_failed\"}");
+        return;
+    }
+    memset(&arr[cnt], 0, sizeof(arr[cnt]));
+    snprintf(arr[cnt].id, sizeof(arr[cnt].id), "%s", tid);
+    snprintf(arr[cnt].scope, sizeof(arr[cnt].scope), "%s", scope);
+    snprintf(arr[cnt].label, sizeof(arr[cnt].label), "%s", label);
+    snprintf(arr[cnt].hash, sizeof(arr[cnt].hash), "%.159s", h);
+    arr[cnt].created_at = (long)time(NULL);
+    bool saved = save_app_tokens(arr, cnt + 1);
+    secure_zero(arr, sizeof(arr));
+    if (!saved) {
+        secure_zero(plain, sizeof(plain));
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
+        return;
+    }
+    char elab[128], resp[512];
+    json_escape(label, elab, sizeof(elab));
+    snprintf(resp, sizeof(resp),
+             "{\"ok\":true,\"id\":\"%s\",\"username\":\"korra-%s\",\"password\":\"%s\",\"scope\":\"%s\",\"label\":\"%s\"}",
+             tid, tid, plain, scope, elab);
+    secure_zero(plain, sizeof(plain));
+    send_json(fd, 200, "OK", resp);
+    secure_zero(resp, sizeof(resp));
+}
+
+static void handle_app_passwords_revoke(int fd, const char *body) {
+    char id[32] = "";
+    if (!json_get_str(body, "id", id, sizeof(id)) || !id[0]) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_id\"}");
+        return;
+    }
+    app_token_rec_t arr[MAX_APP_TOKENS];
+    int cnt = load_app_tokens(arr, MAX_APP_TOKENS);
+    int out_n = 0;
+    bool found = false;
+    for (int i = 0; i < cnt; i++) {
+        if (strcmp(arr[i].id, id) == 0) { found = true; continue; }
+        if (out_n != i) arr[out_n] = arr[i];
+        out_n++;
+    }
+    bool ok = found ? save_app_tokens(arr, out_n) : false;
+    secure_zero(arr, sizeof(arr));
+    if (!found) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}");
+    } else if (!ok) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
+    } else {
+        send_json(fd, 200, "OK", "{\"ok\":true}");
+    }
+}
+
+static bool check_basic_or_cookie_auth(const char *hdrs, uint32_t peer_ip, const char *req_scope, bool *rate_limited) {
     if (rate_limited) *rate_limited = false;
     if (is_authenticated(hdrs)) return true;
     char auth[256] = "";
@@ -4250,24 +4526,30 @@ static bool check_basic_or_cookie_auth(const char *hdrs, uint32_t peer_ip, bool 
         return false;
     }
 
-    /* Fast path: keyed SHA-256 verification cache avoids 5000-round SHA-512 crypt() on WebDAV/OPDS bursts */
+    /* Fast path: keyed SHA-256 verification cache (keyed by scope + auth.hash & app_tokens.conf stat) */
     if (!g_basic_nonce_ok) g_basic_nonce_ok = read_urandom(g_basic_nonce, sizeof(g_basic_nonce));
     uint8_t key_dig[32];
-    ino_t h_ino = 0; time_t h_mtime = 0; off_t h_sz = 0;
+    ino_t h_ino = 0, t_ino = 0; time_t h_mtime = 0, t_mtime = 0; off_t h_sz = 0, t_sz = 0;
     bool have_dig = false;
+    const char *sc = req_scope ? req_scope : "";
     if (g_basic_nonce_ok) {
-        uint8_t kbuf[32 + sizeof(auth)];
+        uint8_t kbuf[32 + 24 + sizeof(auth)];
+        size_t slen = strlen(sc);
+        if (slen > 20) slen = 20;
         size_t alen = strlen(auth);
         memcpy(kbuf, g_basic_nonce, 32);
-        memcpy(kbuf + 32, auth, alen);
-        sha256_compute(kbuf, 32 + alen, key_dig);
+        memcpy(kbuf + 32, sc, slen);
+        kbuf[32 + slen] = '|';
+        memcpy(kbuf + 32 + slen + 1, auth, alen);
+        sha256_compute(kbuf, 32 + slen + 1 + alen, key_dig);
         secure_zero(kbuf, sizeof(kbuf));
         have_dig = true;
-        basic_auth_hash_stat(&h_ino, &h_mtime, &h_sz);
+        basic_auth_hash_stat(&h_ino, &h_mtime, &h_sz, &t_ino, &t_mtime, &t_sz);
         for (int i = 0; i < BASIC_AUTH_CACHE_SLOTS; i++) {
             basic_auth_slot_t *s = &g_basic_cache[i];
             if (s->expires_at > now && s->hash_ino == h_ino &&
                 s->hash_mtime == h_mtime && s->hash_size == h_sz &&
+                s->tok_ino == t_ino && s->tok_mtime == t_mtime && s->tok_size == t_sz &&
                 ct_memeq32(s->digest, key_dig)) {
                 secure_zero(auth, sizeof(auth));
                 lr->fails = 0; lr->locked_until = 0; lr->window_start = 0;
@@ -4282,7 +4564,8 @@ static bool check_basic_or_cookie_auth(const char *hdrs, uint32_t peer_ip, bool 
     bool ok = false;
     if (colon) {
         *colon = '\0';
-        ok = (strcmp(dec, "admin") == 0 && verify_password(colon + 1));
+        if (strcmp(dec, "admin") == 0) ok = verify_password(colon + 1);
+        else if (strncmp(dec, "korra-", 6) == 0) ok = verify_app_token(dec, colon + 1, sc);
     }
     secure_zero(dec, sizeof(dec));
     secure_zero(auth, sizeof(auth));
@@ -4300,6 +4583,9 @@ static bool check_basic_or_cookie_auth(const char *hdrs, uint32_t peer_ip, bool 
         g_basic_cache[slot].hash_ino = h_ino;
         g_basic_cache[slot].hash_mtime = h_mtime;
         g_basic_cache[slot].hash_size = h_sz;
+        g_basic_cache[slot].tok_ino = t_ino;
+        g_basic_cache[slot].tok_mtime = t_mtime;
+        g_basic_cache[slot].tok_size = t_sz;
     }
     lr->fails = 0; lr->locked_until = 0; lr->window_start = 0;
     return true;
@@ -6798,7 +7084,7 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
     }
 
     bool rate_limited = false;
-    if (!check_basic_or_cookie_auth(hdrs, peer_ip, &rate_limited)) {
+    if (!check_basic_or_cookie_auth(hdrs, peer_ip, "webdav", &rate_limited)) {
         if (rate_limited) {
             send_http(cfd, 429, "Too Many Requests", "text/plain", "Retry-After: 60\r\n", "Too Many Requests\n", 18);
         } else {
@@ -7467,7 +7753,7 @@ static void handle_opds(int fd, const char *target, const char *qs, const char *
         return;
     }
     bool rl = false;
-    if (!check_basic_or_cookie_auth(hdrs, peer_ip, &rl)) {
+    if (!check_basic_or_cookie_auth(hdrs, peer_ip, "opds", &rl)) {
         if (rl) send_http(fd, 429, "Too Many Requests", "text/plain", NULL, "Too many attempts\n", 18);
         else send_http(fd, 401, "Unauthorized", "text/plain",
                        "WWW-Authenticate: Basic realm=\"KorraOS Books OPDS\"\r\n", "Auth required\n", 14);
@@ -8126,7 +8412,7 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         }
         touch_web_activity();
         if (strcmp(target, "/api/system/ota") == 0)
-            handle_system_ota(cfd, qs, body_init, body_init_len, content_len);
+            handle_system_ota(cfd, qs, hdrs, body_init, body_init_len, content_len);
         else if (strcmp(target, "/api/books/upload") == 0)
             handle_books_upload(cfd, qs, body_init, body_init_len, content_len);
         else if (strcmp(target, "/api/debrid/upload") == 0)
@@ -8215,7 +8501,7 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     /* Book download & cover allow either session cookie OR HTTP Basic Auth (for OPDS readers) */
     if (strcmp(method, "GET") == 0 && (strcmp(target, "/api/books/download") == 0 || strcmp(target, "/api/books/cover") == 0)) {
         bool rl = false;
-        if (!check_basic_or_cookie_auth(hdrs, peer_ip, &rl)) {
+        if (!check_basic_or_cookie_auth(hdrs, peer_ip, "opds", &rl)) {
             if (rl) send_json(cfd, 429, "Too Many Requests", "{\"ok\":false,\"error\":\"too_many_attempts\"}");
             else send_http(cfd, 401, "Unauthorized", "text/plain",
                            "WWW-Authenticate: Basic realm=\"KorraOS Books OPDS\"\r\n", "Auth required\n", 14);
@@ -8247,6 +8533,16 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_smb_status(cfd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/smb") == 0) {
         handle_smb_set(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/firewall") == 0) {
+        handle_firewall_status(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/firewall") == 0) {
+        handle_firewall_set(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/app-passwords") == 0) {
+        handle_app_passwords_list(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/app-passwords") == 0) {
+        handle_app_passwords_create(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/app-passwords/revoke") == 0) {
+        handle_app_passwords_revoke(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/webdav") == 0) {
         handle_webdav_status(cfd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/webdav") == 0) {

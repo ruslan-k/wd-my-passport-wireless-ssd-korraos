@@ -153,33 +153,74 @@ case "$1" in
     fi
     # Ensure NTP sync has run in background so TLS certs & mtimes are sane
     [ -x /usr/sbin/korra-timesync ] && (/usr/sbin/korra-timesync --wait >/dev/null 2>&1 &)
-    umask 022
-    echo "[korra] Starting syncthing (GOMEMLIMIT=${MEM_LIMIT_MIB}MiB, GOMAXPROCS=${CPU_PROCS}, LAN_ONLY=${LAN_ONLY})..."
+    umask 002
     : > "$LOGFILE"
-    IONICE_CMD=""
-    if command -v ionice >/dev/null 2>&1; then
-        IONICE_CMD="ionice -c 3"
+    RUN_USER=""
+    if id korra >/dev/null 2>&1; then
+        chown -R korra:korra "$CFG_DIR" "$DATA_DIR" 2>/dev/null || true
+        chown korra:korra "$LOGFILE" 2>/dev/null || true
+        # One-shot ensure synced folder roots are group-writable by korra so Syncthing runs non-root cleanly
+        if [ -f "${CFG_DIR}/config.xml" ] && [ ! -f "${DATA_DIR}/.korra-group-ok" ]; then
+            sed -n 's/.*path="\([^"]*\)".*/\1/p' "${CFG_DIR}/config.xml" 2>/dev/null | while IFS= read -r fp; do
+                case "$fp" in
+                    /mnt/data|/mnt/data/*)
+                        [ -d "$fp" ] || continue
+                        chgrp -R korra "$fp" 2>/dev/null || true
+                        chmod -R g+rwX "$fp" 2>/dev/null || true
+                        ;;
+                esac
+            done
+            touch "${DATA_DIR}/.korra-group-ok" 2>/dev/null || true
+            chown korra:korra "${DATA_DIR}/.korra-group-ok" 2>/dev/null || true
+        fi
+        RUN_USER="korra:korra"
     fi
-    STCONFDIR="$CFG_DIR" \
-    STDATADIR="$DATA_DIR" \
-    STGUIAPIKEY="$API_KEY" \
-    STNODEFAULTFOLDER=1 \
-    STNOBROWSER=1 \
-    STNORESTART=1 \
-    STNOUPGRADE=1 \
-    GOMEMLIMIT="${MEM_LIMIT_MIB}MiB" \
-    GOGC=100 \
-    GOMAXPROCS="$CPU_PROCS" \
-    $IONICE_CMD nice -n "$NICE_LEVEL" "$BIN" serve \
-        --config="$CFG_DIR" \
-        --data="$DATA_DIR" \
-        --no-browser \
-        --no-restart \
-        --no-upgrade \
-        --gui-address="$API_ADDR" \
-        >>"$LOGFILE" 2>&1 &
-    echo $! > "$PIDFILE"
+    echo "[korra] Starting syncthing (user=${RUN_USER:-root}, GOMEMLIMIT=${MEM_LIMIT_MIB}MiB, GOMAXPROCS=${CPU_PROCS}, LAN_ONLY=${LAN_ONLY})..."
+    if [ -n "$RUN_USER" ]; then
+        STCONFDIR="$CFG_DIR" \
+        STDATADIR="$DATA_DIR" \
+        STGUIAPIKEY="$API_KEY" \
+        STNODEFAULTFOLDER=1 \
+        STNOBROWSER=1 \
+        STNORESTART=1 \
+        STNOUPGRADE=1 \
+        GOMEMLIMIT="${MEM_LIMIT_MIB}MiB" \
+        GOGC=100 \
+        GOMAXPROCS="$CPU_PROCS" \
+        start-stop-daemon -S -b -m -p "$PIDFILE" -c "$RUN_USER" -N "$NICE_LEVEL" -O "$LOGFILE" -x "$BIN" -- serve \
+            --config="$CFG_DIR" \
+            --data="$DATA_DIR" \
+            --no-browser \
+            --no-restart \
+            --no-upgrade \
+            --gui-address="$API_ADDR"
+    else
+        IONICE_CMD=""
+        if command -v ionice >/dev/null 2>&1; then
+            IONICE_CMD="ionice -c 3"
+        fi
+        STCONFDIR="$CFG_DIR" \
+        STDATADIR="$DATA_DIR" \
+        STGUIAPIKEY="$API_KEY" \
+        STNODEFAULTFOLDER=1 \
+        STNOBROWSER=1 \
+        STNORESTART=1 \
+        STNOUPGRADE=1 \
+        GOMEMLIMIT="${MEM_LIMIT_MIB}MiB" \
+        GOGC=100 \
+        GOMAXPROCS="$CPU_PROCS" \
+        $IONICE_CMD nice -n "$NICE_LEVEL" "$BIN" serve \
+            --config="$CFG_DIR" \
+            --data="$DATA_DIR" \
+            --no-browser \
+            --no-restart \
+            --no-upgrade \
+            --gui-address="$API_ADDR" \
+            >>"$LOGFILE" 2>&1 &
+        echo $! > "$PIDFILE"
+    fi
     (apply_tuning) >/dev/null 2>&1 &
+    [ -x /usr/sbin/korra-fw ] && /usr/sbin/korra-fw reload >/dev/null 2>&1 || true
     ;;
   stop)
     if [ -f "$PIDFILE" ]; then
@@ -204,6 +245,7 @@ case "$1" in
         [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
     fi
     rm -f "$PIDFILE"
+    [ -x /usr/sbin/korra-fw ] && /usr/sbin/korra-fw reload >/dev/null 2>&1 || true
     ;;
   restart)
     "$0" stop

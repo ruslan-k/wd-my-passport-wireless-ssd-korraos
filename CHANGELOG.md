@@ -2,6 +2,33 @@
 
 All notable changes to KorraOS are documented here.
 
+## [1.1.0] — 2026-12-14 (Security Hardening, Ed25519 Signed OTA, Default-Deny Firewall & Non-Root Isolation)
+
+### Security Hardening (Wave A & Wave B)
+- **32-bit ARMv7 Binary Media Parser Integer-Overflow Fixes:**
+  - Replaced addition-based bounds checks (`pos + len > max`, which wrap around `2^32` on 32-bit `size_t`) with subtraction-safe guards across JPEG EXIF (`src/korra-webd/korra_exif.h`), MP3 ID3v2.3 (read + tag rewrite), FLAC (`VORBIS_COMMENT` + `PICTURE`), OGG/OPUS, M4A/MP4 atoms (`korra_music.c`), and ZIP/EPUB central directory (`korra_books.c`).
+  - Added dedicated 32-bit adversarial parser regression harness (`tests/test_parsers_32bit.c`) verified in CI under both `ASan + UBSan` and 32-bit `arm-linux-gnueabihf-gcc` + `qemu-arm`.
+- **Ed25519 Signed OTA Verification (`korra-ota-verify` + `korra-ota` + Slot A `init.korra-selector`):**
+  - Added zero-dependency RFC 8032 Ed25519 + SHA-256 verifier (`src/korra-ota-verify`, ~20 KiB, verified against official RFC 8032 test vectors on host, ASan/UBSan, and ARMv7 QEMU) plus signing tool (`scripts/korra-ota-sign.py`).
+  - `korra-ota` now requires a valid Ed25519-signed `KORRAOS-OTA-V1` manifest (verifying signature, board ID `wd-korra-rtd1195`, exact size, and SHA-256), rejects special device/FIFO tar entries, serializes staging with a lock, and stages a static verifier so Slot A verifies signatures before formatting Slot B. Web UI System → OTA updated to attach `.manifest` files (`X-Korra-OTA-Manifest`).
+- **Default-Deny `iptables` Firewall (`korra-fw` + `S35korra-fw`):**
+  - Enabled `BR2_PACKAGE_IPTABLES=y` (leveraging Linux `3.10.24-rtk-nas` built-in `xt_state`, `xt_limit`, `ip_tables`), defaulting `INPUT` and `FORWARD` to `DROP`, with separate policies for AP (`br0`) vs upstream STA/LAN, automatic dynamic port gating for SSH/SMB/Soulseek/Syncthing, and Web UI controls (`GET`/`POST /api/system/firewall`).
+- **Non-Root Service Isolation (`korra:korra`, UID/GID 200):**
+  - Added dedicated unprivileged `korra` system user (`users_table.txt`), irreversible `--user korra` privilege drop (`setgroups` + `setgid` + `setuid` + re-escalation guard) in `korra-slskd` and `korra-debridd`, and `start-stop-daemon -c korra:korra` in `S67korra-syncthing`, with shared `korra` group permissions (`2775`, `force group = korra` in Samba).
+- **Scoped Revocable App Passwords (`WebDAV` / `OPDS`):**
+  - Added `GET /api/system/app-passwords`, `POST /api/system/app-passwords`, and `POST /api/system/app-passwords/revoke` backed by `0600` SHA-512 `crypt()` hashes in `/config/korraos/app_tokens.conf` (excluded from backups, instant cache invalidation on revoke). Scoped tokens (`opds`, `webdav`, `all`) never grant Admin UI access.
+- **Allowlist Config Backup & Fail-Closed Auth:**
+  - Replaced blacklist exclusions in `/api/system/backup` with a strict non-secret allowlist (fixes `network/wifi.conf` credential leak and permanently excludes `music/music.conf`, `app_tokens.conf`, `auth.hash`, and all private keys).
+  - Hardened `verify_password()` with `O_NOFOLLOW` and strict fail-closed handling on `EACCES`/`EIO`/post-initialization missing `auth.hash` (never reverts to `"korra"`), plus authenticated Web UI default-credential warning banner.
+- **HTTP/TLS Slowloris Deadlines, 503 Backpressure & Real WebDAV Locks:**
+  - Enforced 10s `CLOCK_MONOTONIC` absolute deadlines on HTTP header reads and GnuTLS handshakes; saturated streaming worker pools (`MAX_STREAM_WORKERS=8`, PID-tracked) return `503 Service Unavailable` (`Retry-After: 5`) instead of blocking the main event loop.
+  - Replaced stateless WebDAV `LOCK` stub (and `0x42` RNG fallback) with fail-closed RNG and a real 32-slot in-memory RFC 4918 lock table enforcing `423 Locked` on conflicting `LOCK`/`PUT`/`MKCOL`/`DELETE`/`MOVE`/`COPY` and `409 Conflict` on wrong `UNLOCK` tokens.
+  - Switched Soulseek UPnP auto-mapping default to OFF (`SLSK_UPNP=0`, opt-in).
+- **Buildroot ELF Hardening, Mount & Battery-Safety Tuning, and CI Hardening:**
+  - Enabled `BR2_SSP_STRONG=y` and `BR2_FORTIFY_SOURCE_2=y` on top of existing `PIE`, `Full RELRO`, and `NX`.
+  - Hardened `/mnt/data` mount (`nosuid,nodev,noexec,commit=15`), `/tmp` (`nosuid,nodev`), `/run` (`nosuid,nodev,noexec`), absolute `vm.dirty_background_bytes=8M` / `vm.dirty_bytes=24M`, and Samba bounds (`aio max threads=6`, `max smbd processes=8`).
+  - Expanded GitHub Actions CI with `ASan + UBSan` daemon runs, 32-bit ARMv7 QEMU parser & Ed25519 tests, `ShellCheck`, and official RFC 9106 / RFC 8439 ChaCha20 / Salsa20 / RFC 4231 HMAC-SHA256 / RFC 6238 TOTP / KDBX 4.0 HMAC-tamper test vectors.
+
 ## [1.0.13] — 2026-12-14 (Full 3-Wave Cortex-A7 Optimization, Thumb-2 + zlib-ng NEON, Incremental inotify Music & KDBX Worker)
 
 ### Performance & Toolchain (Waves 1–3)

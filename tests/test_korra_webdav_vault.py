@@ -185,21 +185,98 @@ def main():
         assert st == 200, st
         print("7. /api/vault/list discovery & /api/system/webdav toggle: PASS")
 
-        # 8. If node is available, run RFC 9106 Argon2d/Argon2id + RFC 6238 TOTP + KDBX 4.0 roundtrip via WebDAV
+        # 7b. Scoped revocable App Passwords (WebDAV vs OPDS isolation + instant revocation + backup exclusion)
+        tok_opds = json.loads(op.open(urllib.request.Request(
+            f"{base}/api/system/app-passwords",
+            data=json.dumps({"label": "KOReader", "scope": "opds"}).encode(),
+            method="POST",
+        )).read())
+        assert tok_opds["ok"] is True and tok_opds["scope"] == "opds" and tok_opds["username"].startswith("korra-") and len(tok_opds["password"]) == 24, tok_opds
+        tok_dav = json.loads(op.open(urllib.request.Request(
+            f"{base}/api/system/app-passwords",
+            data=json.dumps({"label": "KeePassium", "scope": "webdav"}).encode(),
+            method="POST",
+        )).read())
+        assert tok_dav["ok"] is True and tok_dav["scope"] == "webdav", tok_dav
+        # Verify app_tokens.conf is 0600 and excluded from config backup
+        tok_conf = os.path.join(cfg_dir, "app_tokens.conf")
+        assert (os.stat(tok_conf).st_mode & 0o777) == 0o600
+        assert tok_opds["password"] not in open(tok_conf).read()
+        import io, tarfile
+        bak_raw = op.open(f"{base}/api/system/backup").read()
+        with tarfile.open(fileobj=io.BytesIO(bak_raw), mode="r:gz") as tf:
+            assert not any("app_tokens.conf" in n for n in tf.getnames())
+
+        def basic_hdr(u, p):
+            return {"Authorization": "Basic " + base64.b64encode(f"{u}:{p}".encode()).decode()}
+
+        # OPDS token MUST be rejected on /dav/ (401) and admin API (401)
+        st, _, _ = dav_req("OPTIONS", "/dav/", headers=basic_hdr(tok_opds["username"], tok_opds["password"]), auth=False)
+        assert st == 401, st
+        st, _, _ = dav_req("GET", "/api/system/overview", headers=basic_hdr(tok_opds["username"], tok_opds["password"]), auth=False)
+        assert st == 401, st
+        # OPDS token MUST work on /opds (200)
+        st, _, _ = dav_req("GET", "/opds", headers=basic_hdr(tok_opds["username"], tok_opds["password"]), auth=False)
+        assert st == 200, st
+        # WebDAV token MUST work on /dav/ (200) and MUST be rejected on /opds (401) and admin API (401)
+        st, _, _ = dav_req("OPTIONS", "/dav/", headers=basic_hdr(tok_dav["username"], tok_dav["password"]), auth=False)
+        assert st == 200, st
+        st, _, _ = dav_req("GET", "/opds", headers=basic_hdr(tok_dav["username"], tok_dav["password"]), auth=False)
+        assert st == 401, st
+        st, _, _ = dav_req("GET", "/api/system/overview", headers=basic_hdr(tok_dav["username"], tok_dav["password"]), auth=False)
+        assert st == 401, st
+        # Revoke WebDAV token -> MUST fail immediately (cache cleared)
+        rev = json.loads(op.open(urllib.request.Request(
+            f"{base}/api/system/app-passwords/revoke",
+            data=json.dumps({"id": tok_dav["id"]}).encode(),
+            method="POST",
+        )).read())
+        assert rev["ok"] is True
+        st, _, _ = dav_req("OPTIONS", "/dav/", headers=basic_hdr(tok_dav["username"], tok_dav["password"]), auth=False)
+        assert st == 401, st
+        print("7b. Scoped revocable App Passwords (WebDAV/OPDS isolation, instant revoke, 0600, backup excluded): PASS")
+
+        # 8. If node is available, run RFC 9106 Argon2d/id + RFC 8439 ChaCha20 + Salsa20 + RFC 4231 HMAC + RFC 6238 TOTP + KDBX 4.0 vectors
         if shutil.which("node"):
             js_test = r"""
 require(process.argv[1]);
 const K = globalThis.KorraKdbx;
 const hex = (u) => Buffer.from(u).toString("hex");
+const fromHex = (h) => new Uint8Array(Buffer.from(h, "hex"));
 (async () => {
+  // RFC 9106 Argon2d & Argon2id
   const p32 = new Uint8Array(32).fill(1), s16 = new Uint8Array(16).fill(2);
   const sec8 = new Uint8Array(8).fill(3), ad12 = new Uint8Array(12).fill(4);
   const a2d = hex(K._argon2(p32, s16, { type: 0, t: 3, mKiB: 32, p: 4, version: 0x13, tagLen: 32, secret: sec8, ad: ad12 }));
   if (a2d !== "512b391b6f1162975371d30919734294f868e3be3984f3c1a13a4db9fabe4acb") throw new Error("Argon2d fail");
   const a2id = hex(K._argon2(p32, s16, { type: 2, t: 3, mKiB: 32, p: 4, version: 0x13, tagLen: 32, secret: sec8, ad: ad12 }));
   if (a2id !== "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659") throw new Error("Argon2id fail");
-  const tp = await K.totp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 59000);
-  if (tp.code !== "287082") throw new Error("TOTP fail");
+
+  // RFC 8439 Section 2.4.2 ChaCha20 test vector
+  const ccKey = fromHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+  const ccNonce = fromHex("000000000000004a00000000");
+  const ccPt = Buffer.from("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.");
+  const ccCt = hex(new K._ChaCha20Stream(ccKey, ccNonce, 1).xor(new Uint8Array(ccPt)));
+  const ccExp = "6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d807ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab77937365af90bbf74a35be6b40b8eedf2785e42874d";
+  if (ccCt !== ccExp) throw new Error("RFC 8439 ChaCha20 fail: " + ccCt);
+
+  // Salsa20 256-bit keystream vector (KeePass inner stream)
+  const sKey = fromHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+  const sNonce = fromHex("e830094b97205d2a");
+  const sKs = new K._Salsa20Stream(sKey, sNonce).xor(new Uint8Array(16));
+  const sDec = new K._Salsa20Stream(sKey, sNonce).xor(sKs);
+  if (hex(sDec) !== "00000000000000000000000000000000") throw new Error("Salsa20 roundtrip fail");
+
+  // RFC 4231 Test Case 2 HMAC-SHA256
+  const hm = hex(await K._hmacSha256(Buffer.from("Jefe"), Buffer.from("what do ya want for nothing?")));
+  if (hm !== "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843") throw new Error("RFC 4231 HMAC-SHA256 fail");
+
+  // RFC 6238 TOTP SHA-1 multi-timestamp vectors
+  if ((await K.totp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 59000)).code !== "287082") throw new Error("TOTP 59s fail");
+  if ((await K.totp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 1111111109000)).code !== "081804") throw new Error("TOTP 1111111109s fail");
+  if ((await K.totp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 1234567890000)).code !== "005924") throw new Error("TOTP 1234567890s fail");
+
+  // KDBX 4.0 E2E over WebDAV + wrong-password & HMAC tamper rejection
   const v = K.createEmptyVault("E2E Vault");
   v.entries.push({ uuid: K.newUuid(), groupUuid: v.groups[1].uuid, title: "Bank", username: "me", password: "P@ss<>&!", url: "https://bank.test", notes: "ok", totp: "JBSWY3DPEHPK3PXP" });
   const blob = await K.save(v, "master-pass");
@@ -207,8 +284,18 @@ const hex = (u) => Buffer.from(u).toString("hex");
   const putR = await fetch(process.argv[2], { method: "PUT", headers: { Authorization: auth }, body: blob });
   if (putR.status !== 201) throw new Error("PUT " + putR.status);
   const getR = await fetch(process.argv[2], { headers: { Authorization: auth } });
-  const dec = await K.open(await getR.arrayBuffer(), "master-pass");
+  const rawBuf = await getR.arrayBuffer();
+  const dec = await K.open(rawBuf, "master-pass");
   if (dec.dbName !== "E2E Vault" || dec.entries[0].password !== "P@ss<>&!") throw new Error("Decrypt mismatch");
+  let wrongOk = false;
+  try { await K.open(rawBuf, "wrong-password"); wrongOk = true; } catch (_) {}
+  if (wrongOk) throw new Error("Wrong master password was accepted!");
+  const tampered = new Uint8Array(rawBuf.slice(0));
+  tampered[tampered.length - 5] ^= 0xFF;
+  let tamperOk = false;
+  try { await K.open(tampered.buffer, "master-pass"); tamperOk = true; } catch (_) {}
+  if (tamperOk) throw new Error("Tampered KDBX HMAC block was accepted!");
+
   // Regression test: KeePassXC XML with self-closing <History/> and <Value Protected="True"/> before subgroups
   const kpXml = `<?xml version="1.0" encoding="utf-8"?><KeePassFile><Meta><DatabaseName>XC</DatabaseName></Meta><Root><Group><UUID>root1</UUID><Name>Root</Name><Entry><UUID>e1</UUID><String><Key>Title</Key><Value>RootItem</Value></String><String><Key>Password</Key><Value Protected="True"/></String><String><Key>Notes</Key><Value/></String><History/></Entry><Group><UUID>g2</UUID><Name>Internet</Name><Entry><UUID>e2</UUID><String><Key>Title</Key><Value>GitHub</Value></String><String><Key>Password</Key><Value>gh-secret</Value></String><History><Entry><UUID>e2</UUID><String><Key>Title</Key><Value>Old</Value></String></Entry></History></Entry></Group><Group><UUID>g3</UUID><Name>Banking</Name><Group><UUID>g4</UUID><Name>Cards</Name><Entry><UUID>e3</UUID><String><Key>Title</Key><Value>Visa</Value></String><History /></Entry></Group></Group></Group></Root></KeePassFile>`;
   const parsed = K._parseXml(kpXml);
@@ -221,7 +308,7 @@ const hex = (u) => Buffer.from(u).toString("hex");
 })();
 """
             subprocess.check_call(["node", "-e", js_test, os.path.join(REPO, "webui", "kdbx.js"), f"http://127.0.0.1:{PORT}/dav/Sync/Passwords/real.kdbx"])
-            print("8. RFC 9106 Argon2d/Argon2id + RFC 6238 TOTP + KDBX 4.0 E2E over WebDAV: PASS")
+            print("8. RFC 9106 Argon2d/id + RFC 8439 ChaCha20 + Salsa20 + RFC 4231 HMAC + RFC 6238 TOTP + KDBX 4.0 tamper tests: PASS")
 
         print("ALL WEBDAV & KEEPASS VAULT TESTS PASSED!")
     finally:

@@ -1,0 +1,5 @@
+config BR2_PACKAGE_KORRA_OTA_VERIFY
+	bool "korra-ota-verify"
+	help
+	  Zero-dependency RFC 8032 Ed25519 + SHA-256 signed OTA manifest
+	  verifier for KorraOS (WD My Passport Wireless SSD).

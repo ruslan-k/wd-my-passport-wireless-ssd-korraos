@@ -1530,19 +1530,53 @@
               <span id="pw-msg" class="muted"></span>
             </div>
           </form>
+          <div class="card">
+            <div class="card-h" data-i18n="fw_title">Firewall (iptables Default-Deny)</div>
+            <p class="muted" data-i18n="fw_hint">Blocks all unexpected inbound ports. Local AP (br0) stays accessible; control upstream STA/LAN exposure below.</p>
+            <div id="fw-detail" class="kv">Loading...</div>
+            <form id="fw-form" style="margin-top:8px">
+              <label class="row"><input id="fw-en" type="checkbox" checked> <span data-i18n="fw_en_lbl">Enable Default-Deny Firewall</span></label>
+              <label class="row"><input id="fw-sta-http" type="checkbox" checked> <span data-i18n="fw_sta_http_lbl">Allow HTTP (80) on STA/LAN</span></label>
+              <label class="row"><input id="fw-sta-https" type="checkbox" checked> <span data-i18n="fw_sta_https_lbl">Allow HTTPS (443) on STA/LAN</span></label>
+              <label class="row"><input id="fw-sta-ssh" type="checkbox" checked> <span data-i18n="fw_sta_ssh_lbl">Allow SSH (22) on STA/LAN</span></label>
+              <label class="row"><input id="fw-sta-smb" type="checkbox" checked> <span data-i18n="fw_sta_smb_lbl">Allow SMB (445) on STA/LAN</span></label>
+              <div class="actions">
+                <button type="submit" class="btn primary sm" data-i18n="btn_apply">Apply</button>
+                <span id="fw-msg" class="muted"></span>
+              </div>
+            </form>
+          </div>
+          <div class="card">
+            <div class="card-h" data-i18n="apw_title">App Passwords (WebDAV &amp; OPDS)</div>
+            <p class="muted" data-i18n="apw_hint">Scoped, revocable credentials for e-readers (OPDS) and WebDAV apps — never grant Admin UI access.</p>
+            <form id="apw-form" style="margin-top:8px">
+              <div class="actions" style="gap:8px;flex-wrap:wrap">
+                <input id="apw-label" type="text" placeholder="KOReader / KeePassium" style="flex:1;min-width:140px">
+                <select id="apw-scope" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+                  <option value="opds">OPDS (Books RO)</option>
+                  <option value="webdav">WebDAV (/dav/)</option>
+                  <option value="all">WebDAV + OPDS</option>
+                </select>
+                <button type="submit" class="btn primary sm" data-i18n="apw_create">Create</button>
+              </div>
+            </form>
+            <div id="apw-created" class="hidden" style="margin-top:8px;padding:8px 10px;border:1px solid var(--accent);border-radius:8px;font-family:monospace;font-size:12.5px"></div>
+            <div id="apw-list" class="kv" style="margin-top:8px"></div>
+          </div>
         </div>
       </div>
 
       <div id="sys-pane-ota" class="subpanel">
         <div class="card card-narrow">
           <div class="card-h" data-i18n="ota_title">Backup &amp; Firmware Update (OTA)</div>
-          <p class="muted" data-i18n="ota_hint">Download /config/korraos backup or stage a verified rootfs.tar.gz for transactional Slot-B update.</p>
+          <p class="muted" data-i18n="ota_hint">Download secret-free config backup or stage an Ed25519-signed rootfs.tar.gz for transactional Slot-B update.</p>
           <div class="actions">
             <a href="/api/system/backup" class="btn sm" data-i18n="btn_backup">Download Config Backup (.tar.gz)</a>
           </div>
           <form id="ota-form">
             <label class="field"><span data-i18n="ota_file">Firmware Image (rootfs.tar.gz)</span><input id="ota-file" type="file" accept=".gz,.tar.gz" required></label>
-            <label class="field"><span data-i18n="ota_sha">Expected SHA-256 (optional)</span><input id="ota-sha" type="text" placeholder="64-hex SHA-256 checksum"></label>
+            <label class="field"><span data-i18n="ota_manifest">Signed Manifest (.manifest, Ed25519)</span><input id="ota-manifest" type="file" accept=".manifest,.txt"></label>
+            <label class="field"><span data-i18n="ota_sha">Expected SHA-256 (optional fallback)</span><input id="ota-sha" type="text" placeholder="64-hex SHA-256 checksum"></label>
             <div id="ota-prog" class="bar hidden"><div id="ota-prog-fill" class="fill accent"></div></div>
             <div class="actions">
               <button type="submit" class="btn primary sm" data-i18n="btn_ota_stage">Upload &amp; Stage OTA</button>

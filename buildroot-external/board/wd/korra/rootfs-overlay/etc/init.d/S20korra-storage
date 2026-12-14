@@ -68,6 +68,13 @@ case "$1" in
         # + nosuid,nodev,noexec on user data; TRIM is performed periodically/on-demand rather than continuous discard.
         mount -t ext4 -o noatime,nodiratime,nosuid,nodev,noexec,commit=15 "$DEV" "$DATA_MNT" || \
             echo "[korra] WARN: ext4 mount failed on ${DEV}"
+        if mountpoint -q "$DATA_MNT" && grep -q '^korra:' /etc/group 2>/dev/null; then
+            for d in Downloads Downloads/Debrid Downloads/Soulseek Music Books Audiobooks Videos .korraos; do
+                [ -d "${DATA_MNT}/${d}" ] || continue
+                chgrp korra "${DATA_MNT}/${d}" 2>/dev/null || true
+                chmod 2775 "${DATA_MNT}/${d}" 2>/dev/null || true
+            done
+        fi
         ;;
       exfat)
         # Fallback read-write only if vendor ufsd is present (loaded lazily on demand)

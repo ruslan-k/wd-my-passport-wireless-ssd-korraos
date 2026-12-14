@@ -1209,5 +1209,5 @@
     return runKdbxWorker({ op: 'save', vault, password, keyFileBytes }, () => saveDirect(vault, password, keyFileBytes));
   }
 
-  root.KorraKdbx = { open, save, createEmptyVault, newUuid, totp, generatePassword, _argon2: argon2, _blake2b: blake2b, _parseXml: parseKdbxXml, _decryptXmlProtected: decryptXmlProtected };
+  root.KorraKdbx = { open, save, createEmptyVault, newUuid, totp, generatePassword, _argon2: argon2, _blake2b: blake2b, _ChaCha20Stream: ChaCha20Stream, _Salsa20Stream: Salsa20Stream, _hmacSha256: hmacSha256, _parseXml: parseKdbxXml, _decryptXmlProtected: decryptXmlProtected };
 })(typeof window !== 'undefined' ? window : globalThis);

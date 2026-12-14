@@ -17,8 +17,10 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -2923,9 +2925,32 @@ static int run_cli_cmd(const char *sock_path, const char *cmd) {
     return 0;
 }
 
+static bool drop_privileges(const char *user, const char *sock_path) {
+    if (!user || !user[0]) return true;
+    struct passwd *pw = getpwnam(user);
+    if (!pw) {
+        fprintf(stderr, "[korra-debridd] ERROR: unknown --user '%s'\n", user);
+        return false;
+    }
+    if (sock_path && sock_path[0]) {
+        (void)chown(sock_path, pw->pw_uid, pw->pw_gid);
+        (void)chmod(sock_path, 0660);
+    }
+    if (setgroups(0, NULL) != 0 || setgid(pw->pw_gid) != 0 || setuid(pw->pw_uid) != 0) {
+        perror("drop_privileges");
+        return false;
+    }
+    if (pw->pw_uid != 0 && setuid(0) == 0) {
+        fprintf(stderr, "[korra-debridd] ERROR: privilege drop was not irreversible\n");
+        return false;
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     cfg_defaults();
     const char *cli_cmd = NULL;
+    const char *drop_user = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--config") == 0 && i + 1 < argc)
             snprintf(g_cfg.cfg_path, sizeof(g_cfg.cfg_path), "%s", argv[++i]);
@@ -2933,6 +2958,8 @@ int main(int argc, char **argv) {
             snprintf(g_cfg.sock_path, sizeof(g_cfg.sock_path), "%s", argv[++i]);
         else if (strcmp(argv[i], "--api-base") == 0 && i + 1 < argc)
             snprintf(g_cfg.api_override, sizeof(g_cfg.api_override), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--user") == 0 && i + 1 < argc)
+            drop_user = argv[++i];
         else if (strcmp(argv[i], "--cmd") == 0 && i + 1 < argc)
             cli_cmd = argv[++i];
     }
@@ -2946,14 +2973,18 @@ int main(int argc, char **argv) {
     sigaction(SIGHUP, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
-    /* Lazy GnuTLS CA bundle init inside conn_open() saves ~2-3 MiB RSS when Debrid is unused */
-    cfg_load();
-
     g_ctrl_fd = open_ctrl_sock(g_cfg.sock_path);
     if (g_ctrl_fd < 0) {
         perror("open_ctrl_sock");
         return 1;
     }
+    if (!drop_privileges(drop_user, g_cfg.sock_path)) {
+        close(g_ctrl_fd);
+        return 1;
+    }
+
+    /* Lazy GnuTLS CA bundle init inside conn_open() saves ~2-3 MiB RSS when Debrid is unused */
+    cfg_load();
 
     pthread_attr_t attr;
     pthread_attr_init(&attr);

@@ -22,11 +22,13 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <linux/falloc.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -3176,9 +3178,32 @@ static int run_cli_cmd(const char *sock_path, const char *cmd) {
 
 /* ---- Main Event Loop ---- */
 
+static bool drop_privileges(const char *user, const char *sock_path) {
+    if (!user || !user[0]) return true;
+    struct passwd *pw = getpwnam(user);
+    if (!pw) {
+        fprintf(stderr, "[korra-slskd] ERROR: unknown --user '%s'\n", user);
+        return false;
+    }
+    if (sock_path && sock_path[0]) {
+        (void)chown(sock_path, pw->pw_uid, pw->pw_gid);
+        (void)chmod(sock_path, 0660);
+    }
+    if (setgroups(0, NULL) != 0 || setgid(pw->pw_gid) != 0 || setuid(pw->pw_uid) != 0) {
+        perror("drop_privileges");
+        return false;
+    }
+    if (pw->pw_uid != 0 && setuid(0) == 0) {
+        fprintf(stderr, "[korra-slskd] ERROR: privilege drop was not irreversible\n");
+        return false;
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     cfg_defaults();
     const char *cli_cmd = NULL;
+    const char *drop_user = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--config") == 0 && i + 1 < argc)
             snprintf(g_cfg.cfg_path, sizeof(g_cfg.cfg_path), "%s", argv[++i]);
@@ -3186,10 +3211,23 @@ int main(int argc, char **argv) {
             snprintf(g_cfg.sock_path, sizeof(g_cfg.sock_path), "%s", argv[++i]);
         else if (strcmp(argv[i], "--hwd-state") == 0 && i + 1 < argc)
             snprintf(g_cfg.hwd_state, sizeof(g_cfg.hwd_state), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--user") == 0 && i + 1 < argc)
+            drop_user = argv[++i];
         else if (strcmp(argv[i], "--cmd") == 0 && i + 1 < argc)
             cli_cmd = argv[++i];
     }
     if (cli_cmd) return run_cli_cmd(g_cfg.sock_path, cli_cmd);
+
+    g_ctrl_fd = open_ctrl_socket(g_cfg.sock_path);
+    if (g_ctrl_fd < 0) {
+        perror("open_ctrl_socket");
+        return 1;
+    }
+    if (!drop_privileges(drop_user, g_cfg.sock_path)) {
+        close(g_ctrl_fd);
+        return 1;
+    }
+
     cfg_load();
     wishlist_load();
 
@@ -3217,11 +3255,6 @@ int main(int argc, char **argv) {
                  g_idx.dir_count, g_idx.file_count, (unsigned long long)g_idx.total_bytes);
     }
 
-    g_ctrl_fd = open_ctrl_socket(g_cfg.sock_path);
-    if (g_ctrl_fd < 0) {
-        perror("open_ctrl_socket");
-        return 1;
-    }
     open_listen_port();
     if (g_cfg.enabled) srv_try_connect();
 

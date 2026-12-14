@@ -65,6 +65,7 @@ apply_cfg() {
             "$INIT_SCRIPT" stop >/dev/null 2>&1 || true
         fi
     fi
+    [ -x /usr/sbin/korra-fw ] && /usr/sbin/korra-fw reload >/dev/null 2>&1 || true
 }
 
 print_status() {

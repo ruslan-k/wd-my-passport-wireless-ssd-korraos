@@ -1,0 +1,200 @@
+#!/bin/sh
+# korra-fw — Default-deny iptables firewall for KorraOS (Linux 3.10.24 compatible).
+# Uses -m state (xt_state) and -m limit (xt_limit), both built into 3.10.24-rtk-nas.
+# Separate policies for local AP (br0) vs upstream STA/LAN interfaces.
+set -eu
+
+CFG_DIR="${KORRA_CFG_DIR:-/config/korraos}"
+FW_CONF="${CFG_DIR}/firewall.conf"
+
+FW_ENABLED=1
+FW_STA_ALLOW_HTTP=1
+FW_STA_ALLOW_HTTPS=1
+FW_STA_ALLOW_SSH=1
+FW_STA_ALLOW_SMB=1
+
+load_cfg() {
+    if [ -f "$FW_CONF" ]; then
+        while IFS='=' read -r k v; do
+            case "$k" in
+                FW_ENABLED)         FW_ENABLED="$v" ;;
+                FW_STA_ALLOW_HTTP)  FW_STA_ALLOW_HTTP="$v" ;;
+                FW_STA_ALLOW_HTTPS) FW_STA_ALLOW_HTTPS="$v" ;;
+                FW_STA_ALLOW_SSH)   FW_STA_ALLOW_SSH="$v" ;;
+                FW_STA_ALLOW_SMB)   FW_STA_ALLOW_SMB="$v" ;;
+            esac
+        done < "$FW_CONF"
+    fi
+    [ "$FW_ENABLED" = "0" ]         || FW_ENABLED=1
+    [ "$FW_STA_ALLOW_HTTP" = "0" ]  || FW_STA_ALLOW_HTTP=1
+    [ "$FW_STA_ALLOW_HTTPS" = "0" ] || FW_STA_ALLOW_HTTPS=1
+    [ "$FW_STA_ALLOW_SSH" = "0" ]   || FW_STA_ALLOW_SSH=1
+    [ "$FW_STA_ALLOW_SMB" = "0" ]   || FW_STA_ALLOW_SMB=1
+}
+
+save_cfg() {
+    mkdir -p "$CFG_DIR"
+    chmod 0700 "$CFG_DIR"
+    umask 077
+    cat > "${FW_CONF}.tmp" <<EOF
+FW_ENABLED=${FW_ENABLED}
+FW_STA_ALLOW_HTTP=${FW_STA_ALLOW_HTTP}
+FW_STA_ALLOW_HTTPS=${FW_STA_ALLOW_HTTPS}
+FW_STA_ALLOW_SSH=${FW_STA_ALLOW_SSH}
+FW_STA_ALLOW_SMB=${FW_STA_ALLOW_SMB}
+EOF
+    chmod 0600 "${FW_CONF}.tmp"
+    mv -f "${FW_CONF}.tmp" "$FW_CONF"
+    sync
+}
+
+read_kv() {
+    file="$1"; key="$2"; def="$3"
+    [ -f "$file" ] || { printf '%s' "$def"; return 0; }
+    val="$(awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); gsub(/['\''"\r]/, ""); print; exit }' "$file" 2>/dev/null || true)"
+    [ -n "$val" ] && printf '%s' "$val" || printf '%s' "$def"
+}
+
+has_iptables() {
+    command -v iptables >/dev/null 2>&1 && [ -r /proc/net/ip_tables_names ]
+}
+
+flush_accept() {
+    has_iptables || return 0
+    iptables -P INPUT ACCEPT 2>/dev/null || true
+    iptables -P FORWARD DROP 2>/dev/null || true
+    iptables -P OUTPUT ACCEPT 2>/dev/null || true
+    iptables -F INPUT 2>/dev/null || true
+    iptables -F FORWARD 2>/dev/null || true
+}
+
+apply_rules() {
+    load_cfg
+    if ! has_iptables; then
+        return 0
+    fi
+    if [ "$FW_ENABLED" = "0" ]; then
+        flush_accept
+        return 0
+    fi
+
+    # Detect enabled services so only active ports are exposed
+    ssh_en="$(read_kv "${CFG_DIR}/ssh/ssh.conf" SSH_ENABLED 1)"
+    smb_en="$(read_kv "${CFG_DIR}/services.conf" ENABLE_SMB 1)"
+    slsk_en="$(read_kv "${CFG_DIR}/slsk/slsk.conf" SLSK_ENABLED 0)"
+    slsk_port="$(read_kv "${CFG_DIR}/slsk/slsk.conf" SLSK_LISTEN_PORT 50300)"
+    sync_en="$(read_kv "${CFG_DIR}/syncthing/korra.conf" ENABLED 0)"
+
+    # Build atomically: keep INPUT ACCEPT during rebuild so SSH/Web sessions never drop mid-reload
+    iptables -P INPUT ACCEPT
+    iptables -P OUTPUT ACCEPT
+    iptables -P FORWARD DROP
+    iptables -F INPUT
+    iptables -F FORWARD
+
+    # 1. Loopback & already-established stateful sessions
+    iptables -A INPUT -i lo -j ACCEPT
+    iptables -A INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
+    iptables -A INPUT -m state --state INVALID -j DROP
+
+    # 2. Rate-limited ICMP echo (ping)
+    iptables -A INPUT -p icmp --icmp-type echo-request -m limit --limit 10/sec --limit-burst 20 -j ACCEPT
+
+    # 3. Local Wi-Fi AP bridge (br0): DHCP, DNS, mDNS, Web UI, and active admin/file services
+    iptables -A INPUT -i br0 -p udp --dport 67:68 -j ACCEPT
+    iptables -A INPUT -i br0 -p udp --dport 53 -j ACCEPT
+    iptables -A INPUT -i br0 -p tcp --dport 53 -j ACCEPT
+    iptables -A INPUT -i br0 -p udp --dport 5353 -j ACCEPT
+    iptables -A INPUT -i br0 -p tcp --dport 80 -j ACCEPT
+    iptables -A INPUT -i br0 -p tcp --dport 443 -j ACCEPT
+    [ "$ssh_en" != "0" ] && iptables -A INPUT -i br0 -p tcp --dport 22 -j ACCEPT
+    [ "$smb_en" != "0" ] && iptables -A INPUT -i br0 -p tcp --dport 445 -j ACCEPT
+
+    # 4. Upstream STA / LAN interfaces (everything other than lo and br0)
+    iptables -A INPUT ! -i br0 -p udp --dport 5353 -j ACCEPT
+    [ "$FW_STA_ALLOW_HTTP" != "0" ]  && iptables -A INPUT ! -i br0 -p tcp --dport 80 -j ACCEPT
+    [ "$FW_STA_ALLOW_HTTPS" != "0" ] && iptables -A INPUT ! -i br0 -p tcp --dport 443 -j ACCEPT
+    if [ "$ssh_en" != "0" ] && [ "$FW_STA_ALLOW_SSH" != "0" ]; then
+        iptables -A INPUT ! -i br0 -p tcp --dport 22 -j ACCEPT
+    fi
+    if [ "$smb_en" != "0" ] && [ "$FW_STA_ALLOW_SMB" != "0" ]; then
+        iptables -A INPUT ! -i br0 -p tcp --dport 445 -j ACCEPT
+    fi
+
+    # 5. Optional P2P listeners (ONLY opened when the corresponding daemon is enabled)
+    if [ "$slsk_en" = "1" ]; then
+        case "$slsk_port" in
+            *[!0-9]*|"") ;;
+            *)
+                if [ "$slsk_port" -ge 1024 ] && [ "$slsk_port" -le 65535 ]; then
+                    iptables -A INPUT -p tcp --dport "$slsk_port" -j ACCEPT
+                fi
+                ;;
+        esac
+    fi
+    if [ "$sync_en" = "1" ]; then
+        iptables -A INPUT -p tcp --dport 22000 -j ACCEPT
+        iptables -A INPUT -p udp --dport 22000 -j ACCEPT
+        iptables -A INPUT -p udp --dport 21027 -j ACCEPT
+    fi
+
+    # 6. Default deny all other inbound packets
+    iptables -P INPUT DROP
+}
+
+cmd_status() {
+    load_cfg
+    avail=false
+    active=false
+    rules=0
+    policy="UNKNOWN"
+    if has_iptables; then
+        avail=true
+        policy="$(iptables -S INPUT 2>/dev/null | awk '$1=="-P" && $2=="INPUT"{print $3; exit}')"
+        [ -n "$policy" ] || policy="ACCEPT"
+        rules="$(iptables -S INPUT 2>/dev/null | grep -c '^-A INPUT ' || true)"
+        [ "$policy" = "DROP" ] && active=true
+    fi
+    printf '{"ok":true,"available":%s,"enabled":%s,"active":%s,"policy":"%s","rules":%s,"sta_allow_http":%s,"sta_allow_https":%s,"sta_allow_ssh":%s,"sta_allow_smb":%s}\n' \
+        "$avail" \
+        "$([ "$FW_ENABLED" = "1" ] && echo true || echo false)" \
+        "$active" "$policy" "${rules:-0}" \
+        "$([ "$FW_STA_ALLOW_HTTP" = "1" ] && echo true || echo false)" \
+        "$([ "$FW_STA_ALLOW_HTTPS" = "1" ] && echo true || echo false)" \
+        "$([ "$FW_STA_ALLOW_SSH" = "1" ] && echo true || echo false)" \
+        "$([ "$FW_STA_ALLOW_SMB" = "1" ] && echo true || echo false)"
+}
+
+case "${1:-status}" in
+    apply|start|reload)
+        apply_rules
+        ;;
+    stop|disable)
+        flush_accept
+        ;;
+    status)
+        cmd_status
+        ;;
+    set)
+        load_cfg
+        shift
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                enabled=0|enabled=1)         FW_ENABLED="${1#*=}" ;;
+                sta_http=0|sta_http=1)       FW_STA_ALLOW_HTTP="${1#*=}" ;;
+                sta_https=0|sta_https=1)     FW_STA_ALLOW_HTTPS="${1#*=}" ;;
+                sta_ssh=0|sta_ssh=1)         FW_STA_ALLOW_SSH="${1#*=}" ;;
+                sta_smb=0|sta_smb=1)         FW_STA_ALLOW_SMB="${1#*=}" ;;
+                *) echo "ERROR: unknown parameter '$1'" >&2; exit 2 ;;
+            esac
+            shift
+        done
+        save_cfg
+        apply_rules
+        cmd_status
+        ;;
+    *)
+        echo "Usage: $0 {apply|reload|stop|status|set enabled=0|1 sta_http=0|1 sta_https=0|1 sta_ssh=0|1 sta_smb=0|1}" >&2
+        exit 2
+        ;;
+esac

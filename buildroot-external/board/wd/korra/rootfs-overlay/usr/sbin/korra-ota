@@ -1,42 +1,87 @@
 #!/bin/sh
-# korra-ota — Stage a verified KorraOS rootfs.tar.gz OTA update for next reboot.
-# Applied transactionally by Slot A /sbin/init.korra-selector while Slot B (/dev/sdd2)
-# is unmounted, preserving vendor .ko modules, /config, /mnt/data, and stock Slot A.
+# korra-ota — Stage a cryptographically verified (Ed25519 + SHA-256) KorraOS rootfs.tar.gz
+# OTA update for next reboot. Applied transactionally by Slot A /sbin/init.korra-selector
+# while Slot B (/dev/sdd2) is unmounted, preserving vendor .ko modules, /config, /mnt/data,
+# and stock Slot A.
 set -eu
 
-IMG="${1:-}"
-WANT_SHA="${2:-}"
-OTA_DIR="/config/korraos/ota"
+ALLOW_UNSIGNED=0
+if [ "${1:-}" = "--allow-unsigned" ]; then
+    ALLOW_UNSIGNED=1
+    shift
+fi
 
-if [ -z "$IMG" ] || [ -z "$WANT_SHA" ]; then
-    echo "Usage: $0 <rootfs.tar.gz> <expected_sha256>" >&2
+IMG="${1:-}"
+ARG2="${2:-}"
+OTA_DIR="/config/korraos/ota"
+LOCK_DIR="/run/korra-ota.lock"
+VERIFIER="/usr/sbin/korra-ota-verify"
+STATIC_VERIFIER="/usr/sbin/korra-ota-verify-static"
+
+if [ -z "$IMG" ] || [ -z "$ARG2" ]; then
+    echo "Usage: $0 <rootfs.tar.gz> <signed.manifest>" >&2
+    echo "       $0 --allow-unsigned <rootfs.tar.gz> <expected_sha256>" >&2
     exit 2
 fi
 [ -f "$IMG" ] || { echo "ERROR: file not found: $IMG" >&2; exit 1; }
 
-# 1. Verify SHA-256 before staging
-GOT_SHA="$(sha256sum "$IMG" | awk '{print $1}')"
-if [ "$GOT_SHA" != "$WANT_SHA" ]; then
-    echo "ERROR: SHA-256 mismatch (expected=${WANT_SHA}, got=${GOT_SHA})" >&2
+# Serialize OTA staging so concurrent uploads cannot race
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    echo "ERROR: another OTA operation is already in progress" >&2
     exit 1
 fi
-
-# 2. Verify tarball integrity, reject path traversal / absolute paths, and require ./sbin/init
 TAR_LIST="/run/korra-ota-list.$$"
-trap 'rm -f "$TAR_LIST"' EXIT
-if ! gzip -dc "$IMG" 2>/dev/null | tar -tf - > "$TAR_LIST" 2>/dev/null; then
+TAR_VERB="/run/korra-ota-verb.$$"
+trap 'rm -f "$TAR_LIST" "$TAR_VERB"; rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
+
+MANIFEST=""
+WANT_SHA=""
+
+if [ "$ALLOW_UNSIGNED" = "0" ]; then
+    MANIFEST="$ARG2"
+    [ -f "$MANIFEST" ] || { echo "ERROR: signed manifest not found: $MANIFEST" >&2; exit 1; }
+    [ -x "$VERIFIER" ] || { echo "ERROR: Ed25519 verifier missing: $VERIFIER" >&2; exit 1; }
+    # 1. Verify Ed25519 signature, board ID, exact file size, and SHA-256 BEFORE touching tar or flash
+    VOUT="$("$VERIFIER" "$IMG" "$MANIFEST")" || {
+        echo "ERROR: Ed25519 manifest verification failed" >&2
+        exit 1
+    }
+    WANT_SHA="$(printf '%s\n' "$VOUT" | sed -n 's/.*sha256=\([0-9a-f]\{64\}\).*/\1/p')"
+    if [ -z "$WANT_SHA" ]; then
+        echo "ERROR: failed to extract verified sha256 from verifier output" >&2
+        exit 1
+    fi
+else
+    WANT_SHA="$ARG2"
+    GOT_SHA="$(sha256sum "$IMG" | awk '{print $1}')"
+    if [ "$GOT_SHA" != "$WANT_SHA" ]; then
+        echo "ERROR: SHA-256 mismatch (expected=${WANT_SHA}, got=${GOT_SHA})" >&2
+        exit 1
+    fi
+fi
+
+# 2. Verify tarball integrity, reject path traversal / absolute paths / device nodes / FIFOs, and require ./sbin/init
+if ! gzip -dc "$IMG" 2>/dev/null | tar -tvf - > "$TAR_VERB" 2>/dev/null; then
     echo "ERROR: corrupt or invalid gzip tarball" >&2
+    exit 1
+fi
+if ! gzip -dc "$IMG" 2>/dev/null | tar -tf - > "$TAR_LIST" 2>/dev/null; then
+    echo "ERROR: failed to list tarball paths" >&2
     exit 1
 fi
 if grep -qE '^/|(^|/)\.\.(/|$)' "$TAR_LIST"; then
     echo "ERROR: unsafe path traversal or absolute path in tarball" >&2
     exit 1
 fi
-if ! grep -q "^\./sbin/init$" "$TAR_LIST"; then
+if grep -qE '^[bcp]' "$TAR_VERB"; then
+    echo "ERROR: forbidden special device/FIFO entry in tarball" >&2
+    exit 1
+fi
+if ! grep -q '^\./sbin/init$' "$TAR_LIST"; then
     echo "ERROR: invalid KorraOS image (missing ./sbin/init)" >&2
     exit 1
 fi
-rm -f "$TAR_LIST"
+rm -f "$TAR_LIST" "$TAR_VERB"
 
 # 3. Verify free space on /config (need image size + 20 MiB headroom)
 mountpoint -q /config 2>/dev/null || { echo "ERROR: /config is not mounted" >&2; exit 1; }
@@ -56,9 +101,21 @@ cp "$IMG" "${OTA_DIR}/rootfs.tar.gz.tmp"
 chmod 0600 "${OTA_DIR}/rootfs.tar.gz.tmp"
 echo "${WANT_SHA}  ${OTA_DIR}/rootfs.tar.gz" > "${OTA_DIR}/rootfs.tar.gz.sha256.tmp"
 chmod 0600 "${OTA_DIR}/rootfs.tar.gz.sha256.tmp"
+if [ -n "$MANIFEST" ]; then
+    cp "$MANIFEST" "${OTA_DIR}/rootfs.tar.gz.manifest.tmp"
+    chmod 0600 "${OTA_DIR}/rootfs.tar.gz.manifest.tmp"
+    mv "${OTA_DIR}/rootfs.tar.gz.manifest.tmp" "${OTA_DIR}/rootfs.tar.gz.manifest"
+    if [ -x "$STATIC_VERIFIER" ]; then
+        cp "$STATIC_VERIFIER" "${OTA_DIR}/korra-ota-verify.tmp"
+        chmod 0700 "${OTA_DIR}/korra-ota-verify.tmp"
+        mv "${OTA_DIR}/korra-ota-verify.tmp" "${OTA_DIR}/korra-ota-verify"
+    fi
+else
+    rm -f "${OTA_DIR}/rootfs.tar.gz.manifest"
+fi
 mv "${OTA_DIR}/rootfs.tar.gz.tmp" "${OTA_DIR}/rootfs.tar.gz"
 mv "${OTA_DIR}/rootfs.tar.gz.sha256.tmp" "${OTA_DIR}/rootfs.tar.gz.sha256"
 touch /config/korraos/ota-pending
 chmod 0600 /config/korraos/ota-pending
 sync
-echo "[korra-ota] Staged ${WANT_SHA} (${IMG_KB} KiB). Reboot to apply transactionally."
+echo "[korra-ota] Staged verified ${WANT_SHA} (${IMG_KB} KiB, signed=$([ -n "$MANIFEST" ] && echo yes || echo no)). Reboot to apply transactionally."

@@ -14,9 +14,25 @@ case "$1" in
     mkdir -p /run /config/korraos/debrid
     chmod 0700 /config/korraos/debrid
     [ -x /usr/sbin/korra-timesync ] && (/usr/sbin/korra-timesync --wait >/dev/null 2>&1 &)
-    umask 022
-    echo "[korra] Starting korra-debridd..."
-    korra-debridd --config "$CFG" --sock "$SOCK" >/tmp/korra-debridd.log 2>&1 &
+    umask 002
+    USER_ARG=""
+    if id korra >/dev/null 2>&1; then
+        chown -R korra:korra /config/korraos/debrid 2>/dev/null || true
+        if mountpoint -q /mnt/data 2>/dev/null; then
+            mkdir -p /mnt/data/Downloads/Debrid /mnt/data/Downloads/Debrid/.incomplete /mnt/data/.korraos/debrid 2>/dev/null || true
+            for d in /mnt/data/Downloads /mnt/data/Downloads/Debrid /mnt/data/Downloads/Debrid/.incomplete \
+                     /mnt/data/Music /mnt/data/Books /mnt/data/Audiobooks /mnt/data/Videos /mnt/data/.korraos /mnt/data/.korraos/debrid; do
+                [ -d "$d" ] || continue
+                chgrp korra "$d" 2>/dev/null || true
+                chmod 2775 "$d" 2>/dev/null || true
+            done
+            chown -R korra:korra /mnt/data/.korraos/debrid /mnt/data/Downloads/Debrid/.incomplete 2>/dev/null || true
+        fi
+        USER_ARG="--user korra"
+    fi
+    echo "[korra] Starting korra-debridd (${USER_ARG:-root})..."
+    # shellcheck disable=SC2086
+    korra-debridd --config "$CFG" --sock "$SOCK" $USER_ARG >/tmp/korra-debridd.log 2>&1 &
     echo $! > "$PIDFILE"
     ;;
   stop)

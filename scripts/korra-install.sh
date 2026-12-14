@@ -189,9 +189,23 @@ if [ -b /dev/sdb1 ] && mount -t ext4 /dev/sdb1 /mnt/korra_cfg 2>/dev/null; then
     if [ -f /mnt/korra_cfg/korraos/ota-pending ] && [ -f /mnt/korra_cfg/korraos/ota/rootfs.tar.gz ] && [ -b /dev/sdd2 ]; then
         OTA_TAR="/mnt/korra_cfg/korraos/ota/rootfs.tar.gz"
         OTA_SHA_F="/mnt/korra_cfg/korraos/ota/rootfs.tar.gz.sha256"
+        OTA_MAN="/mnt/korra_cfg/korraos/ota/rootfs.tar.gz.manifest"
+        OTA_VER=""
+        if [ -x /sbin/korra-ota-verify ]; then OTA_VER="/sbin/korra-ota-verify";
+        elif [ -x /mnt/korra_cfg/korraos/ota/korra-ota-verify ]; then OTA_VER="/mnt/korra_cfg/korraos/ota/korra-ota-verify"; fi
+        SIG_OK=1
+        if [ -f "$OTA_MAN" ] && [ -n "$OTA_VER" ]; then
+            if ! "$OTA_VER" "$OTA_TAR" "$OTA_MAN" >/dev/null 2>&1; then
+                echo "[korra-boot] OTA Ed25519 signature verification FAILED -> rejecting OTA!"
+                SIG_OK=0
+            fi
+        elif [ -f /mnt/korra_cfg/korraos/ota-require-sig ]; then
+            echo "[korra-boot] OTA missing required signature or verifier -> rejecting OTA!"
+            SIG_OK=0
+        fi
         WANT_SHA="$(awk '{print $1}' "$OTA_SHA_F" 2>/dev/null || true)"
         GOT_SHA="$(sha256sum "$OTA_TAR" 2>/dev/null | awk '{print $1}' || true)"
-        if [ -n "$WANT_SHA" ] && [ "$WANT_SHA" = "$GOT_SHA" ]; then
+        if [ "$SIG_OK" = "1" ] && [ -n "$WANT_SHA" ] && [ "$WANT_SHA" = "$GOT_SHA" ]; then
             echo "[korra-boot] Applying verified OTA update to /dev/sdd2..."
             mount -t tmpfs tmpfs /tmp 2>/dev/null || true
             mkdir -p /tmp/vmods
