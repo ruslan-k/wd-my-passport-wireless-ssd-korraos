@@ -18,8 +18,15 @@ case "$1" in
             echo "[korra] WARN: failed to mount ${CFG_DEV} on ${CFG_MNT}"
     fi
     if mountpoint -q "$CFG_MNT"; then
-        mkdir -p "${CFG_DIR}/dropbear" "${CFG_DIR}/ssh" "${CFG_DIR}/network" "${CFG_DIR}/samba" "${CFG_DIR}/ota" "${CFG_DIR}/tls" "${CFG_DIR}/slsk"
-        chmod 0700 "${CFG_DIR}" "${CFG_DIR}/dropbear" "${CFG_DIR}/ssh" "${CFG_DIR}/network" "${CFG_DIR}/samba" "${CFG_DIR}/ota" "${CFG_DIR}/tls" "${CFG_DIR}/slsk"
+        mkdir -p "${CFG_DIR}/dropbear" "${CFG_DIR}/ssh" "${CFG_DIR}/network" "${CFG_DIR}/samba" "${CFG_DIR}/ota" "${CFG_DIR}/tls" "${CFG_DIR}/slsk" "${CFG_DIR}/debrid" "${CFG_DIR}/syncthing"
+        chmod 0700 "${CFG_DIR}" "${CFG_DIR}/dropbear" "${CFG_DIR}/ssh" "${CFG_DIR}/network" "${CFG_DIR}/samba" "${CFG_DIR}/ota" "${CFG_DIR}/tls" "${CFG_DIR}/slsk" "${CFG_DIR}/debrid" "${CFG_DIR}/syncthing"
+        # Allow unprivileged 'korra' group traverse-only (--x, no directory listing) on /config/korraos
+        # so non-root korra-slskd, korra-debridd & syncthing can reach their own 0700 korra:korra subdirs
+        # while auth.hash, wifi.conf, tls/, dropbear/, samba/ remain strictly 0600/0700 root:root.
+        if grep -q '^korra:' /etc/group 2>/dev/null; then
+            chgrp korra "${CFG_DIR}" 2>/dev/null || true
+            chmod 0710 "${CFG_DIR}" 2>/dev/null || true
+        fi
         # Detect non-graceful previous shutdown (marker removed only on graceful stop)
         if [ -f "${CFG_DIR}/unclean-shutdown" ]; then
             echo "[korra] WARN: previous shutdown was NOT graceful; flagging automatic filesystem check"

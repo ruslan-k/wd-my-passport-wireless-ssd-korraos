@@ -159,12 +159,19 @@ case "$1" in
     if id korra >/dev/null 2>&1; then
         chown -R korra:korra "$CFG_DIR" "$DATA_DIR" 2>/dev/null || true
         chown korra:korra "$LOGFILE" 2>/dev/null || true
-        # One-shot ensure synced folder roots are group-writable by korra so Syncthing runs non-root cleanly
-        if [ -f "${CFG_DIR}/config.xml" ] && [ ! -f "${DATA_DIR}/.korra-group-ok" ]; then
+        # Ensure synced folder roots (and their ancestor dirs under /mnt/data) are accessible by korra
+        if [ -f "${CFG_DIR}/config.xml" ] && { [ ! -f "${DATA_DIR}/.korra-group-ok" ] || [ "${CFG_DIR}/config.xml" -nt "${DATA_DIR}/.korra-group-ok" ]; }; then
             sed -n 's/.*path="\([^"]*\)".*/\1/p' "${CFG_DIR}/config.xml" 2>/dev/null | while IFS= read -r fp; do
                 case "$fp" in
                     /mnt/data|/mnt/data/*)
                         [ -d "$fp" ] || continue
+                        # Ensure all ancestor dirs between /mnt/data and $fp are traversable by korra
+                        anc="$(dirname "$fp")"
+                        while [ "$anc" != "/mnt/data" ] && [ "$anc" != "/" ]; do
+                            chgrp korra "$anc" 2>/dev/null || true
+                            chmod g+rx "$anc" 2>/dev/null || true
+                            anc="$(dirname "$anc")"
+                        done
                         chgrp -R korra "$fp" 2>/dev/null || true
                         chmod -R g+rwX "$fp" 2>/dev/null || true
                         ;;
