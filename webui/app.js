@@ -462,6 +462,7 @@
   let fmPreviewIdx = -1;
   let fmEditorPath = null;
   let fmSearchTimer = null;
+  let fmActiveVidSave = null;
 
   const FM_IMG_EXT = /\.(jpe?g|png|gif|webp|avif|bmp)$/i;
   const FM_VID_EXT = /\.(mp4|m4v|mkv|webm|mov|ogv|3gp|3g2|avi|m?2?ts|mpe?g)$/i;
@@ -633,6 +634,10 @@
   }
 
   function closeFmModal() {
+    if (fmActiveVidSave) {
+      try { fmActiveVidSave(true, false); } catch (_) {}
+      fmActiveVidSave = null;
+    }
     const body = $('fm-m-body');
     const media = body && body.querySelector('video, audio');
     if (media) { try { media.pause(); media.src = ''; } catch (_) {} }
@@ -642,6 +647,12 @@
     fmPreviewList = [];
     fmPreviewIdx = -1;
   }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && fmActiveVidSave) { try { fmActiveVidSave(true, true); } catch (_) {} }
+  });
+  window.addEventListener('pagehide', () => {
+    if (fmActiveVidSave) { try { fmActiveVidSave(true, true); } catch (_) {} }
+  });
 
   async function showFmInfo(it) {
     $('fm-m-title').textContent = `${fmIcon(it)} ${it.name}`;
@@ -728,13 +739,89 @@
       img.alt = e.name;
       body.appendChild(img);
     } else if (isVid) {
+      if (fmActiveVidSave) { try { fmActiveVidSave(true, false); } catch (_) {} fmActiveVidSave = null; }
       const v = document.createElement('video');
       v.controls = true; v.autoplay = true; v.playsInline = true; v.preload = 'metadata';
-      v.src = rawUrl;
+      const vPath = String(e.path || '').replace(/^\/+/, '');
+      let vPendingSeek = null;
+      let vLastSave = 0;
+      let vMetaReady = false;
+      const fmtVidT = (s) => {
+        s = Math.max(0, Math.floor(s || 0));
+        const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+        return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}` : `${m}:${String(sec).padStart(2, '0')}`;
+      };
+      const saveVidPos = (immediate, useKeepalive, forceZero) => {
+        if (!vPath || (!forceZero && vPendingSeek !== null)) return;
+        const now = Date.now();
+        if (!immediate && now - vLastSave < 5000) return;
+        const cur = forceZero ? 0 : (isFinite(v.currentTime) ? v.currentTime : 0);
+        const dur = isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+        if (!forceZero && !vMetaReady && cur <= 0) return;
+        const pos = (dur > 60 && cur >= dur - 5) ? 0 : Math.round(cur * 100) / 100;
+        vLastSave = now;
+        try {
+          const map = JSON.parse(localStorage.getItem('korra_vid_pos') || '{}');
+          if (pos > 0.5) map[vPath] = { pos, dur: Math.round(dur * 100) / 100 };
+          else delete map[vPath];
+          localStorage.setItem('korra_vid_pos', JSON.stringify(map));
+        } catch (_) {}
+        const bodyStr = JSON.stringify({ path: vPath, pos, dur: Math.round(dur * 100) / 100 });
+        if (useKeepalive) {
+          try { fetch('/api/files/video-state', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: bodyStr, keepalive: true }).catch(() => {}); } catch (_) {}
+        } else {
+          api('/api/files/video-state', { method: 'POST', body: bodyStr }).catch(() => {});
+        }
+      };
+      fmActiveVidSave = (imm, ka) => saveVidPos(imm, ka, false);
+
+      const applyPendingSeek = () => {
+        if (vPendingSeek === null || !vMetaReady) return;
+        const dur = isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+        const target = dur > 5 ? Math.min(vPendingSeek, dur - 2) : vPendingSeek;
+        vPendingSeek = null;
+        if (target > 3) {
+          try { v.currentTime = target; } catch (_) {}
+          const msgEl = $('fm-m-msg');
+          msgEl.textContent = `${tr('Resumed at', 'Продолжено с')} ${fmtVidT(target)} `;
+          const rst = document.createElement('button');
+          rst.type = 'button';
+          rst.className = 'btn ghost sm';
+          rst.style.marginLeft = '6px';
+          rst.textContent = tr('↺ From start', '↺ Сначала');
+          rst.onclick = () => {
+            v.currentTime = 0;
+            saveVidPos(true, false, true);
+            msgEl.textContent = '';
+          };
+          msgEl.appendChild(rst);
+        }
+      };
+      v.addEventListener('loadedmetadata', () => { vMetaReady = true; applyPendingSeek(); });
+      v.addEventListener('timeupdate', () => { if (!v.paused) saveVidPos(false, false, false); });
+      v.addEventListener('pause', () => saveVidPos(true, false, false));
+      v.addEventListener('seeked', () => saveVidPos(true, false, false));
+      v.addEventListener('ended', () => saveVidPos(true, false, true));
       v.onerror = () => {
+        fmActiveVidSave = null;
         body.innerHTML = `<div class="muted">${tr('Browser cannot play this video container or codec directly. Use Download or an external player (VLC/mpv).', 'Браузер не поддерживает контейнер или кодек этого видео. Нажмите Скачать или откройте через VLC/mpv.')}</div>`;
       };
+      v.src = rawUrl;
       body.appendChild(v);
+
+      api(`/api/files/video-state?path=${encodeURIComponent(vPath)}`).then((st) => {
+        let savedPos = (st && st.ok && Number(st.pos) > 3) ? Number(st.pos) : 0;
+        if (!savedPos) {
+          try {
+            const map = JSON.parse(localStorage.getItem('korra_vid_pos') || '{}');
+            if (map[vPath] && Number(map[vPath].pos) > 3) savedPos = Number(map[vPath].pos);
+          } catch (_) {}
+        }
+        if (savedPos > 3 && body.contains(v)) {
+          vPendingSeek = savedPos;
+          applyPendingSeek();
+        }
+      }).catch(() => {});
     } else if (isAud) {
       const a = document.createElement('audio');
       a.controls = true; a.autoplay = true; a.preload = 'metadata';

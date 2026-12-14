@@ -526,6 +526,43 @@ def main():
         assert r_spng.read() == small_png
         print("14c2. EXIF JPEG thumbnail extractor (/api/files/thumb) + 304 + 204: PASS")
 
+        # 14c3. Video playback progress (/api/files/video-state) stored in .korraos/video, never in video dir
+        vdir = os.path.join(tmpd, "data", "Videos")
+        os.makedirs(vdir, exist_ok=True)
+        with open(os.path.join(vdir, "ep01.mkv"), "wb") as f:
+            f.write(b"\x1a\x45\xdf\xa3" + b"\x00" * 64)
+        try:
+            urllib.request.urlopen(f"{base}/api/files/video-state?path=Videos/ep01.mkv")
+            raise AssertionError("Expected 401 on unauth video-state")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401
+        try:
+            op2.open(f"{base}/api/files/video-state?path=../etc/passwd")
+            raise AssertionError("Expected 400 on traversal video-state")
+        except urllib.error.HTTPError as e:
+            assert e.code == 400
+        vs0 = json.loads(op2.open(f"{base}/api/files/video-state?path=Videos/ep01.mkv").read())
+        assert vs0["ok"] is True and vs0["pos"] == 0, vs0
+        op2.open(urllib.request.Request(
+            f"{base}/api/files/video-state",
+            data=json.dumps({"path": "/Videos/ep01.mkv", "pos": 412.5, "dur": 1440.0}).encode(),
+            method="POST",
+        )).read()
+        vs1 = json.loads(op2.open(f"{base}/api/files/video-state?path=Videos/ep01.mkv").read())
+        assert vs1["ok"] is True and abs(vs1["pos"] - 412.5) < 1e-2 and abs(vs1["dur"] - 1440.0) < 1e-2, vs1
+        assert os.listdir(vdir) == ["ep01.mkv"], os.listdir(vdir)
+        vst_file = os.path.join(tmpd, "data", ".korraos", "video", "state.conf")
+        assert os.path.exists(vst_file) and (os.stat(vst_file).st_mode & 0o777) == 0o600
+        # Reset to 0 removes entry
+        op2.open(urllib.request.Request(
+            f"{base}/api/files/video-state",
+            data=json.dumps({"path": "Videos/ep01.mkv", "pos": 0, "dur": 1440.0}).encode(),
+            method="POST",
+        )).read()
+        vs2 = json.loads(op2.open(f"{base}/api/files/video-state?path=Videos/ep01.mkv").read())
+        assert vs2["ok"] is True and vs2["pos"] == 0, vs2
+        print("14c3. Video playback resume (/api/files/video-state in .korraos/video, 0 files in Videos/): PASS")
+
         # 14d. Oversized JSON (413), NUL-byte URL (400/403), and Logout
         try:
             op2.open(urllib.request.Request(f"{base}/api/files/mkdir", data=b"A" * 9000, method="POST"))

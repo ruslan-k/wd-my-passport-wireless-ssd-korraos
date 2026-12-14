@@ -6307,6 +6307,170 @@ static void handle_audiobooks_delete(int fd, const char *body) {
     send_json(fd, 200, "OK", "{\"ok\":true}");
 }
 
+/* ---- Video Playback Progress (/api/files/video-state, stored in .korraos/video/state.conf) ---- */
+
+#define VID_MAX_STATE 256
+
+typedef struct {
+    char   path[768];
+    double pos;
+    double dur;
+    long   updated;
+} vid_prog_t;
+
+static bool vid_norm_rel(const char *in, char *out, size_t osz) {
+    if (!in || !in[0]) return false;
+    while (*in == '/') in++;
+    if (!in[0]) return false;
+    if (strstr(in, "..") != NULL) return false;
+    size_t n = strlen(in);
+    if (n >= osz || n > 760) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (c < 0x20 || c == 0x7f || c == '\\' || c == '\t') return false;
+    }
+    memcpy(out, in, n + 1);
+    return true;
+}
+
+static size_t vid_state_load(vid_prog_t *arr, size_t maxn) {
+    char path[600];
+    snprintf(path, sizeof(path), "%.480s/.korraos/video/state.conf", g_data_root);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    size_t cnt = 0;
+    char line[1024];
+    while (cnt < maxn && fgets(line, sizeof(line), f)) {
+        size_t n = strlen(line);
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+        if (strncmp(line, "VID\t", 4) != 0) continue;
+        char *p = line + 4;
+        char *f1 = strchr(p, '\t'); if (!f1) continue; *f1++ = '\0';
+        char *f2 = strchr(f1, '\t'); if (!f2) continue; *f2++ = '\0';
+        char *f3 = strchr(f2, '\t'); if (!f3) continue; *f3++ = '\0';
+        if (!p[0]) continue;
+        vid_prog_t *vp = &arr[cnt++];
+        memset(vp, 0, sizeof(*vp));
+        snprintf(vp->path, sizeof(vp->path), "%.767s", p);
+        vp->pos = strtod(f1, NULL);
+        vp->dur = strtod(f2, NULL);
+        vp->updated = strtol(f3, NULL, 10);
+        if (vp->pos < 0) vp->pos = 0;
+        if (vp->dur < 0) vp->dur = 0;
+    }
+    fclose(f);
+    return cnt;
+}
+
+static bool vid_state_save(const vid_prog_t *arr, size_t cnt) {
+    char dir[540], tmp[620], fin[600];
+    snprintf(dir, sizeof(dir), "%.480s/.korraos/video", g_data_root);
+    mkdir_p_simple(dir, 0700);
+    snprintf(tmp, sizeof(tmp), "%s/state.conf.tmp.%d", dir, (int)getpid());
+    snprintf(fin, sizeof(fin), "%s/state.conf", dir);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    FILE *f = fdopen(fd, "w");
+    if (!f) { close(fd); unlink(tmp); return false; }
+    for (size_t i = 0; i < cnt; i++) {
+        fprintf(f, "VID\t%s\t%.2f\t%.2f\t%ld\n",
+                arr[i].path, arr[i].pos, arr[i].dur, arr[i].updated);
+    }
+    int ferr = ferror(f);
+    if (fflush(f) != 0) ferr = 1;
+    (void)fsync(fileno(f));
+    if (fclose(f) != 0) ferr = 1;
+    if (ferr || rename(tmp, fin) != 0) { unlink(tmp); return false; }
+    chmod(fin, 0600);
+    return true;
+}
+
+static void handle_files_video_state_get(int fd, const char *qs) {
+    char raw_p[800] = "", rel[768] = "";
+    if (!query_param(qs, "path", raw_p, sizeof(raw_p)) || !vid_norm_rel(raw_p, rel, sizeof(rel))) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+    vid_prog_t *arr = malloc(VID_MAX_STATE * sizeof(*arr));
+    if (!arr) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"oom\"}"); return; }
+    size_t cnt = vid_state_load(arr, VID_MAX_STATE);
+    double pos = 0.0, dur = 0.0;
+    long upd = 0;
+    for (size_t i = 0; i < cnt; i++) {
+        if (strcmp(arr[i].path, rel) == 0) {
+            pos = arr[i].pos;
+            dur = arr[i].dur;
+            upd = arr[i].updated;
+            break;
+        }
+    }
+    free(arr);
+    char ep[1600], out[2048];
+    json_escape(rel, ep, sizeof(ep));
+    snprintf(out, sizeof(out),
+             "{\"ok\":true,\"path\":\"%s\",\"pos\":%.2f,\"dur\":%.2f,\"updated\":%ld}",
+             ep, pos, dur, upd);
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_files_video_state_post(int fd, const char *body) {
+    char raw_p[800] = "", rel[768] = "";
+    if (!json_get_str(body, "path", raw_p, sizeof(raw_p)) || !vid_norm_rel(raw_p, rel, sizeof(rel))) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+    double pos = 0.0, dur = 0.0;
+    (void)ab_json_get_double(body, "pos", &pos);
+    (void)ab_json_get_double(body, "dur", &dur);
+    if (pos < 0.0) pos = 0.0;
+    if (pos > 360000.0) pos = 360000.0;
+    if (dur < 0.0) dur = 0.0;
+    if (dur > 360000.0) dur = 360000.0;
+
+    vid_prog_t *arr = malloc(VID_MAX_STATE * sizeof(*arr));
+    if (!arr) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"oom\"}"); return; }
+    size_t cnt = vid_state_load(arr, VID_MAX_STATE);
+
+    size_t slot = cnt;
+    for (size_t i = 0; i < cnt; i++) {
+        if (strcmp(arr[i].path, rel) == 0) { slot = i; break; }
+    }
+    if (pos <= 0.5) {
+        /* Position reset / finished: remove entry cleanly */
+        if (slot < cnt) {
+            for (size_t j = slot + 1; j < cnt; j++) arr[j - 1] = arr[j];
+            cnt--;
+        }
+    } else {
+        if (slot == cnt) {
+            if (cnt < VID_MAX_STATE) {
+                slot = cnt++;
+            } else {
+                slot = 0;
+                for (size_t i = 1; i < cnt; i++) {
+                    if (arr[i].updated < arr[slot].updated) slot = i;
+                }
+            }
+        }
+        memset(&arr[slot], 0, sizeof(arr[slot]));
+        snprintf(arr[slot].path, sizeof(arr[slot].path), "%s", rel);
+        arr[slot].pos = pos;
+        arr[slot].dur = dur;
+        arr[slot].updated = (long)time(NULL);
+    }
+
+    bool ok = vid_state_save(arr, cnt);
+    free(arr);
+    if (!ok) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
+        return;
+    }
+    char ep[1600], out[2048];
+    json_escape(rel, ep, sizeof(ep));
+    snprintf(out, sizeof(out), "{\"ok\":true,\"path\":\"%s\",\"pos\":%.2f,\"dur\":%.2f}", ep, pos, dur);
+    send_json(fd, 200, "OK", out);
+}
+
 /* ---- KeePass Vault Discovery (/api/vault/list) & RFC 4918 WebDAV (/dav/...) ---- */
 
 static void dav_make_etag(const struct stat *st, char *out, size_t osz) {
@@ -8037,6 +8201,10 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_files_raw(cfd, qs, hdrs);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/files/thumb") == 0) {
         handle_files_thumb(cfd, qs, hdrs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/files/video-state") == 0) {
+        handle_files_video_state_get(cfd, qs);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/files/video-state") == 0) {
+        handle_files_video_state_post(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/files/download") == 0) {
         handle_files_download(cfd, qs);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/files/mkdir") == 0) {
