@@ -2,6 +2,38 @@
 
 All notable changes to KorraOS are documented here.
 
+## [1.0.13] — 2026-12-14 (Full 3-Wave Cortex-A7 Optimization, Thumb-2 + zlib-ng NEON, Incremental inotify Music & KDBX Worker)
+
+### Performance & Toolchain (Waves 1–3)
+- **ARMv7 `Thumb-2` + `-flto=auto` + `zlib-ng` (NEONv1/FMA):**
+  - Rebuilt entire Buildroot toolchain & rootfs in `Thumb-2` (`BR2_ARM_INSTRUCTIONS_THUMB2=y`) and enabled `-flto=auto` across all 6 `korra-*` daemons, shrinking daemon code size by **31–44%** (`korra-webd` `338 → 233 KB`, `dropbear` `488 → 297 KB`, `rootfs.tar.gz` `38.32 → 36.98 MiB`) for higher Cortex-A7 32 KiB L1i cache hit rates.
+  - Replaced scalar `libzlib` with drop-in NEON-accelerated **`zlib-ng 2.1.6`** (`BR2_PACKAGE_ZLIB_NG=y`): live Cortex-A7 benchmarks jumped **`+82%`** on `deflate -1` (`9.6 → 17.5 MiB/s`), **`+65%`** on `deflate -6`, and **`+50%`** on `inflate` (`40.7 → 61.2 MiB/s`).
+  - Removed unused `wireless_tools`, skipped loading unused `squashfs.ko` (`S05korra-modules`), and remounted `/` with `noatime,nodiratime,commit=60` (`S10korra-config`).
+- **Kernel, Networking, SSH, Samba & SSD Tuning (Wave 1):**
+  - Tuned `ondemand` CPUfreq `sampling_rate` from `1.5s` to **`50 ms`** (`S99korra-ready`).
+  - Disabled `BR2_PACKAGE_DROPBEAR_SMALL` (full-speed `libtomcrypt`/`libtommath`) and raised Dropbear window `-W 262144` (`+25%` live SSH throughput under load).
+  - Tuned `sysctl.conf` & `korra-zram`: `vm.page-cluster=0`, ZRAM-only `swappiness=60`, `netdev_budget=600`, `tcp_slow_start_after_idle=0`, `tcp_tw_reuse=1`.
+  - Tuned Samba 4 (`strict sync=no`, `store dos attributes=no`, `ea support=no`, `getwd cache=yes`, `kernel oplocks=no`, `aio max threads=16`).
+  - Added weekly battery/fsck-safe SSD `fstrim` (`korra-trim`, Sunday 04:00) and adaptive Wi-Fi Power Save (`korra-hwd` + `korra-net`: PS OFF on USB power, ON on battery).
+  - Upgraded `debrid_http.c`: removed 1 MiB `SO_RCVBUF` cap, added `fallocate(FALLOC_FL_KEEP_SIZE)`, 256 KiB write coalescing, and 8 MiB sliding `sync_file_range` + `POSIX_FADV_DONTNEED`.
+- **Zero-Idle Daemons, RAM Gzip, mmap Indexes & Sendfile (Wave 2):**
+  - `korra-webd`: build-time minified + `gzip -9` RAM-cached static UI (`89.3 KB` cold 3-file HTTPS load), dynamic API `gzip` (`>= 1 KiB`), keyed SHA-256 Basic Auth cache (60s TTL), `sendfile()` HTTP + 128 KiB HTTPS + `DONTNEED` + fork-offload (`MAX_STREAM_WORKERS=6`), `fstatat`/`d_type` walks, direct C `/api/import/status`, `SIGCHLD` self-pipe (**0.0 Hz idle**), and cached read-only `mmap` for `books.idx` & `music.idx` (with sorted O(log N) track lookup).
+  - `S67korra-syncthing` + `korra_syncthing.c`: `GOGC=100`, `caseSensitiveFS: true`, `weakHashThresholdPct: 101`, `16 MiB`/`8 MiB` request/puller budgets, TCP-only in `LAN_ONLY=1`, cached worker PID, and loopback HTTP/1.1 Keep-Alive proxy.
+  - `korra-debridd`: `pthread_cond_wait` + `poll(-1)`, lazy GnuTLS init + 8-slot TLS session cache, `AI_ADDRCONFIG`, reusable poll scratch buffer, fixed `DEBRID_PAUSE_ON_BATTERY`.
+  - `korra-hwd`, `korra-mdnsd`, `korra-slskd`, `korra-net`, `korra-import`: `0.0 Hz` idle (`NETLINK_ROUTE`, self-pipe SIGTERM wake in `korra-slskd`, `sendfile` + `fallocate` + `mmap` `shares.idx`, zero-fork carrier check, single-pass `tee | sha256sum` SD/USB import).
+
+### Added & Fixed (Web UI, Music & Passwords)
+- **Incremental `inotify` Music Scanner:** `korra_music_scan_build()` now `mmap`-reuses unchanged tracks by `(id, size, mtime)` via `fstatat()` without re-opening untouched audio files, paired with a zero-idle `inotify` auto-watcher on `Music` and `Downloads/Soulseek` (2s debounce, 2048-dir cap + fallback).
+- **Music Tag Editor & Renamer UX:**
+  - Auto-persists `Rename Files & Folders by Tags` templates (`dir_fmt`/`file_fmt`) to both `/config/korraos/music/music.conf` and `localStorage`, and persists the `All / Music / Downloads/Soulseek` filter dropdown across reloads.
+  - Added SSRF-hardened `GET /api/music/cover-proxy` (strict music CDN allowlist + magic-byte JPEG/PNG/WebP verification + fork-offload) so album covers display cleanly in **Online Metadata Lookup** without relaxing `CSP: img-src 'self' data:`, plus a live `76×76` cover preview with dimensions in **Tag Editor**.
+- **EXIF JPEG Thumbnails & Web UI Optimizations:**
+  - Added `GET /api/files/thumb` (parses EXIF APP1 IFD1 thumbnail from first 128 KiB with `ETag`/`304` and `204` fallback) for fast **Files Grid View**, plus in-place selection toggling, `DocumentFragment` rendering, `content-visibility: auto`, visibility-aware pollers, idle backoff, TOTP 30s step caching, and QR SVG caching.
+  - Build-time `minify-webui.py` minifier (`-17%` raw JS/CSS/HTML before `gzip -9`).
+- **KeePass Vault (`kdbx.js`):**
+  - Offloaded Argon2 `open()`/`save()` to a CSP `'self'`-compliant `new Worker('/kdbx.js')` (terminated immediately after use to zero-linger Argon2 buffers).
+  - Fixed XML parsing of self-closing `<History/>` and `<Value Protected="True"/>` tags emitted by KeePassXC / KeePass 2 so all groups and nested subgroups appear reliably.
+
 ## [1.0.12] — 2026-12-13 (Syncthing P2P Sync, Zero-Knowledge KeePass Vault, RFC 4918 WebDAV & UI Overhaul)
 
 ### Added
