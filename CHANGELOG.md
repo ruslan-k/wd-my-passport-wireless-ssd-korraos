@@ -35,6 +35,8 @@ All notable changes to KorraOS are documented here.
 - **KeePass Vault (`kdbx.js`):**
   - Offloaded Argon2 `open()`/`save()` to a CSP `'self'`-compliant `new Worker('/kdbx.js')` (terminated immediately after use to zero-linger Argon2 buffers).
   - Fixed XML parsing of self-closing `<History/>` and `<Value Protected="True"/>` tags emitted by KeePassXC / KeePass 2 so all groups and nested subgroups appear reliably.
+- **Midnight Commander (`mc 4.8.33`) & SSH UTF-8 Locale:**
+  - Switched `mc` from `ncurses` to native **`S-Lang 2.3.3`** (`BR2_PACKAGE_SLANG=y`), generated glibc **`C.UTF-8`** locale (`BR2_GENERATE_LOCALE="C.UTF-8"`), and hardened `/etc/profile.d/korra-mc.sh` with automatic unknown-`TERM` fallback to `xterm-256color` — fixing `RRRRR` bottom borders, SGR-1006 mouse artifacts, and Cyrillic filenames in SSH/MC.
 
 ## [1.0.12] — 2026-12-13 (Syncthing P2P Sync, Zero-Knowledge KeePass Vault, RFC 4918 WebDAV & UI Overhaul)
 
