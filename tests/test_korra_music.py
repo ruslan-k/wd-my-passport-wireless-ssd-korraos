@@ -701,7 +701,55 @@ def main():
             assert not any("music" in m for m in members), f"music.conf leaked into backup: {members}"
         print("  [PASS] T7: Security (0600 music.conf, excluded from backup, no token leak)")
 
-        print("ALL MUSIC PLAYER TESTS PASSED (7/7)!")
+        # T8: Zero-idle inotify auto-rescan + incremental index update on external create/delete
+        auto_dir = os.path.join(slsk_dir, "AutoWatchAlbum")
+        os.makedirs(auto_dir, exist_ok=True)
+        auto_mp3 = os.path.join(auto_dir, "01 - AutoDetected.mp3")
+        make_mp3(auto_mp3, "AutoDetected", "Watcher Band", "Watch Album", "2026", 1)
+        found_auto = False
+        for _ in range(30):
+            time.sleep(0.25)
+            st, _, raw = req(web_port, "GET", "/api/music/tracks?q=AutoDetected")
+            if st == 200 and json.loads(raw)["total"] == 1:
+                found_auto = True
+                break
+        assert found_auto, "inotify failed to auto-index newly added track in Downloads/Soulseek"
+
+        # Now delete directly from filesystem (simulating SMB/SSH/File Manager) -> auto-removed
+        os.unlink(auto_mp3)
+        removed_auto = False
+        for _ in range(30):
+            time.sleep(0.25)
+            st, _, raw = req(web_port, "GET", "/api/music/tracks?q=AutoDetected")
+            if st == 200 and json.loads(raw)["total"] == 0:
+                removed_auto = True
+                break
+        assert removed_auto, "inotify failed to auto-remove deleted track from index"
+        # Existing unchanged tracks must remain intact (incremental cache hit)
+        st, _, raw = req(web_port, "GET", "/api/music/tracks?q=Xtal")
+        assert st == 200 and json.loads(raw)["total"] == 1
+
+        # T8b: Rename format auto-persistence & CSP-safe /api/music/cover-proxy (+ SSRF guard)
+        st, _, raw = req(web_port, "POST", "/api/music/rename", {
+            "id": moved["id"],
+            "dir_fmt": "{artist}/{album}",
+            "file_fmt": "{track} - {title}",
+            "preview": 1,
+        })
+        assert st == 200
+        st, _, raw = req(web_port, "GET", "/api/music/status")
+        st_json = json.loads(raw)
+        assert st_json["dir_fmt"] == "{artist}/{album}" and st_json["file_fmt"] == "{track} - {title}", st_json
+
+        cov_q = urllib.parse.quote(f"http://127.0.0.1:{mock_port}/cover.jpg", safe="")
+        st, hdrs, cbody = req(web_port, "GET", f"/api/music/cover-proxy?url={cov_q}")
+        assert st == 200 and "image/jpeg" in hdrs.get("content-type", "") and cbody.startswith(b"\xff\xd8\xff"), (st, hdrs)
+        ssrf_q = urllib.parse.quote("http://169.254.169.254/latest/meta-data/", safe="")
+        st, _, _ = req(web_port, "GET", f"/api/music/cover-proxy?url={ssrf_q}")
+        assert st == 403, f"Expected 403 SSRF block, got {st}"
+        print("  [PASS] T8: inotify auto-rescan, incremental cache, rename format persistence & cover-proxy")
+
+        print("ALL MUSIC PLAYER TESTS PASSED (8/8)!")
     finally:
         if proc:
             proc.terminate()

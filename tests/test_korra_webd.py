@@ -469,6 +469,63 @@ def main():
             assert e.code == 400, e.code
         print("14c. Soulseek API config 0600, password hidden, backup excluded & path guard: PASS")
 
+        # 14c2. EXIF JPEG thumbnail extractor (/api/files/thumb) + ETag/304 + 204 fallback
+        import struct
+        fake_thumb = b"\xff\xd8\xff\xe0" + (b"\x42" * 506) + b"\xff\xd9"
+        # Minimal little-endian TIFF inside EXIF APP1:
+        # 0..7: "II" + 42 + IFD0 offset (8)
+        # 8..25: IFD0 (1 entry: 12B) + next IFD1 offset (26)
+        # 26..55: IFD1 (2 entries: 0x0201 offset=56, 0x0202 len=len(fake_thumb)) + next=0
+        # 56..: fake_thumb
+        tiff = bytearray()
+        tiff += b"II" + struct.pack("<HI", 42, 8)
+        tiff += struct.pack("<H", 1) + struct.pack("<HHII", 0x0112, 3, 1, 1) + struct.pack("<I", 26)
+        tiff += struct.pack("<H", 2)
+        tiff += struct.pack("<HHII", 0x0201, 4, 1, 56)
+        tiff += struct.pack("<HHII", 0x0202, 4, 1, len(fake_thumb))
+        tiff += struct.pack("<I", 0)
+        assert len(tiff) == 56
+        tiff += fake_thumb
+        app1_payload = b"Exif\x00\x00" + bytes(tiff)
+        exif_jpg = (
+            b"\xff\xd8\xff\xe1"
+            + struct.pack(">H", len(app1_payload) + 2)
+            + app1_payload
+            + b"\xff\xda" + (b"\x00" * 600000) + b"\xff\xd9"
+        )
+        with open(os.path.join(tmpd, "data", "exif_big.jpg"), "wb") as f:
+            f.write(exif_jpg)
+        with open(os.path.join(tmpd, "data", "no_exif_big.jpg"), "wb") as f:
+            f.write(b"\xff\xd8\xff\xda" + (b"\x11" * 600000) + b"\xff\xd9")
+        small_png = b"\x89PNG\r\n\x1a\n" + (b"\x00" * 2048)
+        with open(os.path.join(tmpd, "data", "small.png"), "wb") as f:
+            f.write(small_png)
+
+        r_th = op2.open(f"{base}/api/files/thumb?path=/exif_big.jpg")
+        assert r_th.status == 200
+        assert "image/jpeg" in (r_th.headers.get("Content-Type") or "")
+        th_etag = r_th.headers.get("ETag")
+        assert th_etag and th_etag.startswith('"th-'), th_etag
+        assert r_th.read() == fake_thumb
+        try:
+            op2.open(urllib.request.Request(
+                f"{base}/api/files/thumb?path=/exif_big.jpg",
+                headers={"If-None-Match": th_etag},
+            ))
+            raise AssertionError("Expected 304 Not Modified on /api/files/thumb")
+        except urllib.error.HTTPError as e:
+            assert e.code == 304, e.code
+
+        r_noex = op2.open(f"{base}/api/files/thumb?path=/no_exif_big.jpg")
+        assert r_noex.status == 204, r_noex.status
+        assert r_noex.read() == b""
+
+        r_spng = op2.open(f"{base}/api/files/thumb?path=/small.png")
+        assert r_spng.status == 200
+        assert "image/png" in (r_spng.headers.get("Content-Type") or "")
+        assert r_spng.read() == small_png
+        print("14c2. EXIF JPEG thumbnail extractor (/api/files/thumb) + 304 + 204: PASS")
+
         # 14d. Oversized JSON (413), NUL-byte URL (400/403), and Logout
         try:
             op2.open(urllib.request.Request(f"{base}/api/files/mkdir", data=b"A" * 9000, method="POST"))

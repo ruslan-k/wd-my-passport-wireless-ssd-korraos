@@ -7,8 +7,8 @@ KORRA_WEBD_DEPENDENCIES = gnutls zlib
 define KORRA_WEBD_BUILD_CMDS
 	rm -f $(@D)/korra-webd
 	$(TARGET_MAKE_ENV) $(MAKE) -C $(@D) all CC="$(TARGET_CC)" \
-		CFLAGS="$(TARGET_CFLAGS) -O2 -Wall -Wextra -std=gnu11 -D_FILE_OFFSET_BITS=64 -DKORRA_TLS" \
-		LDFLAGS="$(TARGET_LDFLAGS) -lcrypt -lgnutls -lz" \
+		CFLAGS="$(TARGET_CFLAGS) -O2 -flto=auto -Wall -Wextra -std=gnu11 -D_FILE_OFFSET_BITS=64 -DKORRA_TLS" \
+		LDFLAGS="$(TARGET_LDFLAGS) -flto=auto -lcrypt -lgnutls -lz" \
 		TLS_CFLAGS="" TLS_LDFLAGS=""
 endef
 

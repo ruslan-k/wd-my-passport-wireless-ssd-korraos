@@ -191,6 +191,15 @@ const hex = (u) => Buffer.from(u).toString("hex");
   const getR = await fetch(process.argv[2], { headers: { Authorization: auth } });
   const dec = await K.open(await getR.arrayBuffer(), "master-pass");
   if (dec.dbName !== "E2E Vault" || dec.entries[0].password !== "P@ss<>&!") throw new Error("Decrypt mismatch");
+  // Regression test: KeePassXC XML with self-closing <History/> and <Value Protected="True"/> before subgroups
+  const kpXml = `<?xml version="1.0" encoding="utf-8"?><KeePassFile><Meta><DatabaseName>XC</DatabaseName></Meta><Root><Group><UUID>root1</UUID><Name>Root</Name><Entry><UUID>e1</UUID><String><Key>Title</Key><Value>RootItem</Value></String><String><Key>Password</Key><Value Protected="True"/></String><String><Key>Notes</Key><Value/></String><History/></Entry><Group><UUID>g2</UUID><Name>Internet</Name><Entry><UUID>e2</UUID><String><Key>Title</Key><Value>GitHub</Value></String><String><Key>Password</Key><Value>gh-secret</Value></String><History><Entry><UUID>e2</UUID><String><Key>Title</Key><Value>Old</Value></String></Entry></History></Entry></Group><Group><UUID>g3</UUID><Name>Banking</Name><Group><UUID>g4</UUID><Name>Cards</Name><Entry><UUID>e3</UUID><String><Key>Title</Key><Value>Visa</Value></String><History /></Entry></Group></Group></Group></Root></KeePassFile>`;
+  const parsed = K._parseXml(kpXml);
+  if (parsed.groups.length !== 4) throw new Error("Expected 4 groups, got " + parsed.groups.length);
+  if (parsed.groups.map(g => g.name).join(",") !== "Root,Internet,Banking,Cards") throw new Error("Bad groups: " + parsed.groups.map(g => g.name));
+  if (parsed.groups[3].depth !== 2) throw new Error("Bad nested depth: " + parsed.groups[3].depth);
+  if (parsed.entries.length !== 3 || parsed.entries[1].groupUuid !== "g2" || parsed.entries[2].groupUuid !== "g4") throw new Error("Bad entries");
+  const decNoCorrupt = K._decryptXmlProtected('<String><Key>A</Key><Value Protected="True"/></String><String><Key>B</Key><Value>Plain</Value></String>', { xor: () => { throw new Error("Should not decrypt self-closing Value"); } });
+  if (!decNoCorrupt.includes("<Value>Plain</Value>")) throw new Error("Self-closing Protected Value corrupted XML");
 })();
 """
             subprocess.check_call(["node", "-e", js_test, os.path.join(REPO, "webui", "kdbx.js"), f"http://127.0.0.1:{PORT}/dav/Sync/Passwords/real.kdbx"])

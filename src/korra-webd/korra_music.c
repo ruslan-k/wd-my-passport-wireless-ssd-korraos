@@ -754,8 +754,34 @@ typedef struct {
     size_t         cap;
 } track_vec_t;
 
+typedef struct {
+    char     id[17];
+    uint32_t idx;
+} scan_old_slot_t;
+
+typedef struct {
+    const korra_track_t *tracks;
+    uint32_t             count;
+    int64_t              built_at;
+    scan_old_slot_t     *slots;
+} scan_old_idx_t;
+
+static int cmp_scan_old_slot(const void *a, const void *b) {
+    return strcmp(((const scan_old_slot_t *)a)->id, ((const scan_old_slot_t *)b)->id);
+}
+
+static const korra_track_t *scan_old_find(const scan_old_idx_t *old, const char *id) {
+    if (!old || !old->slots || old->count == 0) return NULL;
+    scan_old_slot_t key;
+    memcpy(key.id, id, 17);
+    key.idx = 0;
+    const scan_old_slot_t *hit = bsearch(&key, old->slots, old->count, sizeof(scan_old_slot_t), cmp_scan_old_slot);
+    return hit ? &old->tracks[hit->idx] : NULL;
+}
+
 static void scan_dir_rec(uint8_t root_idx, const char *root_dir, const char *rel_dir,
-                         const char *cache_dir, track_vec_t *vec, int depth) {
+                         const char *cache_dir, track_vec_t *vec,
+                         const scan_old_idx_t *old, int depth) {
     if (depth > 12) return;
     char full_dir[PATH_MAX];
     if (rel_dir[0]) snprintf(full_dir, sizeof(full_dir), "%s/%s", root_dir, rel_dir);
@@ -763,10 +789,12 @@ static void scan_dir_rec(uint8_t root_idx, const char *root_dir, const char *rel
 
     DIR *d = opendir(full_dir);
     if (!d) return;
+    int dfd = dirfd(d);
 
     char folder_id[17];
     make_hash_id(root_idx, rel_dir, folder_id);
     char folder_cov_id[17] = "", folder_cov_ext[8] = "";
+    char verified_cov_id[17] = "";
     bool checked_folder_cov = false;
 
     size_t start_idx = vec->len;
@@ -774,14 +802,13 @@ static void scan_dir_rec(uint8_t root_idx, const char *root_dir, const char *rel
     while ((de = readdir(d)) != NULL) {
         if (is_skipped_entry(de->d_name)) continue;
         char full[PATH_MAX], rel[512];
-        snprintf(full, sizeof(full), "%.3800s/%.255s", full_dir, de->d_name);
         if (rel_dir[0]) snprintf(rel, sizeof(rel), "%.380s/%.128s", rel_dir, de->d_name);
         else snprintf(rel, sizeof(rel), "%.510s", de->d_name);
 
         struct stat st;
-        if (lstat(full, &st) != 0 || S_ISLNK(st.st_mode)) continue;
+        if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || S_ISLNK(st.st_mode)) continue;
         if (S_ISDIR(st.st_mode)) {
-            scan_dir_rec(root_idx, root_dir, rel, cache_dir, vec, depth + 1);
+            scan_dir_rec(root_idx, root_dir, rel, cache_dir, vec, old, depth + 1);
             continue;
         }
         if (!S_ISREG(st.st_mode) || st.st_size < 1024) continue;
@@ -797,12 +824,44 @@ static void scan_dir_rec(uint8_t root_idx, const char *root_dir, const char *rel
             vec->cap = nc;
         }
         korra_track_t *t = &vec->arr[vec->len++];
+        char tid[17];
+        make_hash_id(root_idx, rel, tid);
+
+        /* Incremental fast-path: reuse parsed metadata when (id, size, mtime) unchanged */
+        const korra_track_t *prev = scan_old_find(old, tid);
+        if (prev &&
+            prev->root_idx == root_idx &&
+            prev->size == (uint64_t)st.st_size &&
+            prev->mtime == (int64_t)st.st_mtime &&
+            prev->mtime < old->built_at &&
+            strcmp(prev->rel_path, rel) == 0) {
+            *t = *prev;
+            if (t->cover_ext[0]) {
+                if (strcmp(verified_cov_id, t->cover_id) != 0) {
+                    char cp[PATH_MAX];
+                    snprintf(cp, sizeof(cp), "%s/covers/%s.%s", cache_dir, t->cover_id, t->cover_ext);
+                    if (access(cp, R_OK) == 0) {
+                        snprintf(verified_cov_id, sizeof(verified_cov_id), "%s", t->cover_id);
+                    } else {
+                        t->cover_id[0] = '\0';
+                        t->cover_ext[0] = '\0';
+                    }
+                }
+                if (t->cover_ext[0] && !folder_cov_ext[0]) {
+                    snprintf(folder_cov_id, sizeof(folder_cov_id), "%s", t->cover_id);
+                    snprintf(folder_cov_ext, sizeof(folder_cov_ext), "%s", t->cover_ext);
+                }
+            }
+            continue;
+        }
+
+        snprintf(full, sizeof(full), "%.3800s/%.255s", full_dir, de->d_name);
         memset(t, 0, sizeof(*t));
         t->root_idx = root_idx;
         snprintf(t->rel_path, sizeof(t->rel_path), "%s", rel);
         snprintf(t->folder, sizeof(t->folder), "%s", rel_dir);
         snprintf(t->folder_id, sizeof(t->folder_id), "%s", folder_id);
-        make_hash_id(root_idx, rel, t->id);
+        memcpy(t->id, tid, 17);
         snprintf(t->fmt, sizeof(t->fmt), "%s", fmt);
         t->size = (uint64_t)st.st_size;
         t->mtime = (int64_t)st.st_mtime;
@@ -857,12 +916,61 @@ bool korra_music_scan_build(const char *root0, const char *root1, const char *ca
     snprintf(cdir, sizeof(cdir), "%s/covers", cache_dir);
     mkdir_p(cdir, 0755);
 
+    char idx_path[PATH_MAX], tmp_path[PATH_MAX];
+    snprintf(idx_path, sizeof(idx_path), "%s/music.idx", cache_dir);
+    snprintf(tmp_path, sizeof(tmp_path), "%s/.music.idx.tmp.%d", cache_dir, (int)getpid());
+
+    /* Load previous index via read-only mmap for fast incremental rescan */
+    uint8_t *old_map = NULL;
+    size_t old_map_sz = 0;
+    scan_old_idx_t old = {0};
+    {
+        int ofd = open(idx_path, O_RDONLY | O_NOFOLLOW);
+        if (ofd >= 0) {
+            struct stat ost;
+            if (fstat(ofd, &ost) == 0 && ost.st_size >= (off_t)sizeof(music_idx_hdr_t)) {
+                void *m = mmap(NULL, (size_t)ost.st_size, PROT_READ, MAP_PRIVATE, ofd, 0);
+                if (m != MAP_FAILED) {
+                    const music_idx_hdr_t *oh = (const music_idx_hdr_t *)m;
+                    size_t need = sizeof(music_idx_hdr_t) + (size_t)oh->stats.total_tracks * sizeof(korra_track_t);
+                    if (oh->magic == MUSIC_IDX_MAGIC && oh->version == MUSIC_IDX_VERSION &&
+                        oh->stats.total_tracks > 0 && (size_t)ost.st_size >= need) {
+                        old_map = (uint8_t *)m;
+                        old_map_sz = (size_t)ost.st_size;
+                        old.tracks = (const korra_track_t *)(old_map + sizeof(music_idx_hdr_t));
+                        old.count = oh->stats.total_tracks;
+                        old.built_at = oh->stats.built_at;
+                        old.slots = malloc(old.count * sizeof(scan_old_slot_t));
+                        if (old.slots) {
+                            for (uint32_t i = 0; i < old.count; i++) {
+                                memcpy(old.slots[i].id, old.tracks[i].id, 17);
+                                old.slots[i].idx = i;
+                            }
+                            qsort(old.slots, old.count, sizeof(scan_old_slot_t), cmp_scan_old_slot);
+                        }
+                    } else {
+                        munmap(m, (size_t)ost.st_size);
+                    }
+                }
+            }
+            close(ofd);
+        }
+    }
+
     track_vec_t vec = {0};
+    if (old.count > 0) {
+        vec.cap = old.count + 64;
+        vec.arr = malloc(vec.cap * sizeof(korra_track_t));
+        if (!vec.arr) vec.cap = 0;
+    }
     if (root0 && root0[0] == '/' && access(root0, R_OK) == 0)
-        scan_dir_rec(0, root0, "", cache_dir, &vec, 0);
+        scan_dir_rec(0, root0, "", cache_dir, &vec, &old, 0);
     if (root1 && root1[0] == '/' && access(root1, R_OK) == 0 &&
         (!root0 || strcmp(root0, root1) != 0))
-        scan_dir_rec(1, root1, "", cache_dir, &vec, 0);
+        scan_dir_rec(1, root1, "", cache_dir, &vec, &old, 0);
+
+    free(old.slots);
+    if (old_map) munmap(old_map, old_map_sz);
 
     if (vec.len > 1) qsort(vec.arr, vec.len, sizeof(korra_track_t), cmp_tracks);
 
@@ -887,9 +995,6 @@ bool korra_music_scan_build(const char *root0, const char *root1, const char *ca
         }
     }
 
-    char idx_path[PATH_MAX], tmp_path[PATH_MAX];
-    snprintf(idx_path, sizeof(idx_path), "%s/music.idx", cache_dir);
-    snprintf(tmp_path, sizeof(tmp_path), "%s/.music.idx.tmp.%d", cache_dir, (int)getpid());
     int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
     if (fd < 0) { free(vec.arr); return false; }
 

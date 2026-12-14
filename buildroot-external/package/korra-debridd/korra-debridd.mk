@@ -7,8 +7,8 @@ KORRA_DEBRIDD_DEPENDENCIES = gnutls
 define KORRA_DEBRIDD_BUILD_CMDS
 	rm -f $(@D)/korra-debridd
 	$(TARGET_MAKE_ENV) $(MAKE) -C $(@D) all CC="$(TARGET_CC)" \
-		CFLAGS="$(TARGET_CFLAGS) -O2 -Wall -Wextra -std=gnu11 -D_FILE_OFFSET_BITS=64 -DKORRA_TLS" \
-		LDFLAGS="$(TARGET_LDFLAGS) -lpthread -lgnutls" \
+		CFLAGS="$(TARGET_CFLAGS) -O2 -flto=auto -Wall -Wextra -std=gnu11 -D_FILE_OFFSET_BITS=64 -DKORRA_TLS" \
+		LDFLAGS="$(TARGET_LDFLAGS) -flto=auto -lpthread -lgnutls" \
 		TLS_CFLAGS="" TLS_LDFLAGS=""
 endef
 

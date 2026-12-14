@@ -6,8 +6,8 @@ KORRA_MDNSD_LICENSE = MIT
 define KORRA_MDNSD_BUILD_CMDS
 	rm -f $(@D)/korra-mdnsd
 	$(TARGET_MAKE_ENV) $(MAKE) -C $(@D) all CC="$(TARGET_CC)" \
-		CFLAGS="$(TARGET_CFLAGS) -O2 -Wall -Wextra -std=gnu11" \
-		LDFLAGS="$(TARGET_LDFLAGS)"
+		CFLAGS="$(TARGET_CFLAGS) -O2 -flto=auto -Wall -Wextra -std=gnu11" \
+		LDFLAGS="$(TARGET_LDFLAGS) -flto=auto"
 endef
 
 define KORRA_MDNSD_INSTALL_TARGET_CMDS

@@ -7,8 +7,8 @@ KORRA_SLSKD_DEPENDENCIES = zlib
 define KORRA_SLSKD_BUILD_CMDS
 	rm -f $(@D)/korra-slskd
 	$(TARGET_MAKE_ENV) $(MAKE) -C $(@D) all CC="$(TARGET_CC)" \
-		CFLAGS="$(TARGET_CFLAGS) -O2 -Wall -Wextra -std=gnu11 -D_FILE_OFFSET_BITS=64" \
-		LDFLAGS="$(TARGET_LDFLAGS) -lz"
+		CFLAGS="$(TARGET_CFLAGS) -O2 -flto=auto -Wall -Wextra -std=gnu11 -D_FILE_OFFSET_BITS=64" \
+		LDFLAGS="$(TARGET_LDFLAGS) -flto=auto -lz"
 endef
 
 define KORRA_SLSKD_INSTALL_TARGET_CMDS

@@ -7,6 +7,8 @@ CFG_DIR="/config/korraos"
 
 case "$1" in
   start)
+    # Reduce rootfs flash wear: remount / with noatime,nodiratime,commit=60 (stock rootfs uses relatime,commit=5)
+    mount -o remount,noatime,nodiratime,commit=60 / 2>/dev/null || true
     mkdir -p "$CFG_MNT"
     if [ -b "$CFG_DEV" ]; then
         if [ -x /usr/sbin/korra-fsck ]; then

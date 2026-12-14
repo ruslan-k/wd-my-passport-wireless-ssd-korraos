@@ -197,6 +197,7 @@ typedef struct {
 /* Global daemon state */
 static volatile sig_atomic_t g_stop = 0;
 static volatile sig_atomic_t g_reload = 0;
+static int g_sig_pipe[2] = { -1, -1 };
 static slsk_cfg_t    g_cfg;
 static slsk_index_t  g_idx;
 static int           g_srv_fd = -1;
@@ -310,6 +311,11 @@ static bool          g_have_dparent = false;
 static void on_sig(int s) {
     if (s == SIGHUP) g_reload = 1;
     else g_stop = 1;
+    if (g_sig_pipe[1] >= 0) {
+        char b = (char)s;
+        ssize_t r = write(g_sig_pipe[1], &b, 1);
+        (void)r;
+    }
 }
 
 static uint32_t alloc_token(void) {
@@ -3176,6 +3182,13 @@ int main(int argc, char **argv) {
     cfg_load();
     wishlist_load();
 
+    if (pipe(g_sig_pipe) == 0) {
+        set_nonblock(g_sig_pipe[0]);
+        set_nonblock(g_sig_pipe[1]);
+        fcntl(g_sig_pipe[0], F_SETFD, FD_CLOEXEC);
+        fcntl(g_sig_pipe[1], F_SETFD, FD_CLOEXEC);
+    }
+
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_sig;
@@ -3264,10 +3277,11 @@ int main(int argc, char **argv) {
         }
 
         /* Build pollfd table */
-        struct pollfd pfds[3 + MAX_PEERS];
-        int map[3 + MAX_PEERS];
+        struct pollfd pfds[4 + MAX_PEERS];
+        int map[4 + MAX_PEERS];
         int nfds = 0;
 
+        if (g_sig_pipe[0] >= 0) { pfds[nfds].fd = g_sig_pipe[0]; pfds[nfds].events = POLLIN; map[nfds++] = -4; }
         if (g_ctrl_fd >= 0) { pfds[nfds].fd = g_ctrl_fd; pfds[nfds].events = POLLIN; map[nfds++] = -1; }
         if (g_listen_fd >= 0) { pfds[nfds].fd = g_listen_fd; pfds[nfds].events = POLLIN; map[nfds++] = -2; }
         if (g_srv_fd >= 0) {
@@ -3295,6 +3309,7 @@ int main(int argc, char **argv) {
             if (!g_cfg.enabled && g_srv_fd < 0) poll_ms = -1;
             else poll_ms = 5000;
         }
+        if (g_stop) break;
         int prc = poll(pfds, (nfds_t)nfds, poll_ms);
         if (prc <= 0) continue;
 
@@ -3303,7 +3318,10 @@ int main(int argc, char **argv) {
             if (!re) continue;
             int idx = map[k];
 
-            if (idx == -1 && (re & POLLIN)) {
+            if (idx == -4 && (re & POLLIN)) {
+                char sb[32];
+                while (read(g_sig_pipe[0], sb, sizeof(sb)) > 0) {}
+            } else if (idx == -1 && (re & POLLIN)) {
                 int cfd = accept(g_ctrl_fd, NULL, NULL);
                 if (cfd >= 0) {
                     struct timeval tv = { 2, 0 };

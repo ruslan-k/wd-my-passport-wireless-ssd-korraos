@@ -783,7 +783,13 @@
             <label class="field" style="width:80px"><span data-i18n="music_f_track">Track #</span><input id="mt-track" type="number" min="0" max="999"></label>
             <label class="field" style="width:75px"><span data-i18n="music_f_disc">Disc #</span><input id="mt-disc" type="number" min="0" max="99"></label>
           </div>
-          <label class="field"><span data-i18n="music_f_cover">Cover Art URL (optional — fetches &amp; embeds into file)</span><input id="mt-cover" type="text" placeholder="https://..."></label>
+          <div class="mt-cover-row">
+            <div id="mt-cover-prev" class="mt-cover-prev">💿</div>
+            <div style="flex:1;min-width:200px;display:flex;flex-direction:column;gap:4px">
+              <label class="field" style="margin:0"><span data-i18n="music_f_cover">Cover Art URL (optional — fetches &amp; embeds into file)</span><input id="mt-cover" type="text" placeholder="https://..."></label>
+              <div id="mt-cover-info" class="t-sub"></div>
+            </div>
+          </div>
           <div class="actions">
             <button type="submit" class="btn primary sm" data-i18n="btn_music_save_tags">Save Tags to File</button>
             <span id="music-tag-msg" class="muted"></span>

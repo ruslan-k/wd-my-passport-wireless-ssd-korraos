@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1872,6 +1873,151 @@ static void handle_files_raw(int fd, const char *qs, const char *hdrs) {
     if (hn > 0 && (size_t)hn < sizeof(hdr)) (void)net_write_all(fd, hdr, (size_t)hn);
     stream_fd_to_client(fd, ffd, start, send_len);
     close(ffd);
+}
+
+static uint16_t exif_u16(const uint8_t *p, bool le) {
+    return le ? (uint16_t)(p[0] | ((uint16_t)p[1] << 8))
+              : (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static uint32_t exif_u32(const uint8_t *p, bool le) {
+    return le ? ((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24))
+              : (((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]);
+}
+
+/* Extract embedded EXIF IFD1 JPEG thumbnail from first 128 KiB without full image decode */
+static bool extract_jpeg_exif_thumb(const uint8_t *buf, size_t len, size_t *t_off, size_t *t_len) {
+    if (len < 32 || buf[0] != 0xFF || buf[1] != 0xD8) return false;
+    size_t pos = 2;
+    while (pos + 4 <= len) {
+        if (buf[pos] != 0xFF) break;
+        while (pos < len && buf[pos] == 0xFF) pos++;
+        if (pos >= len) break;
+        uint8_t marker = buf[pos++];
+        if (marker == 0xDA || marker == 0xD9) break; /* SOS / EOI */
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
+        if (pos + 2 > len) break;
+        uint16_t seglen = (uint16_t)(((uint16_t)buf[pos] << 8) | buf[pos + 1]);
+        if (seglen < 2 || pos + seglen > len) break;
+        if (marker == 0xE1 && seglen > 16 && memcmp(buf + pos + 2, "Exif\0\0", 6) == 0) {
+            const uint8_t *tiff = buf + pos + 8;
+            size_t tsz = (size_t)seglen - 8;
+            if (tsz < 16) return false;
+            bool le = (tiff[0] == 'I' && tiff[1] == 'I');
+            if (!le && !(tiff[0] == 'M' && tiff[1] == 'M')) return false;
+            if (exif_u16(tiff + 2, le) != 42) return false;
+            uint32_t ifd0 = exif_u32(tiff + 4, le);
+            if ((size_t)ifd0 + 2 > tsz) return false;
+            uint16_t n0 = exif_u16(tiff + ifd0, le);
+            size_t next_ptr = (size_t)ifd0 + 2 + (size_t)n0 * 12;
+            if (next_ptr + 4 > tsz) return false;
+            uint32_t ifd1 = exif_u32(tiff + next_ptr, le);
+            if (ifd1 == 0 || (size_t)ifd1 + 2 > tsz) return false;
+            uint16_t n1 = exif_u16(tiff + ifd1, le);
+            if ((size_t)ifd1 + 2 + (size_t)n1 * 12 > tsz) return false;
+            uint32_t th_off = 0, th_len = 0;
+            for (uint16_t i = 0; i < n1; i++) {
+                const uint8_t *ent = tiff + ifd1 + 2 + (size_t)i * 12;
+                uint16_t tag = exif_u16(ent, le);
+                uint16_t typ = exif_u16(ent + 2, le);
+                uint32_t val = (typ == 3) ? exif_u16(ent + 8, le) : exif_u32(ent + 8, le);
+                if (tag == 0x0201) th_off = val;
+                else if (tag == 0x0202) th_len = val;
+            }
+            if (th_len >= 512 && th_len <= 131072 && (size_t)th_off + th_len <= tsz &&
+                tiff[th_off] == 0xFF && tiff[th_off + 1] == 0xD8) {
+                *t_off = (size_t)((tiff + th_off) - buf);
+                *t_len = th_len;
+                return true;
+            }
+            return false;
+        }
+        pos += seglen;
+    }
+    return false;
+}
+
+static bool header_contains_ci(const char *hdrs, const char *name, const char *needle);
+
+static void handle_files_thumb(int fd, const char *qs, const char *hdrs) {
+    char rel[PATH_MAX] = "";
+    if (!query_param(qs, "path", rel, sizeof(rel))) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_path\"}");
+        return;
+    }
+    char full[PATH_MAX];
+    if (!resolve_jailed_path(g_data_root, rel, full, sizeof(full), false)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+    const char *mime = safe_preview_mime(full);
+    if (strncmp(mime, "image/", 6) != 0) {
+        send_http(fd, 204, "No Content", "text/plain", "Cache-Control: private, max-age=3600\r\n", NULL, 0);
+        return;
+    }
+    int ffd = open(full, O_RDONLY | O_NOFOLLOW);
+    if (ffd < 0) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
+        return;
+    }
+    struct stat st;
+    if (fstat(ffd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(ffd);
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
+        return;
+    }
+    char etag[64];
+    snprintf(etag, sizeof(etag), "\"th-%llx-%llx\"",
+             (unsigned long long)st.st_mtime, (unsigned long long)st.st_size);
+    if (header_contains_ci(hdrs, "If-None-Match", etag)) {
+        close(ffd);
+        char extra[192];
+        snprintf(extra, sizeof(extra), "ETag: %s\r\nCache-Control: private, max-age=86400\r\n", etag);
+        send_http(fd, 304, "Not Modified", mime, extra, NULL, 0);
+        return;
+    }
+    if (strcmp(mime, "image/jpeg") == 0 && st.st_size > 2048) {
+        size_t head_cap = (st.st_size < 131072) ? (size_t)st.st_size : 131072;
+        uint8_t *hbuf = malloc(head_cap);
+        if (hbuf) {
+            ssize_t nr = read(ffd, hbuf, head_cap);
+            size_t toff = 0, tlen = 0;
+            if (nr > 32 && extract_jpeg_exif_thumb(hbuf, (size_t)nr, &toff, &tlen)) {
+                (void)posix_fadvise(ffd, 0, 0, POSIX_FADV_DONTNEED);
+                close(ffd);
+                char extra[192];
+                snprintf(extra, sizeof(extra), "ETag: %s\r\nCache-Control: private, max-age=86400\r\n", etag);
+                send_http(fd, 200, "OK", "image/jpeg", extra, hbuf + toff, tlen);
+                free(hbuf);
+                return;
+            }
+            free(hbuf);
+        }
+        (void)lseek(ffd, 0, SEEK_SET);
+    }
+    /* Small images (<= 512 KiB) can be previewed directly; large non-EXIF photos return 204 to protect mobile RAM/Wi-Fi */
+    if (st.st_size > 0 && st.st_size <= 512 * 1024) {
+        uint8_t *img = malloc((size_t)st.st_size);
+        if (img) {
+            ssize_t nr = read(ffd, img, (size_t)st.st_size);
+            (void)posix_fadvise(ffd, 0, 0, POSIX_FADV_DONTNEED);
+            close(ffd);
+            if (nr > 0) {
+                char extra[192];
+                snprintf(extra, sizeof(extra), "ETag: %s\r\nCache-Control: private, max-age=3600\r\n", etag);
+                send_http(fd, 200, "OK", mime, extra, img, (size_t)nr);
+            } else {
+                send_http(fd, 204, "No Content", "text/plain", NULL, NULL, 0);
+            }
+            free(img);
+            return;
+        }
+    }
+    (void)posix_fadvise(ffd, 0, 0, POSIX_FADV_DONTNEED);
+    close(ffd);
+    char extra[192];
+    snprintf(extra, sizeof(extra), "ETag: %s\r\nCache-Control: private, max-age=3600\r\n", etag);
+    send_http(fd, 204, "No Content", "text/plain", extra, NULL, 0);
 }
 
 static void handle_files_write(int fd, const char *qs, const uint8_t *initial, size_t init_len, int64_t content_len) {
@@ -4297,6 +4443,156 @@ typedef struct {
 } web_music_cfg_t;
 
 static pid_t g_music_scan_pid = -1;
+static bool  g_music_rescan_pending = false;
+static time_t g_music_rescan_at = 0;
+static bool  g_music_rewatch = false;
+
+#define MUSIC_INOTIFY_MAX_WDS 2048
+#define MUSIC_INOTIFY_MASK (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF)
+
+typedef struct {
+    int   wd;
+    char *path;
+} music_wd_t;
+
+static int         g_music_in_fd = -1;
+static music_wd_t *g_music_wds = NULL;
+static size_t      g_music_wds_len = 0;
+static size_t      g_music_wds_cap = 0;
+static bool        g_music_watch_overflow = false;
+static time_t      g_music_last_auto_scan = 0;
+
+static void music_watch_free(void) {
+    for (size_t i = 0; i < g_music_wds_len; i++) free(g_music_wds[i].path);
+    free(g_music_wds);
+    g_music_wds = NULL;
+    g_music_wds_len = 0;
+    g_music_wds_cap = 0;
+    if (g_music_in_fd >= 0) { close(g_music_in_fd); g_music_in_fd = -1; }
+    g_music_watch_overflow = false;
+}
+
+static const char *music_wd_find_path(int wd) {
+    for (size_t i = 0; i < g_music_wds_len; i++) {
+        if (g_music_wds[i].wd == wd) return g_music_wds[i].path;
+    }
+    return NULL;
+}
+
+static void music_wd_remove(int wd) {
+    for (size_t i = 0; i < g_music_wds_len; i++) {
+        if (g_music_wds[i].wd == wd) {
+            free(g_music_wds[i].path);
+            g_music_wds[i] = g_music_wds[--g_music_wds_len];
+            return;
+        }
+    }
+}
+
+static void music_watch_add_tree(const char *dir_path, int depth) {
+    if (g_music_in_fd < 0 || !dir_path || !dir_path[0] || depth > 12) return;
+    if (g_music_wds_len >= MUSIC_INOTIFY_MAX_WDS) {
+        g_music_watch_overflow = true;
+        return;
+    }
+    int wd = inotify_add_watch(g_music_in_fd, dir_path, MUSIC_INOTIFY_MASK);
+    if (wd < 0) return;
+
+    /* Update existing entry if watch descriptor already tracked */
+    bool exists = false;
+    for (size_t i = 0; i < g_music_wds_len; i++) {
+        if (g_music_wds[i].wd == wd) {
+            char *np = strdup(dir_path);
+            if (np) { free(g_music_wds[i].path); g_music_wds[i].path = np; }
+            exists = true;
+            break;
+        }
+    }
+    if (!exists) {
+        if (g_music_wds_len >= g_music_wds_cap) {
+            size_t nc = g_music_wds_cap ? g_music_wds_cap * 2 : 64;
+            if (nc > MUSIC_INOTIFY_MAX_WDS) nc = MUSIC_INOTIFY_MAX_WDS;
+            music_wd_t *na = realloc(g_music_wds, nc * sizeof(music_wd_t));
+            if (!na) return;
+            g_music_wds = na;
+            g_music_wds_cap = nc;
+        }
+        char *dup = strdup(dir_path);
+        if (!dup) return;
+        g_music_wds[g_music_wds_len].wd = wd;
+        g_music_wds[g_music_wds_len].path = dup;
+        g_music_wds_len++;
+    }
+
+    DIR *d = opendir(dir_path);
+    if (!d) return;
+    int dfd = dirfd(d);
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        struct stat st;
+        if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if (!S_ISDIR(st.st_mode)) continue;
+        char sub[PATH_MAX];
+        snprintf(sub, sizeof(sub), "%.3800s/%.255s", dir_path, de->d_name);
+        music_watch_add_tree(sub, depth + 1);
+    }
+    closedir(d);
+}
+
+static void web_music_cfg_load(web_music_cfg_t *c);
+
+static void music_watch_init(void) {
+    music_watch_free();
+    g_music_in_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (g_music_in_fd < 0) return;
+    web_music_cfg_t c;
+    web_music_cfg_load(&c);
+    if (c.music_dir[0] == '/' && access(c.music_dir, R_OK) == 0)
+        music_watch_add_tree(c.music_dir, 0);
+    if (c.slsk_dir[0] == '/' && access(c.slsk_dir, R_OK) == 0 &&
+        strcmp(c.music_dir, c.slsk_dir) != 0)
+        music_watch_add_tree(c.slsk_dir, 0);
+    g_music_rewatch = false;
+}
+
+static void music_watch_drain(void) {
+    if (g_music_in_fd < 0) return;
+    _Alignas(struct inotify_event) char buf[4096];
+    bool dirty = false;
+    for (;;) {
+        ssize_t n = read(g_music_in_fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        ssize_t off = 0;
+        while (off + (ssize_t)sizeof(struct inotify_event) <= n) {
+            const struct inotify_event *ev = (const struct inotify_event *)(buf + off);
+            off += (ssize_t)sizeof(struct inotify_event) + (ssize_t)ev->len;
+            if (ev->mask & IN_Q_OVERFLOW) {
+                g_music_rewatch = true;
+                dirty = true;
+                continue;
+            }
+            if (ev->mask & IN_IGNORED) {
+                music_wd_remove(ev->wd);
+                continue;
+            }
+            if (ev->len > 0 && ev->name[0] == '.') continue;
+            if ((ev->mask & (IN_CREATE | IN_MOVED_TO)) && (ev->mask & IN_ISDIR) && ev->len > 0) {
+                const char *parent = music_wd_find_path(ev->wd);
+                if (parent) {
+                    char sub[PATH_MAX];
+                    snprintf(sub, sizeof(sub), "%.3800s/%.255s", parent, ev->name);
+                    music_watch_add_tree(sub, 1);
+                }
+            }
+            if (ev->mask & (IN_DELETE_SELF | IN_MOVE_SELF)) g_music_rewatch = true;
+            if (ev->mask & MUSIC_INOTIFY_MASK) dirty = true;
+        }
+    }
+    if (dirty) {
+        g_music_rescan_at = time(NULL) + 2;
+    }
+}
 
 static void web_music_cache_dir(char *out, size_t osz) {
     snprintf(out, osz, "%.480s/.korraos/music", g_data_root);
@@ -4336,13 +4632,20 @@ static bool music_is_scanning(void) {
     pid_t r = waitpid(g_music_scan_pid, &st, WNOHANG);
     if (r == g_music_scan_pid || (r < 0 && errno == ECHILD)) {
         g_music_scan_pid = -1;
+        if (g_music_rescan_pending) {
+            g_music_rescan_pending = false;
+            g_music_rescan_at = time(NULL) + 1;
+        }
         return false;
     }
     return true;
 }
 
 static void music_trigger_scan(void) {
-    if (music_is_scanning()) return;
+    if (music_is_scanning()) {
+        g_music_rescan_pending = true;
+        return;
+    }
     web_music_cfg_t c;
     web_music_cfg_load(&c);
     char cache_dir[540];
@@ -4354,6 +4657,7 @@ static void music_trigger_scan(void) {
         _exit(ok ? 0 : 1);
     } else if (pid > 0) {
         g_music_scan_pid = pid;
+        g_music_last_auto_scan = time(NULL);
     }
 }
 
@@ -4393,6 +4697,9 @@ static void append_track_json(char **buf, size_t *len, size_t *cap, const korra_
 }
 
 static void handle_music_status(int fd) {
+    if (g_music_watch_overflow && !music_is_scanning() && time(NULL) - g_music_last_auto_scan >= 10) {
+        music_trigger_scan();
+    }
     web_music_cfg_t c;
     web_music_cfg_load(&c);
     char cache_dir[540];
@@ -4416,6 +4723,30 @@ static void handle_music_status(int fd) {
         (unsigned long long)st.total_duration_s, (long long)st.built_at,
         st.fmt_mp3, st.fmt_flac, st.fmt_other);
     send_json(fd, 200, "OK", out);
+}
+
+static bool web_music_cfg_save(const web_music_cfg_t *c) {
+    char dir[544], path[600], tmp[620];
+    snprintf(dir, sizeof(dir), "%s/music", g_cfg_dir);
+    mkdir(dir, 0700); chmod(dir, 0700);
+    snprintf(path, sizeof(path), "%s/music.conf", dir);
+    snprintf(tmp, sizeof(tmp), "%s/.music.conf.tmp", dir);
+    int cfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (cfd < 0) return false;
+
+    char buf[1600];
+    int blen = snprintf(buf, sizeof(buf),
+        "MUSIC_DIR=%s\nMUSIC_SLSK_DIR=%s\nMUSIC_DIR_FMT=%s\nMUSIC_FILE_FMT=%s\n%s%s%s",
+        c->music_dir, c->slsk_dir, c->dir_fmt, c->file_fmt,
+        c->discogs_token[0] ? "MUSIC_DISCOGS_TOKEN=" : "",
+        c->discogs_token[0] ? c->discogs_token : "",
+        c->discogs_token[0] ? "\n" : "");
+    bool wok = (blen > 0 && write_all(cfd, buf, (size_t)blen) == blen);
+    secure_zero(buf, sizeof(buf));
+    (void)fsync(cfd); close(cfd);
+    if (!wok || rename(tmp, path) != 0) { unlink(tmp); return false; }
+    chmod(path, 0600);
+    return true;
 }
 
 static void handle_music_config(int fd, const char *body) {
@@ -4444,28 +4775,15 @@ static void handle_music_config(int fd, const char *body) {
         return;
     }
 
-    char dir[544], path[600], tmp[620];
-    snprintf(dir, sizeof(dir), "%s/music", g_cfg_dir);
-    mkdir(dir, 0700); chmod(dir, 0700);
-    snprintf(path, sizeof(path), "%s/music.conf", dir);
-    snprintf(tmp, sizeof(tmp), "%s/.music.conf.tmp", dir);
-    int cfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
-    if (cfd < 0) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}"); return; }
+    if (!web_music_cfg_save(&c)) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
+        return;
+    }
 
-    char buf[1600];
-    int blen = snprintf(buf, sizeof(buf),
-        "MUSIC_DIR=%s\nMUSIC_SLSK_DIR=%s\nMUSIC_DIR_FMT=%s\nMUSIC_FILE_FMT=%s\n%s%s%s",
-        c.music_dir, c.slsk_dir, c.dir_fmt, c.file_fmt,
-        c.discogs_token[0] ? "MUSIC_DISCOGS_TOKEN=" : "",
-        c.discogs_token[0] ? c.discogs_token : "",
-        c.discogs_token[0] ? "\n" : "");
-    bool wok = (blen > 0 && write_all(cfd, buf, (size_t)blen) == blen);
-    secure_zero(buf, sizeof(buf));
-    (void)fsync(cfd); close(cfd);
-    if (!wok || rename(tmp, path) != 0) { unlink(tmp); send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}"); return; }
-    chmod(path, 0600);
-
-    if (strcmp(old_m, c.music_dir) != 0 || strcmp(old_s, c.slsk_dir) != 0) music_trigger_scan();
+    if (strcmp(old_m, c.music_dir) != 0 || strcmp(old_s, c.slsk_dir) != 0) {
+        music_watch_init();
+        music_trigger_scan();
+    }
     handle_music_status(fd);
 }
 
@@ -4609,6 +4927,104 @@ static void handle_music_cover(int fd, const char *qs) {
     if (got > 0) send_http(fd, 200, "OK", ctype, "Cache-Control: public, max-age=3600\r\n", buf, (size_t)got);
     else send_http(fd, 404, "Not Found", "text/plain", NULL, "No Cover", 8);
     free(buf);
+}
+
+static bool host_matches_suffix(const char *host, const char *suffix) {
+    size_t hl = strlen(host), sl = strlen(suffix);
+    if (hl == sl) return strcasecmp(host, suffix) == 0;
+    if (hl > sl && host[hl - sl - 1] == '.') return strcasecmp(host + hl - sl, suffix) == 0;
+    return false;
+}
+
+static bool music_cover_url_allowed(const char *url) {
+    if (!url || !url[0]) return false;
+    bool is_https = (strncmp(url, "https://", 8) == 0);
+    bool is_http = (strncmp(url, "http://", 7) == 0);
+    if (!is_https && !is_http) return false;
+    const char *hstart = url + (is_https ? 8 : 7);
+    const char *hend = hstart;
+    while (*hend && *hend != '/' && *hend != '?' && *hend != '#') {
+        if (*hend == '@' || (unsigned char)*hend < 0x20) return false;
+        hend++;
+    }
+    const char *colon = memchr(hstart, ':', (size_t)(hend - hstart));
+    size_t hlen = colon ? (size_t)(colon - hstart) : (size_t)(hend - hstart);
+    if (hlen == 0 || hlen >= 256) return false;
+    char host[256];
+    memcpy(host, hstart, hlen);
+    host[hlen] = '\0';
+
+    /* Allow test mock origin only when --music-api-base is explicitly configured */
+    if (g_music_api_base[0]) {
+        size_t blen = strlen(g_music_api_base);
+        if (strncmp(url, g_music_api_base, blen) == 0 && (url[blen] == '/' || url[blen] == '\0'))
+            return true;
+    }
+    if (colon) return false; /* Reject arbitrary ports for external URLs */
+    static const char *const k_hosts[] = {
+        "dzcdn.net", "deezer.com", "mzstatic.com", "bcbits.com",
+        "coverartarchive.org", "archive.org", "discogs.com",
+        "discogs-images.com", "musicbrainz.org", NULL
+    };
+    for (int i = 0; k_hosts[i]; i++) {
+        if (host_matches_suffix(host, k_hosts[i])) return true;
+    }
+    return false;
+}
+
+static const char *sniff_cover_mime(const uint8_t *b, size_t n) {
+    if (!b || n < 12) return NULL;
+    if (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return "image/jpeg";
+    if (b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G') return "image/png";
+    if (memcmp(b, "RIFF", 4) == 0 && memcmp(b + 8, "WEBP", 4) == 0) return "image/webp";
+    return NULL;
+}
+
+static void handle_music_cover_proxy(int fd, const char *qs) {
+    char url[512] = "";
+    if (!query_param(qs, "url", url, sizeof(url)) || !music_cover_url_allowed(url)) {
+        send_http(fd, 403, "Forbidden", "text/plain", NULL, "Forbidden\n", 10);
+        return;
+    }
+    if (fd == g_client_conn.fd && g_active_workers < MAX_STREAM_WORKERS) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            g_client_conn.allow_keep_alive = false;
+            g_client_conn.keep_alive = false;
+            char mime[64] = "";
+            size_t len = 0;
+            uint8_t *img = korra_music_fetch_url(url, 2 * 1024 * 1024, &len, mime, sizeof(mime));
+            const char *verified = sniff_cover_mime(img, len);
+            if (img && verified) {
+                send_http(fd, 200, "OK", verified, "Cache-Control: private, max-age=86400\r\n", img, len);
+            } else {
+                send_http(fd, 404, "Not Found", "text/plain", "Cache-Control: private, max-age=300\r\n", "No Cover", 8);
+            }
+            free(img);
+#ifdef KORRA_TLS
+            if (g_client_conn.is_tls && g_client_conn.tls) {
+                (void)gnutls_bye(g_client_conn.tls, GNUTLS_SHUT_WR);
+                gnutls_deinit(g_client_conn.tls);
+            }
+#endif
+            graceful_close_fd(fd);
+            _exit(0);
+        } else if (pid > 0) {
+            g_active_workers++;
+            g_client_conn.handed_off = true;
+            return;
+        }
+    }
+    char mime[64] = "";
+    size_t len = 0;
+    uint8_t *img = korra_music_fetch_url(url, 2 * 1024 * 1024, &len, mime, sizeof(mime));
+    const char *verified = sniff_cover_mime(img, len);
+    if (img && verified) {
+        send_http(fd, 200, "OK", verified, "Cache-Control: private, max-age=86400\r\n", img, len);
+    } else {
+        send_http(fd, 404, "Not Found", "text/plain", "Cache-Control: private, max-age=300\r\n", "No Cover", 8);
+    }
+    free(img);
 }
 
 static void handle_music_stream(int fd, const char *qs, const char *hdrs) {
@@ -5478,6 +5894,14 @@ static void handle_music_rename(int fd, const char *body) {
     if (!json_get_str(body, "file_fmt", file_fmt, sizeof(file_fmt)) || !file_fmt[0]) snprintf(file_fmt, sizeof(file_fmt), "%s", c.file_fmt);
     long preview = 1;
     (void)json_get_int(body, "preview", &preview);
+
+    /* Persist user's chosen rename pattern automatically so it never resets */
+    if (slsk_str_safe(dir_fmt, true) && slsk_str_safe(file_fmt, true) &&
+        (strcmp(dir_fmt, c.dir_fmt) != 0 || strcmp(file_fmt, c.file_fmt) != 0)) {
+        snprintf(c.dir_fmt, sizeof(c.dir_fmt), "%.191s", dir_fmt);
+        snprintf(c.file_fmt, sizeof(c.file_fmt), "%.127s", file_fmt);
+        (void)web_music_cfg_save(&c);
+    }
 
     if (strlen(id) != 16 && strlen(fid) != 16) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_id_or_folder\"}");
@@ -6477,6 +6901,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_music_shuffle(cfd, qs);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/cover") == 0) {
         handle_music_cover(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/cover-proxy") == 0) {
+        handle_music_cover_proxy(cfd, qs);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/stream") == 0) {
         handle_music_stream(cfd, qs, hdrs);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/tags") == 0) {
@@ -6542,6 +6968,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_files_stat(cfd, qs);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/files/raw") == 0) {
         handle_files_raw(cfd, qs, hdrs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/files/thumb") == 0) {
+        handle_files_thumb(cfd, qs, hdrs);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/files/download") == 0) {
         handle_files_download(cfd, qs);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/files/mkdir") == 0) {
@@ -6719,7 +7147,7 @@ int main(int argc, char **argv) {
             books_trigger_scan();
         }
     }
-    /* Initial Music index check on startup (only if index missing and music/slsk dir exists) */
+    /* Initial Music index check + zero-idle inotify auto-watcher */
     {
         web_music_cfg_t mc;
         web_music_cfg_load(&mc);
@@ -6729,6 +7157,7 @@ int main(int argc, char **argv) {
         if ((access(mc.music_dir, R_OK) == 0 || access(mc.slsk_dir, R_OK) == 0) && access(midx, R_OK) != 0) {
             music_trigger_scan();
         }
+        music_watch_init();
     }
 
     while (g_running) {
@@ -6737,12 +7166,20 @@ int main(int argc, char **argv) {
         while (waitpid(-1, NULL, WNOHANG) > 0) {
             if (g_active_workers > 0) g_active_workers--;
         }
-        struct pollfd pfds[3];
+        if (g_music_rescan_at > 0) {
+            time_t now = time(NULL);
+            if (now >= g_music_rescan_at) {
+                g_music_rescan_at = 0;
+                if (g_music_rewatch) music_watch_init();
+                music_trigger_scan();
+            }
+        }
+        struct pollfd pfds[4];
         int nfds = 0;
         pfds[nfds].fd = http_sfd;
         pfds[nfds].events = POLLIN;
         nfds++;
-        int tls_idx = -1, chld_idx = -1;
+        int tls_idx = -1, chld_idx = -1, in_idx = -1;
         (void)tls_idx;
         if (tls_sfd >= 0) {
             tls_idx = nfds;
@@ -6756,8 +7193,20 @@ int main(int argc, char **argv) {
             pfds[nfds].events = POLLIN;
             nfds++;
         }
+        if (g_music_in_fd >= 0) {
+            in_idx = nfds;
+            pfds[nfds].fd = g_music_in_fd;
+            pfds[nfds].events = POLLIN;
+            nfds++;
+        }
 
-        int rc = poll(pfds, (nfds_t)nfds, (chld_idx >= 0) ? -1 : 1000);
+        int poll_ms = (chld_idx >= 0) ? -1 : 1000;
+        if (g_music_rescan_at > 0) {
+            time_t rem = g_music_rescan_at - time(NULL);
+            int dms = (rem <= 0) ? 50 : (int)(rem * 1000);
+            if (poll_ms < 0 || dms < poll_ms) poll_ms = dms;
+        }
+        int rc = poll(pfds, (nfds_t)nfds, poll_ms);
         if (rc < 0) {
             if (errno == EINTR) continue;
             break;
@@ -6766,6 +7215,9 @@ int main(int argc, char **argv) {
         if (chld_idx >= 0 && (pfds[chld_idx].revents & POLLIN)) {
             char drain[64];
             while (read(g_sigchld_pipe[0], drain, sizeof(drain)) > 0) {}
+        }
+        if (in_idx >= 0 && (pfds[in_idx].revents & POLLIN)) {
+            music_watch_drain();
         }
 
         if (pfds[0].revents & POLLIN) {
@@ -6829,6 +7281,7 @@ int main(int argc, char **argv) {
         }
 #endif
     }
+    music_watch_free();
     if (tls_sfd >= 0) close(tls_sfd);
     close(http_sfd);
 #ifdef KORRA_TLS

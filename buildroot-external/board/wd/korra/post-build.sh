@@ -19,8 +19,12 @@ if [ -f "${TARGET_DIR}/etc/init.d/S01syslogd" ]; then
     sed -i 's/SYSLOGD_ARGS=.*/SYSLOGD_ARGS="-s 256 -b 2"/' "${TARGET_DIR}/etc/init.d/S01syslogd" || true
 fi
 
-# Pre-compress static Web UI assets at gzip -9 so korra-webd caches them in RAM with zero runtime deflate CPU
+# Minify and pre-compress static Web UI assets at gzip -9 so korra-webd caches them in RAM with zero runtime deflate CPU
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 if [ -d "${TARGET_DIR}/usr/share/korraos/webui" ]; then
+    if command -v python3 >/dev/null 2>&1 && [ -f "${SCRIPT_DIR}/minify-webui.py" ]; then
+        python3 "${SCRIPT_DIR}/minify-webui.py" "${TARGET_DIR}/usr/share/korraos/webui"
+    fi
     for f in "${TARGET_DIR}/usr/share/korraos/webui"/*.html \
              "${TARGET_DIR}/usr/share/korraos/webui"/*.js \
              "${TARGET_DIR}/usr/share/korraos/webui"/*.css; do

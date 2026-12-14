@@ -326,8 +326,16 @@
 
   let slskAutoTimer = null;
   let slskAutoTick = 0;
+  let slskHasActiveTransfers = false;
+  let slskPollCount = 0;
+  let browsePollCount = 0;
+  let overviewInFlight = false;
+  let lastOverviewHw = null;
+
   function stopSlskAuto() {
     if (slskAutoTimer) { clearInterval(slskAutoTimer); slskAutoTimer = null; }
+    if (slskPollTimer) { clearInterval(slskPollTimer); slskPollTimer = null; }
+    if (browseTimer) { clearInterval(browseTimer); browseTimer = null; }
   }
   function startSlskAuto() {
     if (slskAutoTimer) return;
@@ -335,15 +343,20 @@
     slskAutoTimer = setInterval(() => {
       if (document.hidden || !$('tab-slsk').classList.contains('active')) return;
       slskAutoTick++;
-      refreshSlskTransfers();
+      if (slskHasActiveTransfers || slskAutoTick % 5 === 0) refreshSlskTransfers();
       if ($('slsk-pane-logs').classList.contains('active')) refreshSlskLogs();
-      if (slskAutoTick % 3 === 0) refreshSlsk();
+      if (slskAutoTick % 5 === 0) refreshSlsk();
     }, 2000);
   }
 
   function showLogin() {
-    clearInterval(timer);
+    if (timer) { clearInterval(timer); timer = null; }
     stopSlskAuto();
+    stopDebridAuto();
+    stopSyncAuto();
+    if (fsckTimer) { clearInterval(fsckTimer); fsckTimer = null; }
+    if (booksScanPoll) { clearInterval(booksScanPoll); booksScanPoll = null; }
+    if (vaultState && vaultState.open) lockVault();
     $('app').classList.add('hidden');
     $('login-screen').classList.remove('hidden');
   }
@@ -351,12 +364,26 @@
   function showApp() {
     $('login-screen').classList.add('hidden');
     $('app').classList.remove('hidden');
-    refreshOverview();
+    refreshOverview(true);
     refreshMemory();
-    timer = setInterval(refreshOverview, 5000);
+    if (timer) clearInterval(timer);
+    timer = setInterval(() => refreshOverview(false), 5000);
   }
 
-  async function refreshOverview() {
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden || $('app').classList.contains('hidden')) return;
+    refreshOverview(true);
+    if ($('tab-debrid') && $('tab-debrid').classList.contains('active')) {
+      if (debridTab === 'downloads') refreshDebridTasks();
+      else if (debridTab === 'logs') refreshDebridLogs();
+    }
+    if ($('tab-slsk') && $('tab-slsk').classList.contains('active')) refreshSlskTransfers();
+    if ($('tab-sync') && $('tab-sync').classList.contains('active')) refreshSyncStatus(false);
+  });
+
+  async function refreshOverview(force = false) {
+    if ((!force && document.hidden) || overviewInFlight) return;
+    overviewInFlight = true;
     try {
       const d = await api('/api/system/overview');
       $('val-load').textContent = d.load.map((v) => v.toFixed(2)).join(' / ');
@@ -373,9 +400,11 @@
       $('val-ssd').textContent = d.storage.mounted ? `${fmtBytes(d.storage.free_bytes)} free` : 'Unmounted';
       $('bar-ssd').style.width = `${ssdPct}%`;
       $('sub-ssd').textContent = `${fmtBytes(d.storage.used_bytes)} / ${fmtBytes(d.storage.total_bytes)}`;
-      renderStorageVol(d.storage);
+      lastStorageVol = d.storage;
+      if ($('tab-storage') && $('tab-storage').classList.contains('active')) renderStorageVol(d.storage);
 
       const hw = d.hardware || {};
+      lastOverviewHw = hw;
       const bat = hw.battery_percent >= 0 ? `${hw.battery_percent}%` : 'n/a';
       const chg = hw.bat_protect_paused
         ? tr('Protected · USB', 'Защита · USB')
@@ -387,7 +416,7 @@
         : (hw.bat_protect_mode >= 50 ? ` · Limit ${hw.bat_protect_mode}%` : ''));
       $('sub-bat').textContent = `${hw.battery_mv || 0} mV · Temps: ${temps} °C · MCU ${hw.mcu_version || 'n/a'}${bpLabel}`;
       $('pill-bat').textContent = `BAT ${bat}`;
-      renderBatProtect(hw);
+      if ($('tab-system') && $('tab-system').classList.contains('active')) renderBatProtect(hw);
       $('pill-temp').textContent = `${(hw.temp_c && hw.temp_c[0]) || '--'}°C`;
       $('pill-up').textContent = `up ${fmtUptime(d.uptime_s || 0)}`;
 
@@ -395,7 +424,10 @@
       $('val-net').textContent = `↓ ${fmtBytes(d.network.rx_bytes)}`;
       $('sub-net').textContent = `↑ ${fmtBytes(d.network.tx_bytes)}`;
       if ($('net-detail')) $('net-detail').textContent = `RX: ${fmtBytes(d.network.rx_bytes)}   TX: ${fmtBytes(d.network.tx_bytes)}`;
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      overviewInFlight = false;
+    }
   }
 
   async function refreshMemory() {
@@ -753,6 +785,17 @@
     openFmPreview(fmPreviewList[next]);
   }
 
+  function syncFmSelectionDom() {
+    const container = fmView === 'list' ? $('fm-body') : $('fm-grid');
+    container.querySelectorAll('[data-fm-path]').forEach((el) => {
+      const sel = fmSelected.has(el.dataset.fmPath);
+      el.classList.toggle('fm-row-sel', sel);
+      const c = el.querySelector('input[type="checkbox"]');
+      if (c) c.checked = sel;
+    });
+    updateFmCtxBar();
+  }
+
   function toggleFmSelect(idx, checked, shiftKey) {
     if (shiftKey && fmLastClickedIdx >= 0 && fmLastClickedIdx < fmRendered.length) {
       const a = Math.min(fmLastClickedIdx, idx), b = Math.max(fmLastClickedIdx, idx);
@@ -765,7 +808,7 @@
       if (checked) fmSelected.add(p); else fmSelected.delete(p);
     }
     fmLastClickedIdx = idx;
-    renderFilesTable();
+    syncFmSelectionDom();
   }
 
   function renderFilesTable() {
@@ -799,9 +842,11 @@
         tb.innerHTML = `<tr><td colspan="5" class="muted" style="text-align:center;padding:18px">${tr('Empty folder', 'Папка пуста')}</td></tr>`;
         return;
       }
+      const frag = document.createDocumentFragment();
       entries.forEach((e, idx) => {
         const trEl = document.createElement('tr');
         const full = fmEntryPath(e);
+        trEl.dataset.fmPath = full;
         const isSel = fmSelected.has(full);
         const isCut = clipCutSet.has(full);
         if (isSel) trEl.classList.add('fm-row-sel');
@@ -866,8 +911,9 @@
         acts.append(infoBtn, cutBtn, del);
         tdA.appendChild(acts);
         trEl.append(tdC, tdN, tdS, tdM, tdA);
-        tb.appendChild(trEl);
+        frag.appendChild(trEl);
       });
+      tb.appendChild(frag);
     } else {
       const grid = $('fm-grid');
       grid.textContent = '';
@@ -875,11 +921,13 @@
         grid.innerHTML = `<div class="muted" style="padding:18px">${tr('Empty folder', 'Папка пуста')}</div>`;
         return;
       }
+      const frag = document.createDocumentFragment();
       entries.forEach((e, idx) => {
         const full = fmEntryPath(e);
         const isSel = fmSelected.has(full);
         const isCut = clipCutSet.has(full);
         const card = document.createElement('div');
+        card.dataset.fmPath = full;
         card.className = 'fm-card' + (isSel ? ' fm-row-sel' : '') + (isCut ? ' fm-row-cut' : '');
         card.onclick = () => {
           if (e.type === 'dir') { exitFmSearch(false); loadFiles(full); }
@@ -895,7 +943,10 @@
         if (e.type !== 'dir' && FM_IMG_EXT.test(e.name)) {
           const img = document.createElement('img');
           img.loading = 'lazy';
-          img.src = `/api/files/raw?path=${encodeURIComponent(full)}`;
+          img.decoding = 'async';
+          img.alt = '';
+          img.src = `/api/files/thumb?path=${encodeURIComponent(full)}`;
+          img.onerror = () => { img.remove(); thumb.textContent = fmIcon(e); };
           thumb.appendChild(img);
         } else {
           thumb.textContent = fmIcon(e);
@@ -907,8 +958,9 @@
         mt.className = 'fm-card-meta';
         mt.innerHTML = `<span>${e.type === 'dir' ? tr('Folder', 'Папка') : fmtBytes(e.size)}</span>`;
         card.append(chk, thumb, nm, mt);
-        grid.appendChild(card);
+        frag.appendChild(card);
       });
+      grid.appendChild(frag);
     }
   }
 
@@ -997,9 +1049,10 @@
       if (tab === 'vault') {
         refreshVaultList();
         renderVaultDavInfo();
-        runVaultGen();
+        const activeVSub = document.querySelector('#vault-subtabs .subtab.active');
+        if (activeVSub && activeVSub.dataset.vaultTab === 'gen') runVaultGen();
       }
-      if (tab === 'storage') { refreshStorage(); refreshFsck(); }
+      if (tab === 'storage') { if (lastStorageVol) renderStorageVol(lastStorageVol); refreshStorage(); refreshFsck(); }
       if (tab === 'network') refreshNetwork();
       if (tab === 'import') refreshImport();
       if (tab === 'slsk') {
@@ -1020,7 +1073,15 @@
         else if (musicTab === 'tracks') loadMusicTracks(0);
       }
       if (tab === 'books') { refreshBooksStatus(); loadBooks(0); }
-      if (tab === 'system') { refreshMemory(); refreshServices(); refreshSsh(); refreshTls(); refreshSmb(); refreshWebdav(); refreshTime(); }
+      if (tab === 'system') {
+        if (lastOverviewHw) renderBatProtect(lastOverviewHw);
+        const activeSys = document.querySelector('#sys-subtabs .subtab.active');
+        const k = (activeSys && activeSys.dataset.sysTab) || 'general';
+        if (k === 'general') { refreshServices(); refreshTime(); }
+        else if (k === 'memory') refreshMemory();
+        else if (k === 'services') { refreshSsh(); refreshSmb(); refreshWebdav(); }
+        else if (k === 'security') refreshTls();
+      }
     };
   });
 
@@ -1415,6 +1476,8 @@
   const slskOpenGroups = new Set();
   async function pollSlskResults() {
     if (!slskSearchToken) return;
+    if (document.hidden || !$('tab-slsk').classList.contains('active')) return;
+    if (++slskPollCount > 20 && slskPollTimer) { clearInterval(slskPollTimer); slskPollTimer = null; return; }
     try {
       const d = await api(`/api/slsk/results?token=${slskSearchToken}`);
       slskLastResults = d.results || [];
@@ -1542,6 +1605,8 @@
       const d = await api('/api/slsk/transfers');
       const dls = d.downloads || [];
       const uls = d.uploads || [];
+      slskHasActiveTransfers = dls.some((x) => x.state === 'active' || x.state === 'connecting' || x.state === 'queued')
+        || uls.some((x) => x.state === 'active' || x.state === 'connecting' || x.state === 'queued');
       $('slsk-badge-dl').textContent = dls.length ? String(dls.length) : '';
       $('slsk-badge-ul').textContent = uls.length ? String(uls.length) : '';
       updateTransferSummary($('slsk-dl-meta'), dls, true);
@@ -1561,8 +1626,13 @@
     api('/api/slsk/browse', { method: 'POST', body: JSON.stringify({ user }) }).then((res) => {
       if (!res.ok) { $('slsk-browse-meta').textContent = `${tr('Error', 'Ошибка')}: ${res.error || 'offline'}`; return; }
       if (browseTimer) clearInterval(browseTimer);
+      browsePollCount = 0;
       setTimeout(refreshSlskBrowse, 800);
-      browseTimer = setInterval(refreshSlskBrowse, 2000);
+      browseTimer = setInterval(() => {
+        if (document.hidden || !$('tab-slsk').classList.contains('active')) return;
+        if (++browsePollCount > 15) { clearInterval(browseTimer); browseTimer = null; return; }
+        refreshSlskBrowse();
+      }, 2000);
     }).catch(() => {});
   }
   async function refreshSlskBrowse() {
@@ -1660,6 +1730,7 @@
       return;
     }
 
+    const frag = document.createDocumentFragment();
     sorted.forEach((g) => {
       const card = document.createElement('div');
       card.className = 'grp-box';
@@ -1725,40 +1796,47 @@
 
       const fwrap = document.createElement('div');
       fwrap.className = 'grp-files table-wrap' + (isOpen ? '' : ' hidden');
-      const tbl = document.createElement('table');
-      tbl.className = 'tbl';
-      const tb = document.createElement('tbody');
-      g.files.sort((a, b) => a.fname.localeCompare(b.fname)).forEach((f) => {
-        const trEl = document.createElement('tr');
-        const fq = [f.bitrate ? `${f.bitrate}k` : '', f.duration ? `${Math.floor(f.duration / 60)}:${String(f.duration % 60).padStart(2, '0')}` : ''].filter(Boolean).join(' · ');
-        [`🎵 ${f.fname}`, fmtBytes(f.size), fq].forEach((val) => {
-          const td = document.createElement('td'); td.textContent = val; trEl.appendChild(td);
+      let built = false;
+      const populateFiles = () => {
+        if (built) return;
+        built = true;
+        const tbl = document.createElement('table');
+        tbl.className = 'tbl';
+        const tb = document.createElement('tbody');
+        g.files.sort((a, b) => a.fname.localeCompare(b.fname)).forEach((f) => {
+          const trEl = document.createElement('tr');
+          const fq = [f.bitrate ? `${f.bitrate}k` : '', f.duration ? `${Math.floor(f.duration / 60)}:${String(f.duration % 60).padStart(2, '0')}` : ''].filter(Boolean).join(' · ');
+          [`🎵 ${f.fname}`, fmtBytes(f.size), fq].forEach((val) => {
+            const td = document.createElement('td'); td.textContent = val; trEl.appendChild(td);
+          });
+          const tdA = document.createElement('td');
+          tdA.style.textAlign = 'right';
+          const btn = document.createElement('button');
+          btn.type = 'button'; btn.className = 'btn sm'; btn.textContent = tr('Download', 'Скачать');
+          btn.onclick = async () => {
+            btn.disabled = true;
+            const res = await api('/api/slsk/download', { method: 'POST', body: JSON.stringify({ user: f.user, size: f.size, path: f.path }) });
+            btn.textContent = !res.ok ? tr('Err', 'Ош.') : res.skipped ? tr('Exists', 'Уже есть') : tr('Queued', 'В очереди');
+            refreshSlskTransfers();
+          };
+          tdA.appendChild(btn); trEl.appendChild(tdA); tb.appendChild(trEl);
         });
-        const tdA = document.createElement('td');
-        tdA.style.textAlign = 'right';
-        const btn = document.createElement('button');
-        btn.type = 'button'; btn.className = 'btn sm'; btn.textContent = tr('Download', 'Скачать');
-        btn.onclick = async () => {
-          btn.disabled = true;
-          const res = await api('/api/slsk/download', { method: 'POST', body: JSON.stringify({ user: f.user, size: f.size, path: f.path }) });
-          btn.textContent = !res.ok ? tr('Err', 'Ош.') : res.skipped ? tr('Exists', 'Уже есть') : tr('Queued', 'В очереди');
-          refreshSlskTransfers();
-        };
-        tdA.appendChild(btn); trEl.appendChild(tdA); tb.appendChild(trEl);
-      });
-      tbl.appendChild(tb);
-      fwrap.appendChild(tbl);
+        tbl.appendChild(tb);
+        fwrap.appendChild(tbl);
+      };
+      if (isOpen) populateFiles();
 
       head.onclick = () => {
         const nowOpen = fwrap.classList.toggle('hidden') === false;
-        if (nowOpen) slskOpenGroups.add(g.key);
+        if (nowOpen) { populateFiles(); slskOpenGroups.add(g.key); }
         else slskOpenGroups.delete(g.key);
         title.textContent = `${nowOpen ? '▾' : '▸'} 📁 ${g.shortDir}`;
       };
 
       card.append(head, fwrap);
-      box.appendChild(card);
+      frag.appendChild(card);
     });
+    box.appendChild(frag);
   }
   async function loadWishHits(id, query) {
     activeWishId = id;
@@ -1874,7 +1952,7 @@
       logEl.style.display = 'none';
     }
     if (d.running && !fsckTimer) {
-      fsckTimer = setInterval(refreshFsck, 2000);
+      fsckTimer = setInterval(() => { if (!document.hidden) refreshFsck(); }, 2000);
     } else if (!d.running && fsckTimer) {
       clearInterval(fsckTimer);
       fsckTimer = null;
@@ -2276,7 +2354,11 @@
     ev.preventDefault();
     startBrowseUser($('slsk-browse-user').value.trim());
   };
-  $('slsk-browse-filter').oninput = () => { refreshSlskBrowse(); };
+  let slskBrowseFilterTimer = null;
+  $('slsk-browse-filter').oninput = () => {
+    clearTimeout(slskBrowseFilterTimer);
+    slskBrowseFilterTimer = setTimeout(refreshSlskBrowse, 200);
+  };
   $('btn-slsk-clear').onclick = async () => {
     await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ clear: 1, scope: 'dl' }) });
     refreshSlskTransfers();
@@ -2307,6 +2389,7 @@
     const res = await api('/api/slsk/search', { method: 'POST', body: JSON.stringify({ query: q }) });
     if (res.ok && res.token) {
       slskSearchToken = res.token;
+      slskPollCount = 0;
       if (slskPollTimer) clearInterval(slskPollTimer);
       setTimeout(pollSlskResults, 1200);
       slskPollTimer = setInterval(pollSlskResults, 3000);
@@ -2340,6 +2423,7 @@
         $('books-msg').textContent = tr('Scanning books...', 'Сканирование книг...');
         if (!booksScanPoll) {
           booksScanPoll = setInterval(async () => {
+            if (document.hidden) return;
             const s2 = await api('/api/books/status');
             if (!s2.scanning) {
               clearInterval(booksScanPoll); booksScanPoll = null;
@@ -2507,12 +2591,21 @@
     b.onclick = () => switchDebridTab(b.dataset.debridTab);
   });
 
+  let debridAutoTick = 0;
+  let debridHasActive = false;
+  let debridTasksInFlight = false;
   function startDebridAuto() {
     if (debridAutoTimer) return;
+    debridAutoTick = 0;
     debridAutoTimer = setInterval(() => {
       if (!$('tab-debrid').classList.contains('active')) { stopDebridAuto(); return; }
-      if (debridTab === 'downloads') refreshDebridTasks();
-      else if (debridTab === 'logs') refreshDebridLogs();
+      if (document.hidden) return;
+      debridAutoTick++;
+      if (debridTab === 'downloads') {
+        if (debridHasActive || debridAutoTick % 5 === 0) refreshDebridTasks();
+      } else if (debridTab === 'logs') {
+        refreshDebridLogs();
+      }
     }, 2000);
   }
   function stopDebridAuto() {
@@ -2650,6 +2743,7 @@
     const runCnt = list.filter((t) => ['submitting', 'cloud', 'downloading'].includes(t.state)).length;
     const qCnt = list.filter((t) => t.state === 'queued' || t.state === 'ready').length;
     const activeCnt = runCnt + qCnt;
+    debridHasActive = activeCnt > 0;
     const doneCnt = list.filter((t) => t.state === 'completed').length;
     $('debrid-badge-dl').textContent = activeCnt ? String(activeCnt) : '';
     $('debrid-pill-active').textContent = `${activeCnt} ${tr('in queue', 'в очереди')}`;
@@ -2668,6 +2762,9 @@
       return;
     }
 
+    const pendingPeers = list.filter((x) => isPending(x.state));
+    const pendingIdxMap = new Map(pendingPeers.map((x, i) => [x.id, i]));
+    const frag = document.createDocumentFragment();
     list.forEach((t) => {
       const trEl = document.createElement('tr');
       const tdN = document.createElement('td');
@@ -2742,9 +2839,8 @@
       const acts = document.createElement('div');
       acts.className = 'actions';
       if (isPending(t.state)) {
-        const peers = list.filter((x) => isPending(x.state));
-        if (peers.length > 1) {
-          const idxInPeers = peers.findIndex((x) => x.id === t.id);
+        if (pendingPeers.length > 1) {
+          const idxInPeers = pendingIdxMap.get(t.id);
           const btnUp = document.createElement('button');
           btnUp.type = 'button';
           btnUp.className = 'btn ghost sm';
@@ -2760,7 +2856,7 @@
           btnDn.className = 'btn ghost sm';
           btnDn.textContent = '↓';
           btnDn.title = tr('Move down in queue', 'Опустить в очереди');
-          btnDn.disabled = idxInPeers >= peers.length - 1;
+          btnDn.disabled = idxInPeers >= pendingPeers.length - 1;
           btnDn.onclick = async () => {
             await api('/api/debrid/move', { method: 'POST', body: JSON.stringify({ id: t.id, dir: 'down' }) });
             refreshDebridTasks();
@@ -2801,8 +2897,9 @@
       tdA.appendChild(acts);
 
       trEl.append(tdN, tdS, tdP, tdA);
-      tb.appendChild(trEl);
+      frag.appendChild(trEl);
     });
+    tb.appendChild(frag);
   }
 
   let debridDestTaskId = 0;
@@ -2861,8 +2958,15 @@
   };
 
   async function refreshDebridTasks() {
-    const r = await api('/api/debrid/tasks');
-    if (r && r.ok) renderDebridTasks(r.tasks || []);
+    if (debridTasksInFlight) return;
+    debridTasksInFlight = true;
+    try {
+      const r = await api('/api/debrid/tasks');
+      if (r && r.ok) renderDebridTasks(r.tasks || []);
+    } catch (_) {
+    } finally {
+      debridTasksInFlight = false;
+    }
   }
 
   async function refreshDebridLogs() {
@@ -3250,6 +3354,39 @@
   $('mc-dir-fmt').oninput = updateFmtExample;
   $('mc-file-fmt').oninput = updateFmtExample;
 
+  let mrFmtDirty = false;
+  {
+    const savedDf = localStorage.getItem('korra_mr_dir_fmt');
+    const savedFf = localStorage.getItem('korra_mr_file_fmt');
+    if (savedDf !== null) $('mr-dir-fmt').value = savedDf;
+    if (savedFf) $('mr-file-fmt').value = savedFf;
+  }
+  async function persistMusicRenameFmt() {
+    const df = $('mr-dir-fmt').value.trim();
+    const ff = $('mr-file-fmt').value.trim();
+    localStorage.setItem('korra_mr_dir_fmt', df);
+    if (ff) localStorage.setItem('korra_mr_file_fmt', ff);
+    $('mc-dir-fmt').value = df;
+    if (ff) $('mc-file-fmt').value = ff;
+    updateFmtExample();
+    if (!ff) return;
+    try {
+      const r = await api('/api/music/config', { method: 'POST', body: JSON.stringify({ dir_fmt: df, file_fmt: ff }) });
+      if (r && r.ok) mrFmtDirty = false;
+    } catch (_) {}
+  }
+  $('mr-dir-fmt').oninput = () => {
+    mrFmtDirty = true;
+    localStorage.setItem('korra_mr_dir_fmt', $('mr-dir-fmt').value.trim());
+  };
+  $('mr-file-fmt').oninput = () => {
+    mrFmtDirty = true;
+    const v = $('mr-file-fmt').value.trim();
+    if (v) localStorage.setItem('korra_mr_file_fmt', v);
+  };
+  $('mr-dir-fmt').onchange = persistMusicRenameFmt;
+  $('mr-file-fmt').onchange = persistMusicRenameFmt;
+
   async function refreshMusicStatus() {
     const st = await api('/api/music/status');
     if (!st || !st.ok) return;
@@ -3259,23 +3396,30 @@
       : `${st.total_tracks || 0} ${tr('tracks', 'треков')}`;
     $('music-pill-fld').textContent = `${st.total_folders || 0} ${tr('folders', 'папок')}`;
     $('music-pill-sz').textContent = fmtBytes(st.total_bytes || 0);
-    $('mc-music-dir').value = st.music_dir || '/mnt/data/Music';
-    $('mc-slsk-dir').value = st.slsk_dir || '/mnt/data/Downloads/Soulseek';
-    $('mc-dir-fmt').value = st.dir_fmt || '{album_artist}/{year} - {album}';
-    $('mc-file-fmt').value = st.file_fmt || '{track:02d} - {title}';
-    $('mr-dir-fmt').value = $('mc-dir-fmt').value;
-    $('mr-file-fmt').value = $('mc-file-fmt').value;
+    if (document.activeElement !== $('mc-music-dir')) $('mc-music-dir').value = st.music_dir || '/mnt/data/Music';
+    if (document.activeElement !== $('mc-slsk-dir')) $('mc-slsk-dir').value = st.slsk_dir || '/mnt/data/Downloads/Soulseek';
+    const srvDf = st.dir_fmt !== undefined ? st.dir_fmt : '{album_artist}/{year} - {album}';
+    const srvFf = st.file_fmt || '{track:02d} - {title}';
+    if (document.activeElement !== $('mc-dir-fmt')) $('mc-dir-fmt').value = srvDf;
+    if (document.activeElement !== $('mc-file-fmt')) $('mc-file-fmt').value = srvFf;
+    if (!mrFmtDirty && document.activeElement !== $('mr-dir-fmt') && document.activeElement !== $('mr-file-fmt')) {
+      $('mr-dir-fmt').value = srvDf;
+      $('mr-file-fmt').value = srvFf;
+      localStorage.setItem('korra_mr_dir_fmt', srvDf);
+      localStorage.setItem('korra_mr_file_fmt', srvFf);
+    }
     $('mc-discogs').placeholder = st.has_discogs_token
       ? tr('Discogs token (saved — leave blank to keep)', 'Токен Discogs (сохранён — оставьте пустым)')
       : tr('Optional Discogs token', 'Опциональный токен Discogs');
     updateFmtExample();
     if (st.scanning) {
       setTimeout(() => {
-        if ($('tab-music').classList.contains('active')) {
+        if (!document.hidden && $('tab-music').classList.contains('active')) {
           refreshMusicStatus();
           if (musicTab === 'folders') loadMusicFolders(musicFldOffset);
+          else if (musicTab === 'tracks') loadMusicTracks(musicTrkOffset);
         }
-      }, 2500);
+      }, 900);
     }
   }
 
@@ -3515,7 +3659,16 @@
   }
 
   let musicSearchTimer = null;
-  $('music-fld-root').onchange = () => loadMusicFolders(0);
+  {
+    const savedFldRoot = localStorage.getItem('korra_music_fld_root');
+    if (savedFldRoot === '' || savedFldRoot === '0' || savedFldRoot === '1') $('music-fld-root').value = savedFldRoot;
+    const savedTrkRoot = localStorage.getItem('korra_music_trk_root');
+    if (savedTrkRoot === '' || savedTrkRoot === '0' || savedTrkRoot === '1') $('music-trk-root').value = savedTrkRoot;
+  }
+  $('music-fld-root').onchange = () => {
+    localStorage.setItem('korra_music_fld_root', $('music-fld-root').value);
+    loadMusicFolders(0);
+  };
   $('music-fld-q').oninput = () => { clearTimeout(musicSearchTimer); musicSearchTimer = setTimeout(() => loadMusicFolders(0), 220); };
   if ($('music-fld-limit')) $('music-fld-limit').onchange = () => {
     localStorage.setItem('korra_music_fld_lim', $('music-fld-limit').value);
@@ -3544,11 +3697,58 @@
     });
     renderMusicPager(['music-trk-pager-top', 'music-trk-pager'], r.total || 0, musicTrkOffset, limit, loadMusicTracks, 'music-trk-card');
   }
-  $('music-trk-root').onchange = () => loadMusicTracks(0);
+  $('music-trk-root').onchange = () => {
+    localStorage.setItem('korra_music_trk_root', $('music-trk-root').value);
+    loadMusicTracks(0);
+  };
   $('music-trk-q').oninput = () => { clearTimeout(musicSearchTimer); musicSearchTimer = setTimeout(() => loadMusicTracks(0), 220); };
   if ($('music-trk-limit')) $('music-trk-limit').onchange = () => {
     localStorage.setItem('korra_music_trk_lim', $('music-trk-limit').value);
     loadMusicTracks(0);
+  };
+
+  let mtCoverPrevTimer = null;
+  function updateMusicCoverPreview() {
+    const box = $('mt-cover-prev');
+    const info = $('mt-cover-info');
+    if (!box) return;
+    box.textContent = '';
+    const url = ($('mt-cover').value || '').trim();
+    let src = '';
+    let isNew = false;
+    if (url && /^https?:\/\//i.test(url)) {
+      src = `/api/music/cover-proxy?url=${encodeURIComponent(url)}`;
+      isNew = true;
+    } else if (musicEditTarget) {
+      const cid = musicEditTarget.type === 'track'
+        ? (musicEditTarget.track.has_cover ? musicEditTarget.track.cover_id : '')
+        : (musicEditTarget.folder.has_cover ? musicEditTarget.folder.cover_id : '');
+      if (cid) src = `/api/music/cover?id=${encodeURIComponent(cid)}`;
+    }
+    if (!src) {
+      box.textContent = '💿';
+      if (info) info.textContent = tr('No cover art', 'Обложка не выбрана');
+      return;
+    }
+    if (info) info.textContent = isNew ? tr('Loading cover preview...', 'Загрузка превью обложки...') : tr('Current cover', 'Текущая обложка');
+    const img = document.createElement('img');
+    img.decoding = 'async';
+    img.alt = '';
+    img.src = src;
+    img.onload = () => {
+      const dim = (img.naturalWidth && img.naturalHeight) ? ` · ${img.naturalWidth}×${img.naturalHeight}` : '';
+      if (info) info.textContent = (isNew ? tr('New cover ready to embed', 'Новая обложка (будет встроена)') : tr('Current embedded/folder cover', 'Текущая обложка')) + dim;
+    };
+    img.onerror = () => {
+      img.remove();
+      box.textContent = '💿';
+      if (info) info.textContent = isNew ? tr('Could not load preview from this URL', 'Не удалось загрузить превью по ссылке') : tr('No cover art', 'Обложка не найдена');
+    };
+    box.appendChild(img);
+  }
+  $('mt-cover').oninput = () => {
+    clearTimeout(mtCoverPrevTimer);
+    mtCoverPrevTimer = setTimeout(updateMusicCoverPreview, 350);
   };
 
   function openMusicTagEditor(target) {
@@ -3560,6 +3760,7 @@
     $('music-ren-list').textContent = '';
     $('music-ren-msg').textContent = '';
     $('mt-cover').value = '';
+    updateMusicCoverPreview();
     if (target.type === 'track') {
       const t = target.track;
       $('music-tag-target').textContent = `${tr('Editing track', 'Редактирование трека')}: ${t.root_name}/${t.rel_path}`;
@@ -3630,12 +3831,20 @@
     ms.forEach((m) => {
       const row = document.createElement('div');
       row.className = 'music-lookup-item';
+      const covBox = document.createElement('div');
+      covBox.className = 'music-lookup-cov';
       if (m.cover_url) {
         const img = document.createElement('img');
-        img.src = m.cover_url;
-        img.onerror = () => { img.style.display = 'none'; };
-        row.appendChild(img);
+        img.loading = 'lazy';
+        img.decoding = 'async';
+        img.alt = '';
+        img.src = `/api/music/cover-proxy?url=${encodeURIComponent(m.cover_url)}`;
+        img.onerror = () => { img.remove(); covBox.textContent = '💿'; };
+        covBox.appendChild(img);
+      } else {
+        covBox.textContent = '💿';
       }
+      row.appendChild(covBox);
       const txt = document.createElement('div');
       txt.style.flex = '1'; txt.style.minWidth = '180px';
       const l1 = document.createElement('div'); l1.style.fontWeight = '600';
@@ -3655,7 +3864,10 @@
         if (m.genre) $('mt-genre').value = m.genre;
         if (m.year) $('mt-year').value = m.year;
         if (!$('mt-track').disabled && m.track_no > 0) $('mt-track').value = String(m.track_no);
-        if (m.cover_url) $('mt-cover').value = m.cover_url;
+        if (m.cover_url) {
+          $('mt-cover').value = m.cover_url;
+          updateMusicCoverPreview();
+        }
         $('music-tag-msg').textContent = tr('Fields filled — click Save Tags to write into file.', 'Поля заполнены — нажмите Сохранить теги для записи в файл.');
       };
       row.append(txt, btn);
@@ -3701,9 +3913,13 @@
       $('music-ren-msg').textContent = tr('Select a track or album first.', 'Сначала выберите трек или альбом.');
       return;
     }
+    const dirFmt = $('mr-dir-fmt').value.trim();
+    const fileFmt = $('mr-file-fmt').value.trim();
+    localStorage.setItem('korra_mr_dir_fmt', dirFmt);
+    if (fileFmt) localStorage.setItem('korra_mr_file_fmt', fileFmt);
     const payload = {
-      dir_fmt: $('mr-dir-fmt').value.trim(),
-      file_fmt: $('mr-file-fmt').value.trim(),
+      dir_fmt: dirFmt,
+      file_fmt: fileFmt,
       preview: preview ? 1 : 0,
     };
     if (musicEditTarget.type === 'track') payload.id = musicEditTarget.track.id;
@@ -3717,6 +3933,10 @@
       $('music-ren-msg').textContent = `${tr('Error', 'Ошибка')}: ${(r && r.error) || 'rename_failed'}`;
       return;
     }
+    mrFmtDirty = false;
+    $('mc-dir-fmt').value = dirFmt;
+    if (fileFmt) $('mc-file-fmt').value = fileFmt;
+    updateFmtExample();
     (r.items || []).forEach((it) => {
       const row = document.createElement('div');
       row.className = 'kv-row';
@@ -3751,7 +3971,15 @@
     $('music-cfg-msg').textContent = r && r.ok
       ? tr('Saved.', 'Сохранено.')
       : `${tr('Error', 'Ошибка')}: ${(r && r.error) || 'save_failed'}`;
-    if (r && r.ok) { $('mc-discogs').value = ''; refreshMusicStatus(); }
+    if (r && r.ok) {
+      mrFmtDirty = false;
+      $('mr-dir-fmt').value = payload.dir_fmt;
+      $('mr-file-fmt').value = payload.file_fmt;
+      localStorage.setItem('korra_mr_dir_fmt', payload.dir_fmt);
+      localStorage.setItem('korra_mr_file_fmt', payload.file_fmt);
+      $('mc-discogs').value = '';
+      refreshMusicStatus();
+    }
   };
 
   $('ota-form').onsubmit = (ev) => {
@@ -3793,7 +4021,25 @@
     localStorage.setItem('korra_lang', lang);
     applyI18n();
     if (!$('app').classList.contains('hidden')) {
-      refreshStorage(); refreshNetwork(); refreshImport(); refreshServices(); refreshTls(); refreshSmb(); refreshTime(); refreshSlsk();
+      refreshOverview(true);
+      const activeTab = document.querySelector('.tab.active');
+      const id = activeTab ? activeTab.id : '';
+      if (id === 'tab-storage') { if (lastStorageVol) renderStorageVol(lastStorageVol); refreshStorage(); refreshFsck(); }
+      else if (id === 'tab-network') refreshNetwork();
+      else if (id === 'tab-import') refreshImport();
+      else if (id === 'tab-slsk') { refreshSlsk(); refreshSlskTransfers(); }
+      else if (id === 'tab-debrid') { refreshDebridStatus(false); refreshDebridTasks(); }
+      else if (id === 'tab-sync') refreshSyncStatus(false);
+      else if (id === 'tab-files') renderFilesTable();
+      else if (id === 'tab-system') {
+        if (lastOverviewHw) renderBatProtect(lastOverviewHw);
+        const activeSys = document.querySelector('#sys-subtabs .subtab.active');
+        const k = (activeSys && activeSys.dataset.sysTab) || 'general';
+        if (k === 'general') { refreshServices(); refreshTime(); }
+        else if (k === 'memory') refreshMemory();
+        else if (k === 'services') { refreshSsh(); refreshSmb(); refreshWebdav(); }
+        else if (k === 'security') refreshTls();
+      }
     }
   };
 
@@ -3834,9 +4080,9 @@
   $('fm-sel-all').onchange = () => {
     if ($('fm-sel-all').checked) fmRendered.forEach((e) => fmSelected.add(fmEntryPath(e)));
     else fmSelected.clear();
-    renderFilesTable();
+    syncFmSelectionDom();
   };
-  $('fm-sel-clr').onclick = () => { fmSelected.clear(); renderFilesTable(); };
+  $('fm-sel-clr').onclick = () => { fmSelected.clear(); syncFmSelectionDom(); };
   $('fm-act-cut').onclick = () => {
     const items = fmRendered.filter((e) => fmSelected.has(fmEntryPath(e))).map((e) => ({ path: fmEntryPath(e), name: e.name, type: e.type }));
     if (items.length) { fmClip = { op: 'cut', items }; fmSelected.clear(); renderFilesTable(); }
@@ -3901,7 +4147,7 @@
     }
     if (ev.key === '/') { ev.preventDefault(); $('fm-search').focus(); }
     else if (ev.key === 'Backspace') { ev.preventDefault(); $('fm-up').click(); }
-    else if (ev.key === 'Escape') { if (fmSelected.size) { fmSelected.clear(); renderFilesTable(); } else if (fmInSearch) exitFmSearch(true); }
+    else if (ev.key === 'Escape') { if (fmSelected.size) { fmSelected.clear(); syncFmSelectionDom(); } else if (fmInSearch) exitFmSearch(true); }
     else if (ev.key === 'Delete' && fmSelected.size) { $('fm-act-del').click(); }
   });
 
@@ -3925,6 +4171,7 @@
   const escHtml = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   let syncTimer = null;
   let lastSyncData = null;
+  let lastSyncQrId = '';
 
   document.querySelectorAll('#sync-subtabs .subtab').forEach((btn) => {
     btn.onclick = () => {
@@ -3959,6 +4206,7 @@
   function startSyncAuto() {
     stopSyncAuto();
     syncTimer = setInterval(() => {
+      if (document.hidden) return;
       if ($('tab-sync') && $('tab-sync').classList.contains('active')) refreshSyncStatus(false);
     }, 5000);
   }
@@ -4137,11 +4385,13 @@
     if (myId) {
       $('sync-id-box').classList.remove('hidden');
       $('sync-my-id').textContent = myId;
-      if (!$('sync-qr-wrap').classList.contains('hidden')) {
+      if (!$('sync-qr-wrap').classList.contains('hidden') && myId !== lastSyncQrId) {
         $('sync-qr-wrap').innerHTML = makeQrSvg(myId, 152);
+        lastSyncQrId = myId;
       }
     } else {
       $('sync-id-box').classList.add('hidden');
+      lastSyncQrId = '';
     }
 
     if (fillForm) {
@@ -4433,7 +4683,11 @@
     const wrap = $('sync-qr-wrap');
     const show = wrap.classList.contains('hidden');
     wrap.classList.toggle('hidden', !show);
-    if (show) wrap.innerHTML = makeQrSvg($('sync-my-id').textContent, 152);
+    const id = $('sync-my-id').textContent;
+    if (show && id && id !== lastSyncQrId) {
+      wrap.innerHTML = makeQrSvg(id, 152);
+      lastSyncQrId = id;
+    }
   };
 
   $('sync-cfg-form').onsubmit = async (ev) => {
@@ -4685,10 +4939,11 @@
     setTimeout(() => { if ($('vault-msg').textContent.includes(label)) $('vault-msg').textContent = ''; }, 2500);
   }
 
+  let vaultRenderSeq = 0;
   async function renderVaultEntries() {
+    const seq = ++vaultRenderSeq;
     const wrap = $('vault-entries-list');
-    wrap.textContent = '';
-    if (!vaultState.open || !vaultState.data) return;
+    if (!vaultState.open || !vaultState.data) { wrap.textContent = ''; return; }
     const q = ($('vault-search').value || '').trim().toLowerCase();
     const groupsById = new Map(vaultState.data.groups.map((g) => [g.uuid, g.name]));
     const list = vaultState.data.entries.filter((e) => {
@@ -4705,6 +4960,9 @@
       return;
     }
     const K = await loadKdbx();
+    if (seq !== vaultRenderSeq) return;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const frag = document.createDocumentFragment();
     for (const e of list) {
       const row = document.createElement('div'); row.className = 'sync-item';
       const main = document.createElement('div'); main.className = 'sync-item-main';
@@ -4718,13 +4976,17 @@
       const acts = document.createElement('div'); acts.className = 'fm-row-acts';
       if (e.totp) {
         const tp = await K.totp(e.totp).catch(() => null);
+        if (seq !== vaultRenderSeq) return;
         if (tp) {
           const tb = document.createElement('button');
           tb.type = 'button'; tb.className = 'vault-totp-pill';
           tb.dataset.totpSpec = e.totp;
+          tb.dataset.totpCode = tp.code;
+          tb.dataset.totpPeriod = String(tp.period || 30);
+          tb.dataset.totpStep = String(Math.floor(nowSec / (tp.period || 30)));
           tb.textContent = `${tp.code.slice(0, 3)} ${tp.code.slice(3)} (${tp.remaining}s)`;
           tb.title = tr('Click to copy 2FA code', 'Нажмите, чтобы скопировать 2FA код');
-          tb.onclick = () => copySecret(tp.code, '2FA');
+          tb.onclick = () => copySecret(tb.dataset.totpCode || tp.code, '2FA');
           acts.appendChild(tb);
         }
       }
@@ -4745,30 +5007,45 @@
         updateVaultHeader(); renderVaultGroups(); renderVaultEntries();
       }));
       row.append(main, acts);
-      wrap.appendChild(row);
+      frag.appendChild(row);
     }
+    if (seq !== vaultRenderSeq) return;
+    wrap.textContent = '';
+    wrap.appendChild(frag);
   }
 
   function startVaultTicker() {
     if (vaultState.timer) clearInterval(vaultState.timer);
     vaultState.timer = setInterval(async () => {
       if (!vaultState.open) return;
-      const remMs = vaultState.lockAt - Date.now();
+      const nowMs = Date.now();
+      const remMs = vaultState.lockAt - nowMs;
       if (remMs <= 0) {
         lockVault(tr('Vault auto-locked after 5 minutes of inactivity.', 'База автоматически заблокирована после 5 минут бездействия.'));
         return;
       }
+      if (document.hidden || !$('tab-vault').classList.contains('active')) return;
       const sec = Math.ceil(remMs / 1000);
       $('vault-pill-timer').textContent = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
-      // Refresh visible TOTP pills every second
+      // Refresh visible TOTP pills: recompute HMAC only on period rollover (every ~30s), tick countdown locally
       const pills = document.querySelectorAll('.vault-totp-pill[data-totp-spec]');
       if (pills.length && window.KorraKdbx) {
+        const nowSec = Math.floor(nowMs / 1000);
         for (const p of pills) {
-          const tp = await window.KorraKdbx.totp(p.dataset.totpSpec).catch(() => null);
-          if (tp) {
-            p.textContent = `${tp.code.slice(0, 3)} ${tp.code.slice(3)} (${tp.remaining}s)`;
-            p.onclick = () => copySecret(tp.code, '2FA');
+          const period = Number(p.dataset.totpPeriod) || 30;
+          const step = Math.floor(nowSec / period);
+          let code = p.dataset.totpCode || '';
+          let rem = period - (nowSec % period);
+          if (!code || String(step) !== p.dataset.totpStep) {
+            const tp = await window.KorraKdbx.totp(p.dataset.totpSpec, nowMs).catch(() => null);
+            if (!tp) continue;
+            code = tp.code;
+            rem = tp.remaining;
+            p.dataset.totpCode = code;
+            p.dataset.totpPeriod = String(tp.period || period);
+            p.dataset.totpStep = String(Math.floor(nowSec / (tp.period || period)));
           }
+          p.textContent = `${code.slice(0, 3)} ${code.slice(3)} (${rem}s)`;
         }
       }
     }, 1000);
@@ -4855,7 +5132,12 @@
   $('vault-btn-save').onclick = () => saveActiveVault(false);
   $('vault-btn-lock').onclick = () => lockVault(tr('Vault locked.', 'База заблокирована.'));
   $('vault-btn-refresh').onclick = () => { if (!vaultState.open) refreshVaultList(); else renderVaultEntries(); };
-  $('vault-search').oninput = () => { touchVaultActivity(); renderVaultEntries(); };
+  let vaultSearchTimer = null;
+  $('vault-search').oninput = () => {
+    touchVaultActivity();
+    clearTimeout(vaultSearchTimer);
+    vaultSearchTimer = setTimeout(renderVaultEntries, 180);
+  };
 
   function openVaultEntryModal(e) {
     touchVaultActivity();

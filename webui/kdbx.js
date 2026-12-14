@@ -656,19 +656,21 @@
 
   function decryptXmlProtected(xmlStr, streamCipher) {
     if (!streamCipher) return xmlStr;
-    return xmlStr.replace(/<Value\b([^>]*)\bProtected="True"([^>]*)>([\s\S]*?)<\/Value>/gi, (_, a, b, inner) => {
-      if (!inner.trim()) return `<Value${a} Protected="True"${b}></Value>`;
+    return xmlStr.replace(/<Value\b([^>]*)\bProtected="True"([^>]*?)(?:\/>|>([\s\S]*?)<\/Value>)/gi, (m, a, b, inner) => {
+      if (inner === undefined) return m;
+      if (!inner.trim()) return `<Value${a}Protected="True"${b}></Value>`;
       const plain = streamCipher.xor(b64dec(inner.trim()));
-      return `<Value${a} Protected="True"${b}>${xmlEsc(td.decode(plain))}</Value>`;
+      return `<Value${a}Protected="True"${b}>${xmlEsc(td.decode(plain))}</Value>`;
     });
   }
 
   function encryptXmlProtected(xmlStr, streamCipher) {
     if (!streamCipher) return xmlStr;
-    return xmlStr.replace(/<Value\b([^>]*)\bProtected="True"([^>]*)>([\s\S]*?)<\/Value>/gi, (_, a, b, inner) => {
+    return xmlStr.replace(/<Value\b([^>]*)\bProtected="True"([^>]*?)(?:\/>|>([\s\S]*?)<\/Value>)/gi, (m, a, b, inner) => {
+      if (inner === undefined) return m;
       const plain = te.encode(xmlUnesc(inner));
       const enc = b64enc(streamCipher.xor(plain));
-      return `<Value${a} Protected="True"${b}>${enc}</Value>`;
+      return `<Value${a}Protected="True"${b}>${enc}</Value>`;
     });
   }
 
@@ -681,27 +683,27 @@
     const dbName = tagVal(xmlStr, 'DatabaseName') || 'KeePass Vault';
 
     // Tokenize <Group>, </Group>, <Entry>...</Entry> inside <Root>
-    const rootM = xmlStr.match(/<Root>([\s\S]*)<\/Root>/);
+    const rootM = xmlStr.match(/<Root\b[^>]*>([\s\S]*)<\/Root>/);
     const body = rootM ? rootM[1] : xmlStr;
 
     const groups = [];
     const entries = [];
     const stack = [];
-    const re = /<(\/?)(Group|Entry|History)\b[^>]*>/g;
-    let m, inHistory = 0, entryStart = -1, groupMetaStart = 0;
+    const re = /<(\/?)(Group|Entry|History)\b([^>]*)>/g;
+    let m, inHistory = 0, entryStart = -1;
 
     // Extract direct <UUID> and <Name> of a group from its opening tag until first child <Group>/<Entry>
     const parseEntryBlock = (eb, groupUuid) => {
-      // Strip <History>...</History> so we only read current strings
-      const cur = eb.replace(/<History>[\s\S]*?<\/History>/g, '');
+      // Strip <History>...</History> and self-closing <History/> so we only read current strings
+      const cur = eb.replace(/<History\b[^>]*>[\s\S]*?<\/History>/g, '').replace(/<History\b[^>]*\/>/g, '');
       const uuid = tagVal(cur, 'UUID') || b64enc(randBytes(16));
       const tags = tagVal(cur, 'Tags');
       const mtime = tagVal(cur, 'LastModificationTime');
       const strings = {};
-      const sre = /<String>\s*<Key>([\s\S]*?)<\/Key>\s*<Value(?:\s+Protected="(True|False)")?[^>]*>([\s\S]*?)<\/Value>\s*<\/String>/gi;
+      const sre = /<String>\s*<Key>([\s\S]*?)<\/Key>\s*<Value(?:\s+Protected="(True|False)")?[^>]*?(?:\/>|>([\s\S]*?)<\/Value>)\s*<\/String>/gi;
       let sm;
       while ((sm = sre.exec(cur)) !== null) {
-        strings[xmlUnesc(sm[1])] = xmlUnesc(sm[3]);
+        strings[xmlUnesc(sm[1])] = sm[3] !== undefined ? xmlUnesc(sm[3]) : '';
       }
       const totp = strings.otp || strings['TimeOtp-Secret-Base32'] || strings.TOTP || '';
       entries.push({
@@ -722,8 +724,11 @@
     while ((m = re.exec(body)) !== null) {
       const closing = m[1] === '/';
       const tag = m[2];
+      const selfClosing = !closing && /\/\s*$/.test(m[3]);
+      if (selfClosing) continue;
       if (tag === 'History') {
         inHistory += closing ? -1 : 1;
+        if (inHistory < 0) inHistory = 0;
         continue;
       }
       if (inHistory > 0) continue;
@@ -735,7 +740,7 @@
           const stop = rest.search(/<(Group|Entry|\/Group)\b/);
           const head = stop >= 0 ? rest.slice(0, stop) : rest;
           const uuid = tagVal(head, 'UUID') || b64enc(randBytes(16));
-          const name = tagVal(head, 'Name') || 'Root';
+          const name = tagVal(head, 'Name') || (stack.length ? 'Group' : 'Root');
           const g = { uuid, name, parentUuid, depth: stack.length };
           groups.push(g);
           stack.push(g);
@@ -805,7 +810,7 @@
   }
 
   /* ---- KDBX Open (3.1 & 4.x) ---- */
-  async function open(arrayBuf, password, keyFileBytes = null) {
+  async function openDirect(arrayBuf, password, keyFileBytes = null) {
     const u8 = arrayBuf instanceof Uint8Array ? arrayBuf : new Uint8Array(arrayBuf);
     const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
     if (u8.length < 16 || dv.getUint32(0, true) !== SIG1 || dv.getUint32(4, true) !== SIG2) {
@@ -967,7 +972,7 @@
   }
 
   /* ---- KDBX 4.0 Save (Argon2id + AES-256-CBC + Gzip + ChaCha20 inner stream) ---- */
-  async function save(vault, password, keyFileBytes = null) {
+  async function saveDirect(vault, password, keyFileBytes = null) {
     const masterSeed = randBytes(32);
     const kdfSalt = randBytes(32);
     const iv = randBytes(16);
@@ -1141,5 +1146,68 @@
     return { password: chars.join(''), entropy };
   }
 
-  root.KorraKdbx = { open, save, createEmptyVault, newUuid, totp, generatePassword, _argon2: argon2, _blake2b: blake2b };
+  /* ---- Off-main-thread Web Worker execution (CSP 'self' safe; zero-linger memory) ---- */
+  const isKdbxWorker = (typeof window === 'undefined' && typeof self !== 'undefined' && typeof self.importScripts === 'function');
+  if (isKdbxWorker) {
+    self.onmessage = async (ev) => {
+      const msg = ev.data || {};
+      try {
+        let res;
+        if (msg.op === 'open') res = await openDirect(msg.buf, msg.password, msg.keyFileBytes || null);
+        else if (msg.op === 'save') res = await saveDirect(msg.vault, msg.password, msg.keyFileBytes || null);
+        else throw new Error('Unknown worker op');
+        if (res instanceof Uint8Array && res.byteOffset === 0 && res.byteLength === res.buffer.byteLength) {
+          self.postMessage({ id: msg.id, ok: true, res }, [res.buffer]);
+        } else {
+          self.postMessage({ id: msg.id, ok: true, res });
+        }
+      } catch (e) {
+        self.postMessage({ id: msg.id, ok: false, err: String((e && e.message) || e) });
+      }
+    };
+  }
+
+  let workerSeq = 0;
+  function runKdbxWorker(payload, fallbackFn) {
+    if (typeof window === 'undefined' || typeof Worker === 'undefined') return fallbackFn();
+    return new Promise((resolve, reject) => {
+      let w;
+      let settled = false;
+      try {
+        w = new Worker('/kdbx.js');
+      } catch (_) {
+        fallbackFn().then(resolve, reject);
+        return;
+      }
+      const id = ++workerSeq;
+      const done = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        try { w.terminate(); } catch (_) {}
+        fn(val);
+      };
+      w.onmessage = (ev) => {
+        const d = ev.data || {};
+        if (d.id !== id) return;
+        if (d.ok) done(resolve, d.res);
+        else done(reject, new Error(d.err || 'KDBX worker error'));
+      };
+      w.onerror = () => {
+        if (settled) return;
+        settled = true;
+        try { w.terminate(); } catch (_) {}
+        fallbackFn().then(resolve, reject);
+      };
+      w.postMessage(Object.assign({ id }, payload));
+    });
+  }
+
+  async function open(arrayBuf, password, keyFileBytes = null) {
+    return runKdbxWorker({ op: 'open', buf: arrayBuf, password, keyFileBytes }, () => openDirect(arrayBuf, password, keyFileBytes));
+  }
+  async function save(vault, password, keyFileBytes = null) {
+    return runKdbxWorker({ op: 'save', vault, password, keyFileBytes }, () => saveDirect(vault, password, keyFileBytes));
+  }
+
+  root.KorraKdbx = { open, save, createEmptyVault, newUuid, totp, generatePassword, _argon2: argon2, _blake2b: blake2b, _parseXml: parseKdbxXml, _decryptXmlProtected: decryptXmlProtected };
 })(typeof window !== 'undefined' ? window : globalThis);

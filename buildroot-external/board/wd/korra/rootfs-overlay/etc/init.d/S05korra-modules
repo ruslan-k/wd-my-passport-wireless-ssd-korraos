@@ -31,10 +31,9 @@ case "$1" in
     load_mod 8189es
     load_mod sha1_generic
     # jnl + ufsd (~750 KiB kernel RAM) are loaded lazily on demand by S20korra-storage / korra-import
-    # Out-of-tree ZRAM + SquashFS for Linux 3.10.24-rtk-nas
+    # Out-of-tree ZRAM for Linux 3.10.24-rtk-nas (squashfs not mounted anywhere -> skip)
     load_mod zsmalloc
     load_mod zram num_devices=1
-    load_mod squashfs
     ;;
   stop)
     ;;
