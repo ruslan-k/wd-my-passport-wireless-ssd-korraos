@@ -3866,21 +3866,158 @@ static void web_books_cfg_load(web_books_cfg_t *c) {
     fclose(f);
 }
 
+static bool   g_books_rescan_pending = false;
+static time_t g_books_rescan_at = 0;
+static bool   g_books_rewatch = false;
+static int    g_books_in_fd = -1;
+static struct { int wd; char *path; } *g_books_wds = NULL;
+static size_t g_books_wds_len = 0, g_books_wds_cap = 0;
+static bool   g_books_watch_overflow = false;
+static time_t g_books_last_auto_scan = 0;
+
+#define BOOKS_INOTIFY_MAX_WDS 1024
+#define BOOKS_INOTIFY_MASK (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF)
+
+static void books_watch_free(void) {
+    for (size_t i = 0; i < g_books_wds_len; i++) free(g_books_wds[i].path);
+    free(g_books_wds);
+    g_books_wds = NULL;
+    g_books_wds_len = 0;
+    g_books_wds_cap = 0;
+    if (g_books_in_fd >= 0) { close(g_books_in_fd); g_books_in_fd = -1; }
+    g_books_watch_overflow = false;
+}
+
+static const char *books_wd_find_path(int wd) {
+    for (size_t i = 0; i < g_books_wds_len; i++) {
+        if (g_books_wds[i].wd == wd) return g_books_wds[i].path;
+    }
+    return NULL;
+}
+
+static void books_wd_remove(int wd) {
+    for (size_t i = 0; i < g_books_wds_len; i++) {
+        if (g_books_wds[i].wd == wd) {
+            free(g_books_wds[i].path);
+            g_books_wds[i] = g_books_wds[--g_books_wds_len];
+            return;
+        }
+    }
+}
+
+static void books_watch_add_tree(const char *dir_path, int depth) {
+    if (g_books_in_fd < 0 || !dir_path || !dir_path[0] || depth > 10) return;
+    if (g_books_wds_len >= BOOKS_INOTIFY_MAX_WDS) {
+        g_books_watch_overflow = true;
+        return;
+    }
+    int wd = inotify_add_watch(g_books_in_fd, dir_path, BOOKS_INOTIFY_MASK);
+    if (wd < 0) return;
+    bool exists = false;
+    for (size_t i = 0; i < g_books_wds_len; i++) {
+        if (g_books_wds[i].wd == wd) {
+            char *np = strdup(dir_path);
+            if (np) { free(g_books_wds[i].path); g_books_wds[i].path = np; }
+            exists = true;
+            break;
+        }
+    }
+    if (!exists) {
+        if (g_books_wds_len >= g_books_wds_cap) {
+            size_t nc = g_books_wds_cap ? g_books_wds_cap * 2 : 32;
+            if (nc > BOOKS_INOTIFY_MAX_WDS) nc = BOOKS_INOTIFY_MAX_WDS;
+            void *na = realloc(g_books_wds, nc * sizeof(*g_books_wds));
+            if (!na) return;
+            g_books_wds = na;
+            g_books_wds_cap = nc;
+        }
+        char *dup = strdup(dir_path);
+        if (!dup) return;
+        g_books_wds[g_books_wds_len].wd = wd;
+        g_books_wds[g_books_wds_len].path = dup;
+        g_books_wds_len++;
+    }
+    DIR *d = opendir(dir_path);
+    if (!d) return;
+    int dfd = dirfd(d);
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        struct stat st;
+        if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if (!S_ISDIR(st.st_mode)) continue;
+        char sub[PATH_MAX];
+        snprintf(sub, sizeof(sub), "%.3800s/%.255s", dir_path, de->d_name);
+        books_watch_add_tree(sub, depth + 1);
+    }
+    closedir(d);
+}
+
+static void books_watch_init(void) {
+    books_watch_free();
+    g_books_in_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (g_books_in_fd < 0) return;
+    web_books_cfg_t c;
+    web_books_cfg_load(&c);
+    if (c.books_dir[0] == '/' && access(c.books_dir, R_OK) == 0)
+        books_watch_add_tree(c.books_dir, 0);
+    g_books_rewatch = false;
+}
+
+static void books_watch_drain(void) {
+    if (g_books_in_fd < 0) return;
+    _Alignas(struct inotify_event) char buf[4096];
+    bool dirty = false;
+    for (;;) {
+        ssize_t n = read(g_books_in_fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        ssize_t off = 0;
+        while (off + (ssize_t)sizeof(struct inotify_event) <= n) {
+            const struct inotify_event *ev = (const struct inotify_event *)(buf + off);
+            off += (ssize_t)sizeof(struct inotify_event) + (ssize_t)ev->len;
+            if (ev->mask & IN_Q_OVERFLOW) { g_books_rewatch = true; dirty = true; continue; }
+            if (ev->mask & IN_IGNORED) { books_wd_remove(ev->wd); continue; }
+            if (ev->len > 0 && ev->name[0] == '.') continue;
+            if ((ev->mask & (IN_CREATE | IN_MOVED_TO)) && (ev->mask & IN_ISDIR) && ev->len > 0) {
+                const char *parent = books_wd_find_path(ev->wd);
+                if (parent) {
+                    char sub[PATH_MAX];
+                    snprintf(sub, sizeof(sub), "%.3800s/%.255s", parent, ev->name);
+                    books_watch_add_tree(sub, 1);
+                }
+            }
+            if (ev->mask & (IN_DELETE_SELF | IN_MOVE_SELF)) g_books_rewatch = true;
+            if (ev->mask & BOOKS_INOTIFY_MASK) dirty = true;
+        }
+    }
+    if (dirty) g_books_rescan_at = time(NULL) + 2;
+}
+
 static bool books_is_scanning(void) {
     if (g_books_scan_pid <= 0) return false;
     int st = 0;
     pid_t r = waitpid(g_books_scan_pid, &st, WNOHANG);
     if (r == g_books_scan_pid || (r < 0 && errno == ECHILD)) {
         g_books_scan_pid = -1;
+        if (g_books_rescan_pending) {
+            g_books_rescan_pending = false;
+            g_books_rescan_at = time(NULL) + 1;
+        }
         return false;
     }
     return true;
 }
 
 static void books_trigger_scan(void) {
-    if (books_is_scanning()) return;
+    if (books_is_scanning()) {
+        g_books_rescan_pending = true;
+        return;
+    }
     web_books_cfg_t c;
     web_books_cfg_load(&c);
+    if (g_books_wds_len == 0 && c.books_dir[0] == '/' && access(c.books_dir, R_OK) == 0) {
+        books_watch_init();
+    }
     char cache_dir[540];
     web_books_cache_dir(cache_dir, sizeof(cache_dir));
     pid_t pid = fork();
@@ -3890,6 +4027,7 @@ static void books_trigger_scan(void) {
         _exit(ok ? 0 : 1);
     } else if (pid > 0) {
         g_books_scan_pid = pid;
+        g_books_last_auto_scan = time(NULL);
     }
 }
 
@@ -4134,6 +4272,9 @@ static void sb_puts(char **buf, size_t *len, size_t *cap, const char *s) {
 }
 
 static void handle_books_status(int fd) {
+    if (g_books_watch_overflow && !books_is_scanning() && time(NULL) - g_books_last_auto_scan >= 10) {
+        books_trigger_scan();
+    }
     web_books_cfg_t c;
     web_books_cfg_load(&c);
     char cache_dir[540], ed[540];
@@ -4182,7 +4323,10 @@ static void handle_books_config(int fd, const char *body) {
     (void)fsync(cfd); close(cfd);
     if (!ok || rename(tmp, path) != 0) { unlink(tmp); send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}"); return; }
     chmod(path, 0600);
-    if (strcmp(old_dir, c.books_dir) != 0) books_trigger_scan();
+    if (strcmp(old_dir, c.books_dir) != 0) {
+        books_watch_init();
+        books_trigger_scan();
+    }
     handle_books_status(fd);
 }
 
@@ -7136,7 +7280,7 @@ int main(int argc, char **argv) {
 #endif
     fprintf(stderr, "[korra-webd] Listening on :%d (web=%s data=%s)\n", port, g_web_root, g_data_root);
 
-    /* Initial Books index check on startup (only if books_dir exists and index missing) */
+    /* Initial Books index check + zero-idle inotify auto-watcher */
     {
         web_books_cfg_t bc;
         web_books_cfg_load(&bc);
@@ -7146,6 +7290,7 @@ int main(int argc, char **argv) {
         if (access(bc.books_dir, R_OK) == 0 && access(bidx, R_OK) != 0) {
             books_trigger_scan();
         }
+        books_watch_init();
     }
     /* Initial Music index check + zero-idle inotify auto-watcher */
     {
@@ -7174,12 +7319,20 @@ int main(int argc, char **argv) {
                 music_trigger_scan();
             }
         }
-        struct pollfd pfds[4];
+        if (g_books_rescan_at > 0) {
+            time_t now = time(NULL);
+            if (now >= g_books_rescan_at) {
+                g_books_rescan_at = 0;
+                if (g_books_rewatch) books_watch_init();
+                books_trigger_scan();
+            }
+        }
+        struct pollfd pfds[5];
         int nfds = 0;
         pfds[nfds].fd = http_sfd;
         pfds[nfds].events = POLLIN;
         nfds++;
-        int tls_idx = -1, chld_idx = -1, in_idx = -1;
+        int tls_idx = -1, chld_idx = -1, in_idx = -1, bin_idx = -1;
         (void)tls_idx;
         if (tls_sfd >= 0) {
             tls_idx = nfds;
@@ -7199,10 +7352,21 @@ int main(int argc, char **argv) {
             pfds[nfds].events = POLLIN;
             nfds++;
         }
+        if (g_books_in_fd >= 0) {
+            bin_idx = nfds;
+            pfds[nfds].fd = g_books_in_fd;
+            pfds[nfds].events = POLLIN;
+            nfds++;
+        }
 
         int poll_ms = (chld_idx >= 0) ? -1 : 1000;
         if (g_music_rescan_at > 0) {
             time_t rem = g_music_rescan_at - time(NULL);
+            int dms = (rem <= 0) ? 50 : (int)(rem * 1000);
+            if (poll_ms < 0 || dms < poll_ms) poll_ms = dms;
+        }
+        if (g_books_rescan_at > 0) {
+            time_t rem = g_books_rescan_at - time(NULL);
             int dms = (rem <= 0) ? 50 : (int)(rem * 1000);
             if (poll_ms < 0 || dms < poll_ms) poll_ms = dms;
         }
@@ -7218,6 +7382,9 @@ int main(int argc, char **argv) {
         }
         if (in_idx >= 0 && (pfds[in_idx].revents & POLLIN)) {
             music_watch_drain();
+        }
+        if (bin_idx >= 0 && (pfds[bin_idx].revents & POLLIN)) {
+            books_watch_drain();
         }
 
         if (pfds[0].revents & POLLIN) {
@@ -7281,6 +7448,7 @@ int main(int argc, char **argv) {
         }
 #endif
     }
+    books_watch_free();
     music_watch_free();
     if (tls_sfd >= 0) close(tls_sfd);
     close(http_sfd);

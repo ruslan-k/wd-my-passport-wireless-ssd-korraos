@@ -268,7 +268,34 @@ def main():
             assert st == 200 and json.loads(body)["ok"] is True
             print("5. Book upload + auto-rescan + delete: PASS")
 
-            print("ALL 5 KORRA-BOOKS / OPDS 1.2 / KOREADER SYNC TESTS PASSED!")
+            # 6. Zero-idle inotify auto-rescan on external create/delete + incremental cache hit
+            auto_dir = os.path.join(books_dir, "AutoShelf")
+            os.makedirs(auto_dir, exist_ok=True)
+            auto_epub = os.path.join(auto_dir, "AutoBook.epub")
+            make_epub(auto_epub, "Inotify Chronicle", "Auto Author", "")
+            found_b = False
+            for _ in range(30):
+                time.sleep(0.25)
+                st, _, body = req(port, "GET", "/api/books/list?q=Inotify", headers={"Cookie": cookie})
+                if st == 200 and len(json.loads(body)["books"]) == 1:
+                    found_b = True
+                    break
+            assert found_b, "Books inotify failed to auto-index externally created EPUB"
+            os.unlink(auto_epub)
+            removed_b = False
+            for _ in range(30):
+                time.sleep(0.25)
+                st, _, body = req(port, "GET", "/api/books/list?q=Inotify", headers={"Cookie": cookie})
+                if st == 200 and len(json.loads(body)["books"]) == 0:
+                    removed_b = True
+                    break
+            assert removed_b, "Books inotify failed to auto-remove externally deleted EPUB"
+            # Existing unchanged books must remain intact (incremental cache hit)
+            st, _, body = req(port, "GET", "/api/books/list?q=Dune", headers={"Cookie": cookie})
+            assert st == 200 and len(json.loads(body)["books"]) == 1
+            print("6. Books inotify auto-rescan (create + delete) & incremental cache hit: PASS")
+
+            print("ALL 6 KORRA-BOOKS / OPDS 1.2 / KOREADER SYNC TESTS PASSED!")
         finally:
             proc.terminate()
             proc.wait(timeout=5)

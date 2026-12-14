@@ -838,11 +838,44 @@ static void fill_fallback_meta(const char *rel_path, korra_book_t *b) {
 /* ---- Recursive Directory Scanner & Binary Index Writer ---- */
 
 typedef struct {
-    korra_book_t *items;
-    size_t        cnt;
-    size_t        cap;
-    uint64_t      total_bytes;
-    char          covers_dir[560];
+    char     id[17];
+    uint32_t idx;
+} book_old_slot_t;
+
+typedef struct {
+    const idx_rec_t *recs;
+    const char      *sp;
+    uint32_t         count;
+    uint32_t         str_bytes;
+    int64_t          built_at;
+    book_old_slot_t *slots;
+} book_old_idx_t;
+
+static int cmp_book_old_slot(const void *a, const void *b) {
+    return strcmp(((const book_old_slot_t *)a)->id, ((const book_old_slot_t *)b)->id);
+}
+
+static const idx_rec_t *book_old_find(const book_old_idx_t *old, const char *id) {
+    if (!old || !old->slots || old->count == 0) return NULL;
+    book_old_slot_t key;
+    memcpy(key.id, id, 17);
+    key.idx = 0;
+    const book_old_slot_t *hit = bsearch(&key, old->slots, old->count, sizeof(book_old_slot_t), cmp_book_old_slot);
+    return hit ? &old->recs[hit->idx] : NULL;
+}
+
+static const char *book_old_str(const book_old_idx_t *old, uint32_t off) {
+    if (!old || !old->sp || off >= old->str_bytes) return "";
+    return old->sp + off;
+}
+
+typedef struct {
+    korra_book_t         *items;
+    size_t                cnt;
+    size_t                cap;
+    uint64_t              total_bytes;
+    char                  covers_dir[560];
+    const book_old_idx_t *old;
 } scan_ctx_t;
 
 static void scan_books_rec(scan_ctx_t *sc, const char *root, const char *rel_dir) {
@@ -853,6 +886,7 @@ static void scan_books_rec(scan_ctx_t *sc, const char *root, const char *rel_dir
 
     DIR *d = opendir(full_dir);
     if (!d) return;
+    int dfd = dirfd(d);
     struct dirent *de;
     while ((de = readdir(d)) != NULL && sc->cnt < KBOOK_MAX_BOOKS) {
         if (de->d_name[0] == '.') continue;
@@ -864,12 +898,11 @@ static void scan_books_rec(scan_ctx_t *sc, const char *root, const char *rel_dir
             strcasecmp(de->d_name, "desktop.ini") == 0) continue;
 
         char full[1400], rel[1024];
-        snprintf(full, sizeof(full), "%s/%s", full_dir, de->d_name);
         if (rel_dir[0]) snprintf(rel, sizeof(rel), "%s/%s", rel_dir, de->d_name);
         else            snprintf(rel, sizeof(rel), "%s", de->d_name);
 
         struct stat st;
-        if (lstat(full, &st) != 0) continue;
+        if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
         if (S_ISLNK(st.st_mode)) continue;
 
         if (S_ISDIR(st.st_mode)) {
@@ -889,6 +922,34 @@ static void scan_books_rec(scan_ctx_t *sc, const char *root, const char *rel_dir
             memset(b, 0, sizeof(*b));
             uint64_t h = fnv1a_64(rel);
             snprintf(b->id, sizeof(b->id), "%016llx", (unsigned long long)h);
+
+            /* Incremental fast-path: reuse parsed metadata when (id, size, mtime) unchanged */
+            const idx_rec_t *prev = book_old_find(sc->old, b->id);
+            if (prev &&
+                prev->size == (uint64_t)st.st_size &&
+                prev->mtime == (int64_t)st.st_mtime &&
+                prev->mtime < sc->old->built_at &&
+                strcmp(book_old_str(sc->old, prev->rel_off), rel) == 0) {
+                memcpy(b->fmt, prev->fmt, sizeof(b->fmt));
+                memcpy(b->cover_ext, prev->cover_ext, sizeof(b->cover_ext));
+                memcpy(b->lang, prev->lang, sizeof(b->lang));
+                b->size = prev->size;
+                b->mtime = prev->mtime;
+                snprintf(b->rel_path, sizeof(b->rel_path), "%.511s", book_old_str(sc->old, prev->rel_off));
+                snprintf(b->title, sizeof(b->title), "%.255s", book_old_str(sc->old, prev->title_off));
+                snprintf(b->author, sizeof(b->author), "%.159s", book_old_str(sc->old, prev->author_off));
+                snprintf(b->series, sizeof(b->series), "%.159s", book_old_str(sc->old, prev->series_off));
+                if (b->cover_ext[0]) {
+                    char cp[640];
+                    snprintf(cp, sizeof(cp), "%s/%s.%s", sc->covers_dir, b->id, b->cover_ext);
+                    if (access(cp, R_OK) != 0) b->cover_ext[0] = '\0';
+                }
+                sc->total_bytes += b->size;
+                sc->cnt++;
+                continue;
+            }
+
+            snprintf(full, sizeof(full), "%s/%s", full_dir, de->d_name);
             snprintf(b->rel_path, sizeof(b->rel_path), "%.511s", rel);
             snprintf(b->fmt, sizeof(b->fmt), "%s", strcmp(fmt, "fb2.zip") == 0 ? "fb2" : fmt);
             b->size = (uint64_t)st.st_size;
@@ -929,7 +990,63 @@ bool korra_books_scan_build(const char *books_dir, const char *cache_dir) {
     snprintf(sc.covers_dir, sizeof(sc.covers_dir), "%s/covers", cache_dir);
     mkdir_p_books(sc.covers_dir, 0700);
 
+    char tmp_path[620], fin_path[600];
+    snprintf(tmp_path, sizeof(tmp_path), "%s/books.idx.tmp.%d", cache_dir, (int)getpid());
+    snprintf(fin_path, sizeof(fin_path), "%s/books.idx", cache_dir);
+
+    /* Load previous index via read-only mmap for incremental rescan */
+    uint8_t *old_map = NULL;
+    size_t old_map_sz = 0;
+    book_old_idx_t old = {0};
+    {
+        int ofd = open(fin_path, O_RDONLY | O_NOFOLLOW);
+        if (ofd >= 0) {
+            struct stat ost;
+            if (fstat(ofd, &ost) == 0 && ost.st_size >= (off_t)sizeof(idx_hdr_t) &&
+                ost.st_size <= 64 * 1024 * 1024) {
+                void *m = mmap(NULL, (size_t)ost.st_size, PROT_READ, MAP_PRIVATE, ofd, 0);
+                if (m != MAP_FAILED) {
+                    const idx_hdr_t *oh = (const idx_hdr_t *)m;
+                    size_t need = sizeof(idx_hdr_t) + (size_t)oh->count * sizeof(idx_rec_t) + (size_t)oh->str_bytes;
+                    if (memcmp(oh->magic, KBOOK_MAGIC, sizeof(KBOOK_MAGIC)) == 0 &&
+                        oh->count > 0 && oh->count <= KBOOK_MAX_BOOKS &&
+                        oh->str_bytes > 0 && (size_t)ost.st_size >= need &&
+                        ((const char *)m)[sizeof(idx_hdr_t) + (size_t)oh->count * sizeof(idx_rec_t) + (size_t)oh->str_bytes - 1] == '\0') {
+                        old_map = (uint8_t *)m;
+                        old_map_sz = (size_t)ost.st_size;
+                        old.recs = (const idx_rec_t *)(old_map + sizeof(idx_hdr_t));
+                        old.sp = (const char *)(old_map + sizeof(idx_hdr_t) + (size_t)oh->count * sizeof(idx_rec_t));
+                        old.count = oh->count;
+                        old.str_bytes = oh->str_bytes;
+                        old.built_at = oh->built_at;
+                        old.slots = malloc(old.count * sizeof(book_old_slot_t));
+                        if (old.slots) {
+                            for (uint32_t i = 0; i < old.count; i++) {
+                                memcpy(old.slots[i].id, old.recs[i].id, 16);
+                                old.slots[i].id[16] = '\0';
+                                old.slots[i].idx = i;
+                            }
+                            qsort(old.slots, old.count, sizeof(book_old_slot_t), cmp_book_old_slot);
+                        }
+                    } else {
+                        munmap(m, (size_t)ost.st_size);
+                    }
+                }
+            }
+            close(ofd);
+        }
+    }
+    sc.old = &old;
+    if (old.count > 0) {
+        sc.cap = old.count + 32;
+        sc.items = malloc(sc.cap * sizeof(korra_book_t));
+        if (!sc.items) sc.cap = 0;
+    }
+
     scan_books_rec(&sc, books_dir, "");
+    free(old.slots);
+    if (old_map) munmap(old_map, old_map_sz);
+
     if (sc.cnt > 1) qsort(sc.items, sc.cnt, sizeof(korra_book_t), cmp_book_title);
 
     /* Pack string pool */
@@ -967,10 +1084,6 @@ bool korra_books_scan_build(const char *books_dir, const char *cache_dir) {
         r->author_off = foffs[2];
         r->series_off = foffs[3];
     }
-
-    char tmp_path[620], fin_path[600];
-    snprintf(tmp_path, sizeof(tmp_path), "%s/books.idx.tmp", cache_dir);
-    snprintf(fin_path, sizeof(fin_path), "%s/books.idx", cache_dir);
 
     int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (fd < 0) { free(sp); free(recs); free(sc.items); return false; }

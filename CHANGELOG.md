@@ -22,11 +22,13 @@ All notable changes to KorraOS are documented here.
   - `korra-debridd`: `pthread_cond_wait` + `poll(-1)`, lazy GnuTLS init + 8-slot TLS session cache, `AI_ADDRCONFIG`, reusable poll scratch buffer, fixed `DEBRID_PAUSE_ON_BATTERY`.
   - `korra-hwd`, `korra-mdnsd`, `korra-slskd`, `korra-net`, `korra-import`: `0.0 Hz` idle (`NETLINK_ROUTE`, self-pipe SIGTERM wake in `korra-slskd`, `sendfile` + `fallocate` + `mmap` `shares.idx`, zero-fork carrier check, single-pass `tee | sha256sum` SD/USB import).
 
-### Added & Fixed (Web UI, Music & Passwords)
-- **Incremental `inotify` Music Scanner:** `korra_music_scan_build()` now `mmap`-reuses unchanged tracks by `(id, size, mtime)` via `fstatat()` without re-opening untouched audio files, paired with a zero-idle `inotify` auto-watcher on `Music` and `Downloads/Soulseek` (2s debounce, 2048-dir cap + fallback).
+### Added & Fixed (Web UI, Music, Books, Files & Passwords)
+- **Incremental `inotify` Music & Books Scanners:**
+  - `korra_music_scan_build()` and `korra_books_scan_build()` both `mmap`-reuse unchanged tracks/books by `(id, size, mtime)` via `fstatat()` without re-opening untouched files, paired with zero-idle `inotify` auto-watchers (2s debounce + overflow fallback) on `Music`, `Downloads/Soulseek`, and `Books`.
+- **Files → Actions `Move to folder` Modal:** Added single-row `📁` (**Move to folder**) action button inside `.fm-row-acts` (`ℹ · 📁 · ✂ · ×`) plus bulk toolbar Move and `#fm-move-modal` with shell-style Tab directory autocomplete, auto-mkdir of missing destinations, and move-into-self guard.
 - **Music Tag Editor & Renamer UX:**
   - Auto-persists `Rename Files & Folders by Tags` templates (`dir_fmt`/`file_fmt`) to both `/config/korraos/music/music.conf` and `localStorage`, and persists the `All / Music / Downloads/Soulseek` filter dropdown across reloads.
-  - Added SSRF-hardened `GET /api/music/cover-proxy` (strict music CDN allowlist + magic-byte JPEG/PNG/WebP verification + fork-offload) so album covers display cleanly in **Online Metadata Lookup** without relaxing `CSP: img-src 'self' data:`, plus a live `76×76` cover preview with dimensions in **Tag Editor**.
+  - Added SSRF-hardened `GET /api/music/cover-proxy` (strict music CDN allowlist + magic-byte JPEG/PNG/WebP verification + fork-offload) so album covers display cleanly in **Online Metadata Lookup** (including Bandcamp `a<art_id>_16.jpg` cover fix) without relaxing `CSP: img-src 'self' data:`, plus a live `76×76` cover preview with dimensions in **Tag Editor**.
 - **EXIF JPEG Thumbnails & Web UI Optimizations:**
   - Added `GET /api/files/thumb` (parses EXIF APP1 IFD1 thumbnail from first 128 KiB with `ETag`/`304` and `204` fallback) for fast **Files Grid View**, plus in-place selection toggling, `DocumentFragment` rendering, `content-visibility: auto`, visibility-aware pollers, idle backoff, TOTP 30s step caching, and QR SVG caching.
   - Build-time `minify-webui.py` minifier (`-17%` raw JS/CSS/HTML before `gzip -9`).
