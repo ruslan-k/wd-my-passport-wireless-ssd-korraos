@@ -34,7 +34,8 @@
       sync_fld_watch: 'Watch for Changes (inotify)', sync_fld_share: 'Share With Devices',
       sync_dev_id_lbl: 'Remote Device ID', sync_dev_name: 'Device Name',
       sync_dev_auto: 'Auto-accept folders shared by this device', btn_cancel: 'Cancel',
-      nav_network: 'Network', nav_import: 'SD / USB Import', nav_slsk: 'Soulseek P2P', nav_debrid: 'Debrid', nav_music: 'Music', nav_books: 'Books & OPDS', nav_system: 'System',
+      nav_network: 'Network', nav_import: 'SD / USB Import', nav_slsk: 'Soulseek P2P', nav_debrid: 'Debrid', nav_music: 'Music', nav_audiobooks: 'Audiobooks', nav_books: 'Books & OPDS', nav_system: 'System',
+      ab_nothing: 'Select an audiobook folder to play', ab_repeat_one: 'Repeat track', ab_btn_back: '← All Audiobooks', ab_btn_play: '▶ Play', ab_btn_resume: '▶ Resume', ab_btn_restart: '↺ From Start', ab_col_track: 'Track / Chapter',
       sys_tab_general: 'Power & Time', sys_tab_memory: 'Memory & ZRAM', sys_tab_services: 'SSH, SMB & WebDAV', sys_tab_security: 'Security & TLS', sys_tab_ota: 'Backup & OTA',
       theme_toggle: 'Theme', card_cpu: 'CPU & Load', card_ram: 'Memory (RAM)',
       card_storage: 'SSD Storage', card_power: 'Battery & Thermal', card_zram: 'ZRAM & Swap',
@@ -181,7 +182,8 @@
       sync_fld_watch: 'Отслеживать изменения (inotify)', sync_fld_share: 'Общий доступ с устройствами',
       sync_dev_id_lbl: 'ID удалённого устройства', sync_dev_name: 'Имя устройства',
       sync_dev_auto: 'Автоматически принимать папки от этого устройства', btn_cancel: 'Отмена',
-      nav_network: 'Сеть', nav_import: 'Импорт SD / USB', nav_slsk: 'Soulseek P2P', nav_debrid: 'Debrid', nav_music: 'Музыка', nav_books: 'Книги и OPDS', nav_system: 'Система',
+      nav_network: 'Сеть', nav_import: 'Импорт SD / USB', nav_slsk: 'Soulseek P2P', nav_debrid: 'Debrid', nav_music: 'Музыка', nav_audiobooks: 'Аудиокниги', nav_books: 'Книги и OPDS', nav_system: 'Система',
+      ab_nothing: 'Выберите папку аудиокниги для воспроизведения', ab_repeat_one: 'Повтор трека', ab_btn_back: '← Все аудиокниги', ab_btn_play: '▶ Слушать', ab_btn_resume: '▶ Продолжить', ab_btn_restart: '↺ Сначала', ab_col_track: 'Трек / Глава',
       sys_tab_general: 'Питание и время', sys_tab_memory: 'Память и ZRAM', sys_tab_services: 'SSH, SMB и WebDAV', sys_tab_security: 'Безопасность и TLS', sys_tab_ota: 'Бэкап и OTA',
       theme_toggle: 'Тема', card_cpu: 'Процессор и нагрузка', card_ram: 'Оперативная память',
       card_storage: 'SSD Накопитель', card_power: 'Батарея и температура', card_zram: 'ZRAM и Swap',
@@ -1080,6 +1082,7 @@
         if (musicTab === 'folders') loadMusicFolders(0);
         else if (musicTab === 'tracks') loadMusicTracks(0);
       }
+      if (tab === 'audiobooks') loadAudiobooks();
       if (tab === 'books') { refreshBooksStatus(); loadBooks(0); }
       if (tab === 'system') {
         if (lastOverviewHw) renderBatProtect(lastOverviewHw);
@@ -3250,6 +3253,8 @@
   }
 
   mAudio.addEventListener('play', () => {
+    const aba = $('ab-audio');
+    if (aba && !aba.paused) aba.pause();
     $('btn-music-play').textContent = '⏸';
     $('music-art').classList.add('playing');
   });
@@ -5561,6 +5566,588 @@
   attachPathAutocomplete($('debrid-dest-inp'));
   attachPathAutocomplete($('fm-mv-inp'));
   attachPathAutocomplete($('sync-fld-path'));
+
+  /* ---- Audiobooks Player (/mnt/data/Audiobooks) ---- */
+  const abAudio = $('ab-audio');
+  let abBooks = [];
+  let abState = { last_book: '', repeat_one: false, rate: 1.0, books: {} };
+  let abCurBook = '';
+  let abCurBookObj = null;
+  let abQueue = [];
+  let abIdx = -1;
+  let abDetailBook = '';
+  let abDetailTracks = [];
+  let abSeeking = false;
+  let abPendingSeek = null;
+  let abLastSaveTs = 0;
+  let abRestoredOnce = false;
+  let abSearchTimer = null;
+
+  try {
+    const savedVol = localStorage.getItem('korra_ab_vol');
+    if (savedVol !== null) {
+      const v = Math.max(0, Math.min(100, parseInt(savedVol, 10) || 90));
+      $('ab-vol').value = String(v);
+      abAudio.volume = v / 100;
+    } else {
+      abAudio.volume = 0.9;
+    }
+    const cachedSt = localStorage.getItem('korra_ab_state');
+    if (cachedSt) {
+      const parsed = JSON.parse(cachedSt);
+      if (parsed && typeof parsed === 'object') {
+        abState = Object.assign({ last_book: '', repeat_one: false, rate: 1.0, books: {} }, parsed);
+      }
+    }
+  } catch (_) {}
+
+  function fmtAbDur(sec) {
+    sec = Math.max(0, Math.floor(sec || 0));
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+
+  function updateAbRepeatUi() {
+    const btn = $('btn-ab-repeat-one');
+    if (!btn) return;
+    btn.classList.toggle('active-toggle', !!abState.repeat_one);
+    btn.title = abState.repeat_one
+      ? tr('Repeat current track: ON', 'Повтор текущего трека: ВКЛ')
+      : tr('Repeat current track: OFF', 'Повтор текущего трека: ВЫКЛ');
+  }
+
+  function applyAbRateUi() {
+    const r = Number(abState.rate) || 1.0;
+    abAudio.playbackRate = r;
+    const sel = $('ab-rate');
+    if (!sel) return;
+    let matched = false;
+    for (const opt of sel.options) {
+      if (Math.abs(parseFloat(opt.value) - r) < 0.01) { sel.value = opt.value; matched = true; break; }
+    }
+    if (!matched) sel.value = '1';
+  }
+
+  function saveAbState(immediate, useKeepalive) {
+    const now = Date.now();
+    if (!immediate && now - abLastSaveTs < 5000) return;
+    abLastSaveTs = now;
+
+    const payload = {
+      repeat_one: !!abState.repeat_one,
+      rate: Number(abState.rate) || 1.0,
+    };
+    if (abCurBook && abIdx >= 0 && abQueue[abIdx]) {
+      const cur = abQueue[abIdx];
+      const pos = abPendingSeek !== null ? abPendingSeek : (isFinite(abAudio.currentTime) ? abAudio.currentTime : 0);
+      const dur = isFinite(abAudio.duration) && abAudio.duration > 0 ? abAudio.duration : ((abState.books[abCurBook] && abState.books[abCurBook].dur) || 0);
+      abState.last_book = abCurBook;
+      abState.books[abCurBook] = {
+        track: cur.rel,
+        pos: Math.round(pos * 100) / 100,
+        dur: Math.round(dur * 100) / 100,
+        idx: abIdx,
+        total: abQueue.length,
+        updated: Math.floor(now / 1000),
+      };
+      payload.book = abCurBook;
+      payload.track = cur.rel;
+      payload.pos = abState.books[abCurBook].pos;
+      payload.dur = abState.books[abCurBook].dur;
+      payload.idx = abIdx;
+      payload.total = abQueue.length;
+    } else if (abState.last_book) {
+      payload.last_book = abState.last_book;
+    }
+
+    try { localStorage.setItem('korra_ab_state', JSON.stringify(abState)); } catch (_) {}
+
+    const bodyStr = JSON.stringify(payload);
+    if (useKeepalive) {
+      try {
+        fetch('/api/audiobooks/state', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: bodyStr,
+          keepalive: true,
+        }).catch(() => {});
+      } catch (_) {}
+    } else {
+      api('/api/audiobooks/state', { method: 'POST', body: bodyStr }).catch(() => {});
+    }
+  }
+
+  function renderAbArt(bookName, hasCover) {
+    const art = $('ab-art');
+    art.textContent = '';
+    if (bookName && hasCover) {
+      const img = document.createElement('img');
+      img.src = `/api/audiobooks/cover?book=${encodeURIComponent(bookName)}`;
+      img.alt = '';
+      img.onerror = () => renderAbArt('', false);
+      art.appendChild(img);
+    } else {
+      art.innerHTML = '<svg viewBox="0 0 24 24" class="music-art-svg"><path d="M4 13a8 8 0 0 1 16 0v5a2 2 0 0 1-2 2h-1a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h1v-1a6 6 0 0 0-12 0v1h1a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H6a2 2 0 0 1-2-2v-5z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>';
+    }
+  }
+
+  function renderAbNowPlaying() {
+    const t = abIdx >= 0 ? abQueue[abIdx] : null;
+    if (!t || !abCurBook) {
+      $('ab-now-title').textContent = tr('Select an audiobook folder to play', 'Выберите папку аудиокниги для воспроизведения');
+      $('ab-now-sub').textContent = '/mnt/data/Audiobooks';
+      $('ab-now-fmt').classList.add('hidden');
+      $('ab-now-pos').classList.add('hidden');
+      renderAbArt('', false);
+      return;
+    }
+    $('ab-now-title').textContent = abCurBook;
+    const subParts = [];
+    if (t.folder) subParts.push(t.folder);
+    subParts.push(t.name);
+    $('ab-now-sub').textContent = subParts.join(' / ');
+    $('ab-now-fmt').textContent = (t.fmt || 'audio').toUpperCase();
+    $('ab-now-fmt').classList.remove('hidden');
+    $('ab-now-pos').textContent = `${abIdx + 1} / ${abQueue.length}`;
+    $('ab-now-pos').classList.remove('hidden');
+    renderAbArt(abCurBook, !!(abCurBookObj && abCurBookObj.has_cover));
+    highlightAbDetailRows();
+  }
+
+  function highlightAbDetailRows() {
+    const tbody = $('ab-tracks-body');
+    if (!tbody) return;
+    const curPath = (abCurBook && abIdx >= 0 && abQueue[abIdx]) ? abQueue[abIdx].path : '';
+    tbody.querySelectorAll('tr').forEach((row) => {
+      row.classList.toggle('music-row-active', !!curPath && row.dataset.abPath === curPath);
+    });
+  }
+
+  function loadAbTrack(index, startPos, autoplay) {
+    if (!abQueue.length) return;
+    if (index < 0) index = 0;
+    if (index >= abQueue.length) return;
+    abIdx = index;
+    const t = abQueue[abIdx];
+    const seekSec = (typeof startPos === 'number' && isFinite(startPos) && startPos > 0) ? startPos : 0;
+    abPendingSeek = seekSec > 0 ? seekSec : null;
+    renderAbNowPlaying();
+
+    const wantSrc = `/api/audiobooks/stream?path=${encodeURIComponent(t.path)}`;
+    const prevDur = (abState.books[abCurBook] && abState.books[abCurBook].track === t.rel && abState.books[abCurBook].dur > 0)
+      ? abState.books[abCurBook].dur : 0;
+    $('ab-t-cur').textContent = fmtAbDur(seekSec);
+    $('ab-t-dur').textContent = fmtAbDur(prevDur);
+    $('ab-seek').value = prevDur > 0 ? String(Math.min(1000, Math.round((seekSec / prevDur) * 1000))) : '0';
+
+    abAudio.src = wantSrc;
+    abAudio.playbackRate = Number(abState.rate) || 1.0;
+    if (autoplay) {
+      abAudio.play().catch(() => {});
+    }
+    saveAbState(true);
+    renderAbGrid();
+  }
+
+  async function selectAbBookAndPlay(bookName, fromStart, autoplay) {
+    const r = await api(`/api/audiobooks/tracks?book=${encodeURIComponent(bookName)}`);
+    if (!r || !r.ok || !r.tracks || !r.tracks.length) return;
+    abCurBook = r.book;
+    abCurBookObj = { name: r.book, has_cover: !!r.has_cover, is_dir: !!r.is_dir, tracks: r.tracks.length, size: r.total_size };
+    abQueue = r.tracks;
+
+    let startIdx = 0;
+    let startPos = 0;
+    const saved = !fromStart && abState.books && abState.books[r.book];
+    if (saved) {
+      const found = abQueue.findIndex((x) => x.rel === saved.track);
+      if (found >= 0) {
+        startIdx = found;
+        startPos = Number(saved.pos) || 0;
+      } else if (typeof saved.idx === 'number' && saved.idx >= 0 && saved.idx < abQueue.length) {
+        startIdx = saved.idx;
+        startPos = Number(saved.pos) || 0;
+      }
+    }
+    loadAbTrack(startIdx, startPos, autoplay);
+  }
+
+  async function openAbDetail(bookName) {
+    const r = await api(`/api/audiobooks/tracks?book=${encodeURIComponent(bookName)}`);
+    if (!r || !r.ok) return;
+    abDetailBook = r.book;
+    abDetailTracks = r.tracks || [];
+    $('ab-detail').classList.remove('hidden');
+    $('ab-det-title').textContent = r.book;
+    $('ab-det-sub').textContent = `${abDetailTracks.length} ${tr('tracks', 'треков')} · ${fmtBytes(r.total_size || 0)}`;
+
+    const cov = $('ab-det-cov');
+    cov.textContent = '';
+    if (r.has_cover) {
+      const img = document.createElement('img');
+      img.src = `/api/audiobooks/cover?book=${encodeURIComponent(r.book)}`;
+      img.alt = '';
+      cov.appendChild(img);
+    } else {
+      cov.innerHTML = '<span style="font-size:32px;opacity:.75">🎧</span>';
+    }
+
+    const saved = abState.books && abState.books[r.book];
+    const savedIdx = saved ? abDetailTracks.findIndex((x) => x.rel === saved.track) : -1;
+    if (saved && savedIdx >= 0) {
+      $('ab-det-prog').textContent = `${tr('Saved position', 'Сохранённая позиция')}: #${savedIdx + 1}/${abDetailTracks.length} · ${fmtAbDur(saved.pos || 0)}`;
+      $('btn-ab-play-resume').textContent = tr('▶ Resume', '▶ Продолжить');
+      $('btn-ab-play-start').classList.remove('hidden');
+    } else {
+      $('ab-det-prog').textContent = '';
+      $('btn-ab-play-resume').textContent = tr('▶ Play', '▶ Слушать');
+      $('btn-ab-play-start').classList.add('hidden');
+    }
+
+    const tbody = $('ab-tracks-body');
+    tbody.textContent = '';
+    const frag = document.createDocumentFragment();
+    abDetailTracks.forEach((t, i) => {
+      const row = document.createElement('tr');
+      row.dataset.abPath = t.path;
+      const tdNum = document.createElement('td');
+      tdNum.className = 'muted mono';
+      tdNum.textContent = String(i + 1);
+
+      const tdName = document.createElement('td');
+      const titleEl = document.createElement('div');
+      titleEl.textContent = t.name;
+      titleEl.style.fontWeight = '500';
+      tdName.appendChild(titleEl);
+      if (t.folder) {
+        const sub = document.createElement('span');
+        sub.className = 'ab-sub-label mono';
+        sub.textContent = t.folder;
+        tdName.appendChild(sub);
+      }
+
+      const tdFmt = document.createElement('td');
+      tdFmt.className = 'muted mono';
+      tdFmt.textContent = (t.fmt || '').toUpperCase();
+
+      const tdSz = document.createElement('td');
+      tdSz.className = 'muted mono';
+      tdSz.textContent = fmtBytes(t.size || 0);
+
+      const tdAct = document.createElement('td');
+      const btnP = document.createElement('button');
+      btnP.type = 'button';
+      btnP.className = 'btn sm ghost';
+      btnP.textContent = '▶';
+      btnP.title = tr('Play track', 'Воспроизвести трек');
+      btnP.onclick = (ev) => {
+        ev.stopPropagation();
+        abCurBook = r.book;
+        abCurBookObj = { name: r.book, has_cover: !!r.has_cover, is_dir: !!r.is_dir, tracks: abDetailTracks.length, size: r.total_size };
+        abQueue = abDetailTracks.slice();
+        loadAbTrack(i, 0, true);
+      };
+      tdAct.appendChild(btnP);
+
+      row.style.cursor = 'pointer';
+      row.onclick = () => {
+        abCurBook = r.book;
+        abCurBookObj = { name: r.book, has_cover: !!r.has_cover, is_dir: !!r.is_dir, tracks: abDetailTracks.length, size: r.total_size };
+        abQueue = abDetailTracks.slice();
+        loadAbTrack(i, 0, true);
+      };
+
+      row.append(tdNum, tdName, tdFmt, tdSz, tdAct);
+      frag.appendChild(row);
+    });
+    tbody.appendChild(frag);
+    highlightAbDetailRows();
+    $('ab-detail').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  function renderAbGrid() {
+    const grid = $('ab-grid');
+    if (!grid) return;
+    grid.textContent = '';
+    if (!abBooks.length) {
+      const empty = document.createElement('div');
+      empty.className = 'muted';
+      empty.style.gridColumn = '1 / -1';
+      empty.style.padding = '16px 4px';
+      empty.textContent = tr(
+        'No audiobooks found. Place audiobook folders into /mnt/data/Audiobooks/ (MP3, M4B, M4A, OGG, OPUS, FLAC, WAV).',
+        'Аудиокниги не найдены. Добавьте папки с аудиокнигами в /mnt/data/Audiobooks/ (MP3, M4B, M4A, OGG, OPUS, FLAC, WAV).'
+      );
+      grid.appendChild(empty);
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const b of abBooks) {
+      const card = document.createElement('div');
+      card.className = 'music-card';
+      if (abCurBook && abCurBook === b.name) card.style.borderColor = 'var(--accent)';
+
+      const cov = document.createElement('div');
+      cov.className = 'music-cov';
+      if (b.has_cover) {
+        const img = document.createElement('img');
+        img.loading = 'lazy';
+        img.src = `/api/audiobooks/cover?book=${encodeURIComponent(b.name)}`;
+        img.alt = '';
+        cov.appendChild(img);
+      } else {
+        const fb = document.createElement('div');
+        fb.className = 'music-cov-fb';
+        fb.textContent = b.name;
+        cov.appendChild(fb);
+      }
+
+      const cntBadge = document.createElement('span');
+      cntBadge.className = 'music-src-badge';
+      cntBadge.textContent = `${b.tracks} ${tr('tr.', 'тр.')}`;
+      cov.appendChild(cntBadge);
+
+      if (abState.last_book && abState.last_book === b.name) {
+        const lastBadge = document.createElement('span');
+        lastBadge.className = 'ab-badge-last';
+        lastBadge.textContent = tr('Last', 'Последняя');
+        cov.appendChild(lastBadge);
+      }
+
+      const playBtn = document.createElement('button');
+      playBtn.type = 'button';
+      playBtn.className = 'music-card-play';
+      playBtn.textContent = '▶';
+      playBtn.title = tr('Play / Resume', 'Слушать / Продолжить');
+      playBtn.onclick = (ev) => {
+        ev.stopPropagation();
+        selectAbBookAndPlay(b.name, false, true);
+        openAbDetail(b.name);
+      };
+      cov.appendChild(playBtn);
+
+      const info = document.createElement('div');
+      info.className = 'music-card-info';
+      const ttl = document.createElement('div');
+      ttl.style.fontWeight = '600';
+      ttl.style.fontSize = '13.5px';
+      ttl.style.overflow = 'hidden';
+      ttl.style.textOverflow = 'ellipsis';
+      ttl.style.whiteSpace = 'nowrap';
+      ttl.textContent = b.name;
+      ttl.title = b.name;
+
+      const meta = document.createElement('div');
+      meta.className = 'muted';
+      meta.style.fontSize = '12px';
+      const saved = abState.books && abState.books[b.name];
+      if (saved && saved.total > 0) {
+        const idxNum = Math.min(saved.total, (saved.idx || 0) + 1);
+        meta.textContent = `#${idxNum}/${saved.total} · ${fmtAbDur(saved.pos || 0)}`;
+      } else {
+        meta.textContent = fmtBytes(b.size || 0);
+      }
+      info.append(ttl, meta);
+
+      if (saved && saved.total > 0) {
+        const pct = Math.min(100, Math.max(2, Math.round((((saved.idx || 0) + (saved.dur > 0 ? Math.min(1, (saved.pos || 0) / saved.dur) : 0)) / saved.total) * 100)));
+        const bar = document.createElement('div');
+        bar.className = 'ab-prog-bar';
+        const fill = document.createElement('div');
+        fill.className = 'ab-prog-fill';
+        fill.style.width = `${pct}%`;
+        bar.appendChild(fill);
+        info.appendChild(bar);
+      }
+
+      card.append(cov, info);
+      card.onclick = () => openAbDetail(b.name);
+      frag.appendChild(card);
+    }
+    grid.appendChild(frag);
+  }
+
+  async function loadAudiobooks() {
+    const q = ($('ab-search').value || '').trim();
+    const [stRes, listRes] = await Promise.all([
+      api('/api/audiobooks/state'),
+      api(`/api/audiobooks/list${q ? '?q=' + encodeURIComponent(q) : ''}`),
+    ]);
+    if (stRes && stRes.ok) {
+      abState = {
+        last_book: stRes.last_book || '',
+        repeat_one: !!stRes.repeat_one,
+        rate: Number(stRes.rate) || 1.0,
+        books: (stRes.books && typeof stRes.books === 'object') ? stRes.books : {},
+      };
+      try { localStorage.setItem('korra_ab_state', JSON.stringify(abState)); } catch (_) {}
+      updateAbRepeatUi();
+      applyAbRateUi();
+    }
+    if (listRes && listRes.ok) {
+      abBooks = listRes.books || [];
+      $('ab-pill-books').textContent = `${listRes.total_books || 0} ${tr('audiobooks', 'аудиокниг')}`;
+      $('ab-pill-tracks').textContent = `${listRes.total_tracks || 0} ${tr('tracks', 'треков')}`;
+      $('ab-pill-sz').textContent = fmtBytes(listRes.total_bytes || 0);
+      if (listRes.dir) $('ab-pill-dir').textContent = listRes.dir;
+      $('ab-msg').textContent = q ? `${abBooks.length} ${tr('found', 'найдено')}` : '';
+      renderAbGrid();
+    }
+
+    /* Restore last played audiobook & exact position once on first visit */
+    if (!abRestoredOnce && !abCurBook && abState.last_book) {
+      abRestoredOnce = true;
+      const exists = abBooks.some((b) => b.name === abState.last_book);
+      if (exists) {
+        await selectAbBookAndPlay(abState.last_book, false, false);
+      }
+    }
+  }
+
+  abAudio.addEventListener('loadedmetadata', () => {
+    abAudio.playbackRate = Number(abState.rate) || 1.0;
+    const dur = isFinite(abAudio.duration) && abAudio.duration > 0 ? abAudio.duration : 0;
+    $('ab-t-dur').textContent = fmtAbDur(dur);
+    if (abPendingSeek !== null) {
+      const target = dur > 1 ? Math.min(abPendingSeek, dur - 0.5) : abPendingSeek;
+      abPendingSeek = null;
+      if (target > 0) {
+        try { abAudio.currentTime = target; } catch (_) {}
+      }
+      $('ab-t-cur').textContent = fmtAbDur(abAudio.currentTime || target);
+      if (dur > 0) $('ab-seek').value = String(Math.min(1000, Math.round(((abAudio.currentTime || target) / dur) * 1000)));
+    }
+  });
+  abAudio.addEventListener('play', () => {
+    if (!mAudio.paused) mAudio.pause();
+    abAudio.playbackRate = Number(abState.rate) || 1.0;
+    $('btn-ab-play').textContent = '⏸';
+    $('ab-art').classList.add('playing');
+  });
+  abAudio.addEventListener('pause', () => {
+    $('btn-ab-play').textContent = '▶';
+    $('ab-art').classList.remove('playing');
+    if (abCurBook && abIdx >= 0) saveAbState(true);
+  });
+  abAudio.addEventListener('timeupdate', () => {
+    if (abPendingSeek !== null) return;
+    const dur = isFinite(abAudio.duration) && abAudio.duration > 0 ? abAudio.duration : 0;
+    $('ab-t-cur').textContent = fmtAbDur(abAudio.currentTime);
+    if (dur > 0) {
+      $('ab-t-dur').textContent = fmtAbDur(dur);
+      if (!abSeeking) $('ab-seek').value = String(Math.min(1000, Math.round((abAudio.currentTime / dur) * 1000)));
+    }
+    if (!abAudio.paused && abCurBook && abIdx >= 0) saveAbState(false);
+  });
+  abAudio.addEventListener('seeked', () => {
+    if (abPendingSeek === null && abCurBook && abIdx >= 0) saveAbState(true);
+  });
+  abAudio.addEventListener('ended', () => {
+    if (!abQueue.length || abIdx < 0) return;
+    if (abState.repeat_one) {
+      abPendingSeek = null;
+      abAudio.currentTime = 0;
+      abAudio.play().catch(() => {});
+      saveAbState(true);
+    } else if (abIdx + 1 < abQueue.length) {
+      loadAbTrack(abIdx + 1, 0, true);
+    } else {
+      saveAbState(true);
+    }
+  });
+
+  $('ab-seek').addEventListener('mousedown', () => { abSeeking = true; });
+  $('ab-seek').addEventListener('touchstart', () => { abSeeking = true; });
+  $('ab-seek').addEventListener('change', () => {
+    abSeeking = false;
+    const dur = isFinite(abAudio.duration) ? abAudio.duration : 0;
+    if (dur > 0) {
+      abPendingSeek = null;
+      abAudio.currentTime = (parseInt($('ab-seek').value, 10) / 1000) * dur;
+      saveAbState(true);
+    }
+  });
+  $('ab-vol').oninput = () => {
+    const v = parseInt($('ab-vol').value, 10);
+    abAudio.volume = v / 100;
+    localStorage.setItem('korra_ab_vol', String(v));
+  };
+  $('ab-rate').onchange = () => {
+    const r = parseFloat($('ab-rate').value);
+    if (r >= 0.5 && r <= 3.0) {
+      abState.rate = r;
+      abAudio.playbackRate = r;
+      saveAbState(true);
+    }
+  };
+  $('btn-ab-play').onclick = () => {
+    if (!abAudio.src) {
+      if (abQueue.length && abIdx >= 0) { loadAbTrack(abIdx, abPendingSeek || 0, true); return; }
+      if (abState.last_book) { selectAbBookAndPlay(abState.last_book, false, true); return; }
+      if (abBooks.length) { selectAbBookAndPlay(abBooks[0].name, false, true); return; }
+      return;
+    }
+    if (abAudio.paused) abAudio.play().catch(() => {});
+    else abAudio.pause();
+  };
+  $('btn-ab-prev').onclick = () => {
+    if (!abQueue.length) return;
+    if (abAudio.currentTime > 5 && abPendingSeek === null) {
+      abAudio.currentTime = 0;
+      saveAbState(true);
+      return;
+    }
+    if (abIdx > 0) loadAbTrack(abIdx - 1, 0, !abAudio.paused);
+  };
+  $('btn-ab-next').onclick = () => {
+    if (!abQueue.length) return;
+    if (abIdx + 1 < abQueue.length) loadAbTrack(abIdx + 1, 0, !abAudio.paused);
+  };
+  $('btn-ab-back15').onclick = () => {
+    if (!abAudio.src) return;
+    abPendingSeek = null;
+    abAudio.currentTime = Math.max(0, (abAudio.currentTime || 0) - 15);
+    saveAbState(true);
+  };
+  $('btn-ab-fwd30').onclick = () => {
+    if (!abAudio.src) return;
+    abPendingSeek = null;
+    const dur = isFinite(abAudio.duration) ? abAudio.duration : (abAudio.currentTime + 30);
+    abAudio.currentTime = Math.min(dur, (abAudio.currentTime || 0) + 30);
+    saveAbState(true);
+  };
+  $('btn-ab-repeat-one').onclick = () => {
+    abState.repeat_one = !abState.repeat_one;
+    updateAbRepeatUi();
+    saveAbState(true);
+  };
+  $('btn-ab-back').onclick = () => {
+    $('ab-detail').classList.add('hidden');
+    abDetailBook = '';
+  };
+  $('btn-ab-play-resume').onclick = () => {
+    if (abDetailBook) selectAbBookAndPlay(abDetailBook, false, true);
+  };
+  $('btn-ab-play-start').onclick = () => {
+    if (abDetailBook) selectAbBookAndPlay(abDetailBook, true, true);
+  };
+  $('btn-ab-refresh').onclick = () => loadAudiobooks();
+  $('ab-search').oninput = () => {
+    clearTimeout(abSearchTimer);
+    abSearchTimer = setTimeout(() => loadAudiobooks(), 200);
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && abCurBook && abIdx >= 0) saveAbState(true, true);
+  });
+  window.addEventListener('pagehide', () => {
+    if (abCurBook && abIdx >= 0) saveAbState(true, true);
+  });
+  updateAbRepeatUi();
+  applyAbRateUi();
 
   $('btn-reboot').onclick = async () => {
     if (confirm('Reboot KorraOS?')) await api('/api/system/power', { method: 'POST', body: JSON.stringify({ action: 'reboot' }) });

@@ -35,6 +35,9 @@ All notable changes to KorraOS are documented here.
 - **KeePass Vault (`kdbx.js`):**
   - Offloaded Argon2 `open()`/`save()` to a CSP `'self'`-compliant `new Worker('/kdbx.js')` (terminated immediately after use to zero-linger Argon2 buffers).
   - Fixed XML parsing of self-closing `<History/>` and `<Value Protected="True"/>` tags emitted by KeePassXC / KeePass 2 so all groups and nested subgroups appear reliably.
+- **Audiobooks Player (`/mnt/data/Audiobooks/`):**
+  - Added dedicated **Audiobooks** tab (EN/RU) with top-level folder library (plus standalone root audio files), recursive natural-order playback across subdirectories (`CD1/2.mp3 < CD1/10.mp3 < CD2/01.mp3`), forked HTTP `Range` streaming (`MP3`/`M4B`/`M4A`/`AAC`/`OGG`/`OPUS`/`FLAC`/`WAV`), automatic folder cover art with `ETag`/`304`, **`↻1 Repeat track`** single-track loop toggle, `−15s`/`+30s` skip, `0.75×`–`2.0×` playback speed, and server-side progress persistence (`/mnt/data/.korraos/audiobooks/state.conf`, `0600`) remembering the last played audiobook and exact track/second per book across reloads and devices.
+  - Added `SA_RESTART` on `SIGCHLD` in `korra-webd` to prevent `EINTR` interruptions during concurrent forked streaming worker exits, and wired `tests/test_korra_audiobooks.py` (7/7) into CI.
 - **Midnight Commander (`mc 4.8.33`) & SSH UTF-8 Locale:**
   - Switched `mc` from `ncurses` to native **`S-Lang 2.3.3`** (`BR2_PACKAGE_SLANG=y`), generated glibc **`C.UTF-8`** locale (`BR2_GENERATE_LOCALE="C.UTF-8"`), and hardened `/etc/profile.d/korra-mc.sh` with automatic unknown-`TERM` fallback to `xterm-256color` — fixing `RRRRR` bottom borders, SGR-1006 mouse artifacts, and Cyrillic filenames in SSH/MC.
 

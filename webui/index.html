@@ -38,6 +38,7 @@
       <button data-tab="slsk" data-i18n="nav_slsk">Soulseek P2P</button>
       <button data-tab="debrid" data-i18n="nav_debrid">Debrid</button>
       <button data-tab="music" data-i18n="nav_music">Music</button>
+      <button data-tab="audiobooks" data-i18n="nav_audiobooks">Audiobooks</button>
       <button data-tab="books" data-i18n="nav_books">Books &amp; OPDS</button>
       <button data-tab="system" data-i18n="nav_system">System</button>
     </nav>
@@ -853,6 +854,105 @@
             <span id="music-cfg-msg" class="muted"></span>
           </div>
         </form>
+      </div>
+    </section>
+
+    <section id="tab-audiobooks" class="tab">
+      <audio id="ab-audio" preload="metadata"></audio>
+
+      <div class="slsk-bar">
+        <div class="top-pills">
+          <span id="ab-pill-books" class="pill">0 audiobooks</span>
+          <span id="ab-pill-tracks" class="pill">0 tracks</span>
+          <span id="ab-pill-sz" class="pill">0 MiB</span>
+          <span id="ab-pill-dir" class="pill mono">/mnt/data/Audiobooks</span>
+        </div>
+        <div class="actions">
+          <button id="btn-ab-refresh" type="button" class="btn sm ghost" data-i18n="btn_refresh">Refresh</button>
+        </div>
+      </div>
+
+      <div class="music-hero ab-hero">
+        <div id="ab-art" class="music-art">
+          <svg viewBox="0 0 24 24" class="music-art-svg"><path d="M4 13a8 8 0 0 1 16 0v5a2 2 0 0 1-2 2h-1a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h1v-1a6 6 0 0 0-12 0v1h1a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H6a2 2 0 0 1-2-2v-5z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+        </div>
+        <div class="music-hero-mid">
+          <div class="music-now-top">
+            <div>
+              <div id="ab-now-title" class="music-now-title" data-i18n="ab_nothing">Select an audiobook folder to play</div>
+              <div id="ab-now-sub" class="muted">/mnt/data/Audiobooks</div>
+            </div>
+            <div class="music-now-tags">
+              <span id="ab-now-fmt" class="tag-pill hidden"></span>
+              <span id="ab-now-pos" class="tag-pill hidden"></span>
+            </div>
+          </div>
+          <div class="music-seek-row">
+            <span id="ab-t-cur" class="music-time">0:00</span>
+            <input id="ab-seek" class="music-seek" type="range" min="0" max="1000" value="0">
+            <span id="ab-t-dur" class="music-time">0:00</span>
+          </div>
+          <div class="music-ctrl-row">
+            <div class="music-transport" style="flex-wrap:wrap">
+              <button id="btn-ab-prev" type="button" class="btn sm ghost" title="Previous track">⏮</button>
+              <button id="btn-ab-back15" type="button" class="btn sm ghost" title="-15s">−15s</button>
+              <button id="btn-ab-play" type="button" class="btn primary music-play-btn" title="Play / Pause">▶</button>
+              <button id="btn-ab-fwd30" type="button" class="btn sm ghost" title="+30s">+30s</button>
+              <button id="btn-ab-next" type="button" class="btn sm ghost" title="Next track">⏭</button>
+              <button id="btn-ab-repeat-one" type="button" class="btn sm ghost ab-rep-btn" title="Repeat current track">↻1 <span data-i18n="ab_repeat_one">Repeat track</span></button>
+            </div>
+            <div class="music-vol-wrap">
+              <select id="ab-rate" class="ab-rate-sel" title="Playback speed">
+                <option value="0.75">0.75×</option>
+                <option value="1" selected>1.0×</option>
+                <option value="1.25">1.25×</option>
+                <option value="1.5">1.5×</option>
+                <option value="1.75">1.75×</option>
+                <option value="2">2.0×</option>
+              </select>
+              <span class="muted">🔊</span>
+              <input id="ab-vol" type="range" min="0" max="100" value="90" style="width:90px">
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="ab-detail" class="card hidden" style="margin-bottom:14px">
+        <div class="music-fld-head">
+          <div id="ab-det-cov" class="music-fld-cov"></div>
+          <div style="flex:1;min-width:180px">
+            <div id="ab-det-title" style="font-size:17px;font-weight:700"></div>
+            <div id="ab-det-sub" class="muted"></div>
+            <div id="ab-det-prog" class="muted" style="font-size:12.5px;margin-top:3px"></div>
+            <div class="actions" style="margin-top:8px">
+              <button id="btn-ab-back" type="button" class="btn sm ghost" data-i18n="ab_btn_back">← All Audiobooks</button>
+              <button id="btn-ab-play-resume" type="button" class="btn primary sm" data-i18n="ab_btn_play">▶ Play</button>
+              <button id="btn-ab-play-start" type="button" class="btn sm ghost hidden" data-i18n="ab_btn_restart">↺ From Start</button>
+            </div>
+          </div>
+        </div>
+        <div class="table-wrap" style="margin-top:10px">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th style="width:44px">#</th>
+                <th data-i18n="ab_col_track">Track / Chapter</th>
+                <th data-i18n="col_type">Format</th>
+                <th data-i18n="col_size">Size</th>
+                <th style="width:1%;white-space:nowrap" data-i18n="col_actions">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="ab-tracks-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="ab-grid-card" class="card">
+        <div class="actions" style="margin-bottom:12px;align-items:center">
+          <input id="ab-search" type="text" placeholder="Search audiobooks..." style="flex:1;min-width:180px">
+          <span id="ab-msg" class="muted"></span>
+        </div>
+        <div id="ab-grid" class="music-grid"></div>
       </div>
     </section>
 

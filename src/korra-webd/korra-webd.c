@@ -5398,6 +5398,850 @@ static void handle_music_lookup(int fd, const char *body) {
     free(buf);
 }
 
+/* ---- Audiobooks Player (/api/audiobooks/...) ---- */
+
+#define AB_MAX_BOOKS   1024
+#define AB_MAX_TRACKS  4096
+#define AB_MAX_STATE   128
+
+static void web_audiobooks_dir(char *out, size_t osz) {
+    snprintf(out, osz, "%.500s/Audiobooks", g_data_root);
+}
+
+static void web_audiobooks_state_dir(char *out, size_t osz) {
+    snprintf(out, osz, "%.480s/.korraos/audiobooks", g_data_root);
+}
+
+static bool ab_valid_book_name(const char *s) {
+    if (!s || !s[0] || s[0] == '.') return false;
+    size_t n = strlen(s);
+    if (n > 255) return false;
+    if (strcmp(s, ".") == 0 || strcmp(s, "..") == 0) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c == '/' || c == '\\') return false;
+    }
+    return true;
+}
+
+static const char *ab_audio_fmt(const char *name) {
+    if (!name) return NULL;
+    size_t n = strlen(name);
+    if (n > 11 && strcasecmp(name + n - 11, ".incomplete") == 0) return NULL;
+    const char *dot = strrchr(name, '.');
+    if (!dot || dot == name) return NULL;
+    const char *ext = dot + 1;
+    if (strcasecmp(ext, "mp3") == 0)  return "mp3";
+    if (strcasecmp(ext, "m4b") == 0)  return "m4b";
+    if (strcasecmp(ext, "m4a") == 0)  return "m4a";
+    if (strcasecmp(ext, "aac") == 0)  return "aac";
+    if (strcasecmp(ext, "ogg") == 0)  return "ogg";
+    if (strcasecmp(ext, "oga") == 0)  return "ogg";
+    if (strcasecmp(ext, "opus") == 0) return "opus";
+    if (strcasecmp(ext, "flac") == 0) return "flac";
+    if (strcasecmp(ext, "wav") == 0)  return "wav";
+    if (strcasecmp(ext, "webm") == 0) return "webm";
+    return NULL;
+}
+
+static const char *ab_audio_mime(const char *fmt) {
+    if (!fmt) return "application/octet-stream";
+    if (strcmp(fmt, "mp3") == 0)  return "audio/mpeg";
+    if (strcmp(fmt, "m4b") == 0 || strcmp(fmt, "m4a") == 0) return "audio/mp4";
+    if (strcmp(fmt, "aac") == 0)  return "audio/aac";
+    if (strcmp(fmt, "ogg") == 0)  return "audio/ogg";
+    if (strcmp(fmt, "opus") == 0) return "audio/opus";
+    if (strcmp(fmt, "flac") == 0) return "audio/flac";
+    if (strcmp(fmt, "wav") == 0)  return "audio/wav";
+    if (strcmp(fmt, "webm") == 0) return "audio/webm";
+    return "application/octet-stream";
+}
+
+static const char *ab_img_mime(const char *name) {
+    if (!name) return NULL;
+    const char *dot = strrchr(name, '.');
+    if (!dot || dot == name) return NULL;
+    const char *ext = dot + 1;
+    if (strcasecmp(ext, "jpg") == 0 || strcasecmp(ext, "jpeg") == 0) return "image/jpeg";
+    if (strcasecmp(ext, "png") == 0)  return "image/png";
+    if (strcasecmp(ext, "webp") == 0) return "image/webp";
+    return NULL;
+}
+
+static bool ab_is_preferred_cover(const char *name) {
+    if (!name) return false;
+    const char *dot = strrchr(name, '.');
+    if (!dot) return false;
+    size_t stem = (size_t)(dot - name);
+    if (stem == 5 && strncasecmp(name, "cover", 5) == 0) return true;
+    if (stem == 6 && strncasecmp(name, "folder", 6) == 0) return true;
+    if (stem == 5 && strncasecmp(name, "front", 5) == 0) return true;
+    if (stem == 5 && strncasecmp(name, "album", 5) == 0) return true;
+    if (stem == 4 && strncasecmp(name, "book", 4) == 0) return true;
+    return false;
+}
+
+/* Natural case-insensitive comparison for one path segment [a..a+al) vs [b..b+bl) */
+static int ab_natcmp_seg(const char *a, size_t al, const char *b, size_t bl) {
+    size_t i = 0, j = 0;
+    while (i < al && j < bl) {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[j];
+        if (isdigit(ca) && isdigit(cb)) {
+            size_t ai = i, bi = j;
+            while (i < al && a[i] == '0') i++;
+            while (j < bl && b[j] == '0') j++;
+            size_t az = i, bz = j;
+            while (i < al && isdigit((unsigned char)a[i])) i++;
+            while (j < bl && isdigit((unsigned char)b[j])) j++;
+            size_t ad = i - az, bd = j - bz;
+            if (ad != bd) return (ad < bd) ? -1 : 1;
+            for (size_t k = 0; k < ad; k++) {
+                if (a[az + k] != b[bz + k]) return (a[az + k] < b[bz + k]) ? -1 : 1;
+            }
+            size_t alen = i - ai, blen = j - bi;
+            if (alen != blen) return (alen < blen) ? -1 : 1;
+        } else {
+            int la = tolower(ca), lb = tolower(cb);
+            if (la != lb) return (la < lb) ? -1 : 1;
+            i++;
+            j++;
+        }
+    }
+    if (i < al) return 1;
+    if (j < bl) return -1;
+    /* Tie-break deterministically by raw byte order */
+    size_t m = al < bl ? al : bl;
+    int r = memcmp(a, b, m);
+    if (r != 0) return r;
+    return (al < bl) ? -1 : (al > bl ? 1 : 0);
+}
+
+/* Hierarchical natural sort: files in a folder play before subdirectories;
+   both folders and files follow natural numeric order (CD1 < CD2 < CD10, 2 < 10). */
+static int ab_natcmp_path(const char *pa, const char *pb) {
+    const char *a = pa, *b = pb;
+    for (;;) {
+        const char *sa = strchr(a, '/');
+        const char *sb = strchr(b, '/');
+        bool a_dir = (sa != NULL);
+        bool b_dir = (sb != NULL);
+        if (a_dir != b_dir) return a_dir ? 1 : -1;
+        size_t al = a_dir ? (size_t)(sa - a) : strlen(a);
+        size_t bl = b_dir ? (size_t)(sb - b) : strlen(b);
+        int cmp = ab_natcmp_seg(a, al, b, bl);
+        if (cmp != 0) return cmp;
+        if (!a_dir) return 0;
+        a = sa + 1;
+        b = sb + 1;
+    }
+}
+
+static bool ab_find_cover_in_dir(const char *dir_path, char *out_full, size_t osz, int depth) {
+    if (depth > 1) return false;
+    DIR *d = opendir(dir_path);
+    if (!d) return false;
+    int dfd = dirfd(d);
+    char fallback[PATH_MAX] = "";
+    char subdirs[8][256];
+    int nsub = 0;
+    bool found_pref = false;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        struct stat st;
+        if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if (S_ISLNK(st.st_mode)) continue;
+        if (S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= 8 * 1024 * 1024) {
+            if (ab_img_mime(de->d_name)) {
+                char cand[PATH_MAX];
+                snprintf(cand, sizeof(cand), "%.3800s/%.255s", dir_path, de->d_name);
+                if (ab_is_preferred_cover(de->d_name)) {
+                    snprintf(out_full, osz, "%s", cand);
+                    found_pref = true;
+                    break;
+                }
+                if (!fallback[0]) snprintf(fallback, sizeof(fallback), "%s", cand);
+            }
+        } else if (S_ISDIR(st.st_mode) && depth == 0 && nsub < 8) {
+            snprintf(subdirs[nsub++], sizeof(subdirs[0]), "%.255s", de->d_name);
+        }
+    }
+    closedir(d);
+    if (found_pref) return true;
+    if (fallback[0]) { snprintf(out_full, osz, "%s", fallback); return true; }
+    for (int i = 0; i < nsub; i++) {
+        char sub[PATH_MAX];
+        snprintf(sub, sizeof(sub), "%.3800s/%.255s", dir_path, subdirs[i]);
+        if (ab_find_cover_in_dir(sub, out_full, osz, depth + 1)) return true;
+    }
+    return false;
+}
+
+typedef struct {
+    char     name[256];
+    bool     is_dir;
+    bool     has_cover;
+    uint32_t tracks;
+    uint32_t subfolders;
+    uint64_t size;
+    int64_t  mtime;
+} ab_book_item_t;
+
+static int cmp_ab_book(const void *a, const void *b) {
+    const ab_book_item_t *ba = (const ab_book_item_t *)a;
+    const ab_book_item_t *bb = (const ab_book_item_t *)b;
+    return ab_natcmp_seg(ba->name, strlen(ba->name), bb->name, strlen(bb->name));
+}
+
+static void ab_count_book_rec(const char *dir_path, ab_book_item_t *bi, int depth) {
+    if (depth > 8 || bi->tracks >= AB_MAX_TRACKS) return;
+    DIR *d = opendir(dir_path);
+    if (!d) return;
+    int dfd = dirfd(d);
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && bi->tracks < AB_MAX_TRACKS) {
+        if (de->d_name[0] == '.') continue;
+        struct stat st;
+        if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if (S_ISLNK(st.st_mode)) continue;
+        if (S_ISDIR(st.st_mode)) {
+            bi->subfolders++;
+            char sub[PATH_MAX];
+            snprintf(sub, sizeof(sub), "%.3800s/%.255s", dir_path, de->d_name);
+            ab_count_book_rec(sub, bi, depth + 1);
+        } else if (S_ISREG(st.st_mode)) {
+            if (ab_audio_fmt(de->d_name)) {
+                bi->tracks++;
+                bi->size += (uint64_t)st.st_size;
+                if ((int64_t)st.st_mtime > bi->mtime) bi->mtime = (int64_t)st.st_mtime;
+            } else if (!bi->has_cover && depth <= 1 && st.st_size > 0 && st.st_size <= 8 * 1024 * 1024 && ab_img_mime(de->d_name)) {
+                bi->has_cover = true;
+            }
+        }
+    }
+    closedir(d);
+}
+
+static void handle_audiobooks_list(int fd, const char *qs) {
+    char q[128] = "";
+    (void)query_param(qs, "q", q, sizeof(q));
+
+    char ab_root[540];
+    web_audiobooks_dir(ab_root, sizeof(ab_root));
+
+    ab_book_item_t *items = NULL;
+    size_t cnt = 0, cap = 0;
+    uint32_t total_tracks = 0;
+    uint64_t total_bytes = 0;
+    bool dir_exists = false;
+
+    DIR *d = opendir(ab_root);
+    if (d) {
+        dir_exists = true;
+        int dfd = dirfd(d);
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL && cnt < AB_MAX_BOOKS) {
+            if (de->d_name[0] == '.') continue;
+            if (!ab_valid_book_name(de->d_name)) continue;
+            struct stat st;
+            if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+            if (S_ISLNK(st.st_mode)) continue;
+
+            ab_book_item_t bi;
+            memset(&bi, 0, sizeof(bi));
+            snprintf(bi.name, sizeof(bi.name), "%.255s", de->d_name);
+            bi.mtime = (int64_t)st.st_mtime;
+
+            if (S_ISDIR(st.st_mode)) {
+                bi.is_dir = true;
+                char full[PATH_MAX];
+                snprintf(full, sizeof(full), "%.530s/%.255s", ab_root, de->d_name);
+                ab_count_book_rec(full, &bi, 0);
+                if (bi.tracks == 0) continue;
+            } else if (S_ISREG(st.st_mode) && ab_audio_fmt(de->d_name)) {
+                bi.is_dir = false;
+                bi.tracks = 1;
+                bi.size = (uint64_t)st.st_size;
+            } else {
+                continue;
+            }
+
+            total_tracks += bi.tracks;
+            total_bytes += bi.size;
+
+            if (q[0] && !strcasestr(bi.name, q)) continue;
+            if (cnt >= cap) {
+                size_t nc = cap ? cap * 2 : 32;
+                if (nc > AB_MAX_BOOKS) nc = AB_MAX_BOOKS;
+                ab_book_item_t *na = realloc(items, nc * sizeof(*items));
+                if (!na) break;
+                items = na;
+                cap = nc;
+            }
+            items[cnt++] = bi;
+        }
+        closedir(d);
+    }
+
+    if (cnt > 1) qsort(items, cnt, sizeof(*items), cmp_ab_book);
+
+    size_t blen = 0, bcap = 4096;
+    char *buf = malloc(bcap);
+    if (!buf) { free(items); send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"oom\"}"); return; }
+    buf[0] = '\0';
+
+    char edir[600], hdr[1024];
+    json_escape(ab_root, edir, sizeof(edir));
+    snprintf(hdr, sizeof(hdr),
+        "{\"ok\":true,\"dir\":\"%s\",\"exists\":%s,\"total_books\":%zu,\"total_tracks\":%u,\"total_bytes\":%llu,\"books\":[",
+        edir, dir_exists ? "true" : "false", cnt, (unsigned)total_tracks, (unsigned long long)total_bytes);
+    sb_puts(&buf, &blen, &bcap, hdr);
+
+    for (size_t i = 0; i < cnt; i++) {
+        char en[540], row[900];
+        json_escape(items[i].name, en, sizeof(en));
+        snprintf(row, sizeof(row),
+            "%s{\"name\":\"%s\",\"is_dir\":%s,\"has_cover\":%s,\"tracks\":%u,\"subfolders\":%u,\"size\":%llu,\"mtime\":%lld}",
+            i ? "," : "", en,
+            items[i].is_dir ? "true" : "false",
+            items[i].has_cover ? "true" : "false",
+            (unsigned)items[i].tracks,
+            (unsigned)items[i].subfolders,
+            (unsigned long long)items[i].size,
+            (long long)items[i].mtime);
+        sb_puts(&buf, &blen, &bcap, row);
+    }
+    sb_puts(&buf, &blen, &bcap, "]}");
+    send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, buf, blen);
+    free(buf);
+    free(items);
+}
+
+typedef struct {
+    char     rel[640];      /* path relative to book root (e.g. "CD1/01.mp3") */
+    char     name[256];     /* filename */
+    char     folder[384];   /* subfolder relative to book root ("" if direct child) */
+    char     fmt[8];
+    uint64_t size;
+    int64_t  mtime;
+} ab_track_item_t;
+
+typedef struct {
+    ab_track_item_t *items;
+    size_t           cnt;
+    size_t           cap;
+    uint64_t         total_size;
+} ab_track_vec_t;
+
+static int cmp_ab_track(const void *a, const void *b) {
+    const ab_track_item_t *ta = (const ab_track_item_t *)a;
+    const ab_track_item_t *tb = (const ab_track_item_t *)b;
+    return ab_natcmp_path(ta->rel, tb->rel);
+}
+
+static void ab_collect_tracks_rec(const char *full_dir, const char *rel_dir, ab_track_vec_t *vec, int depth) {
+    if (depth > 8 || vec->cnt >= AB_MAX_TRACKS) return;
+    DIR *d = opendir(full_dir);
+    if (!d) return;
+    int dfd = dirfd(d);
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && vec->cnt < AB_MAX_TRACKS) {
+        if (de->d_name[0] == '.') continue;
+        struct stat st;
+        if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if (S_ISLNK(st.st_mode)) continue;
+        if (S_ISDIR(st.st_mode)) {
+            char sub_full[PATH_MAX], sub_rel[640];
+            snprintf(sub_full, sizeof(sub_full), "%.3800s/%.255s", full_dir, de->d_name);
+            if (rel_dir[0]) snprintf(sub_rel, sizeof(sub_rel), "%.370s/%.255s", rel_dir, de->d_name);
+            else            snprintf(sub_rel, sizeof(sub_rel), "%.255s", de->d_name);
+            ab_collect_tracks_rec(sub_full, sub_rel, vec, depth + 1);
+        } else if (S_ISREG(st.st_mode)) {
+            const char *fmt = ab_audio_fmt(de->d_name);
+            if (!fmt) continue;
+            if (vec->cnt >= vec->cap) {
+                size_t nc = vec->cap ? vec->cap * 2 : 64;
+                if (nc > AB_MAX_TRACKS) nc = AB_MAX_TRACKS;
+                ab_track_item_t *na = realloc(vec->items, nc * sizeof(*na));
+                if (!na) break;
+                vec->items = na;
+                vec->cap = nc;
+            }
+            ab_track_item_t *t = &vec->items[vec->cnt++];
+            memset(t, 0, sizeof(*t));
+            if (rel_dir[0]) snprintf(t->rel, sizeof(t->rel), "%.370s/%.255s", rel_dir, de->d_name);
+            else            snprintf(t->rel, sizeof(t->rel), "%.255s", de->d_name);
+            snprintf(t->name, sizeof(t->name), "%.255s", de->d_name);
+            snprintf(t->folder, sizeof(t->folder), "%.383s", rel_dir);
+            snprintf(t->fmt, sizeof(t->fmt), "%s", fmt);
+            t->size = (uint64_t)st.st_size;
+            t->mtime = (int64_t)st.st_mtime;
+            vec->total_size += t->size;
+        }
+    }
+    closedir(d);
+}
+
+static void handle_audiobooks_tracks(int fd, const char *qs) {
+    char book[300] = "";
+    if (!query_param(qs, "book", book, sizeof(book)) || !ab_valid_book_name(book)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_book\"}");
+        return;
+    }
+    char ab_root[540], full[PATH_MAX];
+    web_audiobooks_dir(ab_root, sizeof(ab_root));
+    if (!resolve_jailed_path(ab_root, book, full, sizeof(full), false)) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"book_not_found\"}");
+        return;
+    }
+    struct stat st;
+    if (lstat(full, &st) != 0 || S_ISLNK(st.st_mode)) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"book_not_found\"}");
+        return;
+    }
+
+    ab_track_vec_t vec;
+    memset(&vec, 0, sizeof(vec));
+    bool is_dir = S_ISDIR(st.st_mode);
+    bool has_cover = false;
+
+    if (is_dir) {
+        ab_collect_tracks_rec(full, "", &vec, 0);
+        if (vec.cnt > 1) qsort(vec.items, vec.cnt, sizeof(*vec.items), cmp_ab_track);
+        char cov_tmp[PATH_MAX];
+        has_cover = ab_find_cover_in_dir(full, cov_tmp, sizeof(cov_tmp), 0);
+    } else if (S_ISREG(st.st_mode)) {
+        const char *fmt = ab_audio_fmt(book);
+        if (!fmt) {
+            send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_audio\"}");
+            return;
+        }
+        vec.items = calloc(1, sizeof(*vec.items));
+        if (vec.items) {
+            vec.cnt = 1;
+            vec.cap = 1;
+            snprintf(vec.items[0].rel, sizeof(vec.items[0].rel), "%.255s", book);
+            snprintf(vec.items[0].name, sizeof(vec.items[0].name), "%.255s", book);
+            snprintf(vec.items[0].fmt, sizeof(vec.items[0].fmt), "%s", fmt);
+            vec.items[0].size = (uint64_t)st.st_size;
+            vec.items[0].mtime = (int64_t)st.st_mtime;
+            vec.total_size = vec.items[0].size;
+        }
+    } else {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"book_not_found\"}");
+        return;
+    }
+
+    size_t blen = 0, bcap = 4096;
+    char *buf = malloc(bcap);
+    if (!buf) { free(vec.items); send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"oom\"}"); return; }
+    buf[0] = '\0';
+
+    char ebook[540], hdr[900];
+    json_escape(book, ebook, sizeof(ebook));
+    snprintf(hdr, sizeof(hdr),
+        "{\"ok\":true,\"book\":\"%s\",\"is_dir\":%s,\"has_cover\":%s,\"total\":%zu,\"total_size\":%llu,\"tracks\":[",
+        ebook, is_dir ? "true" : "false", has_cover ? "true" : "false",
+        vec.cnt, (unsigned long long)vec.total_size);
+    sb_puts(&buf, &blen, &bcap, hdr);
+
+    for (size_t i = 0; i < vec.cnt; i++) {
+        char stream_rel[1024];
+        if (is_dir) snprintf(stream_rel, sizeof(stream_rel), "%.255s/%.640s", book, vec.items[i].rel);
+        else        snprintf(stream_rel, sizeof(stream_rel), "%.255s", book);
+        char ep[1500], er[1300], en[540], ef[780], row[4400];
+        json_escape(stream_rel, ep, sizeof(ep));
+        json_escape(vec.items[i].rel, er, sizeof(er));
+        json_escape(vec.items[i].name, en, sizeof(en));
+        json_escape(vec.items[i].folder, ef, sizeof(ef));
+        snprintf(row, sizeof(row),
+            "%s{\"path\":\"%s\",\"rel\":\"%s\",\"name\":\"%s\",\"folder\":\"%s\",\"fmt\":\"%s\",\"size\":%llu,\"mtime\":%lld}",
+            i ? "," : "", ep, er, en, ef, vec.items[i].fmt,
+            (unsigned long long)vec.items[i].size, (long long)vec.items[i].mtime);
+        sb_puts(&buf, &blen, &bcap, row);
+    }
+    sb_puts(&buf, &blen, &bcap, "]}");
+    send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, buf, blen);
+    free(buf);
+    free(vec.items);
+}
+
+static void handle_audiobooks_cover(int fd, const char *qs, const char *hdrs) {
+    char book[300] = "";
+    if (!query_param(qs, "book", book, sizeof(book)) || !ab_valid_book_name(book)) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "No Cover", 8);
+        return;
+    }
+    char ab_root[540], full_dir[PATH_MAX], cov_path[PATH_MAX];
+    web_audiobooks_dir(ab_root, sizeof(ab_root));
+    if (!resolve_jailed_path(ab_root, book, full_dir, sizeof(full_dir), false)) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "No Cover", 8);
+        return;
+    }
+    struct stat dst;
+    if (lstat(full_dir, &dst) != 0 || !S_ISDIR(dst.st_mode) ||
+        !ab_find_cover_in_dir(full_dir, cov_path, sizeof(cov_path), 0)) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "No Cover", 8);
+        return;
+    }
+    const char *ctype = ab_img_mime(cov_path);
+    int cfd = open(cov_path, O_RDONLY | O_NOFOLLOW);
+    struct stat st;
+    if (!ctype || cfd < 0 || fstat(cfd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size <= 0 || st.st_size > 8 * 1024 * 1024) {
+        if (cfd >= 0) close(cfd);
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "No Cover", 8);
+        return;
+    }
+    char etag[96], inm[128] = "";
+    snprintf(etag, sizeof(etag), "\"ab-%llx-%llx\"",
+             (unsigned long long)st.st_mtime, (unsigned long long)st.st_size);
+    if (extract_header_val(hdrs, "If-None-Match", inm, sizeof(inm)) && strcmp(inm, etag) == 0) {
+        close(cfd);
+        char eh[256];
+        snprintf(eh, sizeof(eh), "ETag: %s\r\nCache-Control: private, max-age=3600\r\n", etag);
+        send_http(fd, 304, "Not Modified", ctype, eh, "", 0);
+        return;
+    }
+    uint8_t *buf = malloc((size_t)st.st_size);
+    if (!buf) { close(cfd); send_http(fd, 500, "Error", "text/plain", NULL, "OOM", 3); return; }
+    ssize_t got = read(cfd, buf, (size_t)st.st_size);
+    close(cfd);
+    if (got > 0) {
+        char eh[256];
+        snprintf(eh, sizeof(eh), "ETag: %s\r\nCache-Control: private, max-age=3600\r\n", etag);
+        send_http(fd, 200, "OK", ctype, eh, buf, (size_t)got);
+    } else {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "No Cover", 8);
+    }
+    free(buf);
+}
+
+static void handle_audiobooks_stream(int fd, const char *qs, const char *hdrs) {
+    char rel[1024] = "";
+    if (!query_param(qs, "path", rel, sizeof(rel)) || !rel[0]) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_path\"}");
+        return;
+    }
+    const char *fmt = ab_audio_fmt(rel);
+    if (!fmt) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"not_audio\"}");
+        return;
+    }
+    char ab_root[540], full[PATH_MAX];
+    web_audiobooks_dir(ab_root, sizeof(ab_root));
+    if (!resolve_jailed_path(ab_root, rel, full, sizeof(full), false)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+    int afd = open(full, O_RDONLY | O_NOFOLLOW);
+    struct stat st;
+    if (afd < 0 || fstat(afd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (afd >= 0) close(afd);
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"file_missing\"}");
+        return;
+    }
+
+    int64_t total = (int64_t)st.st_size;
+    int64_t start = 0, end = total > 0 ? total - 1 : 0;
+    bool is_range = false;
+    char rng[128] = "";
+    if (extract_header_val(hdrs, "Range", rng, sizeof(rng)) && strncasecmp(rng, "bytes=", 6) == 0) {
+        const char *p = rng + 6;
+        const char *dash = strchr(p, '-');
+        if (dash) {
+            if (dash > p) start = strtoll(p, NULL, 10);
+            if (dash[1] != '\0') end = strtoll(dash + 1, NULL, 10);
+            if (start < 0) start = 0;
+            if (end >= total) end = total - 1;
+            if (start <= end && total > 0) is_range = true;
+            else {
+                close(afd);
+                send_http(fd, 416, "Range Not Satisfiable", "text/plain", NULL, "Bad Range", 9);
+                return;
+            }
+        }
+    }
+    int64_t send_len = (total > 0) ? (end - start + 1) : 0;
+
+    char rhdr[768];
+    int hn = is_range
+        ? snprintf(rhdr, sizeof(rhdr),
+            "HTTP/1.1 206 Partial Content\r\n"
+            "Content-Type: %s\r\n"
+            "Accept-Ranges: bytes\r\n"
+            "Content-Range: bytes %lld-%lld/%lld\r\n"
+            "Content-Length: %lld\r\n"
+            "Cache-Control: no-store\r\n"
+            "Connection: close\r\n\r\n",
+            ab_audio_mime(fmt), (long long)start, (long long)end, (long long)total, (long long)send_len)
+        : snprintf(rhdr, sizeof(rhdr),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: %s\r\n"
+            "Accept-Ranges: bytes\r\n"
+            "Content-Length: %lld\r\n"
+            "Cache-Control: no-store\r\n"
+            "Connection: close\r\n\r\n",
+            ab_audio_mime(fmt), (long long)send_len);
+
+    if (g_active_workers < MAX_STREAM_WORKERS) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            if (g_http_sfd >= 0) close(g_http_sfd);
+            if (g_tls_sfd >= 0) close(g_tls_sfd);
+            if (g_sigchld_pipe[0] >= 0) close(g_sigchld_pipe[0]);
+            if (g_sigchld_pipe[1] >= 0) close(g_sigchld_pipe[1]);
+            struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            if (hn > 0 && net_write_all(fd, rhdr, (size_t)hn) == hn) {
+                stream_fd_to_client(fd, afd, start, send_len);
+            }
+            close(afd);
+#ifdef KORRA_TLS
+            if (g_client_conn.is_tls) {
+                (void)gnutls_bye(g_client_conn.tls, GNUTLS_SHUT_WR);
+                gnutls_deinit(g_client_conn.tls);
+            }
+#endif
+            graceful_close_fd(fd);
+            _exit(0);
+        } else if (pid > 0) {
+            g_active_workers++;
+            close(afd);
+            g_client_conn.handed_off = true;
+            return;
+        }
+    }
+
+    if (hn > 0 && net_write_all(fd, rhdr, (size_t)hn) == hn) {
+        stream_fd_to_client(fd, afd, start, send_len);
+    }
+    close(afd);
+}
+
+typedef struct {
+    char   book[256];
+    char   track[640];
+    double pos;
+    double dur;
+    int    idx;
+    int    total;
+    long   updated;
+} ab_prog_t;
+
+typedef struct {
+    char      last_book[256];
+    bool      repeat_one;
+    double    rate;
+    ab_prog_t books[AB_MAX_STATE];
+    size_t    nbooks;
+} ab_state_t;
+
+static void ab_sanitize_field(char *s) {
+    if (!s) return;
+    for (char *p = s; *p; p++) {
+        if ((unsigned char)*p < 0x20 || *p == '\t') *p = ' ';
+    }
+}
+
+static bool ab_json_get_double(const char *json, const char *key, double *out) {
+    char pat[80];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return false;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    char *ep = NULL;
+    double v = strtod(p, &ep);
+    if (!ep || ep == p) return false;
+    *out = v;
+    return true;
+}
+
+static bool ab_json_get_bool(const char *json, const char *key, bool *out) {
+    char pat[80];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return false;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncmp(p, "true", 4) == 0)  { *out = true; return true; }
+    if (strncmp(p, "false", 5) == 0) { *out = false; return true; }
+    if (*p == '1') { *out = true; return true; }
+    if (*p == '0') { *out = false; return true; }
+    return false;
+}
+
+static void ab_state_load(ab_state_t *st) {
+    memset(st, 0, sizeof(*st));
+    st->rate = 1.0;
+    char dir[540], path[600];
+    web_audiobooks_state_dir(dir, sizeof(dir));
+    snprintf(path, sizeof(path), "%s/state.conf", dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[1200];
+    while (fgets(line, sizeof(line), f)) {
+        size_t n = strlen(line);
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
+        if (strncmp(line, "LAST_BOOK=", 10) == 0) {
+            snprintf(st->last_book, sizeof(st->last_book), "%.255s", line + 10);
+        } else if (strncmp(line, "REPEAT_ONE=", 11) == 0) {
+            st->repeat_one = (atoi(line + 11) != 0);
+        } else if (strncmp(line, "RATE=", 5) == 0) {
+            double r = strtod(line + 5, NULL);
+            if (r >= 0.5 && r <= 3.0) st->rate = r;
+        } else if (strncmp(line, "BOOK\t", 5) == 0 && st->nbooks < AB_MAX_STATE) {
+            char *p = line + 5;
+            char *f1 = strchr(p, '\t'); if (!f1) continue; *f1++ = '\0';
+            char *f2 = strchr(f1, '\t'); if (!f2) continue; *f2++ = '\0';
+            char *f3 = strchr(f2, '\t'); if (!f3) continue; *f3++ = '\0';
+            char *f4 = strchr(f3, '\t'); if (!f4) continue; *f4++ = '\0';
+            char *f5 = strchr(f4, '\t'); if (!f5) continue; *f5++ = '\0';
+            char *f6 = strchr(f5, '\t'); if (!f6) continue; *f6++ = '\0';
+            if (!p[0]) continue;
+            ab_prog_t *bp = &st->books[st->nbooks++];
+            snprintf(bp->book, sizeof(bp->book), "%.255s", p);
+            snprintf(bp->track, sizeof(bp->track), "%.639s", f1);
+            bp->pos = strtod(f2, NULL);
+            bp->dur = strtod(f3, NULL);
+            bp->idx = atoi(f4);
+            bp->total = atoi(f5);
+            bp->updated = strtol(f6, NULL, 10);
+            if (bp->pos < 0) bp->pos = 0;
+            if (bp->dur < 0) bp->dur = 0;
+        }
+    }
+    fclose(f);
+}
+
+static bool ab_state_save(const ab_state_t *st) {
+    char dir[540], tmp[620], fin[600];
+    web_audiobooks_state_dir(dir, sizeof(dir));
+    mkdir_p_simple(dir, 0700);
+    snprintf(tmp, sizeof(tmp), "%s/state.conf.tmp.%d", dir, (int)getpid());
+    snprintf(fin, sizeof(fin), "%s/state.conf", dir);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    FILE *f = fdopen(fd, "w");
+    if (!f) { close(fd); unlink(tmp); return false; }
+    fprintf(f, "LAST_BOOK=%s\nREPEAT_ONE=%d\nRATE=%.2f\n",
+            st->last_book, st->repeat_one ? 1 : 0, st->rate);
+    for (size_t i = 0; i < st->nbooks; i++) {
+        const ab_prog_t *bp = &st->books[i];
+        fprintf(f, "BOOK\t%s\t%s\t%.2f\t%.2f\t%d\t%d\t%ld\n",
+                bp->book, bp->track, bp->pos, bp->dur, bp->idx, bp->total, bp->updated);
+    }
+    int ferr = ferror(f);
+    if (fflush(f) != 0) ferr = 1;
+    (void)fsync(fileno(f));
+    if (fclose(f) != 0) ferr = 1;
+    if (ferr || rename(tmp, fin) != 0) { unlink(tmp); return false; }
+    chmod(fin, 0600);
+    return true;
+}
+
+static void ab_state_send(int fd, const ab_state_t *st) {
+    size_t blen = 0, bcap = 2048;
+    char *buf = malloc(bcap);
+    if (!buf) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"oom\"}"); return; }
+    buf[0] = '\0';
+    char elb[540], hdr[768];
+    json_escape(st->last_book, elb, sizeof(elb));
+    snprintf(hdr, sizeof(hdr),
+        "{\"ok\":true,\"last_book\":\"%s\",\"repeat_one\":%s,\"rate\":%.2f,\"books\":{",
+        elb, st->repeat_one ? "true" : "false", st->rate);
+    sb_puts(&buf, &blen, &bcap, hdr);
+    for (size_t i = 0; i < st->nbooks; i++) {
+        char eb[540], et[1300], row[2048];
+        json_escape(st->books[i].book, eb, sizeof(eb));
+        json_escape(st->books[i].track, et, sizeof(et));
+        snprintf(row, sizeof(row),
+            "%s\"%s\":{\"track\":\"%s\",\"pos\":%.2f,\"dur\":%.2f,\"idx\":%d,\"total\":%d,\"updated\":%ld}",
+            i ? "," : "", eb, et, st->books[i].pos, st->books[i].dur,
+            st->books[i].idx, st->books[i].total, st->books[i].updated);
+        sb_puts(&buf, &blen, &bcap, row);
+    }
+    sb_puts(&buf, &blen, &bcap, "}}");
+    send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, buf, blen);
+    free(buf);
+}
+
+static void handle_audiobooks_state_get(int fd) {
+    ab_state_t st;
+    ab_state_load(&st);
+    ab_state_send(fd, &st);
+}
+
+static void handle_audiobooks_state_post(int fd, const char *body) {
+    ab_state_t st;
+    ab_state_load(&st);
+
+    char lb[256] = "", book[256] = "", track[640] = "";
+    bool rep = false;
+    double rate = 0.0, pos = -1.0, dur = -1.0;
+    long idx = -1, total = -1;
+
+    if (json_get_str(body, "last_book", lb, sizeof(lb))) {
+        ab_sanitize_field(lb);
+        if (!lb[0] || ab_valid_book_name(lb)) snprintf(st.last_book, sizeof(st.last_book), "%.255s", lb);
+    }
+    if (ab_json_get_bool(body, "repeat_one", &rep)) {
+        st.repeat_one = rep;
+    }
+    if (ab_json_get_double(body, "rate", &rate) && rate >= 0.5 && rate <= 3.0) {
+        st.rate = rate;
+    }
+    if (json_get_str(body, "book", book, sizeof(book)) && ab_valid_book_name(book)) {
+        ab_sanitize_field(book);
+        (void)json_get_str(body, "track", track, sizeof(track));
+        ab_sanitize_field(track);
+        (void)ab_json_get_double(body, "pos", &pos);
+        (void)ab_json_get_double(body, "dur", &dur);
+        (void)json_get_int(body, "idx", &idx);
+        (void)json_get_int(body, "total", &total);
+
+        snprintf(st.last_book, sizeof(st.last_book), "%.255s", book);
+
+        /* Find existing book entry or allocate/evict oldest */
+        size_t slot = st.nbooks;
+        for (size_t i = 0; i < st.nbooks; i++) {
+            if (strcmp(st.books[i].book, book) == 0) { slot = i; break; }
+        }
+        if (slot == st.nbooks) {
+            if (st.nbooks < AB_MAX_STATE) {
+                slot = st.nbooks++;
+                memset(&st.books[slot], 0, sizeof(st.books[slot]));
+            } else {
+                slot = 0;
+                for (size_t i = 1; i < st.nbooks; i++) {
+                    if (st.books[i].updated < st.books[slot].updated) slot = i;
+                }
+                memset(&st.books[slot], 0, sizeof(st.books[slot]));
+            }
+        }
+        ab_prog_t *bp = &st.books[slot];
+        snprintf(bp->book, sizeof(bp->book), "%.255s", book);
+        if (track[0]) snprintf(bp->track, sizeof(bp->track), "%.639s", track);
+        if (pos >= 0.0 && pos <= 360000.0) bp->pos = pos;
+        if (dur >= 0.0 && dur <= 360000.0) bp->dur = dur;
+        if (idx >= 0 && idx < AB_MAX_TRACKS) bp->idx = (int)idx;
+        if (total >= 0 && total <= AB_MAX_TRACKS) bp->total = (int)total;
+        bp->updated = (long)time(NULL);
+    }
+
+    if (!ab_state_save(&st)) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
+        return;
+    }
+    ab_state_send(fd, &st);
+}
+
 /* ---- KeePass Vault Discovery (/api/vault/list) & RFC 4918 WebDAV (/dav/...) ---- */
 
 static void dav_make_etag(const struct stat *st, char *out, size_t osz) {
@@ -7055,6 +7899,18 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_music_lookup(cfd, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/rename") == 0) {
         handle_music_rename(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/audiobooks/list") == 0) {
+        handle_audiobooks_list(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/audiobooks/tracks") == 0) {
+        handle_audiobooks_tracks(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/audiobooks/cover") == 0) {
+        handle_audiobooks_cover(cfd, qs, hdrs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/audiobooks/stream") == 0) {
+        handle_audiobooks_stream(cfd, qs, hdrs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/audiobooks/state") == 0) {
+        handle_audiobooks_state_get(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/audiobooks/state") == 0) {
+        handle_audiobooks_state_post(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/backup") == 0) {
         handle_system_backup(cfd);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/ssh") == 0) {
@@ -7248,7 +8104,7 @@ int main(int argc, char **argv) {
         memset(&sc, 0, sizeof(sc));
         sc.sa_handler = on_sigchld;
         sigemptyset(&sc.sa_mask);
-        sc.sa_flags = SA_NOCLDSTOP;
+        sc.sa_flags = SA_NOCLDSTOP | SA_RESTART;
         sigaction(SIGCHLD, &sc, NULL);
     }
 
