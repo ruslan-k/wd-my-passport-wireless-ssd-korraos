@@ -504,15 +504,16 @@
     graph.hidden = batterySamples.length < 2;
     ctx.clearRect(0,0,640,76); ctx.beginPath(); ctx.lineWidth=3; ctx.strokeStyle='#39bf99';
     batterySamples.forEach((p,i) => ctx.lineTo(i*638/Math.max(1,batterySamples.length-1),74-p.v*0.72)); ctx.stroke();
-    const eta = r.battery && level >= 0 && first && first.v-level >= 2 && r.uptime-first.t >= 600
-      ? fmtUptime(Math.round((r.uptime-first.t)*level/(first.v-level))) : '—';
+    const etaSec = r.battery && level >= 0 && first && first.v - level >= 2 && r.uptime - first.t >= 600
+      ? Math.round((r.uptime - first.t) * level / (first.v - level)) : 0;
+    const etaTxt = etaSec > 0 ? `~${fmtUptime(etaSec)}` : (r.battery ? tr('Estimating...', 'Оценка...') : '—');
     const profile = r.battery ? tr('Battery saver','Экономия') : tr('USB / normal','USB / обычный');
     $('resource-title').textContent = `${profile}${r.paused ? tr(' · downloads held',' · загрузки отложены') : ''}`;
     fillKv($('resource-summary'), [
       ['CPU',r.temp_mc ? `${(r.temp_mc/1000).toFixed(1)} °C` : '—'],
       [tr('SSD read / write','SSD чтение / запись'),`${rate('read')} / ${rate('written')}`],
       [tr('Written since boot','Записано с загрузки'),fmtBytes(r.written)],
-      [tr('Battery · session / estimated remaining','Батарея · сеанс / оценка остатка'),`${first?.v ?? '—'} → ${level >= 0 ? level : '—'}% / ${eta}`]
+      [tr('Battery remaining','Осталось от батареи'),etaTxt]
     ]);
   }
 
