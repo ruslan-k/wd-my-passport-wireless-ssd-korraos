@@ -447,9 +447,24 @@ def run_tests():
                 assert json.loads(cli)['logged_in']
             assert st["shared_dirs"] == 2 and st["shared_files"] == 2, st
             assert "password" not in st and st["has_password"] is True
+            assert st["rapid_disconnects"] == 0 and st["reconnect_in"] == 0, st
             assert srv.accept_children == 0, srv.accept_children
             assert srv.shared_counts == (2, 2), srv.shared_counts
             print(f"1. Login MD5, index (2 dirs, 2 files, symlink excluded), AcceptChildren=0, RSS={st['rss_kb']} KiB: PASS")
+
+            # 1b. CLI strict arg validation + single-instance flock lock + self-test
+            st_self = subprocess.run([BIN, "--self-test"], capture_output=True, text=True, timeout=5)
+            assert st_self.returncode == 0 and "self-test PASS" in st_self.stdout, (st_self.returncode, st_self.stdout, st_self.stderr)
+            for bad_args in (["status"], ["--bogus"], ["--config"]):
+                bad = subprocess.run([BIN] + bad_args, capture_output=True, text=True, timeout=5)
+                assert bad.returncode == 2 and "Usage:" in bad.stderr, (bad_args, bad.returncode, bad.stderr)
+            dup = subprocess.run(
+                [BIN, "--config", cfg_path, "--sock", sock_path, "--hwd-state", hwd_state],
+                capture_output=True, text=True, timeout=5
+            )
+            assert dup.returncode != 0 and "already running" in dup.stderr, (dup.returncode, dup.stderr)
+            assert ipc_cmd(sock_path, "status")["logged_in"] is True
+            print("1b. Self-test backoff ladder, strict CLI arg rejection, and single-instance flock lock: PASS")
 
             # 2. Browse Shares (streaming pre-compressed shares.zlib -> Peer Code 5)
             shares_raw = peer.browse_daemon_shares()
@@ -679,7 +694,101 @@ def run_tests():
                 proc3.terminate()
                 proc3.wait(timeout=5)
 
-            print("ALL 8 KORRA-SLSKD PROTOCOL, SECURITY & 20K-FILE SCALE TESTS PASSED!")
+            # 9. Poll ordering: drain POLLIN before POLLHUP on immediate Login rejection + FIN,
+            #    and inspect SO_ERROR on ECONNREFUSED instead of generic server_disconnected.
+            rej_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            rej_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            rej_sock.bind(("127.0.0.1", 0))
+            rej_port = rej_sock.getsockname()[1]
+            rej_sock.listen(4)
+            rej_stop = threading.Event()
+
+            def _serve_reject():
+                rej_sock.settimeout(0.2)
+                while not rej_stop.is_set():
+                    try:
+                        c, _ = rej_sock.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    try:
+                        c.settimeout(2.0)
+                        _ = recv_frame(c)  # Login request
+                        c.sendall(pack_srv(1, struct.pack("<B", 0) + pack_str("INVALIDPASS")))
+                    except Exception:
+                        pass
+                    finally:
+                        c.close()
+
+            rej_thr = threading.Thread(target=_serve_reject, daemon=True)
+            rej_thr.start()
+            sock_rej = os.path.join(tmpd, "slsk_rej.sock")
+            cfg_rej = os.path.join(tmpd, "slsk_rej.conf")
+            with open(cfg_rej, "w") as f:
+                f.write(
+                    f"SLSK_ENABLED=1\n"
+                    f"SLSK_USERNAME=korra_user\n"
+                    f"SLSK_PASSWORD=wrong_pass\n"
+                    f"SLSK_SERVER=127.0.0.1\n"
+                    f"SLSK_PORT={rej_port}\n"
+                    f"SLSK_LISTEN_PORT=0\n"
+                    f"SLSK_SHARE_DIR={share_dir}\n"
+                    f"SLSK_DOWNLOAD_DIR={dl_dir}\n"
+                    f"SLSK_DATA_DIR={data_dir}\n"
+                )
+            proc4 = subprocess.Popen([BIN, "--config", cfg_rej, "--sock", sock_rej, "--hwd-state", hwd_state])
+            try:
+                st4 = None
+                for _ in range(40):
+                    if os.path.exists(sock_rej):
+                        st4 = ipc_cmd(sock_rej, "status")
+                        if st4.get("last_error") == "INVALIDPASS":
+                            break
+                    time.sleep(0.1)
+                assert st4 and st4["last_error"] == "INVALIDPASS", st4
+                assert st4["rapid_disconnects"] >= 1 and st4["reconnect_in"] > 0, st4
+            finally:
+                proc4.terminate()
+                proc4.wait(timeout=5)
+                rej_stop.set()
+                rej_sock.close()
+                rej_thr.join(timeout=2)
+
+            # Closed local port -> SO_ERROR yields explicit connect_error reason
+            closed_s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            closed_s.bind(("127.0.0.1", 0))
+            closed_port = closed_s.getsockname()[1]
+            closed_s.close()
+            with open(cfg_rej, "w") as f:
+                f.write(
+                    f"SLSK_ENABLED=1\n"
+                    f"SLSK_USERNAME=korra_user\n"
+                    f"SLSK_PASSWORD=secret_pass\n"
+                    f"SLSK_SERVER=127.0.0.1\n"
+                    f"SLSK_PORT={closed_port}\n"
+                    f"SLSK_LISTEN_PORT=0\n"
+                    f"SLSK_SHARE_DIR={share_dir}\n"
+                    f"SLSK_DOWNLOAD_DIR={dl_dir}\n"
+                    f"SLSK_DATA_DIR={data_dir}\n"
+                )
+            proc5 = subprocess.Popen([BIN, "--config", cfg_rej, "--sock", sock_rej, "--hwd-state", hwd_state])
+            try:
+                st5 = None
+                for _ in range(40):
+                    if os.path.exists(sock_rej):
+                        st5 = ipc_cmd(sock_rej, "status")
+                        if st5.get("last_error"):
+                            break
+                    time.sleep(0.1)
+                assert st5 and st5["last_error"].startswith("connect_error:"), st5
+                assert st5["rapid_disconnects"] >= 1 and st5["reconnect_in"] > 0, st5
+                print(f"9. POLLIN-before-POLLHUP login rejection (INVALIDPASS) + SO_ERROR ({st5['last_error']}): PASS")
+            finally:
+                proc5.terminate()
+                proc5.wait(timeout=5)
+
+            print("ALL 9 KORRA-SLSKD PROTOCOL, SECURITY, HARDENING & 20K-FILE SCALE TESTS PASSED!")
         finally:
             if proc.poll() is None:
                 proc.terminate()

@@ -36,6 +36,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -211,6 +212,8 @@ static char          g_own_ip[32] = "";
 static char          g_last_error[128] = "";
 static time_t        g_next_reconnect = 0;
 static int           g_backoff_sec = 5;
+static int           g_rapid_disconnects = 0;
+static time_t        g_srv_connect_mono = 0;
 static time_t        g_last_ping = 0;
 static uint32_t      g_next_token = 1000;
 static int           g_next_xfer_id = 1;
@@ -222,6 +225,7 @@ static size_t        g_srv_wlen = 0, g_srv_wpos = 0, g_srv_wcap = 0;
 
 static int           g_listen_fd = -1;
 static int           g_ctrl_fd = -1;
+static int           g_lock_fd = -1;
 static uint64_t      g_inbound_peers = 0;
 static pid_t         g_pchk_pid = -1;
 static int           g_pchk_fd = -1;
@@ -235,6 +239,21 @@ static time_t        g_upnp_last_at = 0;
 
 void trigger_port_check(void);
 void trigger_upnp_map(void);
+static void srv_disconnect(const char *err);
+
+static time_t mono_now(void) {
+    struct timespec ts = {0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec;
+}
+
+static int compute_reconnect_backoff(int rapid_disconnects, int cur_backoff) {
+    if (rapid_disconnects >= 7) return 1860; /* 31 min: exceeds vps.slsknet.org 30-min IP-ban window */
+    if (rapid_disconnects == 6) return 300;  /* 5 min intermediate cooldown */
+    int next = cur_backoff > 0 ? cur_backoff : 5;
+    if (next > 80) next = 80;
+    return next;
+}
 
 typedef struct {
     bool         used;
@@ -1992,6 +2011,7 @@ static void handle_srv_msg(uint32_t code, const uint8_t *payload, size_t len) {
                      (ip >> 24) & 0xFF, (ip >> 16) & 0xFF, (ip >> 8) & 0xFF, ip & 0xFF);
             g_logged_in = true;
             g_backoff_sec = 5;
+            g_rapid_disconnects = 0;
             g_last_error[0] = '\0';
             g_last_ping = time(NULL);
             srv_send_wait_port(g_cfg.listen_port);
@@ -2013,9 +2033,10 @@ static void handle_srv_msg(uint32_t code, const uint8_t *payload, size_t len) {
         } else {
             char reason[96] = "login_rejected";
             slsk_rbuf_get_str(&r, reason, sizeof(reason));
-            snprintf(g_last_error, sizeof(g_last_error), "%s", reason);
+            if (!reason[0]) snprintf(reason, sizeof(reason), "login_rejected");
             g_logged_in = false;
-            slsk_log("Login failed: %s", g_last_error);
+            slsk_log("Login failed: %s", reason);
+            srv_disconnect(reason);
         }
     } else if (code == SLSK_SRV_GET_PEER_ADDR) {
         char user[64] = "";
@@ -2127,19 +2148,50 @@ static void handle_srv_msg(uint32_t code, const uint8_t *payload, size_t len) {
 /* ---- Server Connection Management ---- */
 
 static void srv_disconnect(const char *err) {
+    bool was_logged_in = g_logged_in;
+    bool had_srv_conn = (g_srv_connect_mono > 0);
+    time_t conn_age = had_srv_conn ? (mono_now() - g_srv_connect_mono) : 0;
+
     if (g_srv_fd >= 0) { close(g_srv_fd); g_srv_fd = -1; }
     g_srv_connecting = false;
     g_logged_in = false;
     g_have_dparent = false;
+    g_srv_connect_mono = 0;
     g_srv_rlen = 0;
     g_srv_wlen = 0;
     g_srv_wpos = 0;
-    if (err && err[0]) {
-        snprintf(g_last_error, sizeof(g_last_error), "%s", err);
-        slsk_log("Server disconnected: %s (retry in %ds)", err, g_backoff_sec);
+
+    if (!err || !err[0] || strcmp(err, "disabled") == 0) {
+        g_backoff_sec = 5;
+        g_rapid_disconnects = 0;
+        g_next_reconnect = 0;
+        if (err && err[0]) {
+            snprintf(g_last_error, sizeof(g_last_error), "%s", err);
+            slsk_log("Server disconnected: %s", err);
+        }
+        return;
     }
-    g_next_reconnect = time(NULL) + g_backoff_sec;
-    if (g_backoff_sec < 60) g_backoff_sec *= 2;
+
+    if (was_logged_in && conn_age >= 10) {
+        g_rapid_disconnects = 0;
+        g_backoff_sec = 5;
+    } else if (had_srv_conn) {
+        g_rapid_disconnects++;
+    }
+
+    int delay = compute_reconnect_backoff(g_rapid_disconnects, g_backoff_sec);
+    snprintf(g_last_error, sizeof(g_last_error), "%s", err);
+    if (g_rapid_disconnects >= 6) {
+        slsk_log("Server disconnected: %s (retry in %ds — rapid disconnects #%d, server IP-ban cooldown)",
+                 err, delay, g_rapid_disconnects);
+    } else {
+        slsk_log("Server disconnected: %s (retry in %ds)", err, delay);
+    }
+    g_next_reconnect = time(NULL) + delay;
+    if (g_backoff_sec < 80) {
+        g_backoff_sec *= 2;
+        if (g_backoff_sec > 80) g_backoff_sec = 80;
+    }
 }
 
 static void srv_try_connect(void) {
@@ -2164,12 +2216,16 @@ static void srv_try_connect(void) {
     int rc = connect(fd, res->ai_addr, res->ai_addrlen);
     freeaddrinfo(res);
     if (rc < 0 && errno != EINPROGRESS) {
+        int cerr = errno;
         close(fd);
-        srv_disconnect("connect_failed");
+        char ebuf[96];
+        snprintf(ebuf, sizeof(ebuf), "connect_failed: %s", strerror(cerr));
+        srv_disconnect(ebuf);
         return;
     }
     g_srv_fd = fd;
     g_srv_connecting = (rc < 0);
+    g_srv_connect_mono = mono_now();
     g_last_error[0] = '\0';
     slsk_log("Connecting to %s:%u as %s...", g_cfg.server, g_cfg.port, g_cfg.username);
     if (!g_srv_connecting) srv_send_login();
@@ -2312,6 +2368,7 @@ void trigger_upnp_map(void) {
     pid_t pid = fork();
     if (pid == 0) {
         close(pfd[0]);
+        if (g_lock_fd >= 0) close(g_lock_fd);
         if (g_ctrl_fd >= 0) close(g_ctrl_fd);
         if (g_listen_fd >= 0) close(g_listen_fd);
         if (g_srv_fd >= 0) close(g_srv_fd);
@@ -2484,6 +2541,7 @@ void trigger_port_check(void) {
     pid_t pid = fork();
     if (pid == 0) {
         close(pfd[0]);
+        if (g_lock_fd >= 0) close(g_lock_fd);
         if (g_ctrl_fd >= 0) close(g_ctrl_fd);
         if (g_listen_fd >= 0) close(g_listen_fd);
         if (g_srv_fd >= 0) close(g_srv_fd);
@@ -2580,6 +2638,7 @@ static void trigger_rescan(void) {
     pid_t pid = fork();
     if (pid == 0) {
         /* Close inherited network & IPC sockets before indexing */
+        if (g_lock_fd >= 0) close(g_lock_fd);
         if (g_ctrl_fd >= 0) close(g_ctrl_fd);
         if (g_listen_fd >= 0) close(g_listen_fd);
         if (g_srv_fd >= 0) close(g_srv_fd);
@@ -2687,10 +2746,14 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
         json_append_fmt(&out, ",\"incomplete_dir\":"); json_append_esc(&out, g_cfg.incomplete_dir);
         int wcnt = 0;
         for (int i = 0; i < MAX_WISHLIST; i++) if (g_wishlist[i].used) wcnt++;
+        time_t now_s = time(NULL);
+        long reconn_in = (g_cfg.enabled && g_srv_fd < 0 && g_next_reconnect > now_s)
+                         ? (long)(g_next_reconnect - now_s) : 0;
         snprintf(buf, sizeof(buf),
                  ",\"upload_slots\":%d,\"pause_on_battery\":%s,\"battery_paused\":%s,"
                  "\"shared_dirs\":%u,\"shared_files\":%u,\"shared_bytes\":%llu,\"shares_zlib_bytes\":%llu,"
                  "\"wishlist_count\":%d,\"wishlist_interval\":%u,\"pm_count\":%zu,"
+                 "\"rapid_disconnects\":%d,\"reconnect_in\":%ld,"
                  "\"rss_kb\":%ld,\"last_error\":",
                  g_cfg.upload_slots,
                  g_cfg.pause_on_battery ? "true" : "false",
@@ -2698,6 +2761,7 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
                  g_idx.dir_count, g_idx.file_count,
                  (unsigned long long)g_idx.total_bytes, (unsigned long long)g_idx.zlib_size,
                  wcnt, g_wish_interval, g_pm_cnt,
+                 g_rapid_disconnects, reconn_in,
                  read_rss_kb());
         json_append_fmt(&out, buf);
         json_append_esc(&out, g_last_error);
@@ -3147,6 +3211,54 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
     slsk_wbuf_free(&out);
 }
 
+static int acquire_instance_lock(const char *sock_path) {
+    char lock_path[128];
+    snprintf(lock_path, sizeof(lock_path), "%.104s.lock", sock_path);
+    int fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        perror("open(instance lock)");
+        return -1;
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        if (errno == EWOULDBLOCK || errno == EAGAIN) {
+            fprintf(stderr, "[korra-slskd] ERROR: another korra-slskd instance is already running (lock: %s)\n", lock_path);
+        } else {
+            perror("flock(instance lock)");
+        }
+        close(fd);
+        return -1;
+    }
+    if (ftruncate(fd, 0) == 0) {
+        char pbuf[32];
+        int plen = snprintf(pbuf, sizeof(pbuf), "%ld\n", (long)getpid());
+        if (plen > 0) {
+            ssize_t wr = write(fd, pbuf, (size_t)plen);
+            (void)wr;
+        }
+    }
+    return fd;
+}
+
+static int run_self_test(void) {
+    static const int exp_rapid[] = { 5, 10, 20, 40, 80, 300, 1860, 1860 };
+    int cur = 5;
+    for (int i = 0; i < 8; i++) {
+        int got = compute_reconnect_backoff(i + 1, cur);
+        if (got != exp_rapid[i]) {
+            fprintf(stderr, "self-test FAIL: rapid=%d cur=%d got=%d want=%d\n", i + 1, cur, got, exp_rapid[i]);
+            return 1;
+        }
+        if (cur < 80) { cur *= 2; if (cur > 80) cur = 80; }
+    }
+    /* Local/DNS failures (rapid=0) stay capped at 80s and never enter 31-min ban cooldown */
+    if (compute_reconnect_backoff(0, 80) != 80 || compute_reconnect_backoff(0, 5) != 5) {
+        fprintf(stderr, "self-test FAIL: local backoff cap mismatch\n");
+        return 1;
+    }
+    printf("korra-slskd: self-test PASS\n");
+    return 0;
+}
+
 static int open_ctrl_socket(const char *path) {
     unlink(path);
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -3250,16 +3362,34 @@ int main(int argc, char **argv) {
             drop_user = argv[++i];
         else if (strcmp(argv[i], "--cmd") == 0 && i + 1 < argc)
             cli_cmd = argv[++i];
+        else if (strcmp(argv[i], "--self-test") == 0)
+            return run_self_test();
+        else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            fprintf(stderr, "Usage: %s [--config PATH] [--sock PATH] [--hwd-state PATH] [--user USER] [--cmd CMD] [--self-test]\n", argv[0]);
+            return 0;
+        } else {
+            fprintf(stderr, "[korra-slskd] ERROR: unknown or incomplete argument '%s'\n"
+                            "Usage: %s [--config PATH] [--sock PATH] [--hwd-state PATH] [--user USER] [--cmd CMD] [--self-test]\n",
+                    argv[i], argv[0]);
+            return 2;
+        }
     }
     if (cli_cmd) return run_cli_cmd(g_cfg.sock_path, cli_cmd);
+
+    g_lock_fd = acquire_instance_lock(g_cfg.sock_path);
+    if (g_lock_fd < 0) return 1;
 
     g_ctrl_fd = open_ctrl_socket(g_cfg.sock_path);
     if (g_ctrl_fd < 0) {
         perror("open_ctrl_socket");
+        close(g_lock_fd);
+        g_lock_fd = -1;
         return 1;
     }
     if (!drop_privileges(drop_user, g_cfg.sock_path)) {
         close(g_ctrl_fd);
+        close(g_lock_fd);
+        g_lock_fd = -1;
         return 1;
     }
 
@@ -3331,7 +3461,12 @@ int main(int argc, char **argv) {
             }
             if (strcmp(old_share, g_cfg.share_dir) != 0) trigger_rescan();
             if (!g_cfg.enabled && g_srv_fd >= 0) srv_disconnect("disabled");
-            else if (g_cfg.enabled && (!was_en || g_srv_fd < 0)) { g_next_reconnect = 0; srv_try_connect(); }
+            else if (g_cfg.enabled && (!was_en || g_srv_fd < 0)) {
+                g_backoff_sec = 5;
+                g_rapid_disconnects = 0;
+                g_next_reconnect = 0;
+                srv_try_connect();
+            }
         }
 
         if (g_cfg.enabled && g_srv_fd < 0 && now >= g_next_reconnect) {
@@ -3427,65 +3562,90 @@ int main(int argc, char **argv) {
                     if (!peer_alloc(pfd, ROLE_INCOMING, false, NULL)) close(pfd);
                 }
             } else if (idx == -3) {
-                if (re & (POLLERR | POLLHUP | POLLNVAL)) {
-                    srv_disconnect("server_disconnected");
+                if (re & POLLNVAL) {
+                    srv_disconnect("invalid_fd");
                     continue;
                 }
-                if (g_srv_connecting && (re & POLLOUT)) {
+                if (g_srv_connecting && (re & (POLLOUT | POLLERR | POLLHUP))) {
                     int soerr = 0;
                     socklen_t slen = sizeof(soerr);
                     if (getsockopt(g_srv_fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) != 0 || soerr != 0) {
-                        srv_disconnect("connect_error");
+                        char ebuf[96];
+                        snprintf(ebuf, sizeof(ebuf), "connect_error: %s", soerr ? strerror(soerr) : strerror(errno));
+                        srv_disconnect(ebuf);
                         continue;
                     }
                     g_srv_connecting = false;
                     srv_send_login();
                 }
-                if ((re & POLLOUT) && g_srv_wpos < g_srv_wlen) {
+                if ((re & POLLOUT) && g_srv_fd >= 0 && g_srv_wpos < g_srv_wlen) {
                     ssize_t wn = write(g_srv_fd, g_srv_wbuf + g_srv_wpos, g_srv_wlen - g_srv_wpos);
                     if (wn > 0) {
                         g_srv_wpos += (size_t)wn;
                         if (g_srv_wpos == g_srv_wlen) { g_srv_wpos = 0; g_srv_wlen = 0; }
                     } else if (wn < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-                        srv_disconnect("write_error");
+                        char ebuf[96];
+                        snprintf(ebuf, sizeof(ebuf), "write_error: %s", strerror(errno));
+                        srv_disconnect(ebuf);
                         continue;
                     }
                 }
-                if (re & POLLIN) {
+                /* Drain POLLIN before checking POLLERR/POLLHUP so server rejection frames are never lost */
+                if ((re & POLLIN) && g_srv_fd >= 0) {
                     uint8_t tmp[16384];
                     ssize_t rn = read(g_srv_fd, tmp, sizeof(tmp));
                     if (rn <= 0) {
-                        if (rn == 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+                        if (rn == 0) {
                             srv_disconnect("eof");
-                        continue;
-                    }
-                    if (g_srv_rlen + (size_t)rn > g_srv_rcap) {
-                        size_t nc = g_srv_rcap ? g_srv_rcap * 2 : 16384;
-                        while (nc < g_srv_rlen + (size_t)rn) nc *= 2;
-                        uint8_t *nb = realloc(g_srv_rbuf, nc);
-                        if (!nb) { srv_disconnect("oom"); continue; }
-                        g_srv_rbuf = nb; g_srv_rcap = nc;
-                    }
-                    memcpy(g_srv_rbuf + g_srv_rlen, tmp, (size_t)rn);
-                    g_srv_rlen += (size_t)rn;
+                            continue;
+                        }
+                        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                            char ebuf[96];
+                            snprintf(ebuf, sizeof(ebuf), "read_error: %s", strerror(errno));
+                            srv_disconnect(ebuf);
+                            continue;
+                        }
+                    } else {
+                        if (g_srv_rlen + (size_t)rn > g_srv_rcap) {
+                            size_t nc = g_srv_rcap ? g_srv_rcap * 2 : 16384;
+                            while (nc < g_srv_rlen + (size_t)rn) nc *= 2;
+                            uint8_t *nb = realloc(g_srv_rbuf, nc);
+                            if (!nb) { srv_disconnect("oom"); continue; }
+                            g_srv_rbuf = nb; g_srv_rcap = nc;
+                        }
+                        memcpy(g_srv_rbuf + g_srv_rlen, tmp, (size_t)rn);
+                        g_srv_rlen += (size_t)rn;
 
-                    size_t roff = 0;
-                    while (g_srv_rlen - roff >= 4) {
-                        const uint8_t *fp = g_srv_rbuf + roff;
-                        uint32_t mlen = (uint32_t)fp[0] | ((uint32_t)fp[1] << 8) |
-                                        ((uint32_t)fp[2] << 16) | ((uint32_t)fp[3] << 24);
-                        if (mlen < 4 || mlen > MAX_MSG_SIZE) { srv_disconnect("bad_frame"); roff = g_srv_rlen; break; }
-                        if (g_srv_rlen - roff < 4 + mlen) break;
-                        uint32_t mcode = (uint32_t)fp[4] | ((uint32_t)fp[5] << 8) |
-                                         ((uint32_t)fp[6] << 16) | ((uint32_t)fp[7] << 24);
-                        handle_srv_msg(mcode, fp + 8, mlen - 4);
-                        if (g_srv_fd < 0) { roff = g_srv_rlen; break; }
-                        roff += 4 + mlen;
+                        size_t roff = 0;
+                        while (g_srv_rlen - roff >= 4) {
+                            const uint8_t *fp = g_srv_rbuf + roff;
+                            uint32_t mlen = (uint32_t)fp[0] | ((uint32_t)fp[1] << 8) |
+                                            ((uint32_t)fp[2] << 16) | ((uint32_t)fp[3] << 24);
+                            if (mlen < 4 || mlen > MAX_MSG_SIZE) { srv_disconnect("bad_frame"); roff = g_srv_rlen; break; }
+                            if (g_srv_rlen - roff < 4 + mlen) break;
+                            uint32_t mcode = (uint32_t)fp[4] | ((uint32_t)fp[5] << 8) |
+                                             ((uint32_t)fp[6] << 16) | ((uint32_t)fp[7] << 24);
+                            handle_srv_msg(mcode, fp + 8, mlen - 4);
+                            if (g_srv_fd < 0) { roff = g_srv_rlen; break; }
+                            roff += 4 + mlen;
+                        }
+                        if (roff > 0 && g_srv_rbuf) {
+                            if (roff < g_srv_rlen) memmove(g_srv_rbuf, g_srv_rbuf + roff, g_srv_rlen - roff);
+                            g_srv_rlen = (roff < g_srv_rlen) ? (g_srv_rlen - roff) : 0;
+                        }
                     }
-                    if (roff > 0 && g_srv_rbuf) {
-                        if (roff < g_srv_rlen) memmove(g_srv_rbuf, g_srv_rbuf + roff, g_srv_rlen - roff);
-                        g_srv_rlen = (roff < g_srv_rlen) ? (g_srv_rlen - roff) : 0;
+                }
+                if (g_srv_fd >= 0 && (re & (POLLERR | POLLHUP))) {
+                    int soerr = 0;
+                    socklen_t slen = sizeof(soerr);
+                    if (getsockopt(g_srv_fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0 && soerr != 0) {
+                        char ebuf[96];
+                        snprintf(ebuf, sizeof(ebuf), "socket_error: %s", strerror(soerr));
+                        srv_disconnect(ebuf);
+                    } else {
+                        srv_disconnect("server_disconnected");
                     }
+                    continue;
                 }
             } else if (idx >= 0) {
                 peer_conn_t *p = &g_peers[idx];
@@ -3618,5 +3778,6 @@ int main(int argc, char **argv) {
     if (g_listen_fd >= 0) close(g_listen_fd);
     if (g_ctrl_fd >= 0) close(g_ctrl_fd);
     unlink(g_cfg.sock_path);
+    if (g_lock_fd >= 0) close(g_lock_fd);
     return 0;
 }
