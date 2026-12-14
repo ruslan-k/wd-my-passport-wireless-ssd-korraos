@@ -1741,13 +1741,23 @@ static const char *safe_preview_mime(const char *path) {
     if (strcasecmp(dot, ".png") == 0) return "image/png";
     if (strcasecmp(dot, ".gif") == 0) return "image/gif";
     if (strcasecmp(dot, ".webp") == 0) return "image/webp";
+    if (strcasecmp(dot, ".avif") == 0) return "image/avif";
+    if (strcasecmp(dot, ".bmp") == 0) return "image/bmp";
     if (strcasecmp(dot, ".mp4") == 0 || strcasecmp(dot, ".m4v") == 0) return "video/mp4";
+    if (strcasecmp(dot, ".mkv") == 0) return "video/x-matroska";
     if (strcasecmp(dot, ".webm") == 0) return "video/webm";
     if (strcasecmp(dot, ".mov") == 0) return "video/quicktime";
+    if (strcasecmp(dot, ".ogv") == 0) return "video/ogg";
+    if (strcasecmp(dot, ".3gp") == 0 || strcasecmp(dot, ".3g2") == 0) return "video/3gpp";
+    if (strcasecmp(dot, ".avi") == 0) return "video/x-msvideo";
+    if (strcasecmp(dot, ".ts") == 0 || strcasecmp(dot, ".m2ts") == 0) return "video/mp2t";
+    if (strcasecmp(dot, ".mpeg") == 0 || strcasecmp(dot, ".mpg") == 0) return "video/mpeg";
     if (strcasecmp(dot, ".mp3") == 0) return "audio/mpeg";
     if (strcasecmp(dot, ".flac") == 0) return "audio/flac";
-    if (strcasecmp(dot, ".ogg") == 0 || strcasecmp(dot, ".opus") == 0) return "audio/ogg";
-    if (strcasecmp(dot, ".m4a") == 0) return "audio/mp4";
+    if (strcasecmp(dot, ".ogg") == 0 || strcasecmp(dot, ".oga") == 0 || strcasecmp(dot, ".opus") == 0) return "audio/ogg";
+    if (strcasecmp(dot, ".m4a") == 0 || strcasecmp(dot, ".m4b") == 0) return "audio/mp4";
+    if (strcasecmp(dot, ".aac") == 0) return "audio/aac";
+    if (strcasecmp(dot, ".weba") == 0) return "audio/webm";
     if (strcasecmp(dot, ".wav") == 0) return "audio/wav";
     if (strcasecmp(dot, ".pdf") == 0) return "application/pdf";
     /* Force HTML/SVG/JS/XML/text to text/plain to prevent stored XSS */
@@ -2087,14 +2097,20 @@ static bool match_file_type(const char *name, bool is_dir, const char *ftype) {
     if (!dot) return false;
     if (strcmp(ftype, "image") == 0)
         return !strcasecmp(dot, ".jpg") || !strcasecmp(dot, ".jpeg") || !strcasecmp(dot, ".png") ||
-               !strcasecmp(dot, ".gif") || !strcasecmp(dot, ".webp") || !strcasecmp(dot, ".bmp") ||
-               !strcasecmp(dot, ".raf") || !strcasecmp(dot, ".cr2") || !strcasecmp(dot, ".arw") || !strcasecmp(dot, ".dng");
+               !strcasecmp(dot, ".gif") || !strcasecmp(dot, ".webp") || !strcasecmp(dot, ".avif") ||
+               !strcasecmp(dot, ".bmp") || !strcasecmp(dot, ".raf") || !strcasecmp(dot, ".cr2") ||
+               !strcasecmp(dot, ".arw") || !strcasecmp(dot, ".dng");
     if (strcmp(ftype, "audio") == 0)
         return !strcasecmp(dot, ".mp3") || !strcasecmp(dot, ".flac") || !strcasecmp(dot, ".ogg") ||
-               !strcasecmp(dot, ".opus") || !strcasecmp(dot, ".m4a") || !strcasecmp(dot, ".wav") || !strcasecmp(dot, ".aac");
+               !strcasecmp(dot, ".oga") || !strcasecmp(dot, ".opus") || !strcasecmp(dot, ".m4a") ||
+               !strcasecmp(dot, ".m4b") || !strcasecmp(dot, ".wav") || !strcasecmp(dot, ".aac") ||
+               !strcasecmp(dot, ".weba");
     if (strcmp(ftype, "video") == 0)
         return !strcasecmp(dot, ".mp4") || !strcasecmp(dot, ".mkv") || !strcasecmp(dot, ".webm") ||
-               !strcasecmp(dot, ".mov") || !strcasecmp(dot, ".avi") || !strcasecmp(dot, ".m4v");
+               !strcasecmp(dot, ".mov") || !strcasecmp(dot, ".avi") || !strcasecmp(dot, ".m4v") ||
+               !strcasecmp(dot, ".ogv") || !strcasecmp(dot, ".3gp") || !strcasecmp(dot, ".3g2") ||
+               !strcasecmp(dot, ".ts") || !strcasecmp(dot, ".m2ts") || !strcasecmp(dot, ".mpg") ||
+               !strcasecmp(dot, ".mpeg");
     if (strcmp(ftype, "doc") == 0)
         return !strcasecmp(dot, ".pdf") || !strcasecmp(dot, ".epub") || !strcasecmp(dot, ".fb2") ||
                !strcasecmp(dot, ".txt") || !strcasecmp(dot, ".md") || !strcasecmp(dot, ".json") ||

@@ -463,9 +463,9 @@
   let fmEditorPath = null;
   let fmSearchTimer = null;
 
-  const FM_IMG_EXT = /\.(jpe?g|png|gif|webp)$/i;
-  const FM_VID_EXT = /\.(mp4|m4v|webm|mov)$/i;
-  const FM_AUD_EXT = /\.(mp3|flac|ogg|opus|m4a|wav)$/i;
+  const FM_IMG_EXT = /\.(jpe?g|png|gif|webp|avif|bmp)$/i;
+  const FM_VID_EXT = /\.(mp4|m4v|mkv|webm|mov|ogv|3gp|3g2|avi|m?2?ts|mpe?g)$/i;
+  const FM_AUD_EXT = /\.(mp3|flac|ogg|oga|opus|m4a|m4b|aac|weba|wav)$/i;
   const FM_PDF_EXT = /\.pdf$/i;
   const FM_TXT_EXT = /\.(txt|md|json|log|conf|cfg|ini|nfo|m3u8?|csv|xml|ya?ml|sh|py|c|h|js|css|html?|svg)$/i;
   const FM_ARC_EXT = /\.(zip|tar|gz|tgz|xz|7z|rar)$/i;
@@ -729,10 +729,10 @@
       body.appendChild(img);
     } else if (isVid) {
       const v = document.createElement('video');
-      v.controls = true; v.autoplay = true; v.preload = 'metadata';
+      v.controls = true; v.autoplay = true; v.playsInline = true; v.preload = 'metadata';
       v.src = rawUrl;
       v.onerror = () => {
-        body.innerHTML = `<div class="muted">${tr('Browser cannot play this video codec directly. Use Download.', 'Браузер не поддерживает кодек этого видео. Нажмите Скачать.')}</div>`;
+        body.innerHTML = `<div class="muted">${tr('Browser cannot play this video container or codec directly. Use Download or an external player (VLC/mpv).', 'Браузер не поддерживает контейнер или кодек этого видео. Нажмите Скачать или откройте через VLC/mpv.')}</div>`;
       };
       body.appendChild(v);
     } else if (isAud) {
