@@ -192,7 +192,7 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent);
 .fm-sort:hover { color: var(--accent); }
 .fm-row-sel { background: rgba(59,130,246,0.12); }
 .fm-row-acts { display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 4px; white-space: nowrap; }
-.fm-row-acts .btn.sm { padding: 4px 8px; min-width: 28px; }
+.fm-row-acts .btn.sm { padding: 0 7px; min-width: 28px; height: 28px; display: inline-flex; align-items: center; justify-content: center; line-height: 1; font-size: 13px; vertical-align: middle; }
 .fm-dropzone { position: relative; min-height: 120px; }
 .fm-drop-overlay { position: absolute; inset: 0; z-index: 30; background: rgba(15,23,42,0.82); border: 2px dashed var(--accent); border-radius: 14px; display: flex; align-items: center; justify-content: center; color: #fff; font-size: 17px; font-weight: 600; pointer-events: none; }
 .fm-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); gap: 10px; }

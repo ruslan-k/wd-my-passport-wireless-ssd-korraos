@@ -143,6 +143,7 @@
         <button id="fm-sel-clr" type="button" class="btn sm ghost" title="Clear selection">×</button>
         <div class="actions" style="flex:1">
           <button id="fm-act-rename" type="button" class="btn sm" data-i18n="btn_rename">Rename</button>
+          <button id="fm-act-move" type="button" class="btn sm" data-i18n="btn_move_to">Move to folder</button>
           <button id="fm-act-copy" type="button" class="btn sm" data-i18n="btn_copy">Copy</button>
           <button id="fm-act-cut" type="button" class="btn sm" data-i18n="btn_cut">Cut</button>
           <button id="fm-paste" type="button" class="btn sm active-toggle hidden" data-i18n="btn_paste">Paste</button>
@@ -203,6 +204,28 @@
           <div id="fm-m-msg" class="muted" style="font-size:12px;padding:0 14px"></div>
           <div id="fm-m-body" class="fm-modal-body"></div>
         </div>
+      </div>
+
+      <div id="fm-move-modal" class="fm-modal hidden" role="dialog" aria-modal="true">
+        <form id="fm-move-form" class="fm-modal-box" style="width:min(520px,95vw);overflow:visible">
+          <div class="fm-modal-head">
+            <span id="fm-mv-title" class="fm-m-title">Move to Folder</span>
+            <button type="button" id="fm-mv-close" class="btn sm ghost" style="margin-left:auto">×</button>
+          </div>
+          <div style="padding:14px 16px;display:flex;flex-direction:column;gap:10px;overflow:visible">
+            <div id="fm-mv-items" style="font-weight:600;word-break:break-word;font-size:13.5px"></div>
+            <div id="fm-mv-hint" class="muted" style="font-size:12px"></div>
+            <label class="field">
+              <span data-i18n="fm_move_lbl">Target Folder</span>
+              <input id="fm-mv-inp" type="text" placeholder="/mnt/data/Music" autocomplete="off" required>
+            </label>
+            <div id="fm-mv-err" class="err-txt" style="font-size:12.5px"></div>
+            <div class="actions" style="justify-content:flex-end;margin-top:4px">
+              <button type="button" id="fm-mv-cancel" class="btn sm">Cancel</button>
+              <button type="submit" id="fm-mv-ok" class="btn primary sm">Move</button>
+            </div>
+          </div>
+        </form>
       </div>
     </section>
 

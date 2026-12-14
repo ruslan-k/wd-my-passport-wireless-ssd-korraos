@@ -111,6 +111,7 @@
       debrid_provs_hdr: 'Supported Debrid Services',
       debrid_logs_title: 'Debrid Daemon Logs (korra-debridd)',
       btn_books_upload: 'Upload Book', btn_books_rescan: 'Rescan', btn_books_settings: 'OPDS & Settings',
+      btn_move_to: 'Move to folder', fm_move_lbl: 'Target Folder',
       music_nothing: 'Select a track or shuffle your library', btn_music_edit_tags: 'Edit Tags',
       music_tab_folders: 'Albums & Folders', music_tab_tracks: 'All Tracks', music_tab_tags: 'Tag Editor & Rename',
       btn_back: '← Back', btn_play_folder: '▶ Play Folder', btn_tag_album: '✎ Tag / Rename Album',
@@ -257,6 +258,7 @@
       debrid_provs_hdr: 'Поддерживаемые сервисы Debrid',
       debrid_logs_title: 'Логи демона (korra-debridd)',
       btn_books_upload: 'Загрузить книгу', btn_books_rescan: 'Пересканировать', btn_books_settings: 'OPDS и настройки',
+      btn_move_to: 'Переместить в папку', fm_move_lbl: 'Целевая папка',
       music_nothing: 'Выберите трек или включите шафл по библиотеке', btn_music_edit_tags: 'Теги',
       music_tab_folders: 'Папки и альбомы', music_tab_tracks: 'Все треки', music_tab_tags: 'Теги и переименование',
       btn_back: '← Назад', btn_play_folder: '▶ Играть папку', btn_tag_album: '✎ Теги / Переименовать альбом',
@@ -534,6 +536,7 @@
       : (fmClip.op === 'copy' ? tr('Clipboard (Copy)', 'Буфер (Копировать)') : tr('Clipboard (Cut)', 'Буфер (Вырезать)'));
     $('fm-sel-clr').classList.toggle('hidden', selCount === 0);
     $('fm-act-rename').classList.toggle('hidden', selCount !== 1);
+    $('fm-act-move').classList.toggle('hidden', selCount === 0);
     $('fm-act-copy').classList.toggle('hidden', selCount === 0);
     $('fm-act-cut').classList.toggle('hidden', selCount === 0);
     $('fm-act-info').classList.toggle('hidden', selCount !== 1);
@@ -893,6 +896,11 @@
         infoBtn.title = tr('Info / Folder size', 'Инфо / Размер папки');
         infoBtn.onclick = () => showFmInfo({ path: full, name: e.name, type: e.type });
 
+        const moveBtn = document.createElement('button');
+        moveBtn.type = 'button'; moveBtn.className = 'btn ghost sm'; moveBtn.textContent = '📁';
+        moveBtn.title = tr('Move to folder', 'Переместить в папку');
+        moveBtn.onclick = () => openFmMoveModal([{ path: full, name: e.name, type: e.type }]);
+
         const cutBtn = document.createElement('button');
         cutBtn.type = 'button';
         cutBtn.className = 'btn ghost sm' + (isCut ? ' active-toggle' : '');
@@ -908,7 +916,7 @@
         del.title = tr('Delete', 'Удалить');
         del.onclick = () => deleteFmItems([{ path: full, name: e.name, type: e.type }]);
 
-        acts.append(infoBtn, cutBtn, del);
+        acts.append(infoBtn, moveBtn, cutBtn, del);
         tdA.appendChild(acts);
         trEl.append(tdC, tdN, tdS, tdM, tdA);
         frag.appendChild(trEl);
@@ -4083,6 +4091,102 @@
     syncFmSelectionDom();
   };
   $('fm-sel-clr').onclick = () => { fmSelected.clear(); syncFmSelectionDom(); };
+  let fmMoveItems = [];
+  function openFmMoveModal(items) {
+    if (!items || !items.length) return;
+    fmMoveItems = items;
+    $('fm-mv-title').textContent = tr('Move to Folder', 'Переместить в папку');
+    $('fm-mv-items').textContent = items.length === 1
+      ? `${items[0].type === 'dir' ? '📁' : '📄'} ${items[0].name}`
+      : `${items.length} ${tr('selected items', 'выбранных элементов')}`;
+    $('fm-mv-hint').textContent = tr(
+      'Type target folder inside /mnt/data (press Tab to autocomplete; missing folders are created automatically).',
+      'Укажите папку внутри /mnt/data (Tab для автодополнения; отсутствующие папки создадутся автоматически).'
+    );
+    const parent = (items.length === 1 ? items[0].path.replace(/\/[^/]+$/, '') : curPath) || '/';
+    $('fm-mv-inp').value = parent === '/' ? '/mnt/data' : `/mnt/data${parent}`;
+    $('fm-mv-err').textContent = '';
+    $('fm-mv-ok').textContent = tr('Move', 'Переместить');
+    $('fm-mv-cancel').textContent = tr('Cancel', 'Отмена');
+    $('fm-move-modal').classList.remove('hidden');
+    setTimeout(() => { $('fm-mv-inp').focus(); $('fm-mv-inp').select(); }, 20);
+  }
+  function closeFmMoveModal() {
+    $('fm-move-modal').classList.add('hidden');
+    fmMoveItems = [];
+  }
+  $('fm-mv-close').onclick = closeFmMoveModal;
+  $('fm-mv-cancel').onclick = closeFmMoveModal;
+  $('fm-move-modal').addEventListener('click', (ev) => {
+    if (ev.target === $('fm-move-modal')) closeFmMoveModal();
+  });
+  $('fm-mv-inp').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') closeFmMoveModal();
+  });
+  $('fm-move-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    if (!fmMoveItems.length) return;
+    const raw = $('fm-mv-inp').value.trim();
+    const errEl = $('fm-mv-err');
+    let dstDir = '';
+    if (raw === '/mnt/data' || raw === '/mnt/data/' || raw === '/') {
+      dstDir = '/';
+    } else if (raw.startsWith('/mnt/data/')) {
+      dstDir = raw.slice('/mnt/data'.length).replace(/\/+$/, '') || '/';
+    } else if (raw.startsWith('/') && !raw.startsWith('/mnt/')) {
+      dstDir = raw.replace(/\/+$/, '') || '/';
+    } else {
+      errEl.textContent = tr('Path must be inside /mnt/data', 'Путь должен находиться внутри /mnt/data');
+      return;
+    }
+    if (dstDir.split('/').includes('..')) {
+      errEl.textContent = tr('Invalid path', 'Некорректный путь');
+      return;
+    }
+    for (const it of fmMoveItems) {
+      if (it.type === 'dir' && (dstDir === it.path || dstDir.startsWith(it.path + '/'))) {
+        errEl.textContent = tr('Cannot move a folder into itself.', 'Нельзя переместить папку саму в себя.');
+        return;
+      }
+    }
+    errEl.textContent = '';
+    $('fm-mv-ok').disabled = true;
+    try {
+      // Ensure destination folder exists (create missing segments automatically)
+      if (dstDir !== '/') {
+        const segs = dstDir.split('/').filter(Boolean);
+        let acc = '';
+        for (const seg of segs) {
+          acc += '/' + seg;
+          await api('/api/files/mkdir', { method: 'POST', body: JSON.stringify({ path: acc }) }).catch(() => {});
+        }
+      }
+      const errs = [];
+      for (const it of fmMoveItems) {
+        const to = dstDir === '/' ? `/${it.name}` : `${dstDir}/${it.name}`;
+        if (to === it.path) continue;
+        const r = await api('/api/files/move', { method: 'POST', body: JSON.stringify({ from: it.path, to }) });
+        if (!r || !r.ok) {
+          const code = (r && r.error) || 'move_failed';
+          errs.push(`${it.name}: ${code === 'target_exists' ? tr('already exists', 'уже существует') : code}`);
+        }
+      }
+      if (errs.length) {
+        errEl.textContent = errs.join('; ');
+      } else {
+        fmSelected.clear();
+        closeFmMoveModal();
+        if (fmInSearch) runFmSearch(); else loadFiles(curPath);
+      }
+    } finally {
+      $('fm-mv-ok').disabled = false;
+    }
+  };
+
+  $('fm-act-move').onclick = () => {
+    const items = fmRendered.filter((e) => fmSelected.has(fmEntryPath(e))).map((e) => ({ path: fmEntryPath(e), name: e.name, type: e.type }));
+    openFmMoveModal(items);
+  };
   $('fm-act-cut').onclick = () => {
     const items = fmRendered.filter((e) => fmSelected.has(fmEntryPath(e))).map((e) => ({ path: fmEntryPath(e), name: e.name, type: e.type }));
     if (items.length) { fmClip = { op: 'cut', items }; fmSelected.clear(); renderFilesTable(); }
@@ -5455,6 +5559,7 @@
   attachPathAutocomplete($('debrid-add-dest'));
   attachPathAutocomplete($('debrid-dl-dir'));
   attachPathAutocomplete($('debrid-dest-inp'));
+  attachPathAutocomplete($('fm-mv-inp'));
   attachPathAutocomplete($('sync-fld-path'));
 
   $('btn-reboot').onclick = async () => {
