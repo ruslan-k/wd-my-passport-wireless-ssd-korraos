@@ -120,6 +120,20 @@ int main(void) {
     assert(korra_idle_step(&st, &ops, 30, "") == true && st.shutdown_requested == true);
     assert(m.event_count == ev_before + 1 && strcmp(m.events[ev_before], "idle_poweroff") == 0);
 
-    printf("test_korra_hwd: ALL 8 TEST GROUPS PASSED!\n");
+    /* 9. On-device RAM battery history ring buffer */
+    korra_bat_hist_t bh;
+    memset(&bh, 0, sizeof(bh));
+    bh.on_battery = -1;
+    assert(korra_bat_hist_record(&bh, 100, 84, 3900, true) == true && bh.count == 1);
+    assert(korra_bat_hist_record(&bh, 130, 84, 3895, true) == false && bh.count == 1); /* <60s & same % */
+    assert(korra_bat_hist_record(&bh, 135, 83, 3890, true) == true && bh.count == 2);  /* % changed after >=10s */
+    assert(korra_bat_hist_record(&bh, 200, 83, 3885, true) == true && bh.count == 3);  /* >=60s elapsed */
+    assert(korra_bat_hist_record(&bh, 210, 83, 3950, false) == true && bh.count == 1 && bh.on_battery == 0); /* power switch resets */
+    for (int k = 1; k <= KORRA_BAT_HIST_MAX + 5; k++) {
+        assert(korra_bat_hist_record(&bh, 210 + k * 60, 83, 3950, false) == true);
+    }
+    assert(bh.count == KORRA_BAT_HIST_MAX);
+
+    printf("test_korra_hwd: ALL 9 TEST GROUPS PASSED!\n");
     return 0;
 }

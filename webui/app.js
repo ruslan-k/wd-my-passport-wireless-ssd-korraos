@@ -486,10 +486,18 @@
     if (!box.disabled || !prev) { box.checked = r.pause_low; box.disabled = false; }
     $('pause-label').textContent = tr('Hold new Debrid downloads and Soulseek requests at ≤20% on battery', 'При заряде ≤20% отложить новые загрузки Debrid и запросы Soulseek');
     const level = hw.battery_percent;
-    if (dt < 0 || batterySamples.at(-1)?.power !== r.battery) batterySamples = [];
-    if (level >= 0 && (!batterySamples.length || r.uptime-batterySamples.at(-1).t >= 60)) {
-      batterySamples.push({t:r.uptime,v:level,power:r.battery});
-      if (batterySamples.length > 720) batterySamples.shift();
+    if (Array.isArray(r.battery_history) && r.battery_history.length > 0) {
+      batterySamples = r.battery_history.map(([t, v, mv]) => ({ t, v, mv, power: r.battery }));
+      const tail = batterySamples.at(-1);
+      if (level >= 0 && tail && (tail.v !== level || r.uptime - tail.t >= 60)) {
+        batterySamples.push({ t: r.uptime, v: level, power: r.battery });
+      }
+    } else {
+      if (dt < 0 || batterySamples.at(-1)?.power !== r.battery) batterySamples = [];
+      if (level >= 0 && (!batterySamples.length || r.uptime-batterySamples.at(-1).t >= 60)) {
+        batterySamples.push({t:r.uptime,v:level,power:r.battery});
+        if (batterySamples.length > 720) batterySamples.shift();
+      }
     }
     const first = batterySamples[0];
     const graph = $('battery-trend'), ctx = graph.getContext('2d');

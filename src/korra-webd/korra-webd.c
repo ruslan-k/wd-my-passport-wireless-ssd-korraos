@@ -1302,7 +1302,7 @@ static void read_file_str(const char *path, char *out, size_t osz, const char *f
 
 /* Return cumulative counters: two browser samples provide rates without a daemon. */
 static void handle_resources(int fd, const char *body) {
-    char path[600], buf[1024], out[32768];
+    char path[600], buf[1024];
     snprintf(path, sizeof(path), "%s/pause-low", g_cfg_dir);
     if (body) {
         long pause;
@@ -1315,7 +1315,11 @@ static void handle_resources(int fd, const char *body) {
         }
         if (pause) close(f);
     }
+    size_t osz = 65536;
+    char *out = malloc(osz);
+    if (!out) { send_json(fd, 500, "Error", "{\"error\":\"oom\"}"); return; }
     bool pause = !access(path, F_OK);
+    bool on_battery = (access("/run/korra-on-battery", F_OK) == 0);
     read_file_str("/proc/uptime", buf, sizeof(buf), "0");
     double up = atof(buf);
     read_file_str("/sys/class/thermal/thermal_zone0/temp", buf, sizeof(buf), "0");
@@ -1323,15 +1327,15 @@ static void handle_resources(int fd, const char *body) {
     read_file_str("/sys/block/sda/stat", buf, sizeof(buf), "");
     unsigned long long rd = 0, wr = 0;
     if (sscanf(buf, "%*s %*s %llu %*s %*s %*s %llu", &rd, &wr) != 2) rd = wr = 0;
-    size_t n = snprintf(out, sizeof(out), "{\"ok\":true,\"pause_low\":%s,\"battery\":%s,\"paused\":%s,"
+    size_t n = snprintf(out, osz, "{\"ok\":true,\"pause_low\":%s,\"battery\":%s,\"paused\":%s,"
         "\"uptime\":%.2f,\"hz\":%ld,\"temp_mc\":%ld,\"read\":%llu,\"written\":%llu,\"processes\":[",
-        pause ? "true" : "false", access("/run/korra-on-battery", F_OK) ? "false" : "true",
+        pause ? "true" : "false", on_battery ? "true" : "false",
         access("/run/korra-pause-low", F_OK) ? "false" : "true", up, sysconf(_SC_CLK_TCK), temp, rd*512, wr*512);
     DIR *dir = opendir("/proc");
     struct dirent *e;
     long kb = sysconf(_SC_PAGESIZE) / 1024;
     int count = 0;
-    while (dir && n + 320 < sizeof(out) && (e = readdir(dir))) {
+    while (dir && n + 320 < 32768 && (e = readdir(dir))) {
         if (!isdigit((unsigned char)e->d_name[0])) continue;
         int pid = atoi(e->d_name);
         snprintf(path, sizeof(path), "/proc/%d/stat", pid);
@@ -1346,12 +1350,32 @@ static void handle_resources(int fd, const char *body) {
         char esc[112];
         for (char *p = name+1; *p; ++p) if (!isprint((unsigned char)*p)) *p = '?';
         json_escape(name+1, esc, sizeof(esc));
-        n += snprintf(out+n, sizeof(out)-n, "%s{\"pid\":%d,\"name\":\"%s\",\"start\":%llu,\"ticks\":%llu,\"rss\":%ld}",
+        n += snprintf(out+n, osz-n, "%s{\"pid\":%d,\"name\":\"%s\",\"start\":%llu,\"ticks\":%llu,\"rss\":%ld}",
                       count++ ? "," : "", pid, esc, start, u+sys, rss*kb);
     }
     if (dir) closedir(dir);
+    n += snprintf(out+n, osz-n, "],\"battery_history\":[");
+    const char *bh_env = getenv("KORRA_BAT_HISTORY");
+    const char *bh_path = (bh_env && bh_env[0]) ? bh_env : "/run/korra-battery-history";
+    FILE *bf = fopen(bh_path, "r");
+    if (bf) {
+        int hmode = -1, bcnt = 0;
+        char bline[96];
+        if (fgets(bline, sizeof(bline), bf) && sscanf(bline, "# mode=%d", &hmode) == 1 &&
+            hmode == (on_battery ? 1 : 0)) {
+            while (fgets(bline, sizeof(bline), bf) && bcnt < 720 && n + 48 < osz) {
+                long bt = 0;
+                int bp = -1, bmv = 0;
+                if (sscanf(bline, "%ld %d %d", &bt, &bp, &bmv) == 3 && bt >= 0 && bp >= 0 && bp <= 100) {
+                    n += snprintf(out+n, osz-n, "%s[%ld,%d,%d]", bcnt++ ? "," : "", bt, bp, bmv);
+                }
+            }
+        }
+        fclose(bf);
+    }
     strcpy(out+n, "]}");
     send_json(fd, 200, "OK", out);
+    free(out);
 }
 
 static void handle_overview(int fd) {

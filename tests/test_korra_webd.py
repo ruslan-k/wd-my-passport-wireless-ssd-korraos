@@ -51,6 +51,9 @@ def main():
         )
     with open(os.path.join(log_dir, "samba-smbd.log"), "w") as f:
         f.write("smbd version 4.22.11 started.\n")
+    bat_hist_file = os.path.join(tmpd, "bat-hist")
+    with open(bat_hist_file, "w") as f:
+        f.write("# mode=0\n100 84 3950\n160 84 3952\n")
     hwd_file = os.path.join(tmpd, "hwd.json")
     with open(hwd_file, "w") as f:
         json.dump({
@@ -63,6 +66,7 @@ def main():
 
     env = os.environ.copy()
     env["KORRA_LOG_DIR"] = log_dir
+    env["KORRA_BAT_HISTORY"] = bat_hist_file
     proc = subprocess.Popen([
         BIN, "--port", "18899", "--tls-port", "18943",
         "--web-root", os.path.join(REPO, "webui"),
@@ -157,6 +161,7 @@ def main():
         res = json.loads(op.open(f"{base}/api/system/resources").read())
         assert res['hz'] > 0 and res['uptime'] > 0
         assert any(p['name'] == 'korra-webd' and p['rss'] > 0 for p in res['processes'])
+        assert res['battery_history'] == [[100, 84, 3950], [160, 84, 3952]], res['battery_history']
         assert not res['pause_low']
         for value in (1, 0):
             r = op.open(urllib.request.Request(f"{base}/api/system/resources", data=json.dumps({'pause_low': value}).encode()))

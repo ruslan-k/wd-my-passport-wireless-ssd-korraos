@@ -332,6 +332,45 @@ int korra_hw_state_to_json(const korra_hw_state_t *st, char *out, size_t out_sz)
     );
 }
 
+#define KORRA_BAT_HIST_MAX  720
+#define KORRA_BAT_HIST_PATH "/run/korra-battery-history"
+
+typedef struct {
+    long uptime_s;
+    int  percent;
+    int  mv;
+} korra_bat_sample_t;
+
+typedef struct {
+    int                on_battery; /* -1 = uninit, 0 = USB, 1 = battery */
+    int                count;
+    korra_bat_sample_t items[KORRA_BAT_HIST_MAX];
+} korra_bat_hist_t;
+
+static bool korra_bat_hist_record(korra_bat_hist_t *h, long uptime_s, int percent, int mv, bool on_battery) {
+    if (!h || percent < 0 || percent > 100 || uptime_s < 0) return false;
+    int mode = on_battery ? 1 : 0;
+    if (h->on_battery != mode || (h->count > 0 && uptime_s < h->items[h->count - 1].uptime_s)) {
+        h->on_battery = mode;
+        h->count = 0;
+    }
+    if (h->count > 0) {
+        const korra_bat_sample_t *last = &h->items[h->count - 1];
+        long dt = uptime_s - last->uptime_s;
+        if (dt < 60 && last->percent == percent) return false;
+        if (dt < 10) return false;
+    }
+    if (h->count >= KORRA_BAT_HIST_MAX) {
+        memmove(&h->items[0], &h->items[1], (KORRA_BAT_HIST_MAX - 1) * sizeof(h->items[0]));
+        h->count = KORRA_BAT_HIST_MAX - 1;
+    }
+    h->items[h->count].uptime_s = uptime_s;
+    h->items[h->count].percent = percent;
+    h->items[h->count].mv = mv;
+    h->count++;
+    return true;
+}
+
 #ifndef KORRA_HWD_UNIT_TEST
 
 #define KORRA_GPIO_DEV      "/dev/gpio"
@@ -392,6 +431,70 @@ static int gpio_is_pressed(int gpio) {
 
 static int g_uart_fd = -1;
 static bool g_dry_run = false;
+static korra_bat_hist_t g_bat_hist = { .on_battery = -1 };
+
+static long read_uptime_sec(void) {
+    FILE *f = fopen("/proc/uptime", "r");
+    if (f) {
+        double up = 0.0;
+        int ok = (fscanf(f, "%lf", &up) == 1);
+        fclose(f);
+        if (ok && up >= 0.0) return (long)up;
+    }
+    struct timespec ts = {0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long)ts.tv_sec;
+}
+
+static void bat_hist_load(void) {
+    FILE *f = fopen(KORRA_BAT_HIST_PATH, "r");
+    if (!f) return;
+    int mode = -1;
+    char line[96];
+    if (fgets(line, sizeof(line), f) && sscanf(line, "# mode=%d", &mode) == 1 && (mode == 0 || mode == 1)) {
+        g_bat_hist.on_battery = mode;
+        g_bat_hist.count = 0;
+        long now_up = read_uptime_sec();
+        while (fgets(line, sizeof(line), f) && g_bat_hist.count < KORRA_BAT_HIST_MAX) {
+            long t = 0;
+            int p = -1, mv = 0;
+            if (sscanf(line, "%ld %d %d", &t, &p, &mv) == 3 &&
+                t >= 0 && t <= now_up + 5 && p >= 0 && p <= 100) {
+                g_bat_hist.items[g_bat_hist.count].uptime_s = t;
+                g_bat_hist.items[g_bat_hist.count].percent = p;
+                g_bat_hist.items[g_bat_hist.count].mv = mv;
+                g_bat_hist.count++;
+            }
+        }
+    }
+    fclose(f);
+}
+
+static void bat_hist_sample(const korra_hw_state_t *st) {
+    if (g_dry_run || !st || st->battery_percent < 0) return;
+    if (!korra_bat_hist_record(&g_bat_hist, read_uptime_sec(), st->battery_percent,
+                               st->battery_mv, battery_profile(st))) {
+        return;
+    }
+    char tmp[128];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", KORRA_BAT_HIST_PATH);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (fd < 0) return;
+    FILE *f = fdopen(fd, "w");
+    if (!f) { close(fd); unlink(tmp); return; }
+    fprintf(f, "# mode=%d\n", g_bat_hist.on_battery);
+    for (int i = 0; i < g_bat_hist.count; i++) {
+        fprintf(f, "%ld %d %d\n",
+                g_bat_hist.items[i].uptime_s,
+                g_bat_hist.items[i].percent,
+                g_bat_hist.items[i].mv);
+    }
+    if (fclose(f) == 0) {
+        (void)rename(tmp, KORRA_BAT_HIST_PATH);
+    } else {
+        unlink(tmp);
+    }
+}
 
 /* Syncthing's pidfile names its monitor, not the Go worker. */
 static bool sync_profile(bool battery) {
@@ -995,6 +1098,7 @@ int main(int argc, char **argv) {
     write_state_file(state_path, &st);
 
     if (!g_dry_run) {
+        bat_hist_load();
         gpio_btn_register(KORRA_GPIO_SD_BTN, SIGUSR2, true);
         gpio_btn_register(KORRA_GPIO_PWR_BTN, SIGUSR1, true);
     }
@@ -1099,6 +1203,7 @@ int main(int argc, char **argv) {
                     rxlen -= used;
                     sync_wifi_powersave(&st);
                     write_state_file(state_path, &st);
+                    bat_hist_sample(&st);
                 }
                 if (rxlen == sizeof(rxbuf)) rxlen = 0; /* resync */
             }
@@ -1124,6 +1229,7 @@ int main(int argc, char **argv) {
                 if (elapsed < 0 || elapsed > 300) elapsed = 30; /* guard against NTP cold-boot clock jump */
                 last_idle_check = now;
                 bool hashing = apply_profile(&st);
+                bat_hist_sample(&st);
                 int prev_idle = st.idle_seconds;
                 char prev_reason[32];
                 snprintf(prev_reason, sizeof(prev_reason), "%s", st.idle_busy_reason);
