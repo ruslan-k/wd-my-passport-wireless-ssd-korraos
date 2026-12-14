@@ -466,8 +466,10 @@ static int st_http_req(const char *api_key, const char *method, const char *path
 
     char *raw = NULL;
     size_t len = 0;
-    char *hdr_end = NULL;
+    size_t hdr_off = 0;
+    bool has_hdr = false;
     bool keep_open = false;
+    bool body_complete = false;
 
     for (int attempt = 0; attempt < 2; attempt++) {
         bool reused = false;
@@ -514,11 +516,13 @@ static int st_http_req(const char *api_key, const char *method, const char *path
 
         size_t cap = 8192;
         len = 0;
-        hdr_end = NULL;
+        hdr_off = 0;
+        has_hdr = false;
+        keep_open = false;
+        body_complete = false;
         raw = malloc(cap);
         if (!raw) { st_ka_close(); free(req.buf); return -1; }
 
-        bool parsed_hdr = false;
         bool is_chunked = false;
         bool has_cl = false;
         size_t content_len = 0;
@@ -549,13 +553,13 @@ static int st_http_req(const char *api_key, const char *method, const char *path
             len += (size_t)r;
             raw[len] = '\0';
 
-            if (!parsed_hdr) {
-                hdr_end = memmem(raw, len, "\r\n\r\n", 4);
-                if (hdr_end) {
-                    parsed_hdr = true;
-                    size_t hlen_r = (size_t)(hdr_end - raw);
-                    char saved = raw[hlen_r];
-                    raw[hlen_r] = '\0';
+            if (!has_hdr) {
+                char *he = memmem(raw, len, "\r\n\r\n", 4);
+                if (he) {
+                    has_hdr = true;
+                    hdr_off = (size_t)(he - raw);
+                    char saved = raw[hdr_off];
+                    raw[hdr_off] = '\0';
                     if (strncmp(raw, "HTTP/1.0", 8) == 0 ||
                         strcasestr(raw, "Connection: close") != NULL) {
                         srv_close = true;
@@ -568,23 +572,28 @@ static int st_http_req(const char *api_key, const char *method, const char *path
                         content_len = (size_t)strtoull(cl + 17, NULL, 10);
                         has_cl = true;
                     }
-                    raw[hlen_r] = saved;
+                    raw[hdr_off] = saved;
                 }
             }
-            if (parsed_hdr) {
-                size_t body_got = len - (size_t)((hdr_end + 4) - raw);
+            if (has_hdr) {
+                size_t body_got = len - (hdr_off + 4);
                 if (has_cl && body_got >= content_len) {
+                    body_complete = true;
                     keep_open = (!srv_close && body_got == content_len);
                     break;
                 }
-                if (is_chunked && chunked_is_complete(hdr_end + 4, body_got)) {
+                if (is_chunked && chunked_is_complete(raw + hdr_off + 4, body_got)) {
+                    body_complete = true;
                     keep_open = !srv_close;
                     break;
                 }
             }
         }
 
-        if (hdr_end) break;
+        if (has_hdr) {
+            if (!body_complete && !has_cl && !is_chunked && got_eof) body_complete = true;
+            break;
+        }
         free(raw);
         raw = NULL;
         if (reused && got_eof) continue;
@@ -594,15 +603,15 @@ static int st_http_req(const char *api_key, const char *method, const char *path
 
     free(req.buf);
     if (!keep_open) st_ka_close();
-    if (!raw || !hdr_end) { free(raw); return -1; }
+    if (!raw || !has_hdr || !body_complete) { free(raw); return -1; }
     raw[len] = '\0';
     int code = 0;
     if (sscanf(raw, "HTTP/%*d.%*d %d", &code) != 1) { free(raw); return -1; }
 
-    *hdr_end = '\0';
+    raw[hdr_off] = '\0';
     bool chunked = (strcasestr(raw, "Transfer-Encoding: chunked") != NULL);
-    const char *body_start = hdr_end + 4;
-    size_t body_len = len - (size_t)(body_start - raw);
+    const char *body_start = raw + hdr_off + 4;
+    size_t body_len = len - (hdr_off + 4);
 
     char *res_body = NULL;
     size_t res_len = 0;
@@ -862,7 +871,11 @@ static bool st_apply_live_tuning(const st_cfg_t *c) {
 static bool looks_like_json(const char *s, char open_ch) {
     if (!s) return false;
     while (*s && isspace((unsigned char)*s)) s++;
-    return (*s == open_ch);
+    if (*s != open_ch) return false;
+    char close_ch = (open_ch == '{') ? '}' : ((open_ch == '[') ? ']' : '\0');
+    size_t n = strlen(s);
+    while (n > 0 && isspace((unsigned char)s[n - 1])) n--;
+    return (n >= 2 && s[n - 1] == close_ch);
 }
 
 korra_sync_resp_t korra_sync_get_status(const char *cfg_dir, const char *data_root) {

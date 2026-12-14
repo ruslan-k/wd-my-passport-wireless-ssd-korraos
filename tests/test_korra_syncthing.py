@@ -87,7 +87,20 @@ class MockSyncthing:
                 elif u.path == "/rest/config/devices":
                     self._send(200, list(st.devices.values()))
                 elif u.path == "/rest/config/folders":
-                    self._send(200, list(st.folders.values()))
+                    if getattr(st, "chunked_folders", False):
+                        raw = json.dumps(list(st.folders.values()), indent=2).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Transfer-Encoding", "chunked")
+                        self.end_headers()
+                        for off in range(0, len(raw), 2048):
+                            ch = raw[off:off + 2048]
+                            self.wfile.write(f"{len(ch):x}\r\n".encode() + ch + b"\r\n")
+                            self.wfile.flush()
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                    else:
+                        self._send(200, list(st.folders.values()))
                 elif u.path == "/rest/cluster/pending/devices":
                     self._send(200, st.pending_devices)
                 elif u.path == "/rest/cluster/pending/folders":
@@ -382,6 +395,22 @@ def main():
             names = tf.getnames()
             assert not any("syncthing" in n for n in names), names
         print("7. RAM logs endpoint & backup excludes syncthing secrets: PASS")
+
+        # 8. Large (>12 KiB) chunked /rest/config/folders triggers realloc while has_hdr=true
+        mock.chunked_folders = True
+        for i in range(12):
+            fid = f"fld-{i:02d}"
+            mock.folders[fid] = {
+                "id": fid,
+                "label": f"Folder {i} " + ("X" * 800),
+                "path": f"/mnt/data/Sync/F{i}",
+                "type": "sendreceive",
+                "devices": [{"deviceID": MY_ID}, {"deviceID": PEER_ID}],
+            }
+        st_big = json.loads(op.open(f"{base}/api/sync/status").read())
+        assert st_big["ok"] is True and len(st_big["folders"]) == 12, len(st_big.get("folders", []))
+        assert len(st_big["folder_stats"]) == 12
+        print("8. Large >12 KiB chunked /rest/config/folders realloc safety: PASS")
 
         print("ALL SYNCTHING TESTS PASSED!")
     finally:
