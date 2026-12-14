@@ -31,7 +31,7 @@
       sync_max_recv: 'Max Download (KiB/s, 0=unlim)', sync_max_send: 'Max Upload (KiB/s, 0=unlim)',
       sync_logs_title: 'Syncthing Logs (RAM)', sync_fld_label: 'Label', sync_fld_id: 'Folder ID (must match remote peer)',
       sync_fld_path: 'Path on SSD (/mnt/data/...)', sync_fld_type: 'Sync Mode',
-      sync_fld_watch: 'Watch for Changes (inotify)', sync_fld_share: 'Share With Devices',
+      sync_ignore_perms: 'Ignore permission changes', sync_fld_watch: 'Watch for Changes (inotify)', sync_fld_share: 'Share With Devices',
       sync_dev_id_lbl: 'Remote Device ID', sync_dev_name: 'Device Name',
       sync_dev_auto: 'Auto-accept folders shared by this device', btn_cancel: 'Cancel',
       nav_network: 'Network', nav_import: 'SD / USB Import', nav_slsk: 'Soulseek', nav_debrid: 'Debrid', nav_music: 'Music', nav_audiobooks: 'Audiobooks', nav_books: 'Books & OPDS', nav_system: 'System',
@@ -180,7 +180,7 @@
       sync_max_recv: 'Лимит скачивания (КиБ/с, 0=без лимита)', sync_max_send: 'Лимит отдачи (КиБ/с, 0=без лимита)',
       sync_logs_title: 'Логи Syncthing (RAM)', sync_fld_label: 'Название', sync_fld_id: 'ID папки (должен совпадать на удалённом устройстве)',
       sync_fld_path: 'Путь на SSD (/mnt/data/...)', sync_fld_type: 'Режим синхронизации',
-      sync_fld_watch: 'Отслеживать изменения (inotify)', sync_fld_share: 'Общий доступ с устройствами',
+      sync_ignore_perms: 'Игнорировать изменения прав доступа', sync_fld_watch: 'Отслеживать изменения (inotify)', sync_fld_share: 'Общий доступ с устройствами',
       sync_dev_id_lbl: 'ID удалённого устройства', sync_dev_name: 'Имя устройства',
       sync_dev_auto: 'Автоматически принимать папки от этого устройства', btn_cancel: 'Отмена',
       nav_network: 'Сеть', nav_import: 'Импорт SD / USB', nav_slsk: 'Soulseek', nav_debrid: 'Debrid', nav_music: 'Музыка', nav_audiobooks: 'Аудиокниги', nav_books: 'Книги и OPDS', nav_system: 'Система',
@@ -5012,6 +5012,7 @@
     $('sync-fld-id').readOnly = (mode === 'update');
     $('sync-fld-path').value = (f && f.path) || '/mnt/data/Sync/';
     $('sync-fld-type').value = (f && f.type) || 'sendreceive';
+    $('sync-ignore-perms').checked = !!f?.ignorePerms;
     $('sync-fld-watch').checked = f ? (f.fsWatcherEnabled !== false) : true;
     $('sync-fld-rescan').value = String((f && f.rescanIntervalS) || cfg.rescan_interval_s || 21600);
     $('sync-fld-err').classList.add('hidden');
@@ -5127,6 +5128,7 @@
         label: $('sync-fld-label').value.trim(),
         path: $('sync-fld-path').value.trim(),
         type: $('sync-fld-type').value,
+        ignore_perms: $('sync-ignore-perms').checked,
         fs_watcher: $('sync-fld-watch').checked,
         rescan_interval_s: Number($('sync-fld-rescan').value),
         device_ids: devIds

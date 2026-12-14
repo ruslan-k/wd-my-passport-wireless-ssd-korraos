@@ -5095,11 +5095,20 @@ static void music_watch_drain(void) {
                 }
             }
             if (ev->mask & (IN_DELETE_SELF | IN_MOVE_SELF)) g_music_rewatch = true;
+            if (ev->len && !(ev->mask & IN_ISDIR)) {
+                char fmt[8];
+                const char *ext = strrchr(ev->name, '.');
+                if (!korra_music_detect_fmt(ev->name, fmt) &&
+                    (!ext || (strcasecmp(ext, ".jpg") && strcasecmp(ext, ".png")))) continue;
+            }
             if (ev->mask & MUSIC_INOTIFY_MASK) dirty = true;
         }
     }
     if (dirty) {
-        g_music_rescan_at = time(NULL) + 2;
+        time_t now = time(NULL);
+        static time_t first;
+        if (!g_music_rescan_at) first = now;
+        g_music_rescan_at = now - first >= 25 ? first + 30 : now + 5;
     }
 }
 
@@ -5141,6 +5150,7 @@ static bool music_is_scanning(void) {
     pid_t r = waitpid(g_music_scan_pid, &st, WNOHANG);
     if (r == g_music_scan_pid || (r < 0 && errno == ECHILD)) {
         g_music_scan_pid = -1;
+        korra_music_release_stale();
         if (g_music_rescan_pending) {
             g_music_rescan_pending = false;
             g_music_rescan_at = time(NULL) + 1;

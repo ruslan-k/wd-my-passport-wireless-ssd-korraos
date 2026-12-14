@@ -332,12 +332,20 @@ def main():
                 assert e.code == 400, (bad_path, e.code)
         print("5. Folder path jail & .korra-syncthing protection: PASS")
 
+        os.symlink(cfg_dir, os.path.join(data_dir, 'link'))
+        try:
+            op.open(urllib.request.Request(f"{base}/api/sync/folder", data=json.dumps({
+                'action': 'add', 'id': 'escape', 'path': 'link/outside'}).encode()))
+            raise AssertionError('symlinked parent accepted')
+        except urllib.error.HTTPError as e:
+            assert e.code == 400 and not os.path.exists(os.path.join(cfg_dir, 'outside'))
+
         # 6. Folder add (creates dir inside data_root), status/folder_stats, rescan, ignores, remove
         r = json.loads(op.open(urllib.request.Request(
             f"{base}/api/sync/folder",
             data=json.dumps({
                 "action": "add", "id": "photos", "label": "Photos",
-                "path": "Sync/Photos", "type": "receiveonly",
+                "path": "Sync/Photos", "type": "receiveonly", "ignore_perms": True,
                 "device_ids": [PEER_ID],
             }).encode(),
             method="POST",
@@ -346,6 +354,7 @@ def main():
         assert os.path.isdir(os.path.join(data_dir, "Sync", "Photos"))
         assert mock.folders["photos"]["copiers"] == 1
         assert mock.folders["photos"]["hashers"] == 1
+        assert mock.folders["photos"]["ignorePerms"] is True
         assert len(mock.folders["photos"]["devices"]) == 2
 
         st2 = json.loads(op.open(f"{base}/api/sync/status").read())

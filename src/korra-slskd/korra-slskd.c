@@ -854,7 +854,7 @@ static void schedule_download_retry(transfer_t *x, const char *reason) {
     if (!x || x->direction != 0) return;
     if (x->retries < SLSK_MAX_RETRIES) {
         x->retries++;
-        int delay = 15 * x->retries;
+        int delay = 15 << (x->retries - 1);
         x->state = XFER_QUEUED;
         x->queue_sent = false;
         x->token = 0;
@@ -930,7 +930,24 @@ static void peer_close(peer_conn_t *p) {
     p->stream_fd = -1;
 }
 
-static int tcp_connect_nb_ip(uint32_t ip_le, uint16_t port, bool *in_progress) {
+static unsigned g_connect_timeouts;
+static int peer_counts(int *connecting) {
+    int used = 0;
+    *connecting = 0;
+    for (int i = 0; i < MAX_PEERS; ++i) {
+        if (!g_peers[i].used) continue;
+        ++used;
+        if (g_peers[i].connecting) ++*connecting;
+    }
+    return used;
+}
+
+static int tcp_connect_nb_ip(uint32_t ip_le, uint16_t port, bool *in_progress, bool transfer) {
+    int connecting;
+    int used = peer_counts(&connecting);
+    /* Leave four slots for incoming peers, eight more for transfers. */
+    int limit = access("/run/korra-on-battery", F_OK) == 0 ? 4 : 16;
+    if (used >= MAX_PEERS - (transfer ? 4 : 12) || connecting >= limit + (transfer ? 8 : 0)) return -1;
     *in_progress = false;
     if (ip_le == 0 || port == 0) return -1;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -2002,7 +2019,7 @@ static void handle_srv_msg(uint32_t code, const uint8_t *payload, size_t len) {
             if (!pc->used || pc->direct_tried || strcmp(pc->username, user) != 0) continue;
             pc->direct_tried = true;
             bool in_prog = false;
-            int fd = tcp_connect_nb_ip(ip, (uint16_t)port, &in_prog);
+            int fd = tcp_connect_nb_ip(ip, (uint16_t)port, &in_prog, pc->conn_type == 'F' || pc->transfer_id > 0);
             if (fd < 0) continue;
             peer_role_t role = (pc->conn_type == 'F') ? ROLE_F_UL : (pc->conn_type == 'D' ? ROLE_D : ROLE_P);
             peer_conn_t *p = peer_alloc(fd, role, true, user);
@@ -2033,7 +2050,7 @@ static void handle_srv_msg(uint32_t code, const uint8_t *payload, size_t len) {
             return;
         }
         bool in_prog = false;
-        int fd = tcp_connect_nb_ip(ip, (uint16_t)port, &in_prog);
+        int fd = tcp_connect_nb_ip(ip, (uint16_t)port, &in_prog, ctype[0] == 'F');
         if (fd < 0) {
             srv_send_cant_connect(tok, user);
             return;
@@ -2083,7 +2100,7 @@ static void handle_srv_msg(uint32_t code, const uint8_t *payload, size_t len) {
             uint32_t port = slsk_rbuf_get_u32(&r);
             if (!user[0] || ip == 0 || port == 0) continue;
             bool in_prog = false;
-            int fd = tcp_connect_nb_ip(ip, (uint16_t)port, &in_prog);
+            int fd = tcp_connect_nb_ip(ip, (uint16_t)port, &in_prog, false);
             if (fd >= 0) {
                 peer_conn_t *p = peer_alloc(fd, ROLE_D, true, user);
                 if (p) {
@@ -2634,7 +2651,10 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
 
     if (strcmp(cmd, "status") == 0) {
         char buf[512];
-        json_append_fmt(&out, "{\"ok\":true");
+        int connecting, used = peer_counts(&connecting);
+        snprintf(buf, sizeof(buf), "{\"ok\":true,\"peers\":%d,\"peer_limit\":%d,\"connecting_peers\":%d,\"connect_timeouts\":%u",
+                 used, MAX_PEERS, connecting, g_connect_timeouts);
+        json_append_fmt(&out, buf);
         snprintf(buf, sizeof(buf), ",\"enabled\":%s,\"connected\":%s,\"logged_in\":%s,\"scanning\":%s",
                  g_cfg.enabled ? "true" : "false",
                  (g_srv_fd >= 0 && !g_srv_connecting) ? "true" : "false",
@@ -3316,8 +3336,12 @@ int main(int argc, char **argv) {
                 pending_clear(&g_pending[i]);
         }
         for (int i = 0; i < MAX_PEERS; i++) {
-            if (g_peers[i].used && g_peers[i].role != ROLE_D && now - g_peers[i].last_active > 120)
-                peer_close(&g_peers[i]);
+            peer_conn_t *p = &g_peers[i];
+            if (!p->used) continue;
+            if (p->connecting && now - p->last_active >= 10) {
+                ++g_connect_timeouts;
+                peer_close(p);
+            } else if (p->role != ROLE_D && now - p->last_active > 120) peer_close(p);
         }
 
         /* Build pollfd table */

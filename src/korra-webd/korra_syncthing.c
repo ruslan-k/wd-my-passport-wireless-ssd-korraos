@@ -773,19 +773,38 @@ static bool resolve_folder_path(const char *data_root, const char *in, char *out
     return true;
 }
 
-static void mkdir_p_inside(const char *data_root, const char *path) {
-    size_t drlen = strlen(data_root);
-    if (strncmp(path, data_root, drlen) != 0) return;
+/* Walk descriptors, never symlinks. Only grant access to the selected root
+ * and traversal through its parents; regular files retain their mode. */
+static bool prepare_folder(const char *root, const char *path) {
+    const char *rel = path + strlen(root);
+    while (*rel == '/') rel++;
+    if (!*rel) return false;
     char buf[512];
-    snprintf(buf, sizeof(buf), "%s", path);
-    for (char *p = buf + drlen + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            mkdir(buf, 0755);
-            *p = '/';
+    snprintf(buf, sizeof(buf), "%s", rel);
+    int dir = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) return false;
+    char *next = buf, *part;
+    bool ok = true;
+    while ((part = strsep(&next, "/"))) {
+        if (!*part || *part == '.') { ok = false; break; }
+        if (mkdirat(dir, part, 0755) && errno != EEXIST) { ok = false; break; }
+        int child = openat(dir, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (child < 0) { ok = false; break; }
+        close(dir);
+        dir = child;
+        if (geteuid() == 0 && !strcmp(root, "/mnt/data")) {
+            struct stat st;
+            if (fstat(dir, &st)) { ok = false; break; }
+            if (next && (st.st_mode & S_IXOTH)) continue;
+            mode_t want = next ? 0010 : 02770;
+            if ((st.st_gid != 200 && fchown(dir, -1, 200)) ||
+                ((st.st_mode & want) != want && fchmod(dir, (st.st_mode & 07777) | want))) {
+                ok = false; break;
+            }
         }
     }
-    mkdir(buf, 0755);
+    close(dir);
+    return ok;
 }
 
 static void url_encode_id(const char *in, char *out, size_t osz) {
@@ -1154,7 +1173,7 @@ korra_sync_resp_t korra_sync_post_folder(const char *cfg_dir, const char *data_r
         if (watch_delay < 5) watch_delay = 5;
         if (watch_delay > 600) watch_delay = 600;
 
-        mkdir_p_inside(data_root, safe_path);
+        if (!prepare_folder(data_root, safe_path)) return make_err(400, "invalid_folder_path");
 
         /* Fetch local device ID so it's included in folder devices */
         char my_id[96] = "";
@@ -1174,6 +1193,9 @@ korra_sync_resp_t korra_sync_post_folder(const char *cfg_dir, const char *data_r
         sb_append_json_str(&pl, safe_path);
         sb_append(&pl, ",\"type\":");
         sb_append_json_str(&pl, ftype);
+        bool ignore_perms = false;
+        if (j_get_bool(body, "ignore_perms", &ignore_perms))
+            sb_appendf(&pl, ",\"ignorePerms\":%s", ignore_perms ? "true" : "false");
         sb_appendf(&pl,
             ",\"rescanIntervalS\":%d,\"fsWatcherEnabled\":%s,\"fsWatcherDelayS\":%d,"
             "\"caseSensitiveFS\":true,\"weakHashThresholdPct\":101,"

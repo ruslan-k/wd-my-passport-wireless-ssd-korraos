@@ -160,11 +160,13 @@ case "$1" in
         chown -R korra:korra "$CFG_DIR" "$DATA_DIR" 2>/dev/null || true
         chown korra:korra "$LOGFILE" 2>/dev/null || true
         # Ensure synced folder roots (and their ancestor dirs under /mnt/data) are accessible by korra
-        if [ -f "${CFG_DIR}/config.xml" ] && { [ ! -f "${DATA_DIR}/.korra-group-ok" ] || [ "${CFG_DIR}/config.xml" -nt "${DATA_DIR}/.korra-group-ok" ]; }; then
+        # Legacy migration only. Config timestamps change on every tuning PATCH.
+        if [ -f "${CFG_DIR}/config.xml" ] && [ ! -f "${DATA_DIR}/.korra-group-ok" ]; then
             sed -n 's/.*path="\([^"]*\)".*/\1/p' "${CFG_DIR}/config.xml" 2>/dev/null | while IFS= read -r fp; do
                 case "$fp" in
-                    /mnt/data|/mnt/data/*)
-                        [ -d "$fp" ] || continue
+                    /mnt/data/*)
+                        case "$fp" in */.*|*//*) continue ;; esac
+                        [ -d "$fp" ] && [ "$(readlink -f "$fp")" = "$fp" ] || continue
                         # Ensure all ancestor dirs between /mnt/data and $fp are traversable by korra
                         anc="$(dirname "$fp")"
                         while [ "$anc" != "/mnt/data" ] && [ "$anc" != "/" ]; do
@@ -172,11 +174,12 @@ case "$1" in
                             chmod g+rx "$anc" 2>/dev/null || true
                             anc="$(dirname "$anc")"
                         done
-                        chgrp -R korra "$fp" 2>/dev/null || true
-                        chmod -R g+rwX "$fp" 2>/dev/null || true
+                        # Permissions on regular files are synchronized metadata.
+                        find "$fp" -xdev -type d -exec chgrp korra '{}' + || exit 1
+                        find "$fp" -xdev -type d -exec chmod g+rwx,g+s '{}' + || exit 1
                         ;;
                 esac
-            done
+            done &&
             touch "${DATA_DIR}/.korra-group-ok" 2>/dev/null || true
             chown korra:korra "${DATA_DIR}/.korra-group-ok" 2>/dev/null || true
         fi

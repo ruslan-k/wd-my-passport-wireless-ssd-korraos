@@ -6,6 +6,9 @@
 #include <stdint.h>
 #include <time.h>
 
+bool korra_music_detect_fmt(const char *name, char out[8]);
+void korra_music_release_stale(void);
+
 typedef struct {
     char     id[17];          /* 16-hex FNV-1a of "<root_idx>:<rel_path>" */
     uint8_t  root_idx;        /* 0 = Music, 1 = Downloads/Soulseek */

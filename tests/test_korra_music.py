@@ -428,6 +428,11 @@ def main():
 
         # T1: Scan indexes both Music & Downloads/Soulseek, excludes hidden/symlink, extracts cover
         status = wait_scan_done(web_port)
+        idx = os.path.join(data_root, '.korraos', 'music', 'music.idx')
+        before = os.stat(idx)
+        assert req(web_port, 'POST', '/api/music/rescan')[0] == 200
+        wait_scan_done(web_port)
+        assert os.stat(idx).st_ino == before.st_ino, 'unchanged scan replaced index'
         assert status["total_tracks"] == 6, f"Expected 6 tracks, got {status}"
         assert status["total_folders"] == 3, f"Expected 3 folders, got {status}"
         assert status["fmt_mp3"] == 5 and status["fmt_flac"] == 1, f"Unexpected formats: {status}"

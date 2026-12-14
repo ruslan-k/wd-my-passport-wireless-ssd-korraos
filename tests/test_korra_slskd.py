@@ -440,6 +440,8 @@ def run_tests():
                         break
                 time.sleep(0.1)
             assert st and st["logged_in"] is True, st
+            assert 0 <= st['connecting_peers'] <= st['peers'] <= st['peer_limit'] == 64
+            assert st['connect_timeouts'] >= 0
             assert st["shared_dirs"] == 2 and st["shared_files"] == 2, st
             assert "password" not in st and st["has_password"] is True
             assert srv.accept_children == 0, srv.accept_children

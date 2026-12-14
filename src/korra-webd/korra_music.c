@@ -127,7 +127,7 @@ static bool is_skipped_entry(const char *name) {
     return false;
 }
 
-static bool detect_audio_fmt(const char *name, char out[8]) {
+bool korra_music_detect_fmt(const char *name, char out[8]) {
     const char *dot = strrchr(name, '.');
     if (!dot || dot == name) return false;
     if (strcasecmp(dot, ".mp3") == 0)  { strcpy(out, "mp3");  return true; }
@@ -828,7 +828,7 @@ static void scan_dir_rec(uint8_t root_idx, const char *root_dir, const char *rel
         if (!S_ISREG(st.st_mode) || st.st_size < 1024) continue;
 
         char fmt[8];
-        if (!detect_audio_fmt(de->d_name, fmt)) continue;
+        if (!korra_music_detect_fmt(de->d_name, fmt)) continue;
 
         if (vec->len >= vec->cap) {
             size_t nc = vec->cap ? vec->cap * 2 : 512;
@@ -942,19 +942,19 @@ bool korra_music_scan_build(const char *root0, const char *root1, const char *ca
         int ofd = open(idx_path, O_RDONLY | O_NOFOLLOW);
         if (ofd >= 0) {
             struct stat ost;
-            if (fstat(ofd, &ost) == 0 && ost.st_size >= (off_t)sizeof(music_idx_hdr_t)) {
+            if (fstat(ofd, &ost) == 0 && ost.st_size >= (off_t)sizeof(music_idx_hdr_t) && ost.st_size <= 256 * 1024 * 1024) {
                 void *m = mmap(NULL, (size_t)ost.st_size, PROT_READ, MAP_PRIVATE, ofd, 0);
                 if (m != MAP_FAILED) {
                     const music_idx_hdr_t *oh = (const music_idx_hdr_t *)m;
-                    size_t need = sizeof(music_idx_hdr_t) + (size_t)oh->stats.total_tracks * sizeof(korra_track_t);
+                    size_t payload = (size_t)ost.st_size - sizeof(music_idx_hdr_t);
                     if (oh->magic == MUSIC_IDX_MAGIC && oh->version == MUSIC_IDX_VERSION &&
-                        oh->stats.total_tracks > 0 && (size_t)ost.st_size >= need) {
+                        payload % sizeof(korra_track_t) == 0 && oh->stats.total_tracks == payload / sizeof(korra_track_t)) {
                         old_map = (uint8_t *)m;
                         old_map_sz = (size_t)ost.st_size;
                         old.tracks = (const korra_track_t *)(old_map + sizeof(music_idx_hdr_t));
                         old.count = oh->stats.total_tracks;
                         old.built_at = oh->stats.built_at;
-                        old.slots = malloc(old.count * sizeof(scan_old_slot_t));
+                        old.slots = old.count ? malloc(old.count * sizeof(scan_old_slot_t)) : NULL;
                         if (old.slots) {
                             for (uint32_t i = 0; i < old.count; i++) {
                                 memcpy(old.slots[i].id, old.tracks[i].id, 17);
@@ -984,9 +984,13 @@ bool korra_music_scan_build(const char *root0, const char *root1, const char *ca
         scan_dir_rec(1, root1, "", cache_dir, &vec, &old, 0);
 
     free(old.slots);
-    if (old_map) munmap(old_map, old_map_sz);
-
     if (vec.len > 1) qsort(vec.arr, vec.len, sizeof(korra_track_t), cmp_tracks);
+    if (old_map) {
+        bool same = old.count == vec.len && (!vec.len ||
+            memcmp(old.tracks, vec.arr, vec.len * sizeof(*vec.arr)) == 0);
+        munmap(old_map, old_map_sz);
+        if (same) { free(vec.arr); return true; }
+    }
 
     music_idx_hdr_t hdr;
     memset(&hdr, 0, sizeof(hdr));
@@ -1022,8 +1026,8 @@ bool korra_music_scan_build(const char *root0, const char *root1, const char *ca
             sent += (size_t)w;
         }
     }
-    (void)fsync(fd);
-    close(fd);
+    if (fsync(fd) != 0) ok = false;
+    if (close(fd) != 0) ok = false;
     free(vec.arr);
 
     if (!ok || rename(tmp_path, idx_path) != 0) {
@@ -1066,6 +1070,12 @@ static void music_mmap_clear(void) {
     }
     free(s_mmap.id_lut);
     memset(&s_mmap, 0, sizeof(s_mmap));
+}
+
+void korra_music_release_stale(void) {
+    struct stat st;
+    if (s_mmap.base && (stat(s_mmap.path, &st) || st.st_ino != s_mmap.ino))
+        music_mmap_clear();
 }
 
 static const music_mmap_t *music_mmap_get(const char *cache_dir) {
