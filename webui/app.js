@@ -522,8 +522,10 @@
       pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
       ctx.stroke();
     }
-    const etaSec = r.battery && level >= 0 && first && first.v - level >= 2 && r.uptime - first.t >= 600
-      ? Math.round((r.uptime - first.t) * level / (first.v - level)) : 0;
+    const drop = first ? (first.v - level) : 0;
+    const span = first ? (r.uptime - first.t) : 0;
+    const etaSec = r.battery && level >= 0 && ((drop >= 2 && span >= 180) || (drop >= 1 && span >= 600))
+      ? Math.round(span * level / drop) : 0;
     const etaTxt = etaSec > 0 ? `~${fmtUptime(etaSec)}` : (r.battery ? tr('Estimating...', 'Оценка...') : '—');
     const profile = r.battery ? tr('Battery saver','Экономия') : tr('USB / normal','USB / обычный');
     $('resource-title').textContent = `${profile}${r.paused ? tr(' · downloads held',' · загрузки отложены') : ''}`;
