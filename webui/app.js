@@ -502,8 +502,26 @@
     const first = batterySamples[0];
     const graph = $('battery-trend'), ctx = graph.getContext('2d');
     graph.hidden = batterySamples.length < 2;
-    ctx.clearRect(0,0,640,76); ctx.beginPath(); ctx.lineWidth=3; ctx.strokeStyle='#39bf99';
-    batterySamples.forEach((p,i) => ctx.lineTo(i*638/Math.max(1,batterySamples.length-1),74-p.v*0.72)); ctx.stroke();
+    ctx.clearRect(0, 0, 640, 28);
+    if (batterySamples.length >= 2) {
+      const denom = Math.max(1, batterySamples.length - 1);
+      const pts = batterySamples.map((p, i) => [i * 640 / denom, 26 - p.v * 0.22]);
+      const grad = ctx.createLinearGradient(0, 0, 0, 28);
+      grad.addColorStop(0, 'rgba(57,191,153,0.22)');
+      grad.addColorStop(1, 'rgba(57,191,153,0.02)');
+      ctx.beginPath();
+      ctx.moveTo(0, 28);
+      pts.forEach(([x, y]) => ctx.lineTo(x, y));
+      ctx.lineTo(640, 28);
+      ctx.closePath();
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.beginPath();
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = '#39bf99';
+      pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+      ctx.stroke();
+    }
     const etaSec = r.battery && level >= 0 && first && first.v - level >= 2 && r.uptime - first.t >= 600
       ? Math.round((r.uptime - first.t) * level / (first.v - level)) : 0;
     const etaTxt = etaSec > 0 ? `~${fmtUptime(etaSec)}` : (r.battery ? tr('Estimating...', 'Оценка...') : '—');
