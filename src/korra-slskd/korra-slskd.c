@@ -248,7 +248,9 @@ static time_t mono_now(void) {
 }
 
 static int compute_reconnect_backoff(int rapid_disconnects, int cur_backoff) {
-    if (rapid_disconnects >= 7) return 1860; /* 31 min: exceeds vps.slsknet.org 30-min IP-ban window */
+    if (rapid_disconnects >= 9) return 7500; /* 125 min: escalated multi-hour IP-ban cooldown */
+    if (rapid_disconnects == 8) return 3900; /* 65 min: exceeds 1-hour escalated IP-ban window */
+    if (rapid_disconnects == 7) return 1860; /* 31 min: exceeds vps.slsknet.org 30-min IP-ban window */
     if (rapid_disconnects == 6) return 300;  /* 5 min intermediate cooldown */
     int next = cur_backoff > 0 ? cur_backoff : 5;
     if (next > 80) next = 80;
@@ -3240,9 +3242,9 @@ static int acquire_instance_lock(const char *sock_path) {
 }
 
 static int run_self_test(void) {
-    static const int exp_rapid[] = { 5, 10, 20, 40, 80, 300, 1860, 1860 };
+    static const int exp_rapid[] = { 5, 10, 20, 40, 80, 300, 1860, 3900, 7500, 7500 };
     int cur = 5;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < 10; i++) {
         int got = compute_reconnect_backoff(i + 1, cur);
         if (got != exp_rapid[i]) {
             fprintf(stderr, "self-test FAIL: rapid=%d cur=%d got=%d want=%d\n", i + 1, cur, got, exp_rapid[i]);
