@@ -1,56 +1,76 @@
 # KorraOS — Ultra-Lightweight Custom Firmware for WD My Passport Wireless SSD
 
-**KorraOS** is a clean, standalone, ultra-lightweight Linux firmware built with Buildroot for the **WD My Passport Wireless SSD** (board codename `KORRA`, Realtek RTD1195PN dual-core Cortex-A7, 512 MiB RAM).
+**KorraOS** is a standalone, ultra-lightweight, privacy-first Linux firmware built with Buildroot for the **WD My Passport Wireless SSD** (board codename `KORRA`, Realtek RTD1195PN dual-core ARMv7 Cortex-A7, 512 MiB RAM).
 
-> **Project status**: **v1.0.0 hardware-verified** on physical WD My Passport Wireless SSD with unlocked **8 TB Samsung 870 QVO** (EXT4 verified up to 6.53 TiB LBA, `21 MiB` idle RAM, dual-band Wi-Fi AP+STA, Samba 4.22.11 SMB3, SFTP, live STM32F0 MCU telemetry & `/dev/gpio` physical buttons, exFAT SDXC & USB-A import, USB 3.0 DAS hot-switch, verified fail-safe auto-rollback, 10/10 warm + 10/10 physical cold power cycles). See [`STATUS.md`](STATUS.md) and [`TEST_RESULTS.md`](TEST_RESULTS.md).
+> **Current release**: **[`v1.0.13`](https://github.com/ruslan-k/wd-my-passport-wireless-ssd-korraos/releases/tag/v1.0.13)** — hardware-verified on physical WD My Passport Wireless SSD with unlocked **8 TB Samsung 870 QVO** (`Thumb-2` + `zlib-ng` NEON userspace, `~22 MiB` idle RAM, dual-band Wi-Fi AP+STA, `korraos.local` mDNS, native HTTPS TLS 1.3, Samba 4.22.11 SMB3, RFC 4918 WebDAV, Zero-Knowledge KeePass Vault, Syncthing P2P, Soulseek, Debrid, Music Player + Tag Editor, Audiobooks Player, Books + OPDS 1.2 + KOReader Sync, hardware STM32F0 battery protection, and fail-safe A/B OTA). See [`CHANGELOG.md`](CHANGELOG.md), [`STATUS.md`](STATUS.md), and [`TEST_RESULTS.md`](TEST_RESULTS.md).
 
-## Live Screenshots (Captured from Physical WD Device)
+## Key Features (`v1.0.13`)
 
-| Dark Dashboard (EN) | Light Dashboard (EN) |
+- **Cortex-A7 Performance & Endurance:** Full **`Thumb-2`** + `-flto=auto` build with NEON-accelerated **`zlib-ng`** (`+82%` deflate / `+50%` inflate on live RTD1195PN), `0.0 Hz` idle daemons, `256 MiB` ZRAM (`lzo`, SSD swap OFF), `noatime,nodiratime,commit=60` on `/` & `/mnt/data`, weekly battery/fsck-safe SSD `fstrim`, and automatic EXT4 fsck on unclean shutdown.
+- **Hardware Preservation (`korra-hwd`):** Event-driven native C daemon (`~556 KiB` RSS) for STM32F0 MCU telemetry (battery %, mV, 4-channel thermal sensors), **Hardware Battery Protection** (custom STM32F0 NVDC charge-pause firmware — 80%/75% or custom 50–95% limit on USB wall power), idle auto-poweroff on battery, physical Power & SD-Copy buttons (`/dev/gpio`), LEDs, exFAT/FAT32 SDXC & USB-A deduplicated import, and USB 3.0 DAS hot-switch.
+- **Networking, Discovery & Security:** Dual-band Wi-Fi (`hostapd 2.12` 5 GHz + 2.4 GHz) + concurrent home Wi-Fi STA uplink with fail-safe AP auto-off, native C mDNS/Bonjour (`korraos.local`), native **GnuTLS TLS 1.2/1.3 HTTPS** with auto-generated ECDSA P-256 cert, Dropbear SSH/SFTP (`-W 262144`, up to `14 MB/s`), **Samba 4.22.11 SMB2/SMB3** (SMB1 & anonymous rejected, optional enable/disable), **RFC 4918 WebDAV (`/dav/`)**, kernel 3.10 sysctl hardening, and `SNTPv4` + zero-tzdata `TZif2` timezones.
+- **Built-in Apps & Media Suite (Offline Web UI, EN/RU, Dark/Light):**
+  - **Files:** Quantum-style file manager with breadcrumbs, recursive search, EXIF JPEG thumbnails, multi-select (`Copy`/`Cut`/`Paste`/`Move to folder` with Tab autocomplete), inline text/code editor, and direct browser video/audio/photo/PDF preview (`.mp4`, `.mkv`, `.webm`, `.mov`, `.ogv`, etc.) with central SSD-stored video resume positions (`.korraos/video/state.conf`).
+  - **Syncthing:** Low-RAM P2P synchronization (`v2.2.0`, SQLite `index-v2` on SSD, `0600` secrets, QR pairing, `.stignore` editor, `Receive Only` revert).
+  - **Passwords (Zero-Knowledge KeePass Vault):** Client-side KDBX 3.1/4.x (`Argon2id`/`Argon2d`/`AES-KDF` in a Web Worker, ChaCha20/AES-256, 2FA TOTP, CSPRNG generator) synced atomically over `/dav/` with KeePassium/Strongbox/KeePassDX/KeePassXC.
+  - **Music:** Dual-root incremental `mmap` + `inotify` scanner (`Music` + `Downloads/Soulseek`), HTTP `Range` streaming, Track/Folder shuffle, ID3v2.4/FLAC tag editor, 6-source online metadata & cover lookup, and template-based tag renamer.
+  - **Audiobooks:** Folder-based player for `/mnt/data/Audiobooks/` with natural-order recursive playback across subdirectories, per-book server-side resume position, **`↻1 Repeat track`**, `−15s`/`+30s` skip, `0.75×`–`2.0×` speed, folder covers, and confirmed delete.
+  - **Books & OPDS:** Incremental `mmap` + `inotify` EPUB/FB2/PDF/CBZ library with cover extraction, **OPDS 1.2** Atom catalog, and **KOReader Progress Sync** (`/koreader/*`).
+  - **Soulseek & Debrid:** Native C Soulseek daemon (`korra-slskd`, UPnP IGD, wishlist, browse, 20K+ file shares) and native C Debrid client (`korra-debridd` for TorBox, Real-Debrid, AllDebrid, Premiumize, etc. with magnet/torrent/NZB/webdl + `.incomplete` resume).
+  - **Console Tools:** Midnight Commander (`mc 4.8.33`) built with native **`S-Lang 2.3.3`** and glibc **`C.UTF-8`** locale for crisp UTF-8 borders, mouse, and Cyrillic filenames over SSH.
+
+## Web UI Screenshots (`v1.0.13`, Demo Data)
+
+| Dashboard (Dark, EN) | Dashboard (Light, EN) |
 |---|---|
-| ![Dashboard Dark](docs/screenshots/02-dashboard-dark.png) | ![Dashboard Light](docs/screenshots/08-dashboard-light.png) |
+| ![Dashboard Dark](docs/screenshots/01-dashboard-dark.png) | ![Dashboard Light](docs/screenshots/02-dashboard-light.png) |
 
-| Dashboard (RU) | File Manager (7.2 TiB EXT4) |
+| Dashboard (RU) | Files (Quantum Manager & Video Resume) |
 |---|---|
-| ![Dashboard RU](docs/screenshots/09-dashboard-ru.png) | ![Files](docs/screenshots/03-files.png) |
+| ![Dashboard RU](docs/screenshots/03-dashboard-ru.png) | ![Files](docs/screenshots/04-files.png) |
 
-| Network (Dual-Band AP + Wi-Fi Client Uplink) | System, ZRAM & SSH/SFTP Settings |
+| Syncthing (P2P Sync) | Passwords (Zero-Knowledge KeePass Vault) |
 |---|---|
-| ![Network](docs/screenshots/05-network.png) | ![System](docs/screenshots/07-system.png) |
+| ![Syncthing](docs/screenshots/05-syncthing.png) | ![Passwords](docs/screenshots/06-passwords.png) |
 
-| Storage (8 TB EXT4, SMART & TRIM) | SD / USB Card Import |
+| Music Player & Tag Editor | Audiobooks Player (Resume & Repeat Track) |
 |---|---|
-| ![Storage](docs/screenshots/04-storage.png) | ![Import](docs/screenshots/06-import.png) |
+| ![Music](docs/screenshots/07-music.png) | ![Audiobooks](docs/screenshots/08-audiobooks.png) |
 
-## Measured Comparison: Stock WD 1.04.17 vs Live KorraOS (8 TB SSD)
+| Books, OPDS 1.2 & KOReader Sync | Debrid Client (Magnet / NZB / WebDL) |
+|---|---|
+| ![Books](docs/screenshots/09-books.png) | ![Debrid](docs/screenshots/10-debrid.png) |
 
-| Metric | Stock WD 1.04.17 | Live KorraOS (Slot B `/dev/sdd2`) |
+| Storage (8 TB EXT4, SMART & Fsck) | System (MCU Battery Protect, Time, ZRAM, TLS & OTA) |
+|---|---|
+| ![Storage](docs/screenshots/11-storage.png) | ![System](docs/screenshots/12-system.png) |
+
+## Measured Comparison: Stock WD 1.04.17 vs KorraOS `v1.0.13` (8 TB SSD)
+
+| Metric | Stock WD 1.04.17 | KorraOS `v1.0.13` (Slot B `/dev/sdd2`) |
 |---|---|---|
 | Boot time to Wi-Fi + SSH | ~75 s | **<35 s** |
-| Installed rootfs size on disk | 329 MiB | **66 MiB** (`23 MiB` compressed tarball) |
-| Idle RAM (`used` / `free`) | 342 MiB free (systemd, 7x Apache2, Twonky, wdmcserver) | **`21 MiB` used / `456 MiB` free** |
-| Swap / SSD endurance | 534 MiB swap partition on SSD | **`256 MiB` ZRAM in RAM**, SSD swap **OFF**, `swappiness=20`, `commit=60` |
-| Data volume filesystem | exFAT (`ufsd.ko`) | **EXT4** (`7.2 TiB`, TRIM + SMART verified) |
-| SMB protocol | Legacy SMB1/SMB2 | **Samba 4.22.11 SMB2/SMB3 only** (SMB1 & anonymous rejected) |
-| Web UI stack | Apache2 + PHP (>40 MiB RSS) | **`korra-webd` `480 KiB` RSS**, `28 KiB` offline assets |
-
-## Goals
-
-- Replace the bloated stock WD userspace (systemd + Apache2 + Twonky + wdmcserver) with a fast, minimal BusyBox + glibc Buildroot system (<96 MiB idle RAM, <2–3% idle CPU, <64 MiB compressed rootfs).
-- Full support for large SATA SSDs including **8 TB** (tested with Samsung 870 QVO 8 TB) using Linux 3.10-compatible **EXT4**, SMART (`-d sat`), and TRIM.
-- Full hardware preservation via a single event-driven native C daemon (`korra-hwd`): power & SD-copy buttons, STM32F0 MCU telemetry (battery, charging, 4-channel temperature, overheat/low-battery shutdown), LEDs, dual-band Wi-Fi (2.4 GHz + 5 GHz), SD/USB import, and USB DAS mode.
-- Configurable **ZRAM** + optional SSD swap with safe memory guards.
-- Modern, lightweight, offline-first responsive Web UI (ZimaOS/CasaOS-inspired, EN/RU, light/dark, zero frameworks/CDN) powered by a native C backend (`korra-webd`).
-- Safe A/B installation on the device's existing `/dev/sdd1` + `/dev/sdd2` slots without modifying bootloader or bridge firmware.
+| Rootfs tarball (`rootfs.tar.gz`) | 329 MiB on disk | **`37.5 MiB`** compressed (`Thumb-2` + `zlib-ng` + Samba4 + GnuTLS + Syncthing + MC) |
+| Idle RAM (core NAS stack) | ~120+ MiB used (systemd, 7x Apache2, Twonky, wdmcserver) | **`~21–24 MiB` used / `~455 MiB` free** (`~51 MiB` with Syncthing + 19K-track `music.idx` active) |
+| Swap & SSD endurance | 534 MiB swap partition on SSD | **`256 MiB` ZRAM in RAM**, SSD swap **OFF**, `noatime,nodiratime,commit=60`, weekly `fstrim` |
+| Data volume filesystem | exFAT (`ufsd.ko`) | **EXT4** (`7.2 TiB`, verified to `6.53 TiB` physical LBA, SMART + TRIM + auto-fsck) |
+| SMB & WebDAV | Legacy SMB1/SMB2 | **Samba 4.22.11 SMB2/SMB3 only** (`2.0 MiB` RSS) + native **RFC 4918 WebDAV** |
+| Web UI & HTTPS | Apache2 + PHP (>40 MiB RSS, HTTP only) | **`korra-webd` `~2.1 MiB` RSS** (GnuTLS TLS 1.3, RAM `gzip -9` UI, `sendfile`, `0.0 Hz` idle) |
+| `zlib` compression on Cortex-A7 | Scalar `libzlib` (`9.6 MiB/s` deflate `-1`) | **`zlib-ng` NEON (`17.5 MiB/s`, `+82%` deflate / `+50%` inflate)** |
+| SSH / SFTP throughput | Legacy Dropbear small-code | **Full-speed `Thumb-2` Dropbear `-W 262144` (up to `14.0 MB/s` SCP)** |
 
 ## Documentation
 
 - [Russian README](README.ru.md)
-- [`STATUS.md`](STATUS.md) — current phase status and stock baseline metrics
-- [`HARDWARE.md`](HARDWARE.md) — verified hardware specs, multi-LUN storage layout, and feature matrix
-- [`DECISIONS.md`](DECISIONS.md) — architecture decision records (ADRs)
-- [`TASKS.md`](TASKS.md) — milestone checklist
-- [`TEST_RESULTS.md`](TEST_RESULTS.md) — physical hardware test evidence
+- [`CHANGELOG.md`](CHANGELOG.md) — full release history (`v1.0.0` – `v1.0.13`)
+- [`STATUS.md`](STATUS.md) — project status and hardware benchmarks
+- [`HARDWARE.md`](HARDWARE.md) — verified hardware specs, multi-LUN layout, and feature matrix
+- [`docs/INSTALL_AND_BUILD.md`](docs/INSTALL_AND_BUILD.md) — installation, OTA, and Buildroot build instructions
+- [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md) — security hardening & audit summary
+- [`docs/MCU_PROTOCOL.md`](docs/MCU_PROTOCOL.md) — STM32F0 UART protocol & battery protection notes
+- [`docs/SSD_8TB_GUIDE.md`](docs/SSD_8TB_GUIDE.md) — 8 TB SSD unlock & EXT4 setup guide
+- [`docs/UART_AND_RECOVERY.md`](docs/UART_AND_RECOVERY.md) — UART console & fail-safe recovery
+- [`TEST_RESULTS.md`](TEST_RESULTS.md) — physical hardware & CI verification evidence
 
 ## License & Disclaimer
 

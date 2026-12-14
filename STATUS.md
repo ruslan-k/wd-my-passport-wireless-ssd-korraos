@@ -1,31 +1,31 @@
 # KorraOS — Project Status
 
-Last updated: 2026-12-12
-Target hardware: WD My Passport Wireless SSD (KORRA / Realtek RTD1195PN)
+Last updated: 2026-12-14
+Current release: **`v1.0.13`**
+Target hardware: WD My Passport Wireless SSD (KORRA / Realtek RTD1195PN, dual-core ARMv7 Cortex-A7, 512 MiB RAM)
 Repository: https://github.com/ruslan-k/wd-my-passport-wireless-ssd-korraos
 
-## Phase Overview
+## Release & Phase Overview
 
-| Phase | Name | Status | Summary |
-|---|---|---|---|
-| P0 | Hardware baseline | DONE | Live 8 TB SSD verified on stock FW 1.04.17; SPI NOR (8 MiB), sdc1 boot assets, HiddenV1..3 (4 GiB), and partition tables backed up privately with SHA-256 verification. |
-| P1 | Bootable minimal Linux | **LIVE BOOTED ON DEVICE (PASS)** | Installed to Slot B (`/dev/sdd2`, 66 MiB / 991 MiB, stock `/dev/sdd1` untouched, SPI NOR/bridge/MCU untouched). 3 clean zero-touch boots verified. Idle RAM **`21 MiB`** / `477 MiB` (goal <=96 MiB), load average `0.03`. `rootfs.tar.gz` = `23 MiB` (SHA-256 `6bfdb9ce...31d2edb`). |
-| P2 | Hardware compatibility | **DONE (LIVE VERIFIED)** | Live STM32F0 MCU telemetry via `korra-hwd` (`488 KiB` RSS): battery %, charging state, mV, cycles, `chemical_id` (`0014`), 4x thermal sensors. Dual-band AP `KorraOS-5G` + `KorraOS-2G` + concurrent STA uplink. Physical hands-on verified: battery-only operation & short Power press, long-press Power shutdown (`MCU_CMD_SW_POWEROFF 0x19` rail cut), physical SD Copy button (`/dev/gpio` `gpio-78` -> `SIGUSR2`) on 128 GB exFAT SDXC (`ufsd` `ro`, SHA-256 PASS), USB-A 8 GB FAT32 flash import & dedup (`copied: 2`, `skipped: 2`), USB 3.0 Micro-B DAS hot-switch (`1058:2601` 7.3T EXT4 on host PC, SHA-256 PASS). |
-| P3 | NAS functionality | **LIVE VERIFIED ON 8 TB EXT4** | `/dev/sda2` formatted to Linux 3.10.24-compatible EXT4 (`7.2 TiB`, `noatime,nodiratime,commit=60`), auto-mounted at `/mnt/data`; full-capacity TRIM (`1,952,398,080` blocks), backup superblocks verified at **2.40 TiB** and **7.21 TiB** (99.1% of 8 TB), live mounted EXT4 R/W + `drop_caches` SHA-256 verified up to **6.53 TiB** physical LBA (`14` files >2 TiB, `8` >4 TiB) and **2.5 TiB** 64-bit file offset. **Samba 4.22.11** SMB3 E2E 8 MiB SHA-256 PASS (SMB1 & anonymous rejected). **SFTP** SHA-256 PASS. **ZRAM 256 MiB** (`lzo`) active with SSD-endurance tuning (`swappiness=20`, `disk_swap=OFF`, `dirty_writeback_centisecs=1500`). |
-| P4 | Web interface | **LIVE E2E VERIFIED ON DEVICE** | `korra-webd` (`480 KiB` RSS) + offline ZimaOS-inspired Web UI (`48 KiB` total, EN/RU, dark/light) live-verified on device: auth login, human-readable cards/tables on all 6 tabs, File Manager 8 MiB SHA-256, SSH/SFTP management, AP+STA Wi-Fi client uplink, Config Backup (`.tar.gz`), and Web UI HTTP OTA upload. |
-| P5 | Installer and recovery | **DONE (LIVE VERIFIED)** | `scripts/korra-install.sh` Slot B install, CLI & Web UI HTTP transactional Slot-B OTA (`korra-ota` + `/api/system/ota`, negative checks, config/SSH/Samba/AP+STA/vendor-`.ko` preservation), Stock 1.04.17 manual revert round-trip, and live **fail-safe auto-rollback drill** (`boot-mode=try` + `boot-tried` without `boot-ok` -> auto `boot-mode=stock` -> Stock 1.04.17 -> KorraOS) all verified on physical hardware. |
-| P6 | Optimization and release | **RELEASED (`v1.0.0`)** | 10/10 consecutive warm reboots + **10/10 physical cold power-off/power-on cycles** PASS (`20..21 MiB` RAM, `MCU 5.19`, `chemical_id 0014`, `7.2T` EXT4 0 journal recovery, `256 MiB` ZRAM, HTTP 200 every cycle); final `v1.0.0` `rootfs.tar.gz` (`4c7c5c3d...1d34cd`) live OTA-verified; GitHub Release `v1.0.0` published (`rootfs.tar.gz` + `SHA256SUMS`); 24h continuous soak logger running on live `v1.0.0`. |
+| Milestone | Status | Summary |
+|---|---|---|
+| P0–P6 (`v1.0.0`) | **DONE (LIVE VERIFIED)** | Slot B `/dev/sdd2` fail-safe dual-slot boot, unlocked **8 TB Samsung 870 QVO** EXT4 verified up to `6.53 TiB` physical LBA & `2.5 TiB` offset, `256 MiB` ZRAM (`lzo`), Samba 4.22.11 SMB3, SFTP, STM32F0 MCU telemetry & physical buttons, exFAT SDXC & USB-A import, USB 3.0 DAS hot-switch, fail-safe auto-rollback drill, 10/10 warm + 10/10 physical cold power cycles. |
+| `v1.0.1` – `v1.0.3` | **RELEASED & LIVE VERIFIED** | Full security hardening suite (CSRF, symlink jail, brute-force `429`, backup secret exclusion), native **GnuTLS TLS 1.2/1.3 HTTPS** with auto ECDSA P-256 cert, and SMB3 enable/disable control. |
+| `v1.0.4` – `v1.0.7` | **RELEASED & LIVE VERIFIED** | Native C **Soulseek** daemon (`korra-slskd`, UPnP IGD, 20K-file scale benchmark), **Books + OPDS 1.2 + KOReader Sync**, native C **Debrid** client (`korra-debridd` for 8 providers, magnet/torrent/NZB/webdl + `.incomplete` resume), and **Music Player** (HTTP `Range`, ID3v2.4/FLAC tag editor, 6-source metadata lookup, template renamer). |
+| `v1.0.8` – `v1.0.11` | **RELEASED & LIVE VERIFIED** | **Hardware STM32F0 Battery Protection** (TI BQ2419x NVDC charge-pause firmware patch), automatic/manual EXT4 `fsck`, fail-safe AP auto-off, **Midnight Commander** (`mc 4.8.33`), native C **mDNS/Bonjour** (`korra-mdnsd` → `korraos.local`), battery idle auto-poweroff, **`SNTPv4` + `TZif2` timezones**, and **Quantum-style Files Manager**. |
+| `v1.0.12` | **RELEASED & LIVE VERIFIED** | Low-RAM **Syncthing** (`v2.2.0`, SQLite `index-v2` on SSD, `~11.7 MiB` idle RSS, QR pairing, `.stignore`, `Receive Only` revert), native **RFC 4918 WebDAV (`/dav/`)**, **Zero-Knowledge KeePass Vault (`kdbx.js`)**, and Linux 3.10 sysctl hardening. |
+| `v1.0.13` (Current) | **RELEASED & LIVE VERIFIED** | Full 3-wave Cortex-A7 optimization (**`Thumb-2` + `-flto=auto` + `zlib-ng` NEON** `+82%` deflate / `+50%` inflate, `0.0 Hz` idle daemons, RAM `gzip -9` minified UI, `sendfile`, weekly `fstrim`), incremental `mmap` + `inotify` scanners for **Music** & **Books**, **Audiobooks Player** (`/mnt/data/Audiobooks/`, per-book resume, `↻1 Repeat track`, delete confirm), **Files** Move modal + direct `.mkv`/video preview + SSD-persisted video resume, **KeePass** Web Worker Argon2 + KeePassXC XML fix, and **`S-Lang 2.3.3` + `C.UTF-8` Midnight Commander**. |
 
-## Measured Comparison: Stock WD 1.04.17 vs Live KorraOS (on 8 TB Samsung 870 QVO)
+## Measured Comparison: Stock WD 1.04.17 vs Live KorraOS `v1.0.13` (8 TB SSD)
 
-| Metric | Stock WD 1.04.17 | Live KorraOS (Slot B) | Target |
-|---|---|---|---|
-| Idle RAM (`-/+ buffers/cache`) | >120 MiB cumulative userspace (systemd, 7x Apache2, wdmcserver, twonky, avahi, afpd, dbus) | **`21 MiB`** (`456 MiB` free) | <= 96 MiB |
-| Rootfs image size (compressed / unpacked) | ~300+ MiB | **`23 MiB` / `61 MiB`** (66 MiB on Slot B with vendor `.ko`) | <= 64 / <= 128 MiB |
-| Web UI bundle size | Multi-MB Apache/PHP/JS | **`28.2 KiB`** (`9.1K` HTML + `4.5K` CSS + `14.6K` JS) | <= 1 MiB |
-| Web daemon RSS | >40 MiB (7x Apache2) | **`480 KiB`** (`korra-webd`) | Minimal |
-| Hardware daemon RSS | Stock MCU daemon + shell polling | **`484 KiB`** (`korra-hwd`, event-driven) | Minimal |
-| ZRAM / SSD swap | No ZRAM | **`256 MiB` ZRAM (`lzo`)**, SSD swap **OFF**, `swappiness=20` | ZRAM ON, SSD swap OFF |
-| Storage filesystem | exFAT (`ufsd.ko`) | **EXT4** (`7.2 TiB`, `noatime,nodiratime,commit=60`, TRIM verified) | EXT4 8 TB |
-| File protocols | SMB1/2, AFP, DLNA | **SMB2/SMB3** (Samba 4.22.11, SMB1 rejected), **SFTP**, **HTTP Web File Manager** | SMB2/3 + SFTP + Web |
-| Wi-Fi AP | 2.4G + 5G (legacy `hostapd v2.0-devel_rtw`) | **Dual-band `KorraOS-5G` (ch 40 HT40) + `KorraOS-2G` (ch 6)** on upstream `hostapd 2.12` | Dual-band AP + STA |
+| Metric | Stock WD 1.04.17 | Live KorraOS `v1.0.13` (Slot B) |
+|---|---|---|
+| Idle RAM (core NAS stack) | >120 MiB used (systemd, 7x Apache2, wdmcserver, twonky) | **`~21–24 MiB` used** (`~455 MiB` free; `~51 MiB` with Syncthing + 19K-track `music.idx`) |
+| Rootfs tarball (`rootfs.tar.gz`) | 329 MiB on disk | **`37.5 MiB`** compressed (`Thumb-2` + `zlib-ng` + full app suite) |
+| Web daemon RSS | >40 MiB (7x Apache2 + PHP) | **`~2.1 MiB`** (`korra-webd`, GnuTLS TLS 1.3 + WebDAV + Music/Audiobooks/Books) |
+| Hardware / mDNS daemons RSS | Stock MCU daemon + Avahi | **`556 KiB`** (`korra-hwd`) / **`568 KiB`** (`korra-mdnsd`), `0.0 Hz` idle |
+| Samba 4.22.11 RSS | Legacy SMB1/SMB2 | **`~2.0 MiB`** (`Thumb-2` + `zlib-ng`, SMB2/SMB3 only) |
+| `zlib` on Cortex-A7 | Scalar `libzlib` (`9.6 MiB/s` deflate `-1`) | **`zlib-ng` NEON (`17.5 MiB/s`, `+82%` deflate / `+50%` inflate)** |
+| SSH / SFTP throughput | Legacy Dropbear small-code | **Up to `14.0 MB/s` SCP** (`Thumb-2` full-speed Dropbear `-W 262144`) |
+| ZRAM / SSD swap | 534 MiB SSD swap | **`256 MiB` ZRAM (`lzo`)**, SSD swap **OFF**, `noatime,nodiratime,commit=60`, weekly `fstrim` |
+| Automated CI tests | None | **10 test suites green on GitHub Actions CI** (`hwd`, `mdnsd`, `sntp`, `slskd`, `webd`, `syncthing`, `webdav/vault`, `books`, `audiobooks`, `music`, `debridd`) |

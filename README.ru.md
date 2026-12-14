@@ -2,55 +2,75 @@
 
 **KorraOS** — самостоятельная сверхлёгкая Linux-прошивка на базе Buildroot для **WD My Passport Wireless SSD** (плата `KORRA`, Realtek RTD1195PN, 2 ядра ARMv7 Cortex-A7, 512 МБ RAM).
 
-> **Статус проекта**: **v1.0.0 проверена на живом железе** — физическом WD My Passport Wireless SSD с разблокированным **Samsung 870 QVO 8 ТБ** (EXT4 проверена до 6.53 ТБ физического LBA, `21 МиБ` RAM в простое, двухдиапазонный Wi-Fi AP+STA, Samba 4.22.11 SMB3, SFTP, живая телеметрия STM32F0 MCU и физические кнопки `/dev/gpio`, импорт с exFAT SDXC и USB-A, горячее переключение в USB 3.0 DAS, проверенный авто-откат и 10/10 тёплых + 10/10 физических холодных циклов питания). Подробности в [`STATUS.md`](STATUS.md) и [`TEST_RESULTS.md`](TEST_RESULTS.md).
+> **Актуальный релиз**: **[`v1.0.13`](https://github.com/ruslan-k/wd-my-passport-wireless-ssd-korraos/releases/tag/v1.0.13)** — проверена на физическом WD My Passport Wireless SSD с разблокированным **Samsung 870 QVO 8 ТБ** (`Thumb-2` + `zlib-ng` NEON, `~22 МиБ` RAM в простое, двухдиапазонный Wi-Fi AP+STA, `korraos.local` mDNS, нативный HTTPS TLS 1.3, Samba 4.22.11 SMB3, RFC 4918 WebDAV, Zero-Knowledge KeePass Vault, Syncthing, Soulseek, Debrid, проигрыватели Music, Audiobooks и Books/OPDS 1.2 + KOReader Sync, аппаратная защита батареи STM32F0 и отказоустойчивый A/B OTA). Подробности в [`CHANGELOG.md`](CHANGELOG.md), [`STATUS.md`](STATUS.md) и [`TEST_RESULTS.md`](TEST_RESULTS.md).
 
-## Скриншоты реально работающего веб-интерфейса (с физического WD)
+## Основные возможности (`v1.0.13`)
+
+- **Оптимизация под Cortex-A7 и ресурс SSD:** полная сборка в **`Thumb-2`** + `-flto=auto` и SIMD-библиотека **`zlib-ng`** (`+82%` сжатие / `+50%` распаковка на реальном RTD1195PN), демоны с `0.0 Hz` в простое, `256 МиБ` ZRAM (`lzo`, swap на SSD отключён), `noatime,nodiratime,commit=60` на `/` и `/mnt/data`, еженедельный безопасный `fstrim` и автопроверка EXT4 (`fsck`) после нештатного отключения.
+- **Полная поддержка железа (`korra-hwd`):** событийный C-демон (`~556 КиБ` RSS) для телеметрии STM32F0 MCU (заряд, напряжение, 4 датчика температуры), **аппаратная защита батареи** (патч STM32F0 NVDC — ограничение заряда до 80%/75% или 50–95% при работе от USB), автовыключение при простое на батарее, физические кнопки Power и SD Copy (`/dev/gpio`), светодиоды, дедуплицированный импорт с exFAT/FAT32 SDXC и USB-A, горячий переход в USB 3.0 DAS.
+- **Сеть, доступ и безопасность:** двухдиапазонный Wi-Fi (`hostapd 2.12` 5 + 2.4 ГГц) + подключение к домашнему Wi-Fi с отказоустойчивым автоотключением AP, нативный mDNS (`korraos.local`), нативный **GnuTLS TLS 1.2/1.3 HTTPS** (автосертификат ECDSA P-256), быстрый Dropbear SSH/SFTP (`-W 262144`, до `14 MB/s`), **Samba 4.22.11 SMB2/SMB3** (SMB1 и анонимный доступ заблокированы, можно включать/отключать), **RFC 4918 WebDAV (`/dav/`)**, sysctl-укрепление ядра 3.10 и синхронизация времени `SNTPv4` + часовые пояса `TZif2`.
+- **Встроенный оффлайн Web UI (RU/EN, тёмная и светлая темы, без CDN и фреймворков):**
+  - **Files:** файловый менеджер с хлебными крошками, рекурсивным поиском, быстрыми EXIF-превью, мультивыделением (`Копировать`/`Вырезать`/`Вставить`/`Переместить в папку` с Tab-автодополнением), текстовым редактором и прямым просмотром видео/аудио/фото/PDF в браузере (`.mp4`, `.mkv`, `.webm`, `.mov`, `.ogv` и др.) с запоминанием позиции видео в `.korraos/video/state.conf` (без мусора в папках).
+  - **Syncthing:** P2P-синхронизация (`v2.2.0`, индекс SQLite на SSD, секреты `0600`, сопряжение по QR-коду, редактор `.stignore`, кнопка `Revert Local Changes`).
+  - **Passwords (Zero-Knowledge KeePass Vault):** клиентское шифрование KDBX 3.1/4.x (`Argon2id`/`Argon2d`/`AES-KDF` в Web Worker, ChaCha20/AES-256, 2FA TOTP, генератор паролей) с атомарной синхронизацией через `/dav/` (совместим с KeePassium, Strongbox, KeePassDX, KeePassXC).
+  - **Music:** инкрементальный `mmap` + `inotify`-сканер (`Music` + `Downloads/Soulseek`), `Range`-стриминг, перемешивание треков и альбомов, редактор тегов ID3v2.4/FLAC, онлайн-поиск метаданных и обложек по 6 источникам и переименование по шаблону.
+  - **Audiobooks:** проигрыватель аудиокниг из `/mnt/data/Audiobooks/` с естественной очередью по папкам и подпапкам, сохранением последней книги и точной секунды на сервере, кнопкой **`↻1 Повтор трека`**, перемоткой `−15s`/`+30s`, скоростью `0.75×`–`2.0×`, обложками и удалением с подтверждением.
+  - **Books & OPDS:** инкрементальный `mmap` + `inotify`-каталог EPUB/FB2/PDF/CBZ с обложками, каталогом **OPDS 1.2** и синхронизацией прогресса **KOReader** (`/koreader/*`).
+  - **Soulseek и Debrid:** нативные C-демоны `korra-slskd` (UPnP, вишлист, просмотр шар, 20K+ файлов) и `korra-debridd` (TorBox, Real-Debrid, AllDebrid, Premiumize и др. — magnet/`.torrent`/`.nzb`/WebDL с докачкой `.incomplete`).
+  - **Консоль:** Midnight Commander (`mc 4.8.33`), собранный с родным бэкендом **`S-Lang 2.3.3`** и локалью **`C.UTF-8`** — ровные UTF-8 рамки, мышь и кириллица по SSH.
+
+## Скриншоты веб-интерфейса (`v1.0.13`, демо-данные)
 
 | Панель (тёмная, EN) | Панель (светлая, EN) |
 |---|---|
-| ![Dashboard Dark](docs/screenshots/02-dashboard-dark.png) | ![Dashboard Light](docs/screenshots/08-dashboard-light.png) |
+| ![Dashboard Dark](docs/screenshots/01-dashboard-dark.png) | ![Dashboard Light](docs/screenshots/02-dashboard-light.png) |
 
-| Панель (русская локализация) | Файловый менеджер (7.2 ТБ EXT4) |
+| Панель (русская локализация) | Файлы (поиск, перенос, видео с позицией) |
 |---|---|
-| ![Dashboard RU](docs/screenshots/09-dashboard-ru.png) | ![Files](docs/screenshots/03-files.png) |
+| ![Dashboard RU](docs/screenshots/03-dashboard-ru.png) | ![Files](docs/screenshots/04-files.png) |
 
-| Сеть (AP + подключение к Wi-Fi) | Система, ZRAM и доступ по SSH/SFTP |
+| Syncthing (P2P-синхронизация) | Пароли (Zero-Knowledge KeePass Vault) |
 |---|---|
-| ![Network](docs/screenshots/05-network.png) | ![System](docs/screenshots/07-system.png) |
+| ![Syncthing](docs/screenshots/05-syncthing.png) | ![Passwords](docs/screenshots/06-passwords.png) |
 
-| Хранилище (8 ТБ EXT4, SMART и TRIM) | Импорт с SD / USB |
+| Музыка и редактор тегов | Аудиокниги (позиция и повтор трека) |
 |---|---|
-| ![Storage](docs/screenshots/04-storage.png) | ![Import](docs/screenshots/06-import.png) |
+| ![Music](docs/screenshots/07-music.png) | ![Audiobooks](docs/screenshots/08-audiobooks.png) |
 
-## Измеренное сравнение: сток WD 1.04.17 vs живая KorraOS (8 ТБ SSD)
+| Книги, OPDS 1.2 и KOReader Sync | Debrid (Magnet / NZB / WebDL) |
+|---|---|
+| ![Books](docs/screenshots/09-books.png) | ![Debrid](docs/screenshots/10-debrid.png) |
 
-| Показатель | Сток WD 1.04.17 | Живая KorraOS (Slot B `/dev/sdd2`) |
+| Накопитель (8 ТБ EXT4, SMART и Fsck) | Система (защита батареи MCU, время, ZRAM, TLS, OTA) |
+|---|---|
+| ![Storage](docs/screenshots/11-storage.png) | ![System](docs/screenshots/12-system.png) |
+
+## Измеренное сравнение: сток WD 1.04.17 vs KorraOS `v1.0.13` (8 ТБ SSD)
+
+| Показатель | Сток WD 1.04.17 | KorraOS `v1.0.13` (Slot B `/dev/sdd2`) |
 |---|---|---|
 | Время загрузки до Wi-Fi + SSH | ~75 с | **<35 с** |
-| Размер rootfs на диске | 329 МиБ | **66 МиБ** (`23 МиБ` сжатый архив) |
-| Память в простое | 342 МиБ свободно (systemd, 7x Apache2, Twonky, wdmcserver) | **`21 МиБ` занято / `456 МиБ` свободно** |
-| Swap и ресурс SSD | 534 МиБ swap-раздел на SSD | **`256 МиБ` ZRAM в RAM**, SSD swap **ВЫКЛ**, `swappiness=20`, `commit=60` |
-| Файловая система данных | exFAT (`ufsd.ko`) | **EXT4** (`7.2 ТБ`, TRIM + SMART проверены) |
-| SMB | Устаревший SMB1/SMB2 | **Samba 4.22.11 только SMB2/SMB3** (SMB1 и анонимный доступ отклоняются) |
-| Веб-интерфейс | Apache2 + PHP (>40 МиБ RSS) | **`korra-webd` `480 КиБ` RSS**, `28 КиБ` локальная статика |
-
-## Цели проекта
-
-- Заменить тяжёлую штатную систему WD (systemd + Apache2 + Twonky + wdmcserver) на минимальную систему на базе BusyBox + Buildroot (целевой idle RAM до 96 МиБ, CPU до 2–3%, сжатый rootfs до 64 МиБ).
-- Полноценная поддержка крупных SSD, включая **8 ТБ** (проверено на Samsung 870 QVO 8 ТБ), с основной ФС **EXT4** (совместимые с Linux 3.10.24 параметры), SMART (`-d sat`) и TRIM.
-- Сохранение всех штатных аппаратных функций через единый событийный C-демон (`korra-hwd`): кнопки питания и SD Copy, телеметрия STM32F0 MCU (заряд, напряжение, 4 датчика температуры, защита от перегрева и критического разряда), светодиоды, двухдиапазонный Wi-Fi (2.4 + 5 ГГц), импорт с SD/USB и режим USB DAS.
-- Управляемый **ZRAM** + опциональный swap на SSD с защитой от небезопасного `swapoff`.
-- Современный локальный веб-интерфейс в стиле ZimaOS/CasaOS (HTML5/CSS/JS, без CDN и тяжёлых фреймворков, RU/EN, светлая/тёмная темы) на компактном C-бэкенде (`korra-webd`).
-- Безопасная A/B-установка на штатные разделы `/dev/sdd1` + `/dev/sdd2` с откатом на оригинал, без перезаписи загрузчика и прошивки USB–SATA моста.
+| Размер образа (`rootfs.tar.gz`) | 329 МиБ на диске | **`37.5 МиБ`** сжатый (`Thumb-2` + `zlib-ng` + Samba4 + GnuTLS + Syncthing + MC) |
+| Память в простое (базовый NAS) | >120 МиБ (systemd, 7x Apache2, Twonky, wdmcserver) | **`~21–24 МиБ` занято / `~455 МиБ` свободно** (`~51 МиБ` с активным Syncthing и 19K-индексом музыки) |
+| Swap и ресурс SSD | 534 МиБ swap-раздел на SSD | **`256 МиБ` ZRAM в RAM**, SSD swap **ВЫКЛ**, `noatime,nodiratime,commit=60`, еженедельный `fstrim` |
+| Файловая система данных | exFAT (`ufsd.ko`) | **EXT4** (`7.2 ТБ`, проверена до `6.53 ТБ` LBA, SMART + TRIM + авто-fsck) |
+| SMB и WebDAV | Устаревший SMB1/SMB2 | **Samba 4.22.11 только SMB2/SMB3** (`2.0 МиБ` RSS) + нативный **RFC 4918 WebDAV** |
+| Веб-интерфейс и HTTPS | Apache2 + PHP (>40 МиБ RSS, только HTTP) | **`korra-webd` `~2.1 МиБ` RSS** (GnuTLS TLS 1.3, RAM `gzip -9`, `sendfile`, `0.0 Hz` idle) |
+| Сжатие `zlib` на Cortex-A7 | Скалярный `libzlib` (`9.6 МиБ/с` deflate `-1`) | **`zlib-ng` NEON (`17.5 МиБ/с`, `+82%` сжатие / `+50%` распаковка)** |
+| Скорость SSH / SFTP | Dropbear small-code | **Полный `Thumb-2` Dropbear `-W 262144` (до `14.0 MB/s` SCP)** |
 
 ## Документация
 
 - [English README](README.md)
-- [`STATUS.md`](STATUS.md) — статус этапов и замеры штатной прошивки
+- [`CHANGELOG.md`](CHANGELOG.md) — полная история релизов (`v1.0.0` – `v1.0.13`)
+- [`STATUS.md`](STATUS.md) — статус проекта и замеры производительности
 - [`HARDWARE.md`](HARDWARE.md) — аппаратная спецификация, multi-LUN разметка и матрица функций
-- [`DECISIONS.md`](DECISIONS.md) — архитектурные решения (ADR)
-- [`TASKS.md`](TASKS.md) — список задач по этапам
-- [`TEST_RESULTS.md`](TEST_RESULTS.md) — подтверждённые результаты тестов на железе
+- [`docs/INSTALL_AND_BUILD.md`](docs/INSTALL_AND_BUILD.md) — установка, OTA и сборка Buildroot
+- [`docs/SECURITY_AUDIT.md`](docs/SECURITY_AUDIT.md) — аудит и меры безопасности
+- [`docs/MCU_PROTOCOL.md`](docs/MCU_PROTOCOL.md) — протокол STM32F0 UART и защита батареи
+- [`docs/SSD_8TB_GUIDE.md`](docs/SSD_8TB_GUIDE.md) — разблокировка 8 ТБ SSD и настройка EXT4
+- [`docs/UART_AND_RECOVERY.md`](docs/UART_AND_RECOVERY.md) — UART-консоль и восстановление
+- [`TEST_RESULTS.md`](TEST_RESULTS.md) — подтверждённые результаты тестов на железе и в CI
 
 ## Лицензия и отказ от ответственности
 
