@@ -118,7 +118,7 @@ tune_wifi_rps() {
 apply_wifi_powersave() {
     iface="${1:-}"
     [ -n "$iface" ] || return 0
-    if [ -r /run/korra-hwd.json ] && grep -qE '"charging":true|"ac_present":true|"bat_protect_paused":true' /run/korra-hwd.json 2>/dev/null; then
+    if [ -r /run/korra-hwd.json ] && grep -qE '"charging":true|"ac_present":true' /run/korra-hwd.json 2>/dev/null; then
         iw dev "$iface" set power_save off 2>/dev/null || true
     else
         iw dev "$iface" set power_save on 2>/dev/null || true

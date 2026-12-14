@@ -48,8 +48,11 @@ def main():
         last = root/'config/korraos/trim-last-ok'
         cmd = save('sbin/fstrim', '#!/bin/sh\nexit 1\n')
         cmd.chmod(0o755)
+        # Unplugged with bat_protect_paused=true must still refuse TRIM (on battery!)
+        hw.write_text('{"charging":false,"ac_present":false,"bat_protect_paused":true,"das_locked":false}')
         assert not script(trim,'--due').returncode and not last.exists()
-        hw.write_text('{"bat_protect_paused":true,"das_locked":false}')
+        # Plugged into USB (charging=true, even with bat_protect_paused=true) allows TRIM
+        hw.write_text('{"charging":true,"bat_protect_paused":true,"das_locked":false}')
         assert script(trim,'--due').returncode and not last.exists()
         cmd.write_text('#!/bin/sh\necho trim >> "$DISCARD_LOG"\n')
         lock = save('run/korra-fsck/running.pid', '123')

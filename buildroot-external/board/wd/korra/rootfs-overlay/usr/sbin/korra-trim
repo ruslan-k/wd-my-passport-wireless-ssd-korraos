@@ -15,7 +15,7 @@ last=$(cat "$stamp" 2>/dev/null || echo 0)
 case "$last" in ''|*[!0-9]*) exit 1 ;; esac
 [ "$((now - last))" -ge 604800 ] || exit 0
 [ ! -e /run/korra-fsck/running.pid ] && [ ! -e /run/korra-fsck.lock ] || exit 0
-grep -qE '"(charging|ac_present|bat_protect_paused)":true' "$hw" || exit 0
+grep -qE '"(charging|ac_present)":true' "$hw" || exit 0
 grep -q '"das_locked":false' "$hw" || exit 0
 grep -qE '^/dev/sda[12] /mnt/data ext4 rw,' /proc/mounts || exit 0
 [ "$(cat /sys/block/sda/queue/discard_max_bytes 2>/dev/null || echo 0)" -gt 0 ] || exit 0

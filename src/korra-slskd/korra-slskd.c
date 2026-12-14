@@ -514,7 +514,7 @@ static void check_battery_state(time_t now) {
     fclose(f);
     buf[n] = '\0';
     g_on_battery = (strstr(buf, "\"charging\":false") || strstr(buf, "\"charging\": false")) &&
-                   !strstr(buf, "\"ac_present\":true") && !strstr(buf, "\"bat_protect_paused\":true");
+                   !strstr(buf, "\"ac_present\":true");
 }
 
 static bool uploads_paused_battery(void) {

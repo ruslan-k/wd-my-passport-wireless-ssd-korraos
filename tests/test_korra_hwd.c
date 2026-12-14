@@ -96,20 +96,20 @@ int main(void) {
     st.shutdown_requested = false;
     st.idle_poweroff_min = 15; /* 900s */
     st.battery_percent = 80;
-    /* 8a. USB plugged via bat_protect_paused must NEVER count idle */
-    st.charging = false; st.ac_present = false; st.bat_protect_paused = true;
+    /* 8a. USB plugged (charging=true, even with bat_protect_paused=true) must NEVER count idle */
+    st.charging = true; st.ac_present = false; st.bat_protect_paused = true;
+    assert(!battery_profile(&st));
     assert(korra_idle_step(&st, &ops, 1200, "") == false);
     assert(st.idle_seconds == 0 && strcmp(st.idle_busy_reason, "usb_power") == 0);
-    /* 8b. On battery, active SMB resets idle counter */
-    st.bat_protect_paused = false;
+    /* 8b. Unplugged on battery: bat_protect_paused stays true above threshold, MUST enter battery profile */
+    st.charging = false; st.ac_present = false; st.bat_protect_paused = true;
+    assert(battery_profile(&st));
     assert(korra_idle_step(&st, &ops, 600, "") == false);
     assert(st.idle_seconds == 600 && st.idle_busy_reason[0] == '\0');
     assert(korra_idle_step(&st, &ops, 30, "smb") == false);
     assert(st.idle_seconds == 0 && strcmp(st.idle_busy_reason, "smb") == 0);
-    assert(battery_profile(&st));
-    st.bat_protect_paused = true;
-    assert(!battery_profile(&st));
     st.bat_protect_paused = false;
+    assert(battery_profile(&st));
     st.ac_present = true;
     assert(!battery_profile(&st));
     st.ac_present = false;

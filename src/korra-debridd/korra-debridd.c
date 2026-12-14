@@ -2088,8 +2088,7 @@ static bool is_on_battery_power(void) {
     buf[n] = '\0';
     if (!strstr(buf, "\"battery_percent\":")) return false;
     if (strstr(buf, "\"battery_percent\":-")) return false;
-    if (strstr(buf, "\"charging\":true") || strstr(buf, "\"ac_present\":true") ||
-        strstr(buf, "\"bat_protect_paused\":true")) {
+    if (strstr(buf, "\"charging\":true") || strstr(buf, "\"ac_present\":true")) {
         return false;
     }
     return true;

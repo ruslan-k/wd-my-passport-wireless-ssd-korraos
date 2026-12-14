@@ -432,9 +432,10 @@
       const hw = d.hardware || {};
       lastOverviewHw = hw;
       const bat = hw.battery_percent >= 0 ? `${hw.battery_percent}%` : 'n/a';
-      const chg = hw.bat_protect_paused
-        ? tr('Protected · USB', 'Защита · USB')
-        : (hw.charging ? tr('Charging', 'Зарядка') : tr('Battery', 'Батарея'));
+      const onUsb = !!(hw.charging || hw.ac_present);
+      const chg = onUsb
+        ? (hw.bat_protect_paused ? tr('Protected · USB', 'Защита · USB') : tr('Charging', 'Зарядка'))
+        : tr('Battery', 'Батарея');
       $('val-bat').textContent = `${bat} (${chg})`;
       const temps = (hw.temp_c || []).join(' / ');
       const bpLabel = hw.bat_protect_mode === 1 ? ' · Basic 95–100%'
@@ -2353,7 +2354,7 @@
     const mins = Number(hw.idle_poweroff_min || 0);
     const idleSec = Number(hw.idle_seconds || 0);
     const busy = hw.idle_busy_reason || '';
-    const onUsb = !!(hw.charging || hw.ac_present || hw.bat_protect_paused);
+    const onUsb = !!(hw.charging || hw.ac_present);
     let stTxt;
     let stCls = '';
     if (mins <= 0) {
@@ -2385,9 +2386,14 @@
       : m === 1 ? tr('Basic (100% / 95%)', 'Базовый (100% / 95%)')
       : m === 2 ? tr('Maximum (80% / 75%)', 'Максимальный (80% / 75%)')
       : `${tr('Custom', 'Свой')} (${m}% / ${m - 5}%)`;
-    const stateTxt = paused
-      ? tr('PAUSED — charging stopped (USB NVDC power active)', 'ПАУЗА — заряд остановлен (питание от USB NVDC)')
-      : tr('Normal — charging allowed below threshold', 'Штатный — заряд разрешён ниже порога');
+    const onUsb = !!(hw.charging || hw.ac_present);
+    const stateTxt = !onUsb
+      ? (paused
+        ? tr('On battery (charge limit armed above threshold)', 'От батареи (лимит заряда взведён выше порога)')
+        : tr('On battery (charging allowed when plugged in)', 'От батареи (заряд разрешён при подключении)'))
+      : (paused
+        ? tr('PAUSED — charging stopped (USB NVDC power active)', 'ПАУЗА — заряд остановлен (питание от USB NVDC)')
+        : tr('Normal — charging allowed below threshold', 'Штатный — заряд разрешён ниже порога'));
     det.textContent = `${tr('MCU Support', 'Поддержка MCU')}: ${sup ? tr('Active (patched STM32F0)', 'Активна (патч STM32F0)') : tr('Not detected (stock MCU)', 'Не обнаружена (сток MCU)')}\n${tr('Active Mode', 'Текущий режим')}: ${modeTxt}\n${tr('Charger State', 'Состояние зарядника')}: ${stateTxt}`;
     if (!batpSyncedOnce && sup) {
       batpSyncedOnce = true;

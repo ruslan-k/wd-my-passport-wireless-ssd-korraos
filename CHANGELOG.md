@@ -6,7 +6,7 @@ All notable changes to KorraOS are documented here.
 
 ### Added & Improved
 - **Adaptive Battery Power Profile (`korra-hwd` + `korra-slskd` + `korra-debridd` + `korra-webd`):**
-  - Automatically switches between **USB / normal** and **Battery saver** profiles via `/run/korra-on-battery` (respecting `ac_present` and STM32F0 `bat_protect_paused`, plus instant `MCU_CMD_BAT_PROTECT_GET` refresh on USB unplug).
+  - Automatically switches between **USB / normal** and **Battery saver** profiles via `/run/korra-on-battery` using physical VBUS state (`charging || ac_present`, fixed so STM32F0 `bat_protect_paused` above charge limit never masks battery discharge on unplug).
   - On battery: widens CPUfreq `ondemand` `sampling_rate` (`50 ms → 150 ms`), pins Syncthing worker threads to CPU 0 (keeping CPU 1 free) while reporting active local hashing (`local_scan`) so idle auto-poweroff does not interrupt a scan, defers background `inotify` Music/Books rescans until USB power, and lowers Soulseek concurrent connecting-peer cap (`16 → 4`).
   - Added opt-in **Hold new Debrid downloads and Soulseek requests at ≤20% on battery** (`/config/korraos/pause-low`, `/run/korra-pause-low`, included in config backups) exposed in **System → Power & Time** (`POST /api/system/resources`).
 - **Live Telemetry & Diagnostics (Dashboard, Storage, Network, Syncthing & Soulseek):**

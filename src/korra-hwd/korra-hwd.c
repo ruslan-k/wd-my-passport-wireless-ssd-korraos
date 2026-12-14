@@ -266,7 +266,10 @@ static bool idle_poweroff_valid(int m) {
 }
 
 static bool battery_profile(const korra_hw_state_t *st) {
-    return st->battery_percent >= 0 && !st->charging && !st->ac_present && !st->bat_protect_paused;
+    /* On WD STM32F0 MCU, 0x05 bit7 (charging) tracks physical USB VBUS even when
+     * bat_protect_paused holds BQ2419x charge-enable off; bat_protect_paused stays
+     * true on battery while SoC > limit-5%, so it must NOT mask battery discharge. */
+    return st->battery_percent >= 0 && !st->charging && !st->ac_present;
 }
 
 bool korra_idle_step(korra_hw_state_t *st, const korra_hw_ops_t *ops,
@@ -526,7 +529,7 @@ static void sync_wifi_powersave(const korra_hw_state_t *st) {
         if (iface[i] < '0' || iface[i] > '9') return;
     }
 
-    int want_ps = (st->charging || st->ac_present || st->bat_protect_paused) ? 0 : 1;
+    int want_ps = (st->charging || st->ac_present) ? 0 : 1;
     if (want_ps == s_last_ps && strcmp(iface, s_last_if) == 0) return;
 
     /* Wait until STA interface has carrier (associated) so iw power_save succeeds */
@@ -1043,8 +1046,7 @@ int main(int argc, char **argv) {
             nfds++;
         }
 
-        bool need_idle_track = (st.idle_poweroff_min > 0 && !st.charging && !st.ac_present &&
-                                !st.bat_protect_paused && st.battery_percent >= 0);
+        bool need_idle_track = (st.idle_poweroff_min > 0 && battery_profile(&st));
         int timeout_ms = (init_probe_step < 5) ? 1500 : (need_idle_track ? 15000 : 60000);
         int rc = poll(pfds, (nfds_t)nfds, timeout_ms);
         if (rc < 0) {
@@ -1091,14 +1093,10 @@ int main(int argc, char **argv) {
             ssize_t r = read(g_uart_fd, rxbuf + rxlen, sizeof(rxbuf) - rxlen);
             if (r > 0) {
                 rxlen += (size_t)r;
-                bool was_charging = st.charging;
                 size_t used = korra_mcu_parse_rx(&st, &ops, rxbuf, rxlen);
                 if (used > 0) {
                     memmove(rxbuf, rxbuf + used, rxlen - used);
                     rxlen -= used;
-                    if (was_charging && !st.charging && st.bat_protect_supported && st.bat_protect_paused) {
-                        korra_mcu_send_cmd(&ops, MCU_CMD_BAT_PROTECT_GET, 0);
-                    }
                     sync_wifi_powersave(&st);
                     write_state_file(state_path, &st);
                 }
@@ -1131,8 +1129,7 @@ int main(int argc, char **argv) {
                 snprintf(prev_reason, sizeof(prev_reason), "%s", st.idle_busy_reason);
                 char reason[32] = "";
                 /* Skip waking debridd/slskd/syncthing every 30s when idle poweroff is off or on USB power */
-                if (st.idle_poweroff_min > 0 && !st.charging && !st.ac_present &&
-                    !st.bat_protect_paused && st.battery_percent >= 0) {
+                if (st.idle_poweroff_min > 0 && battery_profile(&st)) {
                     if (hashing) snprintf(reason, sizeof(reason), "local_scan");
                     else detect_system_activity(reason, sizeof(reason));
                 }
