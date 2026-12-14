@@ -1,33 +1,32 @@
 #!/bin/sh
-# korra-trim — Safe periodic TRIM for the internal 8 TB QLC SSD (/mnt/data)
-# Preserves TurboWrite SLC cache & TBW without hurting I/O latency via mount -o discard.
+# One successful trim per week, with an hourly catch-up while on external power.
 set -eu
-
-case "${1:-}" in
-    -h|--help)
-        echo "Usage: $0"
-        exit 0
-        ;;
+case "${1:---due}" in
+    --due|--check) ;;
+    *) echo "Usage: $0 [--due|--check]" >&2; exit 2 ;;
 esac
-
-DATA_MNT="/mnt/data"
-HWD_STATE="/run/korra-hwd.json"
-FSCK_LOCK="/run/korra-fsck.lock"
-
-[ -x /sbin/fstrim ] || exit 0
-mountpoint -q "$DATA_MNT" 2>/dev/null || exit 0
-[ ! -f "$FSCK_LOCK" ] || exit 0
-
-# Skip scheduled TRIM on low battery (<30%) unless plugged into external USB power
-if [ -r "$HWD_STATE" ]; then
-    ext_pwr=0
-    grep -qE '"charging":true|"ac_present":true|"bat_protect_paused":true' "$HWD_STATE" 2>/dev/null && ext_pwr=1
-    if [ "$ext_pwr" = "0" ]; then
-        bat="$(sed -n 's/.*"battery_percent":\([0-9]*\).*/\1/p' "$HWD_STATE" 2>/dev/null || echo 100)"
-        [ -n "$bat" ] && [ "$bat" -lt 30 ] && exit 0
-    fi
+stamp=/config/korraos/trim-last-ok
+hw=/run/korra-hwd.json
+[ -x /sbin/fstrim ] && mountpoint -q /config || exit 0
+[ -r /run/korra-time-sync ] && [ -s "$hw" ] || exit 0
+now=$(date +%s)
+[ "$now" -ge 1704067200 ] || exit 0
+last=$(cat "$stamp" 2>/dev/null || echo 0)
+case "$last" in ''|*[!0-9]*) exit 1 ;; esac
+[ "$((now - last))" -ge 604800 ] || exit 0
+[ ! -e /run/korra-fsck/running.pid ] && [ ! -e /run/korra-fsck.lock ] || exit 0
+grep -qE '"(charging|ac_present|bat_protect_paused)":true' "$hw" || exit 0
+grep -q '"das_locked":false' "$hw" || exit 0
+grep -qE '^/dev/sda[12] /mnt/data ext4 rw,' /proc/mounts || exit 0
+[ "$(cat /sys/block/sda/queue/discard_max_bytes)" -gt 0 ] || exit 0
+if [ "${1:-}" = --check ]; then echo due; exit 0; fi
+exec 9>/run/korra-trim.lock
+flock -n 9 || exit 0
+[ "$(cat "$stamp" 2>/dev/null || echo 0)" = "$last" ] || exit 0
+if out=$(nice -n 19 /sbin/fstrim -v /mnt/data 2>&1); then
+    date +%s > "$stamp.new" && mv -f "$stamp.new" "$stamp" || exit 1
+    logger -t korra-trim "success: $out"
+else
+    logger -t korra-trim "failed: $out"
+    exit 1
 fi
-
-out="$(nice -n 19 /sbin/fstrim -v "$DATA_MNT" 2>&1 || true)"
-[ -n "$out" ] && logger -t korra-trim "$out" 2>/dev/null || true
-exit 0

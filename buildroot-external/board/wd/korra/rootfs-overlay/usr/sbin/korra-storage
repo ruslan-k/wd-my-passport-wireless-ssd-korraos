@@ -2,6 +2,19 @@
 # korra-storage — Storage inventory, SMART (-d sat), and TRIM status (strictly read-only unless explicit trim)
 set -eu
 
+history=/run/korra-smart-history
+sample() {
+    [ -b /dev/sda ] && [ -r /run/korra-time-sync ] && [ ! -e /run/korra-fsck/running.pid ] || return 0
+    grep -q '"das_locked":false' /run/korra-hwd.json || return 0
+    sm="$(smartctl -d sat -A /dev/sda 2>/dev/null || true)"
+    row=$(printf '%s\n' "$sm" | awk -v ts="$(date +%s)" '
+        $1==190 || $1==194 {temp=$10+0} $1==177 {wear=$4+0} $1==241 {lba=$10}
+        END {if(lba~/^[0-9]+$/ && temp!="") printf "%s %d %d %s",ts,temp,wear,lba}')
+    [ -n "$row" ] || return 0
+    { tail -n 24 "$history" 2>/dev/null || true; echo "$row"; } > "$history.new"
+    mv -f "$history.new" "$history"
+}
+
 cmd_info() {
     printf '{"disks":['
     first=1
@@ -42,11 +55,19 @@ cmd_info() {
     data_fstype="$(awk '$2 == "/mnt/data" {print $3; exit}' /proc/mounts 2>/dev/null || true)"
     [ -n "$data_fstype" ] || data_fstype="$(blkid /dev/sda2 2>/dev/null | sed -n 's/.*TYPE="\([^"]*\)".*/\1/p' | head -n1)"
     [ -n "$data_fstype" ] || data_fstype="unknown"
+    last=$(cat /config/korraos/trim-last-ok 2>/dev/null || echo 0)
+    case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    printf '"last_trim":%s,"history":[' "$last"
+    if [ -r "$history" ]; then
+        awk 'NF==4 && $0~/^[0-9 ]+$/ {printf "%s[%s,%d,%d,%s]",n++?",":"",$1,$2,$3,$4}' "$history"
+    fi
+    printf '],'
     printf '"smart":{"health":"%s","temp_c":%s,"wear_level_pct":%s,"power_on_hours":%s,"reallocated_sectors":%s},"trim_supported":%s,"data_fstype":"%s"}\n' \
         "$smart_health" "$smart_temp" "$smart_wear" "$smart_poh" "$smart_realloc" "$trim_supported" "$data_fstype"
 }
 
 case "${1:-info}" in
   info) cmd_info ;;
+  sample) sample ;;
   *) echo "Usage: $0 {info}" >&2; exit 1 ;;
 esac

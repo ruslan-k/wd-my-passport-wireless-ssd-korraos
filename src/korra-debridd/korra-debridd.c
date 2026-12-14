@@ -2301,7 +2301,8 @@ static void *dl_worker(void *arg) {
                 work_idx = i;
             }
         }
-        bool bat_pause = (work_idx >= 0 && g_cfg.pause_on_battery && is_on_battery_power());
+        bool bat_pause = work_idx >= 0 && (!access("/run/korra-pause-low", F_OK) ||
+                           (g_cfg.pause_on_battery && is_on_battery_power()));
         if (work_idx >= 0 && !bat_pause) {
             files = g_tasks[work_idx].ready_files;
             nfiles = g_tasks[work_idx].ready_nfiles;

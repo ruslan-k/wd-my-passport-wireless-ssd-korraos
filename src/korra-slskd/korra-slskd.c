@@ -42,6 +42,7 @@
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -100,6 +101,7 @@ typedef struct {
     uint32_t    token;
     int         transfer_id;
     time_t      last_active;
+    time_t      connect_start;
 
     /* Read buffer */
     uint8_t    *rbuf;
@@ -503,7 +505,7 @@ static bool ci_contains(const char *hay, const char *needle) {
 }
 
 static void check_battery_state(time_t now) {
-    if (now - g_last_bat_check < 10) return;
+    if (now >= g_last_bat_check && now - g_last_bat_check < 10) return;
     g_last_bat_check = now;
     FILE *f = fopen(g_cfg.hwd_state, "r");
     if (!f) { g_on_battery = false; return; }
@@ -511,7 +513,8 @@ static void check_battery_state(time_t now) {
     size_t n = fread(buf, 1, sizeof(buf) - 1, f);
     fclose(f);
     buf[n] = '\0';
-    g_on_battery = (strstr(buf, "\"charging\":false") != NULL || strstr(buf, "\"charging\": false") != NULL);
+    g_on_battery = (strstr(buf, "\"charging\":false") || strstr(buf, "\"charging\": false")) &&
+                   !strstr(buf, "\"ac_present\":true") && !strstr(buf, "\"bat_protect_paused\":true");
 }
 
 static bool uploads_paused_battery(void) {
@@ -755,6 +758,9 @@ static peer_conn_t *peer_alloc(int fd, peer_role_t role, bool outbound, const ch
             p->stream_fd = -1;
             p->transfer_id = -1;
             p->last_active = time(NULL);
+            struct timespec ts = {0};
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            p->connect_start = ts.tv_sec;
             if (username) snprintf(p->username, sizeof(p->username), "%s", username);
             return p;
         }
@@ -878,7 +884,7 @@ static void schedule_download_retry(transfer_t *x, const char *reason) {
 
 static void peer_close(peer_conn_t *p) {
     if (!p->used) return;
-    if (p->role == ROLE_D) g_have_dparent = false;
+    if (p->role == ROLE_D && !p->connecting) g_have_dparent = false;
     if (p->role == ROLE_F_DL && p->transfer_id > 0) {
         transfer_t *x = xfer_find_by_id(p->transfer_id);
         if (x && x->state == XFER_ACTIVE) {
@@ -942,12 +948,16 @@ static int peer_counts(int *connecting) {
     return used;
 }
 
-static int tcp_connect_nb_ip(uint32_t ip_le, uint16_t port, bool *in_progress, bool transfer) {
+static bool peer_capacity(bool transfer) {
     int connecting;
     int used = peer_counts(&connecting);
     /* Leave four slots for incoming peers, eight more for transfers. */
-    int limit = access("/run/korra-on-battery", F_OK) == 0 ? 4 : 16;
-    if (used >= MAX_PEERS - (transfer ? 4 : 12) || connecting >= limit + (transfer ? 8 : 0)) return -1;
+    int limit = g_on_battery ? 4 : 16;
+    return used < MAX_PEERS - (transfer ? 4 : 12) && connecting < limit + (transfer ? 8 : 0);
+}
+
+static int tcp_connect_nb_ip(uint32_t ip_le, uint16_t port, bool *in_progress, bool transfer) {
+    if (!peer_capacity(transfer)) return -1;
     *in_progress = false;
     if (ip_le == 0 || port == 0) return -1;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -1200,7 +1210,7 @@ static uint32_t count_queued_uploads(void) {
 }
 
 static void pump_download_queue(time_t now) {
-    if (!g_logged_in) return;
+    if (!g_logged_in || (g_on_battery && !access("/run/korra-pause-low", F_OK))) return;
     for (int i = 0; i < MAX_TRANSFERS; i++) {
         transfer_t *x = &g_xfers[i];
         if (!x->used || x->direction != 0) continue;
@@ -2802,7 +2812,8 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
                     build_download_paths(vpath, x->local_path, sizeof(x->local_path), x->part_path, sizeof(x->part_path), true);
 
                     peer_conn_t *p = peer_find_p(user);
-                    if (p) {
+                    if (!access("/run/korra-pause-low", F_OK)) x->next_retry_at = time(NULL);
+                    else if (p) {
                         peer_send_queue_upload(p, vpath);
                         x->queue_sent = true;
                     } else {
@@ -3091,7 +3102,8 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
                     x->updated_at = x->started_at;
                     build_download_paths(vpath, x->local_path, sizeof(x->local_path), x->part_path, sizeof(x->part_path), true);
                     peer_conn_t *p = peer_find_p(user);
-                    if (p) { peer_send_queue_upload(p, vpath); x->queue_sent = true; }
+                    if (!access("/run/korra-pause-low", F_OK)) x->next_retry_at = time(NULL);
+                    else if (p) { peer_send_queue_upload(p, vpath); x->queue_sent = true; }
                     else if (queued == 0) { pending_request(user, 'P', x->id, NULL, 0); }
                     queued++;
                 }
@@ -3183,7 +3195,10 @@ static int run_cli_cmd(const char *sock_path, const char *cmd) {
         return 1;
     }
     size_t clen = strlen(cmd);
-    if (write(fd, cmd, clen) != (ssize_t)clen || write(fd, "\n", 1) != 1) {
+    /* The daemon answers one read and closes. A separate newline can hit EPIPE. */
+    struct iovec parts[] = {{(void *)cmd, clen}, {(void *)"\n", 1}};
+    struct msghdr msg = { .msg_iov = parts, .msg_iovlen = 2 };
+    if (sendmsg(fd, &msg, MSG_NOSIGNAL) != (ssize_t)(clen + 1)) {
         close(fd);
         return 1;
     }
@@ -3331,6 +3346,8 @@ int main(int argc, char **argv) {
         pump_upload_queue();
 
         /* Expire stale pending connections & idle peers */
+        struct timespec mono = {0};
+        clock_gettime(CLOCK_MONOTONIC, &mono);
         for (int i = 0; i < MAX_PENDING; i++) {
             if (g_pending[i].used && now - g_pending[i].created_at > 45)
                 pending_clear(&g_pending[i]);
@@ -3338,10 +3355,10 @@ int main(int argc, char **argv) {
         for (int i = 0; i < MAX_PEERS; i++) {
             peer_conn_t *p = &g_peers[i];
             if (!p->used) continue;
-            if (p->connecting && now - p->last_active >= 10) {
+            if (p->connecting && mono.tv_sec - p->connect_start >= 10) {
                 ++g_connect_timeouts;
                 peer_close(p);
-            } else if (p->role != ROLE_D && now - p->last_active > 120) peer_close(p);
+            } else if (!p->connecting && p->role != ROLE_D && now - p->last_active > 120) peer_close(p);
         }
 
         /* Build pollfd table */

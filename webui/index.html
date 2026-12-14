@@ -102,6 +102,12 @@
           <div id="sub-net" class="muted">--</div>
         </div>
       </div>
+      <div class="card" style="margin-top:12px">
+        <div id="resource-title" class="card-h">CPU · RAM · SSD</div>
+        <div id="resource-summary" class="kv"></div>
+        <canvas width="640" height="76" id="battery-trend" style="width:100%;height:76px" role="img" aria-label="Battery %"></canvas>
+        <details><summary id="process-title">Processes</summary><div id="process-list" class="kv"></div></details>
+      </div>
     </section>
 
     <section id="tab-files" class="tab">
@@ -1153,6 +1159,7 @@
               </select>
             </label>
             <div class="sync-cfg-grid">
+              <label class="row"><input id="sync-scan-progress" type="checkbox"> <span data-i18n="sync_scan_progress">Hash progress (uses extra RAM)</span></label>
               <label class="row"><input id="sync-ignore-perms" type="checkbox"> <span data-i18n="sync_ignore_perms">Ignore permission changes</span></label>
               <label class="row"><input id="sync-fld-watch" type="checkbox" checked> <span data-i18n="sync_fld_watch">Watch for Changes (inotify)</span></label>
               <label class="field"><span data-i18n="sync_rescan">Rescan (sec)</span><input id="sync-fld-rescan" type="number" min="300" max="604800" value="21600"></label>
@@ -1429,6 +1436,8 @@
             <div id="services-detail" class="kv">Loading...</div>
             <div class="card-h" style="margin-top:12px" data-i18n="idle_po_title">Battery Idle Auto-Poweroff</div>
             <p class="muted" style="margin:2px 0 8px;font-size:12.5px" data-i18n="idle_po_hint">Safely unmounts SSD and powers off when running on battery with no active SMB, SSH, Web, Music, Debrid, or Soulseek sessions. Never triggers while on USB power.</p>
+            <label class="row"><input id="pause-low" disabled type="checkbox"> <span id="pause-label">Hold new transfers at ≤20% on battery</span></label>
+            <div id="pause-note" class="muted" role="status"></div>
             <div id="idle-po-detail" class="kv" style="margin-bottom:8px">—</div>
             <form id="idle-po-form" class="actions" style="align-items:center;margin-bottom:10px">
               <select id="idle-po-min" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">

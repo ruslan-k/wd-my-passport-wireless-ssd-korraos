@@ -1,2 +1,3 @@
 0 */6 * * * /usr/sbin/korra-timesync cron >/dev/null 2>&1
-0 4 * * 0 /usr/sbin/korra-trim >/dev/null 2>&1
+0 * * * * /usr/sbin/korra-trim --due >/dev/null 2>&1
+5 * * * * /usr/sbin/korra-storage sample >/dev/null 2>&1

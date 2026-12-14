@@ -31,7 +31,7 @@
       sync_max_recv: 'Max Download (KiB/s, 0=unlim)', sync_max_send: 'Max Upload (KiB/s, 0=unlim)',
       sync_logs_title: 'Syncthing Logs (RAM)', sync_fld_label: 'Label', sync_fld_id: 'Folder ID (must match remote peer)',
       sync_fld_path: 'Path on SSD (/mnt/data/...)', sync_fld_type: 'Sync Mode',
-      sync_ignore_perms: 'Ignore permission changes', sync_fld_watch: 'Watch for Changes (inotify)', sync_fld_share: 'Share With Devices',
+      sync_scan_progress: 'Hash progress (uses extra RAM)', sync_ignore_perms: 'Ignore permission changes', sync_fld_watch: 'Watch for Changes (inotify)', sync_fld_share: 'Share With Devices',
       sync_dev_id_lbl: 'Remote Device ID', sync_dev_name: 'Device Name',
       sync_dev_auto: 'Auto-accept folders shared by this device', btn_cancel: 'Cancel',
       nav_network: 'Network', nav_import: 'SD / USB Import', nav_slsk: 'Soulseek', nav_debrid: 'Debrid', nav_music: 'Music', nav_audiobooks: 'Audiobooks', nav_books: 'Books & OPDS', nav_system: 'System',
@@ -180,7 +180,7 @@
       sync_max_recv: 'Лимит скачивания (КиБ/с, 0=без лимита)', sync_max_send: 'Лимит отдачи (КиБ/с, 0=без лимита)',
       sync_logs_title: 'Логи Syncthing (RAM)', sync_fld_label: 'Название', sync_fld_id: 'ID папки (должен совпадать на удалённом устройстве)',
       sync_fld_path: 'Путь на SSD (/mnt/data/...)', sync_fld_type: 'Режим синхронизации',
-      sync_ignore_perms: 'Игнорировать изменения прав доступа', sync_fld_watch: 'Отслеживать изменения (inotify)', sync_fld_share: 'Общий доступ с устройствами',
+      sync_scan_progress: 'Прогресс хеширования (требует больше ОЗУ)', sync_ignore_perms: 'Игнорировать изменения прав доступа', sync_fld_watch: 'Отслеживать изменения (inotify)', sync_fld_share: 'Общий доступ с устройствами',
       sync_dev_id_lbl: 'ID удалённого устройства', sync_dev_name: 'Имя устройства',
       sync_dev_auto: 'Автоматически принимать папки от этого устройства', btn_cancel: 'Отмена',
       nav_network: 'Сеть', nav_import: 'Импорт SD / USB', nav_slsk: 'Soulseek', nav_debrid: 'Debrid', nav_music: 'Музыка', nav_audiobooks: 'Аудиокниги', nav_books: 'Книги и OPDS', nav_system: 'Система',
@@ -449,11 +449,62 @@
       $('val-swap').textContent = `${(d.mem.swap_used_kb / 1024).toFixed(1)} / ${(d.mem.swap_total_kb / 1024).toFixed(0)} MiB`;
       $('val-net').textContent = `↓ ${fmtBytes(d.network.rx_bytes)}`;
       $('sub-net').textContent = `↑ ${fmtBytes(d.network.tx_bytes)}`;
+      if ($('tab-dashboard').classList.contains('active') || $('tab-system').classList.contains('active')) await refreshResources(hw);
       if ($('net-detail')) $('net-detail').textContent = `RX: ${fmtBytes(d.network.rx_bytes)}   TX: ${fmtBytes(d.network.tx_bytes)}`;
     } catch (_) {
     } finally {
       overviewInFlight = false;
     }
+  }
+
+  let lastSample, batterySamples = [];
+  $('pause-low').onchange = async () => {
+    const box = $('pause-low');
+    box.disabled = true;
+    try {
+      const r = await api('/api/system/resources', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({pause_low:Number(box.checked)})});
+      if (!r.ok) throw Error(r.error);
+      $('pause-note').textContent = tr('Saved. Applies at the next power check.', 'Сохранено. Применится при следующей проверке питания.');
+    } catch (e) { box.checked = !box.checked; $('pause-note').textContent = String(e.message); }
+    finally { box.disabled = false; }
+  };
+  async function refreshResources(hw) {
+    const r = await api('/api/system/resources');
+    if (!r.ok) return;
+    const prev = lastSample, dt = prev ? r.uptime - prev.uptime : 0;
+    lastSample = r;
+    const rate = k => dt > 0 && r[k] >= prev[k] ? fmtBytes((r[k]-prev[k])/dt) + '/s' : '—';
+    const rows = r.processes.map(p => {
+      const old = prev?.processes.find(q => q.pid === p.pid && q.start === p.start);
+      const cpu = dt > 0 && old && p.ticks >= old.ticks ? 100*(p.ticks-old.ticks)/r.hz/dt : null;
+      return {...p, cpu};
+    }).sort((a,b) => b.cpu-a.cpu || b.rss-a.rss);
+    $('process-title').textContent = tr('Processes · CPU per core / RSS', 'Процессы · CPU на ядро / RSS');
+    fillKv($('process-list'), rows.map(p => [`${p.name} · ${p.pid}`, `${p.cpu == null ? '—' : p.cpu.toFixed(1)+'%'} / ${fmtBytes(p.rss*1024)}`]));
+    const box = $('pause-low');
+    if (!box.disabled || !prev) { box.checked = r.pause_low; box.disabled = false; }
+    $('pause-label').textContent = tr('Hold new Debrid downloads and Soulseek requests at ≤20% on battery', 'При заряде ≤20% отложить новые загрузки Debrid и запросы Soulseek');
+    const level = hw.battery_percent;
+    if (dt < 0 || batterySamples.at(-1)?.power !== r.battery) batterySamples = [];
+    const first = batterySamples[0];
+    if (level >= 0 && (!first || r.uptime-batterySamples.at(-1).t >= 60)) {
+      batterySamples.push({t:r.uptime,v:level,power:r.battery});
+      if (batterySamples.length > 720) batterySamples.shift();
+    }
+    const graph = $('battery-trend'), ctx = graph.getContext('2d');
+    graph.hidden = batterySamples.length < 2;
+    ctx.clearRect(0,0,640,76); ctx.beginPath(); ctx.lineWidth=3; ctx.strokeStyle='#39bf99';
+    batterySamples.forEach((p,i) => ctx.lineTo(i*638/Math.max(1,batterySamples.length-1),74-p.v*0.72)); ctx.stroke();
+    const eta = r.battery && level >= 0 && first && first.v-level >= 2 && r.uptime-first.t >= 600
+      ? fmtUptime(Math.round((r.uptime-first.t)*level/(first.v-level))) : '—';
+    const profile = r.battery ? tr('Battery saver','Экономия') : tr('USB / normal','USB / обычный');
+    $('resource-title').textContent = `${profile}${r.paused ? tr(' · downloads held',' · загрузки отложены') : ''}`;
+    fillKv($('resource-summary'), [
+      ['CPU',r.temp_mc ? `${(r.temp_mc/1000).toFixed(1)} °C` : '—'],
+      [tr('SSD read / write','SSD чтение / запись'),`${rate('read')} / ${rate('written')}`],
+      [tr('Written since boot','Записано с загрузки'),fmtBytes(r.written)],
+      [tr('Battery · session / estimated remaining','Батарея · сеанс / оценка остатка'),`${first?.v ?? '—'} → ${level >= 0 ? level : '—'}% / ${eta}`]
+    ]);
   }
 
   async function refreshMemory() {
@@ -1234,6 +1285,7 @@
       [tr('Filesystem', 'Файловая система'), (info.data_fstype || 'ext4').toUpperCase(), ''],
       [tr('Used / Total', 'Занято / Всего'), `${fmtBytes(st.used_bytes)} / ${fmtBytes(st.total_bytes)} (${pct.toFixed(1)}%)`, ''],
       [tr('Available', 'Доступно'), fmtBytes(st.free_bytes), ''],
+      [tr('Last successful TRIM','Последний успешный TRIM'),info.last_trim ? new Date(info.last_trim*1000).toLocaleString() : '—'],
       ['TRIM / Discard', info.trim_supported ? tr('Supported', 'Поддерживается') : (info.trim_supported === false ? tr('Not supported', 'Не поддерживается') : tr('Checking...', 'Проверка...')), info.trim_supported ? 'ok-txt' : ''],
     ]);
   }
@@ -1247,7 +1299,11 @@
       badge.textContent = sm.health === 'PASSED' ? tr('HEALTHY (PASSED)', 'ИСПРАВЕН (PASSED)') : (sm.health || 'UNKNOWN');
       badge.className = 'big ' + (sm.health === 'PASSED' ? 'ok-txt' : (sm.health === 'FAILED' ? 'err-txt' : ''));
       const poh = sm.power_on_hours != null ? `${sm.power_on_hours} ${tr('h', 'ч')} (${Math.floor(sm.power_on_hours / 24)} ${tr('d', 'д')})` : 'n/a';
+      const hist = info.history || [], end = hist.at(-1);
+      const day = hist.find(v => end[0]-v[0] >= 86400-120 && end[0]-v[0] <= 86400+120);
       fillKv($('smart-detail'), [
+        [tr('Written in 24 h · hourly samples','Записано за сутки · почасовые замеры'), day && end[3]>=day[3] ? fmtBytes((end[3]-day[3])*512) : '—'],
+        [tr('SMART · °C / health, last 6 h (RAM)','SMART · °C / ресурс, последние 6 ч (RAM)'),hist.slice(-6).map(x=>`${x[1]}°/${x[2]}%`).join(' · ') || '—'],
         [tr('Overall Health', 'Общее состояние'), sm.health || 'unknown', sm.health === 'PASSED' ? 'ok-txt' : 'err-txt'],
         [tr('SSD Temperature', 'Температура SSD'), sm.temp_c != null ? `${sm.temp_c} °C` : 'n/a', ''],
         [tr('SSD Health Remaining', 'Остаток ресурса SSD'), sm.wear_level_pct != null ? `${sm.wear_level_pct}%` : 'n/a', ''],
@@ -1291,6 +1347,8 @@
       [tr('Mode', 'Режим'), modeLabel, d.mode === 'sta' ? 'ok-txt' : ''],
       [tr('mDNS / Bonjour', 'mDNS / Bonjour'), d.mdns_running ? `https://${d.mdns_host || 'korraos.local'}/` : tr('Stopped', 'Остановлен'), d.mdns_running ? 'ok-txt' : ''],
       [tr('Home Wi-Fi Uplink', 'Домашняя сеть Wi-Fi'), staVal, d.sta_connected ? 'ok-txt' : ''],
+      ['RSSI / PHY', d.rssi != null ? `${d.rssi} dBm · ${d.phy ?? '—'} Mbit/s · ${d.width ?? '—'} MHz` : '—'],
+      [tr('TCP retransmits · all interfaces since boot', 'Повторы TCP · все интерфейсы с загрузки'), String(d.tcp_retrans ?? '—')],
       [tr('Home Network IP', 'IP в домашней сети'), staIp, d.sta_connected ? 'ok-txt' : ''],
       [tr('Local Fallback AP', 'Резервная точка доступа'), apStatus, apActive ? '' : 'ok-txt'],
       [tr('AP DHCP Clients', 'Клиенты AP (DHCP)'), apActive ? String(d.clients ?? 0) : '—', ''],
@@ -1631,6 +1689,7 @@
       [tr('Listen Port', 'Порт прослушивания'), listenTxt, pOpen ? 'ok-txt' : 'err-txt'],
       [tr('UPnP Router Mapping', 'Проброс через UPnP'), upnpTxt, ust === 'mapped' ? 'ok-txt' : (ust === 'failed' ? 'err-txt' : '')],
       [tr('Port Forwarding', 'Доступность снаружи'), fwdTxt, fwdOk ? 'ok-txt' : (pst === 'closed' || !pOpen ? 'err-txt' : '')],
+      [tr('Peers / slots · connecting · timeouts', 'Пиры / слоты · подключаются · таймауты'), `${d.peers ?? '—'}/${d.peer_limit ?? '—'} · ${d.connecting_peers ?? '—'} · ${d.connect_timeouts ?? '—'}`],
       [tr('Shared Index', 'Индекс шары'), idxTxt, ''],
       [tr('Pre-compressed Shares', 'Сжатый список шар'), fmtBytes(d.shares_zlib_bytes || 0), ''],
       [tr('Daemon RAM', 'Память демона'), d.rss_kb ? `${(d.rss_kb / 1024).toFixed(1)} MiB` : '0 MiB', ''],
@@ -4476,7 +4535,7 @@
 
   // ---- Syncthing P2P Sync ----
   const escHtml = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  let syncTimer = null;
+  let syncTimer = null, lastSyncTraffic;
   let lastSyncData = null;
   let lastSyncQrId = '';
 
@@ -4773,9 +4832,13 @@
     const remoteDevs = (st.devices || []).filter((d) => d.deviceID && d.deviceID !== myId);
     const onlineCnt = remoteDevs.filter((d) => conns[d.deviceID] && conns[d.deviceID].connected).length;
     $('sync-val-peers').textContent = running ? `${onlineCnt}/${remoteDevs.length} ${tr('peers', 'пиров')}` : '0 ' + tr('peers', 'пиров');
+    const nowMs = performance.now();
+    const elapsed = lastSyncTraffic ? (nowMs-lastSyncTraffic.t)/1000 : 0;
+    const speed = k => elapsed > 0 && total[k] >= lastSyncTraffic[k] ? ` (${fmtBytes((total[k]-lastSyncTraffic[k])/elapsed)}/s)` : '';
     $('sync-val-traffic').textContent = running
-      ? `↓ ${fmtBytes(total.inBytesTotal || 0)} · ↑ ${fmtBytes(total.outBytesTotal || 0)}`
+      ? `↓ ${fmtBytes(total.inBytesTotal || 0)}${speed('inBytesTotal')} · ↑ ${fmtBytes(total.outBytesTotal || 0)}${speed('outBytesTotal')}`
       : '↓ 0 B · ↑ 0 B';
+    lastSyncTraffic = running ? {...total, t:nowMs} : null;
     $('sync-val-mode').textContent = cfg.lan_only
       ? tr('LAN Only', 'Только LAN')
       : tr('Internet P2P + LAN', 'Интернет P2P + LAN');
@@ -4877,6 +4940,8 @@
       folders.forEach((f) => {
         const fs = fstats[f.id] || {};
         const state = f.paused ? 'paused' : (fs.state || 'unknown');
+        const scan = state === 'scanning' && f.scanProgressIntervalS >= 0 && (st.scan_events || []).slice().reverse().find(e =>
+          e.data?.folder === f.id && e.data.total > 0 && Date.parse(e.time) >= Date.parse(fs.stateChanged))?.data;
         const stateCls = state === 'idle' ? 'ok' : (state === 'error' ? 'err' : 'warn');
         const pct = (fs.globalBytes > 0 && fs.needBytes > 0)
           ? Math.max(0, Math.min(99, Math.round(((fs.globalBytes - fs.needBytes) / fs.globalBytes) * 100)))
@@ -4897,6 +4962,10 @@
           + (roDiff > 0 ? ` <span class="sync-badge warn">${tr('Diff', 'Отличий')}: ${roDiff}</span>` : '')
           + `</div>`
           + `<div class="sync-item-meta">${escHtml(f.path)} · ID: ${escHtml(f.id)} · ${fs.localFiles || 0}/${fs.globalFiles || 0} ${tr('files', 'файлов')} (${fmtBytes(fs.localBytes || 0)})`
+          + (fs.needBytes ? ` · ${tr('Remaining','Осталось')}: ${fmtBytes(fs.needBytes)} (${Number(fs.needFiles || 0)})` : '')
+          + (state.endsWith('-waiting') ? ` · ${tr('Waiting for a folder slot','Ждёт свободного слота папки')}` : '')
+          + (scan ? ` · ${Math.min(100,Math.floor(100*scan.current/scan.total))}% · ${fmtBytes(scan.current)} / ${fmtBytes(scan.total)} · ${fmtBytes(scan.rate || 0)}/s`
+            : state === 'scanning' ? ` · ${tr('Index sequence','Номер изменения индекса')}: ${Number(fs.sequence || 0)}` : '')
           + (sharedNames.length ? ` · ${tr('Peers', 'Устройства')}: ${escHtml(sharedNames.join(', '))}` : '')
           + (fs.error ? `<br><span style="color:#ef4444">${escHtml(fs.error)}</span>` : '')
           + `</div>`
@@ -5012,6 +5081,7 @@
     $('sync-fld-id').readOnly = (mode === 'update');
     $('sync-fld-path').value = (f && f.path) || '/mnt/data/Sync/';
     $('sync-fld-type').value = (f && f.type) || 'sendreceive';
+    $('sync-scan-progress').checked = f?.scanProgressIntervalS >= 0;
     $('sync-ignore-perms').checked = !!f?.ignorePerms;
     $('sync-fld-watch').checked = f ? (f.fsWatcherEnabled !== false) : true;
     $('sync-fld-rescan').value = String((f && f.rescanIntervalS) || cfg.rescan_interval_s || 21600);
@@ -5128,6 +5198,7 @@
         label: $('sync-fld-label').value.trim(),
         path: $('sync-fld-path').value.trim(),
         type: $('sync-fld-type').value,
+        scan_progress: $('sync-scan-progress').checked,
         ignore_perms: $('sync-ignore-perms').checked,
         fs_watcher: $('sync-fld-watch').checked,
         rescan_interval_s: Number($('sync-fld-rescan').value),

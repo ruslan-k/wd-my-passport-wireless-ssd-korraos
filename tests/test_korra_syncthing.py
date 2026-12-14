@@ -106,10 +106,13 @@ class MockSyncthing:
                     self._send(200, st.pending_devices)
                 elif u.path == "/rest/cluster/pending/folders":
                     self._send(200, st.pending_folders)
+                elif u.path == "/rest/events":
+                    assert q["timeout"] == ["0"] and q["events"] == ["FolderScanProgress"]
+                    self._send(200, [{"type":"FolderScanProgress", "data":{"folder":"photos","current":42,"total":100}}])
                 elif u.path == "/rest/db/status":
                     fid = q.get("folder", [""])[0]
                     if fid in st.folders:
-                        self._send(200, {"state": "idle", "localFiles": 3, "globalFiles": 3, "localBytes": 12345, "globalBytes": 12345, "needBytes": 0})
+                        self._send(200, {"state": getattr(st, "scan_state", "idle"), "localFiles": 3, "globalFiles": 3, "localBytes": 12345, "globalBytes": 12345, "needBytes": 0})
                     else:
                         self._send(404, {"error": "not found"})
                 elif u.path == "/rest/db/ignores":
@@ -346,7 +349,7 @@ def main():
             f"{base}/api/sync/folder",
             data=json.dumps({
                 "action": "add", "id": "photos", "label": "Photos",
-                "path": "Sync/Photos", "type": "receiveonly", "ignore_perms": True,
+                "path": "Sync/Photos", "type": "receiveonly", "ignore_perms": True, "scan_progress": True,
                 "device_ids": [PEER_ID],
             }).encode(),
             method="POST",
@@ -365,6 +368,11 @@ def main():
         poll = json.loads(op.open(f"{base}/api/sync/status?poll=1").read())
         assert poll['folders'] == st2['folders'] and mock.folder_gets == count
         assert poll['folder_stats']['photos']['localFiles'] == 3
+        assert mock.folders['photos']['scanProgressIntervalS'] == 10
+        mock.scan_state = 'scanning'
+        scan = json.load(op.open(f'{base}/api/sync/status?poll=1'))
+        assert scan['scan_events'][0]['data']['current'] == 42
+        mock.scan_state = 'idle'
 
         op.open(urllib.request.Request(
             f"{base}/api/sync/folder",
@@ -396,6 +404,7 @@ def main():
             method="POST",
         )).read()
         assert "photos" not in mock.folders
+        assert json.loads(op.open(f"{base}/api/sync/status?poll=1").read())['folders'] == []
         assert os.path.isdir(os.path.join(data_dir, "Sync", "Photos"))
         print("6. Folder CRUD, low-resource defaults, stats, rescan & .stignore: PASS")
 

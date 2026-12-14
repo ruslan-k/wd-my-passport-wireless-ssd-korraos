@@ -324,10 +324,18 @@ cmd_status() {
     sta_if="$(cat /run/korra-sta-iface 2>/dev/null || true)"
     [ -n "$sta_if" ] || sta_if="$(find_sta_iface "${STA_BAND:-5g}")"
     sta_ip=""
+    link=""; width=null
     sta_conn="false"
     if [ -n "$STA_SSID" ] && [ -n "$sta_if" ]; then
         sta_ip="$(get_iface_ip "$sta_if")"
-        if [ -n "$sta_ip" ] && iw dev "$sta_if" link 2>/dev/null | grep -q "^Connected to "; then
+        link=$(iw dev "$sta_if" link 2>/dev/null || true)
+        if [ -n "$sta_ip" ] && printf '%s\n' "$link" | grep -q "^Connected to "; then
+            case "$sta_if" in wlan[0-3])
+                for f in /proc/net/rtl*/"$sta_if"/chbw_info; do
+                    [ -r "$f" ] || continue
+                    case "$(cat "$f")" in *bwmode=2,*) width=80;; *bwmode=1,*) width=40;; *bwmode=0,*) width=20;; esac
+                done ;;
+            esac
             sta_conn="true"
         fi
     fi
@@ -348,7 +356,10 @@ cmd_status() {
     mdns_host="$(tr -d ' \r\n' < /etc/hostname 2>/dev/null || echo korraos)"
     [ -n "$mdns_host" ] || mdns_host="korraos"
     j_esc() { printf '%s' "$1" | tr -d '\000-\037\177' | sed 's/\\/\\\\/g; s/"/\\"/g'; }
-    printf '{"ok":true,"mode":"%s","ap_ssid":"%s","ap_band":"%s","ap_ip":"%s","ap_active":%s,"ap_auto_off":%s,"mdns_host":"%s.local","mdns_running":%s,"sta_ssid":"%s","sta_band":"%s","sta_iface":"%s","sta_ip":"%s","sta_connected":%s,"clients":%s,"interfaces":"%s"}\n' \
+    radio=$(printf '%s\n' "$link" | awk '/signal:/{sig=$2+0} /tx bitrate:/{tx=$3+0} END{printf "\"rssi\":%s,\"phy\":%s",sig?sig:"null",tx?tx:"null"}')
+    retries=$(awk '/^Tcp:/{if(!n++){for(i=1;i<=NF;i++)if($i=="RetransSegs")col=i}else if(col)print $col+0}' /proc/net/snmp)
+    printf '{%s,"width":%s,"tcp_retrans":%s,' "$radio" "$width" "${retries:-null}"
+    printf '"ok":true,"mode":"%s","ap_ssid":"%s","ap_band":"%s","ap_ip":"%s","ap_active":%s,"ap_auto_off":%s,"mdns_host":"%s.local","mdns_running":%s,"sta_ssid":"%s","sta_band":"%s","sta_iface":"%s","sta_ip":"%s","sta_connected":%s,"clients":%s,"interfaces":"%s"}\n' \
         "$(j_esc "$eff_mode")" "$(j_esc "$AP_SSID")" "$(j_esc "$AP_BAND")" "$(j_esc "$AP_IP")" \
         "$ap_act" "$ap_auto" "$(j_esc "$mdns_host")" "$mdns_run" \
         "$(j_esc "$STA_SSID")" "$(j_esc "${STA_BAND:-5g}")" "$(j_esc "$sta_if")" "$(j_esc "$sta_ip")" \

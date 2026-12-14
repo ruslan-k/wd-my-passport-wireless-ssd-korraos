@@ -8,6 +8,11 @@
  * Copyright (c) 2026 Ruslan K. (MIT License)
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <dirent.h>
+#include <sched.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -260,9 +265,13 @@ static bool idle_poweroff_valid(int m) {
     return (m == 0 || (m >= 5 && m <= 720));
 }
 
+static bool battery_profile(const korra_hw_state_t *st) {
+    return st->battery_percent >= 0 && !st->charging && !st->ac_present && !st->bat_protect_paused;
+}
+
 bool korra_idle_step(korra_hw_state_t *st, const korra_hw_ops_t *ops,
                      int elapsed_sec, const char *active_reason) {
-    if (st->charging || st->ac_present || st->bat_protect_paused || st->battery_percent < 0) {
+    if (!battery_profile(st)) {
         st->idle_seconds = 0;
         snprintf(st->idle_busy_reason, sizeof(st->idle_busy_reason), "usb_power");
         return false;
@@ -380,6 +389,83 @@ static int gpio_is_pressed(int gpio) {
 
 static int g_uart_fd = -1;
 static bool g_dry_run = false;
+
+/* Syncthing's pidfile names its monitor, not the Go worker. */
+static bool sync_profile(bool battery) {
+    static int last_pid;
+    static unsigned long long last_ticks;
+    static bool pinned;
+    if (!battery && !pinned) return false;
+    int mon = 0, worker = 0;
+    FILE *fp = fopen("/run/korra-syncthing.pid", "r");
+    if (!fp) return false;
+    if (fscanf(fp, "%d", &mon) != 1) mon = 0;
+    fclose(fp);
+    if (mon <= 1) return false;
+    char path[96];
+    DIR *d = opendir("/proc");
+    if (!d) return false;
+    struct dirent *e;
+    unsigned long long u = 0, s = 0;
+    while ((e = readdir(d))) {
+        int pid = atoi(e->d_name), ppid = 0;
+        if (pid <= 1) continue;
+        snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+        fp = fopen(path, "r");
+        if (!fp) continue;
+        int got = fscanf(fp, "%*d (syncthing) %*c %d %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu %llu", &ppid, &u, &s);
+        fclose(fp);
+        if (got == 3 && ppid == mon) { worker = pid; break; }
+    }
+    closedir(d);
+    if (!worker) return false;
+    if (last_pid != worker) pinned = false;
+    bool busy = last_pid == worker && u + s > last_ticks + (unsigned long long)sysconf(_SC_CLK_TCK);
+    last_pid = worker;
+    last_ticks = u + s;
+    if (battery || pinned) {
+        snprintf(path, sizeof(path), "/proc/%d/task", worker);
+        d = opendir(path);
+        if (!d) return busy;
+        cpu_set_t mask;
+        CPU_ZERO(&mask); CPU_SET(0, &mask);
+        if (!battery) CPU_SET(1, &mask);
+        bool retry = false;
+        while ((e = readdir(d))) {
+            int tid = atoi(e->d_name);
+            if (tid > 1 && sched_setaffinity(tid, sizeof(mask), &mask) && errno != ESRCH) retry = true;
+        }
+        closedir(d);
+        pinned = battery || retry;
+    }
+    return busy;
+}
+
+static bool apply_profile(const korra_hw_state_t *st) {
+    if (g_dry_run || st->battery_percent < 0) return false;
+    bool battery = battery_profile(st);
+    const char *flag = "/run/korra-on-battery";
+    if (battery != (access(flag, F_OK) == 0)) {
+        if (battery) {
+            int fd = open(flag, O_CREAT | O_WRONLY | O_NOFOLLOW, 0644);
+            if (fd >= 0) close(fd);
+        } else unlink(flag);
+    }
+    const char *pause = "/run/korra-pause-low";
+    if (battery && st->battery_percent <= 20 && access("/config/korraos/pause-low", F_OK) == 0) {
+        int fd = open(pause, O_CREAT | O_WRONLY | O_NOFOLLOW, 0644);
+        if (fd >= 0) close(fd);
+    } else if (!access(pause, F_OK)) unlink(pause);
+    const char *rate = "/sys/devices/system/cpu/cpufreq/ondemand/sampling_rate";
+    FILE *f = fopen(rate, "r");
+    if (f) {
+        int cur, want = battery ? 150000 : 50000;
+        bool change = fscanf(f, "%d", &cur) == 1 && cur != want && (cur == 50000 || cur == 150000);
+        fclose(f);
+        if (change && (f = fopen(rate, "w"))) { fprintf(f, "%d\n", want); fclose(f); }
+    }
+    return sync_profile(battery);
+}
 
 static int uart_send_bytes(void *ctx, const uint8_t *buf, size_t len) {
     int fd = *(int *)ctx;
@@ -681,7 +767,7 @@ static void detect_system_activity(char *reason, size_t rsz) {
     if (query_unix_sock("/run/korra-slskd.sock", "transfers\n", qbuf, sizeof(qbuf)) > 0) {
         if (strstr(qbuf, "\"state\":\"active\"") != NULL ||
             strstr(qbuf, "\"state\":\"connecting\"") != NULL ||
-            strstr(qbuf, "\"state\":\"queued\"") != NULL) {
+            (strstr(qbuf, "\"state\":\"queued\"") != NULL && access("/run/korra-pause-low", F_OK))) {
             snprintf(reason, rsz, "soulseek");
             return;
         }
@@ -1016,6 +1102,11 @@ int main(int argc, char **argv) {
             }
         }
         if (init_probe_step >= 5) {
+            static int prev_profile = -1;
+            if (st.battery_percent >= 0 && prev_profile != (int)battery_profile(&st)) {
+                prev_profile = battery_profile(&st);
+                apply_profile(&st);
+            }
             if (now - last_mcu_poll >= 60) {
                 last_mcu_poll = now;
                 if (g_uart_fd >= 0) {
@@ -1030,6 +1121,7 @@ int main(int argc, char **argv) {
                 int elapsed = (int)(now - last_idle_check);
                 if (elapsed < 0 || elapsed > 300) elapsed = 30; /* guard against NTP cold-boot clock jump */
                 last_idle_check = now;
+                bool hashing = apply_profile(&st);
                 int prev_idle = st.idle_seconds;
                 char prev_reason[32];
                 snprintf(prev_reason, sizeof(prev_reason), "%s", st.idle_busy_reason);
@@ -1037,7 +1129,8 @@ int main(int argc, char **argv) {
                 /* Skip waking debridd/slskd/syncthing every 30s when idle poweroff is off or on USB power */
                 if (st.idle_poweroff_min > 0 && !st.charging && !st.ac_present &&
                     !st.bat_protect_paused && st.battery_percent >= 0) {
-                    detect_system_activity(reason, sizeof(reason));
+                    if (hashing) snprintf(reason, sizeof(reason), "local_scan");
+                    else detect_system_activity(reason, sizeof(reason));
                 }
                 korra_idle_step(&st, &ops, elapsed, reason);
                 sync_wifi_powersave(&st);
@@ -1049,6 +1142,9 @@ int main(int argc, char **argv) {
     }
 
     if (!g_dry_run) {
+        st.ac_present = true;
+        st.battery_percent = 0;
+        apply_profile(&st);
         gpio_btn_register(KORRA_GPIO_SD_BTN, SIGUSR2, false);
         gpio_btn_register(KORRA_GPIO_PWR_BTN, SIGUSR1, false);
     }

@@ -1300,6 +1300,60 @@ static void read_file_str(const char *path, char *out, size_t osz, const char *f
     out[n] = '\0';
 }
 
+/* Return cumulative counters: two browser samples provide rates without a daemon. */
+static void handle_resources(int fd, const char *body) {
+    char path[600], buf[1024], out[32768];
+    snprintf(path, sizeof(path), "%s/pause-low", g_cfg_dir);
+    if (body) {
+        long pause;
+        if (!json_get_int(body, "pause_low", &pause) || (pause != 0 && pause != 1)) {
+            send_json(fd, 400, "Bad Request", "{\"error\":\"invalid_pause_low\"}"); return;
+        }
+        int f = pause ? open(path, O_CREAT | O_WRONLY | O_NOFOLLOW, 0600) : unlink(path);
+        if (f < 0 && (pause || errno != ENOENT)) {
+            send_json(fd, 500, "Error", "{\"error\":\"save_failed\"}"); return;
+        }
+        if (pause) close(f);
+    }
+    bool pause = !access(path, F_OK);
+    read_file_str("/proc/uptime", buf, sizeof(buf), "0");
+    double up = atof(buf);
+    read_file_str("/sys/class/thermal/thermal_zone0/temp", buf, sizeof(buf), "0");
+    long temp = atol(buf);
+    read_file_str("/sys/block/sda/stat", buf, sizeof(buf), "");
+    unsigned long long rd = 0, wr = 0;
+    if (sscanf(buf, "%*s %*s %llu %*s %*s %*s %llu", &rd, &wr) != 2) rd = wr = 0;
+    size_t n = snprintf(out, sizeof(out), "{\"ok\":true,\"pause_low\":%s,\"battery\":%s,\"paused\":%s,"
+        "\"uptime\":%.2f,\"hz\":%ld,\"temp_mc\":%ld,\"read\":%llu,\"written\":%llu,\"processes\":[",
+        pause ? "true" : "false", access("/run/korra-on-battery", F_OK) ? "false" : "true",
+        access("/run/korra-pause-low", F_OK) ? "false" : "true", up, sysconf(_SC_CLK_TCK), temp, rd*512, wr*512);
+    DIR *dir = opendir("/proc");
+    struct dirent *e;
+    long kb = sysconf(_SC_PAGESIZE) / 1024;
+    int count = 0;
+    while (dir && n + 320 < sizeof(out) && (e = readdir(dir))) {
+        if (!isdigit((unsigned char)e->d_name[0])) continue;
+        int pid = atoi(e->d_name);
+        snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+        read_file_str(path, buf, sizeof(buf), "");
+        char *name = strchr(buf, '('), *end = strrchr(buf, ')');
+        if (!name || !end || end <= name || end-name > 17) continue;
+        *end = 0;
+        unsigned long long u, sys, start;
+        long rss;
+        if (sscanf(end+1, "%*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu %llu "
+                  "%*s %*s %*s %*s %*s %*s %llu %*s %ld", &u, &sys, &start, &rss) != 4 || rss <= 0) continue;
+        char esc[112];
+        for (char *p = name+1; *p; ++p) if (!isprint((unsigned char)*p)) *p = '?';
+        json_escape(name+1, esc, sizeof(esc));
+        n += snprintf(out+n, sizeof(out)-n, "%s{\"pid\":%d,\"name\":\"%s\",\"start\":%llu,\"ticks\":%llu,\"rss\":%ld}",
+                      count++ ? "," : "", pid, esc, start, u+sys, rss*kb);
+    }
+    if (dir) closedir(dir);
+    strcpy(out+n, "]}");
+    send_json(fd, 200, "OK", out);
+}
+
 static void handle_overview(int fd) {
     /* Memory */
     long mem_total = 0, mem_free = 0, mem_buf = 0, mem_cached = 0, swap_total = 0, swap_free = 0;
@@ -2442,7 +2496,7 @@ static void handle_system_backup(int fd) {
         "umask 077; stg=\"$2.dir\"; mkdir -p \"$stg\" || exit 1; "
         "trap 'rm -rf \"$stg\"' EXIT; "
         "printf 'KorraOS config backup (allowlist, secrets excluded)\\n' > \"$stg/MANIFEST.txt\"; "
-        "for f in services.conf memory.conf power.conf time.conf firewall.conf import-history.jsonl "
+        "for f in services.conf memory.conf power.conf pause-low time.conf firewall.conf import-history.jsonl "
         "tls/tls.conf ssh/ssh.conf ssh/authorized_keys books/books.conf slsk/wishlist.conf; do "
         "src=\"$1/$f\"; "
         "if [ -f \"$src\" ] && [ ! -L \"$src\" ]; then "
@@ -4631,7 +4685,7 @@ static void sb_puts(char **buf, size_t *len, size_t *cap, const char *s) {
 }
 
 static void handle_books_status(int fd) {
-    if (g_books_watch_overflow && !books_is_scanning() && time(NULL) - g_books_last_auto_scan >= 10) {
+    if (g_books_watch_overflow && access("/run/korra-on-battery", F_OK) && !books_is_scanning() && time(NULL) - g_books_last_auto_scan >= 10) {
         books_trigger_scan();
     }
     web_books_cfg_t c;
@@ -5216,7 +5270,7 @@ static void append_track_json(char **buf, size_t *len, size_t *cap, const korra_
 }
 
 static void handle_music_status(int fd) {
-    if (g_music_watch_overflow && !music_is_scanning() && time(NULL) - g_music_last_auto_scan >= 10) {
+    if (g_music_watch_overflow && access("/run/korra-on-battery", F_OK) && !music_is_scanning() && time(NULL) - g_music_last_auto_scan >= 300) {
         music_trigger_scan();
     }
     web_music_cfg_t c;
@@ -8875,6 +8929,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
 
     if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/overview") == 0) {
         handle_overview(cfd);
+    } else if (!strcmp(target, "/api/system/resources") && (!strcmp(method, "GET") || !strcmp(method, "POST"))) {
+        handle_resources(cfd, !strcmp(method, "POST") ? body : NULL);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/services") == 0) {
         handle_services(cfd);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/tls") == 0) {
@@ -9171,7 +9227,7 @@ static int open_listen_socket(int port) {
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_addr.s_addr = htonl(g_no_auth ? INADDR_LOOPBACK : INADDR_ANY);
     if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(sfd, 16) < 0) {
         close(sfd);
         return -1;
@@ -9250,7 +9306,8 @@ int main(int argc, char **argv) {
         web_books_cache_dir(bcache, sizeof(bcache));
         snprintf(bidx, sizeof(bidx), "%s/books.idx", bcache);
         if (access(bc.books_dir, R_OK) == 0 && access(bidx, R_OK) != 0) {
-            books_trigger_scan();
+            if (!access("/run/korra-on-battery", F_OK)) g_books_rescan_at = time(NULL) + 60;
+            else books_trigger_scan();
         }
         books_watch_init();
     }
@@ -9262,7 +9319,8 @@ int main(int argc, char **argv) {
         web_music_cache_dir(mcache, sizeof(mcache));
         snprintf(midx, sizeof(midx), "%s/music.idx", mcache);
         if ((access(mc.music_dir, R_OK) == 0 || access(mc.slsk_dir, R_OK) == 0) && access(midx, R_OK) != 0) {
-            music_trigger_scan();
+            if (!access("/run/korra-on-battery", F_OK)) g_music_rescan_at = time(NULL) + 60;
+            else music_trigger_scan();
         }
         music_watch_init();
     }
@@ -9273,7 +9331,9 @@ int main(int argc, char **argv) {
         reap_workers();
         if (g_music_rescan_at > 0) {
             time_t now = time(NULL);
-            if (now >= g_music_rescan_at) {
+            if (now >= g_music_rescan_at && !access("/run/korra-on-battery", F_OK)) {
+                g_music_rescan_at = now + 60;
+            } else if (now >= g_music_rescan_at) {
                 g_music_rescan_at = 0;
                 if (g_music_rewatch) music_watch_init();
                 music_trigger_scan();
@@ -9281,7 +9341,9 @@ int main(int argc, char **argv) {
         }
         if (g_books_rescan_at > 0) {
             time_t now = time(NULL);
-            if (now >= g_books_rescan_at) {
+            if (now >= g_books_rescan_at && !access("/run/korra-on-battery", F_OK)) {
+                g_books_rescan_at = now + 60;
+            } else if (now >= g_books_rescan_at) {
                 g_books_rescan_at = 0;
                 if (g_books_rewatch) books_watch_init();
                 books_trigger_scan();

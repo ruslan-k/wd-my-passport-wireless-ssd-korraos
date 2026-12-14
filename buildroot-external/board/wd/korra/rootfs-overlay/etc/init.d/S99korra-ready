@@ -1,17 +1,41 @@
 #!/bin/sh
 # Final boot hook: mark boot healthy for A/B rollback guard and log concise UART summary
 
+healthy() {
+    mountpoint -q /config && [ -w /config/korraos ] || return 1
+    [ -S /run/korra-hwd.sock ] && [ -s /run/korra-hwd.json ] || return 1
+    for name in korra-hwd korra-webd; do
+        pid=$(cat "/run/$name.pid" 2>/dev/null) || return 1
+        case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+        [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = "$name" ] || return 1
+    done
+    # No dependency on upstream Wi-Fi, optional services or the data partition.
+    for url in https://127.0.0.1 http://127.0.0.1; do
+        if curl -kfs --max-time 2 "$url/api/auth/status" | grep -q '"authenticated":false'; then return 0; fi
+    done
+    return 1
+}
+
 case "$1" in
+  check) healthy; exit $? ;;
   start)
     # Detach Slot A oldroot left over from pivot_root so stock OS stays clean
     mountpoint -q /oldroot 2>/dev/null && umount -l /oldroot 2>/dev/null || true
-    # Mark KorraOS boot as healthy so fail-safe selector keeps KorraOS on next reboot
-    if mountpoint -q /config; then
-        mkdir -p /config/korraos
-        date -u +"%Y-%m-%dT%H:%M:%SZ" > /config/korraos/boot-ok
-        rm -f /config/korraos/boot-pending
-        sync
-    fi
+    cfg=/config/korraos
+    i=0
+    until healthy; do
+        i=$((i+1))
+        if [ "$i" -ge 8 ]; then
+            echo "[korra] FAIL: config, hardware or web health; not confirming trial" >&2
+            exit 1
+        fi
+        sleep 2
+    done
+    # A failed write must not leave an empty success marker for the boot selector.
+    date -u +"%Y-%m-%dT%H:%M:%SZ" > "$cfg/boot-ok.new" &&
+        [ -s "$cfg/boot-ok.new" ] && mv -f "$cfg/boot-ok.new" "$cfg/boot-ok" || exit 1
+    rm -f "$cfg/boot-pending"
+    sync
     # Switch CPU scaling from boot 'performance' to responsive 'ondemand' (500-1100 MHz)
     # so idle stays cool/low-power while bursting immediately on CPU or I/O load.
     for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
@@ -30,6 +54,7 @@ case "$1" in
     echo "Kernel: $(uname -a)"
     free -m
     echo "Block devices:"
+    (sleep 90; /usr/sbin/korra-trim --due) </dev/null >/dev/null 2>&1 &
     lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINT 2>/dev/null || cat /proc/partitions
     echo "Network:"
     ip -br addr 2>/dev/null || ifconfig

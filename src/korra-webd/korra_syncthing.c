@@ -777,9 +777,12 @@ static bool resolve_folder_path(const char *data_root, const char *in, char *out
 /* Walk descriptors, never symlinks. Only grant access to the selected root
  * and traversal through its parents; regular files retain their mode. */
 static bool prepare_folder(const char *root, const char *path) {
-    const char *rel = path + strlen(root);
+    size_t root_len = strlen(root);
+    while (root_len > 1 && root[root_len-1] == '/') root_len--;
+    if (strlen(path) <= root_len) return false;
+    const char *rel = path + root_len;
     while (*rel == '/') rel++;
-    if (!*rel) return false;
+    if (!*rel || *rel == '.' || strstr(rel, "/.")) return false;
     char buf[512];
     snprintf(buf, sizeof(buf), "%s", rel);
     int dir = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -796,7 +799,8 @@ static bool prepare_folder(const char *root, const char *path) {
         if (geteuid() == 0 && !strcmp(root, "/mnt/data")) {
             struct stat st;
             if (fstat(dir, &st)) { ok = false; break; }
-            if (next && (st.st_mode & S_IXOTH)) continue;
+            if (next && ((st.st_gid == 200 && (st.st_mode & S_IXGRP)) ||
+                         (st.st_gid != 200 && (st.st_mode & S_IXOTH)))) continue;
             mode_t want = next ? 0010 : 02770;
             if ((st.st_gid != 200 && fchown(dir, -1, 200)) ||
                 ((st.st_mode & want) != want && fchmod(dir, (st.st_mode & 07777) | want))) {
@@ -985,6 +989,7 @@ korra_sync_resp_t korra_sync_get_status(const char *cfg_dir, const char *data_ro
     sb_append(&sb, looks_like_json(pfld_json, '{') ? pfld_json : "{}");
 
     sb_append(&sb, ",\"folder_stats\":{");
+    bool scanning = false;
     if (api_up && looks_like_json(flds_json, '[')) {
         char fids[ST_MAX_FOLDERS][65];
         int nf = extract_folder_ids(flds_json, fids, ST_MAX_FOLDERS);
@@ -999,13 +1004,25 @@ korra_sync_resp_t korra_sync_get_status(const char *cfg_dir, const char *data_ro
                 if (wrote > 0) sb_append_n(&sb, ",", 1);
                 sb_append_json_str(&sb, fids[i]);
                 sb_append_n(&sb, ":", 1);
+                char state[32];
+                if (j_get_str(fs, "state", state, sizeof(state)) && !strcmp(state, "scanning")) scanning = true;
                 sb_append(&sb, fs);
                 wrote++;
             }
             free(fs);
         }
     }
-    sb_append(&sb, "}}");
+    sb_append(&sb, "}");
+    if (scanning) {
+        char *events = NULL;
+        int code = st_http_req(c.api_key, "GET", "/rest/events?events=FolderScanProgress&limit=8&timeout=0", NULL, &events, NULL);
+        if (code == 200 && looks_like_json(events, '[')) {
+            sb_append(&sb, ",\"scan_events\":");
+            sb_append(&sb, events);
+        }
+        free(events);
+    }
+    sb_append(&sb, "}");
 
     free(sys_json); free(conn_json);
 
@@ -1213,6 +1230,10 @@ korra_sync_resp_t korra_sync_post_folder(const char *cfg_dir, const char *data_r
         sb_append_json_str(&pl, safe_path);
         sb_append(&pl, ",\"type\":");
         sb_append_json_str(&pl, ftype);
+        /* Syncthing buffers all pending files for progress, so this is opt-in. */
+        bool detail = false;
+        if (j_get_bool(body, "scan_progress", &detail) || !strcmp(action, "add"))
+            sb_appendf(&pl, ",\"scanProgressIntervalS\":%d", detail ? 10 : -1);
         bool ignore_perms = false;
         if (j_get_bool(body, "ignore_perms", &ignore_perms))
             sb_appendf(&pl, ",\"ignorePerms\":%s", ignore_perms ? "true" : "false");
@@ -1220,7 +1241,7 @@ korra_sync_resp_t korra_sync_post_folder(const char *cfg_dir, const char *data_r
             ",\"rescanIntervalS\":%d,\"fsWatcherEnabled\":%s,\"fsWatcherDelayS\":%d,"
             "\"caseSensitiveFS\":true,\"weakHashThresholdPct\":101,"
             "\"copiers\":1,\"hashers\":1,\"pullerMaxPendingKiB\":8192,"
-            "\"scanProgressIntervalS\":-1,\"minDiskFree\":{\"value\":1,\"unit\":\"%%\"},",
+            "\"minDiskFree\":{\"value\":1,\"unit\":\"%%\"},",
             rescan_s, watcher ? "true" : "false", watch_delay);
         append_folder_devices(&pl, body, my_id);
         sb_append(&pl, "}");

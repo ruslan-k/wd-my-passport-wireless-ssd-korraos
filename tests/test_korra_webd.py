@@ -154,6 +154,13 @@ def main():
         ov = json.loads(op.open(f"{base}/api/system/overview").read())
         assert ov["hardware"]["mcu_version"] == "5.19"
         assert ov["mem"]["total_kb"] > 0
+        res = json.loads(op.open(f"{base}/api/system/resources").read())
+        assert res['hz'] > 0 and res['uptime'] > 0
+        assert any(p['name'] == 'korra-webd' and p['rss'] > 0 for p in res['processes'])
+        assert not res['pause_low']
+        for value in (1, 0):
+            r = op.open(urllib.request.Request(f"{base}/api/system/resources", data=json.dumps({'pause_low': value}).encode()))
+            assert json.load(r)['pause_low'] == bool(value)
         ram_kb = ov["mem"]["total_kb"]
         bat = ov["hardware"]["battery_percent"]
         print(f"4. Overview telemetry: PASS (RAM={ram_kb} KiB, bat={bat}%)")

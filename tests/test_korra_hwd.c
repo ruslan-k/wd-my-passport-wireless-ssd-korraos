@@ -106,6 +106,14 @@ int main(void) {
     assert(st.idle_seconds == 600 && st.idle_busy_reason[0] == '\0');
     assert(korra_idle_step(&st, &ops, 30, "smb") == false);
     assert(st.idle_seconds == 0 && strcmp(st.idle_busy_reason, "smb") == 0);
+    assert(battery_profile(&st));
+    st.bat_protect_paused = true;
+    assert(!battery_profile(&st));
+    st.bat_protect_paused = false;
+    st.ac_present = true;
+    assert(!battery_profile(&st));
+    st.ac_present = false;
+    assert(korra_idle_step(&st, &ops, 60, "local_scan") == false && st.idle_seconds == 0);
     /* 8c. On battery, reaching threshold triggers idle_poweroff */
     int ev_before = m.event_count;
     assert(korra_idle_step(&st, &ops, 870, "") == false && st.idle_seconds == 870);
