@@ -2695,19 +2695,33 @@ size_t korra_music_lookup(const char *source, const char *mode, const char *quer
                     j_str_in(p, end, "band_name", bname, sizeof(bname));
                     j_str_in(p, end, "album_name", aname, sizeof(aname));
                     j_str_in(p, end, "img", img, sizeof(img));
-                    if (img[0]) {
-                        char *s3 = strstr(img, "_3.jpg");
-                        if (s3) snprintf(s3, sizeof(img) - (size_t)(s3 - img), "_16.jpg");
-                        snprintf(m.cover_url, sizeof(m.cover_url), "%s", img);
-                    }
-                    snprintf(m.artist, sizeof(m.artist), "%s", bname);
-                    snprintf(m.album_artist, sizeof(m.album_artist), "%s", bname);
-
-                    long long bid = 0, aid = 0, iid = 0;
+                    long long bid = 0, aid = 0, iid = 0, art_id = 0;
                     const char *kp;
                     if ((kp = strstr(p, "\"band_id\"")) && kp < end && (kp = strchr(kp, ':'))) bid = strtoll(kp + 1, NULL, 10);
                     if ((kp = strstr(p, "\"album_id\"")) && kp < end && (kp = strchr(kp, ':'))) aid = strtoll(kp + 1, NULL, 10);
                     if ((kp = strstr(p, "\"id\"")) && kp < end && (kp = strchr(kp, ':'))) iid = strtoll(kp + 1, NULL, 10);
+                    if ((kp = strstr(p, "\"art_id\"")) && kp < end && (kp = strchr(kp, ':'))) {
+                        const char *vp = kp + 1;
+                        while (*vp == ' ' || *vp == '\t') vp++;
+                        if (isdigit((unsigned char)*vp)) art_id = strtoll(vp, NULL, 10);
+                    }
+                    /* Bandcamp fuzzysearch often omits the required 'a' prefix in img URLs (/img/<id>_3.jpg -> 404);
+                       canonical album/track art always lives at https://f4.bcbits.com/img/a<art_id>_16.jpg */
+                    if (art_id > 0 && (!img[0] || strstr(img, "bcbits.com/img/") != NULL)) {
+                        snprintf(m.cover_url, sizeof(m.cover_url), "https://f4.bcbits.com/img/a%lld_16.jpg", art_id);
+                    } else if (img[0]) {
+                        char *s3 = strstr(img, "_3.jpg");
+                        if (s3) snprintf(s3, sizeof(img) - (size_t)(s3 - img), "_16.jpg");
+                        const char *bci = strstr(img, "bcbits.com/img/");
+                        if (bci && isdigit((unsigned char)bci[15])) {
+                            size_t pre = (size_t)(bci + 15 - img);
+                            snprintf(m.cover_url, sizeof(m.cover_url), "%.*sa%s", (int)pre, img, bci + 15);
+                        } else {
+                            snprintf(m.cover_url, sizeof(m.cover_url), "%s", img);
+                        }
+                    }
+                    snprintf(m.artist, sizeof(m.artist), "%s", bname);
+                    snprintf(m.album_artist, sizeof(m.album_artist), "%s", bname);
 
                     if (rtype[0] == 'a') {
                         snprintf(m.album, sizeof(m.album), "%s", name);

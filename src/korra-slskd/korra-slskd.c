@@ -786,11 +786,22 @@ static transfer_t *xfer_find_match(const char *user, const char *vpath, int dire
     return NULL;
 }
 
+static void peer_close(peer_conn_t *p);
+
 static peer_conn_t *peer_find_p(const char *username) {
     for (int i = 0; i < MAX_PEERS; i++) {
         if (g_peers[i].used && g_peers[i].role == ROLE_P && !g_peers[i].connecting &&
-            strcmp(g_peers[i].username, username) == 0)
+            strcmp(g_peers[i].username, username) == 0) {
+            if (g_peers[i].fd >= 0) {
+                char peek;
+                ssize_t pr = recv(g_peers[i].fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+                if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                    peer_close(&g_peers[i]);
+                    continue;
+                }
+            }
             return &g_peers[i];
+        }
     }
     return NULL;
 }
@@ -3284,11 +3295,7 @@ int main(int argc, char **argv) {
         if (g_sig_pipe[0] >= 0) { pfds[nfds].fd = g_sig_pipe[0]; pfds[nfds].events = POLLIN; map[nfds++] = -4; }
         if (g_ctrl_fd >= 0) { pfds[nfds].fd = g_ctrl_fd; pfds[nfds].events = POLLIN; map[nfds++] = -1; }
         if (g_listen_fd >= 0) { pfds[nfds].fd = g_listen_fd; pfds[nfds].events = POLLIN; map[nfds++] = -2; }
-        if (g_srv_fd >= 0) {
-            pfds[nfds].fd = g_srv_fd;
-            pfds[nfds].events = POLLIN | ((g_srv_connecting || g_srv_wpos < g_srv_wlen) ? POLLOUT : 0);
-            map[nfds++] = -3;
-        }
+        /* Poll peers before server fd so peer EOF/RST is reaped before new server search/connect messages */
         int n_peers = 0;
         for (int i = 0; i < MAX_PEERS; i++) {
             if (!g_peers[i].used || g_peers[i].fd < 0) continue;
@@ -3301,6 +3308,11 @@ int main(int argc, char **argv) {
             pfds[nfds].fd = p->fd;
             pfds[nfds].events = ev;
             map[nfds++] = i;
+        }
+        if (g_srv_fd >= 0) {
+            pfds[nfds].fd = g_srv_fd;
+            pfds[nfds].events = POLLIN | ((g_srv_connecting || g_srv_wpos < g_srv_wlen) ? POLLOUT : 0);
+            map[nfds++] = -3;
         }
 
         /* Adaptive poll timeout: 0 Hz when disabled & idle, 0.2 Hz when enabled & idle, 2 Hz when active */
