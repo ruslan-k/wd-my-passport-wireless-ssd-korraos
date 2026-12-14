@@ -6881,8 +6881,7 @@ static void handle_system_logs(int fd, const char *qs) {
     (void)query_param(qs, "format", fmt, sizeof(fmt));
 
     if (strcmp(source, "syslog") != 0 && strcmp(source, "kernel") != 0 &&
-        strcmp(source, "samba") != 0 && strcmp(source, "syncthing") != 0 &&
-        strcmp(source, "slsk") != 0 && strcmp(source, "debrid") != 0) {
+        strcmp(source, "samba") != 0) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_source\"}");
         return;
     }
@@ -6899,7 +6898,6 @@ static void handle_system_logs(int fd, const char *qs) {
 
     const char *env_log_dir = getenv("KORRA_LOG_DIR");
     const char *var_log = (env_log_dir && env_log_dir[0]) ? env_log_dir : "/var/log";
-    const char *tmp_log = (env_log_dir && env_log_dir[0]) ? env_log_dir : "/tmp";
 
     char *raw = NULL;
     size_t rlen = 0, rcap = 0;
@@ -6923,28 +6921,13 @@ static void handle_system_logs(int fd, const char *qs) {
         } else {
             syslog_read_kmsg(&raw, &rlen, &rcap, MAX_RAW);
         }
-    } else if (strcmp(source, "samba") == 0) {
+    } else {
         disp_path = "/var/log/samba-smbd.log";
         char p1[PATH_MAX], p2[PATH_MAX];
         snprintf(p1, sizeof(p1), "%.480s/samba-smbd.log", var_log);
         snprintf(p2, sizeof(p2), "%.480s/samba/log.smbd", var_log);
         syslog_read_file_tail(p1, &raw, &rlen, &rcap, 262144, MAX_RAW);
         syslog_read_file_tail(p2, &raw, &rlen, &rcap, 262144, MAX_RAW);
-    } else if (strcmp(source, "syncthing") == 0) {
-        disp_path = "/tmp/syncthing.log";
-        char p[PATH_MAX];
-        snprintf(p, sizeof(p), "%.480s/syncthing.log", tmp_log);
-        syslog_read_file_tail(p, &raw, &rlen, &rcap, 262144, MAX_RAW);
-    } else if (strcmp(source, "slsk") == 0) {
-        disp_path = "/tmp/korra-slskd.log";
-        char p[PATH_MAX];
-        snprintf(p, sizeof(p), "%.480s/korra-slskd.log", tmp_log);
-        syslog_read_file_tail(p, &raw, &rlen, &rcap, 262144, MAX_RAW);
-    } else {
-        disp_path = "/tmp/korra-debridd.log";
-        char p[PATH_MAX];
-        snprintf(p, sizeof(p), "%.480s/korra-debridd.log", tmp_log);
-        syslog_read_file_tail(p, &raw, &rlen, &rcap, 262144, MAX_RAW);
     }
 
     const char *ring[1000];
