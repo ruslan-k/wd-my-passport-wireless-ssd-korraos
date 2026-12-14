@@ -4983,16 +4983,49 @@
           : (state === 'idle' ? 100 : 0);
         const typeLbl = f.type === 'receiveonly' ? tr('Receive Only', 'Только приём')
           : (f.type === 'sendonly' ? tr('Send Only', 'Только отправка') : tr('Send & Receive', 'Двусторонняя'));
-        const sharedNames = (f.devices || []).filter((d) => d.deviceID !== myId).map((d) => {
-          const dev = remoteDevs.find((x) => x.deviceID === d.deviceID);
-          return (dev && dev.name) || d.deviceID.slice(0, 7);
+        const sharedIds = (f.devices || []).filter((d) => d.deviceID !== myId).map((d) => d.deviceID);
+        const sharedOnline = sharedIds.filter((id) => conns[id] && conns[id].connected).length;
+        const sharedNames = sharedIds.map((id) => {
+          const dev = remoteDevs.find((x) => x.deviceID === id);
+          return (dev && dev.name) || id.slice(0, 7);
         });
         const row = document.createElement('div'); row.className = 'sync-item';
         const main = document.createElement('div'); main.className = 'sync-item-main';
         const roDiff = (f.type === 'receiveonly') ? (fs.receiveOnlyTotalItems || 0) : 0;
-        const stateLabel = state === 'idle' ? (roDiff > 0 ? tr('Local Additions', 'Локальные отличия') : tr('Up to Date', 'Синхронизировано'))
-          : (state === 'syncing' ? `${tr('Syncing', 'Синхронизация')} ${pct}%` : state);
-        const effCls = (state === 'idle' && roDiff > 0) ? 'warn' : stateCls;
+        const needItems = Number(fs.needTotalItems || fs.needFiles || 0);
+        const needBytes = Number(fs.needBytes || 0);
+        const pullErrs = Number(fs.pullErrors || fs.errors || 0);
+        const outOfSync = needItems > 0 || needBytes > 0;
+        let stateLabel = state;
+        let effCls = stateCls;
+        if (state === 'paused') {
+          stateLabel = tr('Paused', 'На паузе');
+          effCls = 'warn';
+        } else if (state === 'syncing') {
+          stateLabel = `${tr('Syncing', 'Синхронизация')} ${pct}%`;
+        } else if (state === 'idle') {
+          if (outOfSync) {
+            if (sharedIds.length > 0 && sharedOnline === 0) {
+              stateLabel = tr(`Out of Sync (${pct}% · peer offline)`, `Не синхронизировано (${pct}% · пир офлайн)`);
+              effCls = 'warn';
+            } else if (pullErrs > 0) {
+              stateLabel = tr(`Failed Items (${pullErrs})`, `Ошибки синхр. (${pullErrs})`);
+              effCls = 'err';
+            } else {
+              stateLabel = tr(`Out of Sync (${pct}%)`, `Не синхронизировано (${pct}%)`);
+              effCls = 'warn';
+            }
+          } else if (pullErrs > 0) {
+            stateLabel = tr(`Failed Items (${pullErrs})`, `Ошибки синхр. (${pullErrs})`);
+            effCls = 'err';
+          } else if (roDiff > 0) {
+            stateLabel = tr('Local Additions', 'Локальные отличия');
+            effCls = 'warn';
+          } else {
+            stateLabel = tr('Up to Date', 'Синхронизировано');
+            effCls = 'ok';
+          }
+        }
         main.innerHTML = `<div class="sync-item-title">${escHtml(f.label || f.id)} <span class="sync-badge ${effCls}">${escHtml(stateLabel)}</span> <span class="sync-badge">${escHtml(typeLbl)}</span>`
           + (roDiff > 0 ? ` <span class="sync-badge warn">${tr('Diff', 'Отличий')}: ${roDiff}</span>` : '')
           + `</div>`
