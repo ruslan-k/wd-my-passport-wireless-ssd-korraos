@@ -36,7 +36,8 @@
       sync_dev_auto: 'Auto-accept folders shared by this device', btn_cancel: 'Cancel',
       nav_network: 'Network', nav_import: 'SD / USB Import', nav_slsk: 'Soulseek', nav_debrid: 'Debrid', nav_music: 'Music', nav_audiobooks: 'Audiobooks', nav_books: 'Books & OPDS', nav_system: 'System',
       ab_nothing: 'Select an audiobook folder to play', ab_repeat_one: 'Repeat track', ab_btn_back: '← All Audiobooks', ab_btn_play: '▶ Play', ab_btn_resume: '▶ Resume', ab_btn_restart: '↺ From Start', ab_col_track: 'Track / Chapter',
-      sys_tab_general: 'Power & Time', sys_tab_memory: 'Memory & ZRAM', sys_tab_services: 'SSH, SMB & WebDAV', sys_tab_security: 'Security & TLS', sys_tab_ota: 'Backup & OTA',
+      sys_tab_general: 'Power & Time', sys_tab_memory: 'Memory & ZRAM', sys_tab_services: 'SSH, SMB & WebDAV', sys_tab_security: 'Security & TLS', sys_tab_ota: 'Backup & OTA', sys_tab_logs: 'Logs',
+      sys_logs_title: 'System & Kernel Logs', sys_logs_src_syslog: 'System Log (/var/log/messages)', sys_logs_src_kernel: 'Kernel (dmesg)', sys_logs_noise: 'Hide DVFS/I2C noise', sys_logs_auto: 'Auto (5s)', sys_logs_dl: 'Download',
       theme_toggle: 'Theme', card_cpu: 'CPU & Load', card_ram: 'Memory (RAM)',
       card_storage: 'SSD Storage', card_power: 'Battery & Thermal', card_zram: 'ZRAM & Swap',
       card_net: 'Network I/O', btn_up: 'Up', btn_mkdir: 'New Folder', btn_upload: 'Upload', fm_show_hidden: 'Hidden', btn_cut: 'Cut', btn_copy: 'Copy', btn_paste: 'Paste', btn_rename: 'Rename', btn_info: 'Info', btn_download: 'Download', btn_delete: 'Delete', btn_open_tab: 'Open',
@@ -184,7 +185,8 @@
       sync_dev_auto: 'Автоматически принимать папки от этого устройства', btn_cancel: 'Отмена',
       nav_network: 'Сеть', nav_import: 'Импорт SD / USB', nav_slsk: 'Soulseek', nav_debrid: 'Debrid', nav_music: 'Музыка', nav_audiobooks: 'Аудиокниги', nav_books: 'Книги и OPDS', nav_system: 'Система',
       ab_nothing: 'Выберите папку аудиокниги для воспроизведения', ab_repeat_one: 'Повтор трека', ab_btn_back: '← Все аудиокниги', ab_btn_play: '▶ Слушать', ab_btn_resume: '▶ Продолжить', ab_btn_restart: '↺ Сначала', ab_col_track: 'Трек / Глава',
-      sys_tab_general: 'Питание и время', sys_tab_memory: 'Память и ZRAM', sys_tab_services: 'SSH, SMB и WebDAV', sys_tab_security: 'Безопасность и TLS', sys_tab_ota: 'Бэкап и OTA',
+      sys_tab_general: 'Питание и время', sys_tab_memory: 'Память и ZRAM', sys_tab_services: 'SSH, SMB и WebDAV', sys_tab_security: 'Безопасность и TLS', sys_tab_ota: 'Бэкап и OTA', sys_tab_logs: 'Логи',
+      sys_logs_title: 'Системные логи и ядро', sys_logs_src_syslog: 'Системный лог (/var/log/messages)', sys_logs_src_kernel: 'Ядро (dmesg)', sys_logs_noise: 'Скрыть шум DVFS/I2C', sys_logs_auto: 'Авто (5с)', sys_logs_dl: 'Скачать',
       theme_toggle: 'Тема', card_cpu: 'Процессор и нагрузка', card_ram: 'Оперативная память',
       card_storage: 'SSD Накопитель', card_power: 'Батарея и температура', card_zram: 'ZRAM и Swap',
       card_net: 'Сетевой трафик', btn_up: 'Наверх', btn_mkdir: 'Новая папка', btn_upload: 'Загрузить', fm_show_hidden: 'Скрытые', btn_cut: 'Вырезать', btn_copy: 'Копировать', btn_paste: 'Вставить', btn_rename: 'Переименовать', btn_info: 'Инфо', btn_download: 'Скачать', btn_delete: 'Удалить', btn_open_tab: 'Открыть',
@@ -1199,6 +1201,9 @@
         else if (k === 'memory') refreshMemory();
         else if (k === 'services') { refreshSsh(); refreshSmb(); refreshWebdav(); }
         else if (k === 'security') { refreshTls(); refreshFirewall(); refreshAppPasswords(); }
+        else if (k === 'logs') { refreshSystemLogs(true); if ($('sys-logs-auto') && $('sys-logs-auto').checked) startSysLogsAuto(); }
+      } else {
+        stopSysLogsAuto();
       }
     };
   });
@@ -4244,6 +4249,7 @@
         else if (k === 'memory') refreshMemory();
         else if (k === 'services') { refreshSsh(); refreshSmb(); refreshWebdav(); }
         else if (k === 'security') { refreshTls(); refreshFirewall(); refreshAppPasswords(); }
+        else if (k === 'logs') refreshSystemLogs(false);
       }
     }
   };
@@ -4486,6 +4492,94 @@
     };
   });
 
+  let sysLogsTimer = null;
+  let sysLogsDebounce = null;
+  function stopSysLogsAuto() {
+    if (sysLogsTimer) { clearInterval(sysLogsTimer); sysLogsTimer = null; }
+  }
+  function startSysLogsAuto() {
+    stopSysLogsAuto();
+    sysLogsTimer = setInterval(() => {
+      if (document.hidden) return;
+      if ($('tab-system') && $('tab-system').classList.contains('active') &&
+          $('sys-pane-logs') && $('sys-pane-logs').classList.contains('active')) {
+        refreshSystemLogs(false);
+      } else {
+        stopSysLogsAuto();
+      }
+    }, 5000);
+  }
+  function buildSysLogsQuery(asDownload) {
+    const src = ($('sys-logs-src') && $('sys-logs-src').value) || 'syslog';
+    const lines = ($('sys-logs-lines') && $('sys-logs-lines').value) || '200';
+    const q = ($('sys-logs-q') && $('sys-logs-q').value.trim()) || '';
+    const isKern = (src === 'syslog' || src === 'kernel');
+    const hideNoise = isKern && $('sys-logs-noise') ? ($('sys-logs-noise').checked ? '1' : '0') : '0';
+    let qs = `source=${encodeURIComponent(src)}&lines=${encodeURIComponent(lines)}&hide_noise=${hideNoise}`;
+    if (q) qs += `&q=${encodeURIComponent(q)}`;
+    if (asDownload) qs += '&format=text';
+    return qs;
+  }
+  function updateSysLogsControls() {
+    const src = ($('sys-logs-src') && $('sys-logs-src').value) || 'syslog';
+    const wrap = $('sys-logs-noise-wrap');
+    if (wrap) wrap.classList.toggle('hidden', src !== 'syslog' && src !== 'kernel');
+    const dl = $('btn-sys-logs-dl');
+    if (dl) dl.href = `/api/system/logs?${buildSysLogsQuery(true)}`;
+  }
+  async function refreshSystemLogs(forceBottom) {
+    const pre = $('sys-logs-pre');
+    if (!pre) return;
+    updateSysLogsControls();
+    const nearBottom = forceBottom || (pre.scrollHeight - pre.scrollTop - pre.clientHeight < 48);
+    const res = await api(`/api/system/logs?${buildSysLogsQuery(false)}`);
+    if (!res || !res.ok) {
+      pre.textContent = tr('Failed to load logs.', 'Не удалось загрузить логи.');
+      return;
+    }
+    const meta = $('sys-logs-meta');
+    if (meta) {
+      let m = `${res.path || res.source} · ${res.returned || 0} ${tr('lines', 'строк')}`;
+      if (res.filtered_noise > 0) m += ` (${res.filtered_noise} ${tr('noise hidden', 'шума скрыто')})`;
+      meta.textContent = m;
+    }
+    pre.textContent = (res.text && res.text.length) ? res.text : tr('(no matching log entries)', '(нет подходящих записей в логе)');
+    if (nearBottom) pre.scrollTop = pre.scrollHeight;
+  }
+  if ($('sys-logs-src')) $('sys-logs-src').onchange = () => refreshSystemLogs(true);
+  if ($('sys-logs-lines')) $('sys-logs-lines').onchange = () => refreshSystemLogs(true);
+  if ($('sys-logs-noise')) $('sys-logs-noise').onchange = () => refreshSystemLogs(true);
+  if ($('sys-logs-q')) {
+    $('sys-logs-q').oninput = () => {
+      updateSysLogsControls();
+      if (sysLogsDebounce) clearTimeout(sysLogsDebounce);
+      sysLogsDebounce = setTimeout(() => refreshSystemLogs(true), 260);
+    };
+    $('sys-logs-q').onkeydown = (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); refreshSystemLogs(true); }
+    };
+  }
+  if ($('sys-logs-auto')) {
+    $('sys-logs-auto').onchange = () => {
+      if ($('sys-logs-auto').checked) { refreshSystemLogs(false); startSysLogsAuto(); }
+      else stopSysLogsAuto();
+    };
+  }
+  if ($('btn-sys-logs-ref')) $('btn-sys-logs-ref').onclick = () => refreshSystemLogs(true);
+  if ($('btn-sys-logs-copy')) {
+    $('btn-sys-logs-copy').onclick = async () => {
+      const pre = $('sys-logs-pre');
+      const btn = $('btn-sys-logs-copy');
+      if (!pre || !btn) return;
+      try {
+        await navigator.clipboard.writeText(pre.textContent || '');
+        const orig = btn.textContent;
+        btn.textContent = tr('Copied', 'Скопировано');
+        setTimeout(() => { btn.textContent = orig; }, 1200);
+      } catch (_) {}
+    };
+  }
+
   document.querySelectorAll('#sys-subtabs .subtab').forEach((btn) => {
     btn.onclick = () => {
       document.querySelectorAll('#sys-subtabs .subtab').forEach((b) => b.classList.remove('active'));
@@ -4498,6 +4592,12 @@
       if (k === 'memory') refreshMemory();
       if (k === 'services') { refreshSsh(); refreshSmb(); refreshWebdav(); }
       if (k === 'security') { refreshTls(); refreshFirewall(); refreshAppPasswords(); }
+      if (k === 'logs') {
+        refreshSystemLogs(true);
+        if ($('sys-logs-auto') && $('sys-logs-auto').checked) startSysLogsAuto();
+      } else {
+        stopSysLogsAuto();
+      }
     };
   });
 

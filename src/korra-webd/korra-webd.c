@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/klog.h>
 #include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -6759,6 +6760,275 @@ static void handle_audiobooks_delete_track(int fd, const char *body) {
     send_json(fd, 200, "OK", "{\"ok\":true}");
 }
 
+/* ---- System & Kernel Logs (/api/system/logs) ---- */
+
+static bool syslog_is_dvfs_noise(const char *line) {
+    return strstr(line, "regulator-6") != NULL ||
+           strstr(line, "[I2C0] KHz =") != NULL ||
+           strstr(line, "Read from reg 0x") != NULL ||
+           strstr(line, "Update reg 0x") != NULL ||
+           strstr(line, "[clk] frequency change:") != NULL;
+}
+
+static bool syslog_raw_append(char **buf, size_t *len, size_t *cap, const char *data, size_t dlen, size_t max_total) {
+    if (dlen == 0) return true;
+    if (*len >= max_total) return false;
+    if (dlen > max_total - *len) dlen = max_total - *len;
+    if (*len + dlen + 2 > *cap) {
+        size_t nc = *cap ? *cap * 2 : 32768;
+        while (nc < *len + dlen + 2) nc *= 2;
+        if (nc > max_total + 2) nc = max_total + 2;
+        char *nb = realloc(*buf, nc);
+        if (!nb) return false;
+        *buf = nb;
+        *cap = nc;
+    }
+    memcpy(*buf + *len, data, dlen);
+    *len += dlen;
+    (*buf)[*len] = '\0';
+    return true;
+}
+
+static void syslog_read_file_tail(const char *path, char **buf, size_t *len, size_t *cap,
+                                  size_t max_file_bytes, size_t max_total) {
+    int ffd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (ffd < 0) return;
+    struct stat st;
+    if (fstat(ffd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        close(ffd);
+        return;
+    }
+    bool skipped = false;
+    size_t to_read = (size_t)st.st_size;
+    if (st.st_size > (off_t)max_file_bytes) {
+        if (lseek(ffd, st.st_size - (off_t)max_file_bytes, SEEK_SET) >= 0) {
+            to_read = max_file_bytes;
+            skipped = true;
+        }
+    }
+    char *tmp = malloc(to_read + 1);
+    if (!tmp) { close(ffd); return; }
+    size_t got = 0;
+    while (got < to_read) {
+        ssize_t n = read(ffd, tmp + got, to_read - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    close(ffd);
+    tmp[got] = '\0';
+    const char *start = tmp;
+    size_t slen = got;
+    if (skipped) {
+        const char *nl = memchr(start, '\n', slen);
+        if (nl) {
+            size_t adv = (size_t)(nl - start) + 1;
+            start += adv;
+            slen -= adv;
+        }
+    }
+    if (*len > 0 && (*buf)[*len - 1] != '\n') {
+        syslog_raw_append(buf, len, cap, "\n", 1, max_total);
+    }
+    syslog_raw_append(buf, len, cap, start, slen, max_total);
+    free(tmp);
+}
+
+static void syslog_read_kmsg(char **buf, size_t *len, size_t *cap, size_t max_total) {
+    int ksz = klogctl(10 /* SYSLOG_ACTION_SIZE_BUFFER */, NULL, 0);
+    if (ksz <= 0) ksz = 131072;
+    if (ksz > 524288) ksz = 524288;
+    char *tmp = malloc((size_t)ksz + 1);
+    if (!tmp) return;
+    int got = klogctl(3 /* SYSLOG_ACTION_READ_ALL */, tmp, ksz);
+    if (got <= 0) { free(tmp); return; }
+    tmp[got] = '\0';
+
+    /* Strip leading <N> kernel facility/level tags on each line */
+    char *out = malloc((size_t)got + 1);
+    if (!out) { free(tmp); return; }
+    size_t olen = 0;
+    const char *p = tmp;
+    const char *end = tmp + got;
+    while (p < end) {
+        if (*p == '<') {
+            const char *q = p + 1;
+            while (q < end && isdigit((unsigned char)*q) && (q - p) <= 4) q++;
+            if (q < end && *q == '>') p = q + 1;
+        }
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t clen = nl ? (size_t)(nl - p) + 1 : (size_t)(end - p);
+        memcpy(out + olen, p, clen);
+        olen += clen;
+        p += clen;
+    }
+    out[olen] = '\0';
+    syslog_raw_append(buf, len, cap, out, olen, max_total);
+    free(out);
+    free(tmp);
+}
+
+static void handle_system_logs(int fd, const char *qs) {
+    char source[32] = "syslog";
+    char lines_s[16] = "200";
+    char hide_s[16] = "";
+    char q[128] = "";
+    char fmt[16] = "json";
+
+    (void)query_param(qs, "source", source, sizeof(source));
+    (void)query_param(qs, "lines", lines_s, sizeof(lines_s));
+    (void)query_param(qs, "hide_noise", hide_s, sizeof(hide_s));
+    (void)query_param(qs, "q", q, sizeof(q));
+    (void)query_param(qs, "format", fmt, sizeof(fmt));
+
+    if (strcmp(source, "syslog") != 0 && strcmp(source, "kernel") != 0 &&
+        strcmp(source, "samba") != 0 && strcmp(source, "syncthing") != 0 &&
+        strcmp(source, "slsk") != 0 && strcmp(source, "debrid") != 0) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_source\"}");
+        return;
+    }
+
+    long want_lines = strtol(lines_s, NULL, 10);
+    if (want_lines < 10) want_lines = 10;
+    if (want_lines > 1000) want_lines = 1000;
+
+    bool is_kern_src = (strcmp(source, "syslog") == 0 || strcmp(source, "kernel") == 0);
+    bool hide_noise = is_kern_src;
+    if (hide_s[0]) {
+        hide_noise = !(strcmp(hide_s, "0") == 0 || strcasecmp(hide_s, "false") == 0);
+    }
+
+    const char *env_log_dir = getenv("KORRA_LOG_DIR");
+    const char *var_log = (env_log_dir && env_log_dir[0]) ? env_log_dir : "/var/log";
+    const char *tmp_log = (env_log_dir && env_log_dir[0]) ? env_log_dir : "/tmp";
+
+    char *raw = NULL;
+    size_t rlen = 0, rcap = 0;
+    const size_t MAX_RAW = 1024 * 1024;
+    const char *disp_path = "";
+
+    if (strcmp(source, "syslog") == 0) {
+        disp_path = "/var/log/messages";
+        const char *sfx[4] = { ".2", ".1", ".0", "" };
+        for (int i = 0; i < 4; i++) {
+            char p[PATH_MAX];
+            snprintf(p, sizeof(p), "%.480s/messages%s", var_log, sfx[i]);
+            syslog_read_file_tail(p, &raw, &rlen, &rcap, 262144, MAX_RAW);
+        }
+    } else if (strcmp(source, "kernel") == 0) {
+        disp_path = "dmesg (kernel ring buffer)";
+        if (env_log_dir && env_log_dir[0]) {
+            char p[PATH_MAX];
+            snprintf(p, sizeof(p), "%.480s/dmesg.log", var_log);
+            syslog_read_file_tail(p, &raw, &rlen, &rcap, 524288, MAX_RAW);
+        } else {
+            syslog_read_kmsg(&raw, &rlen, &rcap, MAX_RAW);
+        }
+    } else if (strcmp(source, "samba") == 0) {
+        disp_path = "/var/log/samba-smbd.log";
+        char p1[PATH_MAX], p2[PATH_MAX];
+        snprintf(p1, sizeof(p1), "%.480s/samba-smbd.log", var_log);
+        snprintf(p2, sizeof(p2), "%.480s/samba/log.smbd", var_log);
+        syslog_read_file_tail(p1, &raw, &rlen, &rcap, 262144, MAX_RAW);
+        syslog_read_file_tail(p2, &raw, &rlen, &rcap, 262144, MAX_RAW);
+    } else if (strcmp(source, "syncthing") == 0) {
+        disp_path = "/tmp/syncthing.log";
+        char p[PATH_MAX];
+        snprintf(p, sizeof(p), "%.480s/syncthing.log", tmp_log);
+        syslog_read_file_tail(p, &raw, &rlen, &rcap, 262144, MAX_RAW);
+    } else if (strcmp(source, "slsk") == 0) {
+        disp_path = "/tmp/korra-slskd.log";
+        char p[PATH_MAX];
+        snprintf(p, sizeof(p), "%.480s/korra-slskd.log", tmp_log);
+        syslog_read_file_tail(p, &raw, &rlen, &rcap, 262144, MAX_RAW);
+    } else {
+        disp_path = "/tmp/korra-debridd.log";
+        char p[PATH_MAX];
+        snprintf(p, sizeof(p), "%.480s/korra-debridd.log", tmp_log);
+        syslog_read_file_tail(p, &raw, &rlen, &rcap, 262144, MAX_RAW);
+    }
+
+    const char *ring[1000];
+    size_t total_matched = 0;
+    size_t filtered_noise = 0;
+
+    if (raw && rlen > 0) {
+        char *p = raw;
+        char *end = raw + rlen;
+        while (p < end) {
+            char *nl = memchr(p, '\n', (size_t)(end - p));
+            char *next = nl ? nl + 1 : end;
+            size_t llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
+            while (llen > 0 && p[llen - 1] == '\r') llen--;
+            p[llen] = '\0';
+            if (llen > 0) {
+                if (hide_noise && syslog_is_dvfs_noise(p)) {
+                    filtered_noise++;
+                } else if (!q[0] || strcasestr(p, q) != NULL) {
+                    ring[total_matched % (size_t)want_lines] = p;
+                    total_matched++;
+                }
+            }
+            p = next;
+        }
+    }
+
+    size_t returned = total_matched < (size_t)want_lines ? total_matched : (size_t)want_lines;
+    size_t start_idx = total_matched > (size_t)want_lines ? (total_matched - (size_t)want_lines) : 0;
+
+    if (strcmp(fmt, "text") == 0) {
+        char *txt = NULL;
+        size_t tlen = 0, tcap = 0;
+        for (size_t i = 0; i < returned; i++) {
+            const char *ln = ring[(start_idx + i) % (size_t)want_lines];
+            sb_puts(&txt, &tlen, &tcap, ln);
+            sb_append(&txt, &tlen, &tcap, "\n", 1);
+        }
+        char extra[192];
+        snprintf(extra, sizeof(extra),
+                 "Content-Disposition: attachment; filename=\"korraos-%s.log\"\r\n", source);
+        send_http(fd, 200, "OK", "text/plain; charset=utf-8", extra, txt ? txt : "", tlen);
+        free(txt);
+        free(raw);
+        return;
+    }
+
+    char *out = NULL;
+    size_t olen = 0, ocap = 0;
+    char hdr[320];
+    snprintf(hdr, sizeof(hdr),
+             "{\"ok\":true,\"source\":\"%s\",\"path\":\"%s\",\"lines_requested\":%ld,"
+             "\"returned\":%zu,\"total_matched\":%zu,\"filtered_noise\":%zu,\"text\":\"",
+             source, disp_path, want_lines, returned, total_matched, filtered_noise);
+    sb_puts(&out, &olen, &ocap, hdr);
+
+    for (size_t i = 0; i < returned; i++) {
+        const char *ln = ring[(start_idx + i) % (size_t)want_lines];
+        if (i > 0) sb_append(&out, &olen, &ocap, "\\n", 2);
+        for (const unsigned char *c = (const unsigned char *)ln; *c; c++) {
+            if (*c == '"' || *c == '\\') {
+                char esc[2] = { '\\', (char)*c };
+                if (!sb_append(&out, &olen, &ocap, esc, 2)) break;
+            } else if (*c == '\t') {
+                if (!sb_append(&out, &olen, &ocap, "\\t", 2)) break;
+            } else if (*c < 0x20 || *c == 0x7f) {
+                char u[8];
+                int un = snprintf(u, sizeof(u), "\\u%04x", (unsigned)*c);
+                if (un > 0 && !sb_append(&out, &olen, &ocap, u, (size_t)un)) break;
+            } else {
+                if (!sb_append(&out, &olen, &ocap, (const char *)c, 1)) break;
+            }
+        }
+    }
+    sb_puts(&out, &olen, &ocap, "\"}");
+    if (out) {
+        send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, out, olen);
+        free(out);
+    } else {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"oom\"}");
+    }
+    free(raw);
+}
+
 /* ---- Video Playback Progress (/api/files/video-state, stored in .korraos/video/state.conf) ---- */
 
 #define VID_MAX_STATE 256
@@ -8834,6 +9104,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_exec_json(cfd, argv, "{\"ok\":true,\"local_time\":\"\",\"utc_time\":\"\",\"tz_abbr\":\"UTC\",\"epoch\":0,\"tz_name\":\"UTC\",\"tz_posix\":\"UTC0\",\"ntp_server\":\"pool.ntp.org\",\"ntp_enabled\":true,\"last_sync_ts\":0,\"last_sync_src\":\"\"}");
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/time") == 0) {
         handle_system_time_post(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/logs") == 0) {
+        handle_system_logs(cfd, qs);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/sync/status") == 0) {
         korra_sync_resp_t sr = korra_sync_get_status(g_cfg_dir, g_data_root);
         send_json(cfd, sr.status, sr.status == 200 ? "OK" : "Error", sr.json ? sr.json : "{\"ok\":false}");

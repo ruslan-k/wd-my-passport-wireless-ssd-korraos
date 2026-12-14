@@ -26,6 +26,31 @@ def main():
     tmpd = tempfile.mkdtemp(prefix="korra_webd_test_")
     os.makedirs(os.path.join(tmpd, "data"))
     os.makedirs(os.path.join(tmpd, "cfg"))
+    log_dir = os.path.join(tmpd, "logs")
+    os.makedirs(log_dir)
+    with open(os.path.join(log_dir, "messages.1"), "w") as f:
+        f.write(
+            "Dec 14 17:00:01 korraos authpriv.info dropbear[100]: Child connection from 192.168.50.10\n"
+            "Dec 14 17:00:02 korraos kern.warn kernel: [ 10.0] [I2C0] KHz = 100, div_h = 127\n"
+        )
+    with open(os.path.join(log_dir, "messages.0"), "w") as f:
+        f.write(
+            "Dec 14 17:01:01 korraos kern.debug kernel: [ 20.0] Set regulator-6 voltage selector as 20\n"
+            "Dec 14 17:01:02 korraos daemon.info korra-net: wlan0 connected 192.168.50.53\n"
+        )
+    with open(os.path.join(log_dir, "messages"), "w") as f:
+        f.write(
+            "Dec 14 17:02:01 korraos kern.info kernel: [ 30.0]  [clk] frequency change: [ 720 > 1100]\n"
+            "Dec 14 17:02:05 korraos authpriv.notice dropbear[100]: Pubkey auth succeeded for 'root'\n"
+        )
+    with open(os.path.join(log_dir, "dmesg.log"), "w") as f:
+        f.write(
+            "[ 0.000000] Booting Linux on physical CPU 0x0\n"
+            "[ 1.234567] [I2C0] KHz = 100, div_h = 127\n"
+            "[ 2.345678] EXT4-fs (sda1): mounted filesystem\n"
+        )
+    with open(os.path.join(log_dir, "samba-smbd.log"), "w") as f:
+        f.write("smbd version 4.22.11 started.\n")
     hwd_file = os.path.join(tmpd, "hwd.json")
     with open(hwd_file, "w") as f:
         json.dump({
@@ -36,13 +61,15 @@ def main():
             "temp_c": [38, 41, 28, 29],
         }, f)
 
+    env = os.environ.copy()
+    env["KORRA_LOG_DIR"] = log_dir
     proc = subprocess.Popen([
         BIN, "--port", "18899", "--tls-port", "18943",
         "--web-root", os.path.join(REPO, "webui"),
         "--data-root", os.path.join(tmpd, "data"),
         "--cfg-dir", os.path.join(tmpd, "cfg"),
         "--hwd-state", hwd_file,
-    ])
+    ], env=env)
     try:
         time.sleep(0.4)
         cj = http.cookiejar.CookieJar()
@@ -657,6 +684,40 @@ def main():
         st_auth = json.loads(op_ok.open(f"{base}/api/auth/status").read())
         assert st_auth["authenticated"] is True and st_auth["default_password"] is False, st_auth
         print("14e. Fail-closed auth.hash (EACCES & post-init delete never revert to 'korra'): PASS")
+
+        # 14f. System & Kernel Logs API (/api/system/logs)
+        try:
+            urllib.request.urlopen(f"{base}/api/system/logs?source=syslog")
+            raise AssertionError("Expected 401 on unauth /api/system/logs")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401, e.code
+        for bad_src in ("../etc/passwd", "invalid", "shadow"):
+            try:
+                op_ok.open(f"{base}/api/system/logs?source={bad_src}")
+                raise AssertionError(f"Expected 400 on bad source {bad_src}")
+            except urllib.error.HTTPError as e:
+                assert e.code == 400, (bad_src, e.code)
+        # Syslog chronological merge (.1 -> .0 -> messages) + default DVFS noise filter
+        lg = json.loads(op_ok.open(f"{base}/api/system/logs?source=syslog&lines=50&hide_noise=1").read())
+        assert lg["ok"] is True and lg["returned"] == 3 and lg["filtered_noise"] == 3, lg
+        lines_out = lg["text"].splitlines()
+        assert "Child connection" in lines_out[0] and "wlan0 connected" in lines_out[1] and "Pubkey auth" in lines_out[2], lines_out
+        # Raw unfiltered syslog includes DVFS/I2C lines
+        lg_raw = json.loads(op_ok.open(f"{base}/api/system/logs?source=syslog&lines=50&hide_noise=0").read())
+        assert lg_raw["returned"] == 6 and lg_raw["filtered_noise"] == 0, lg_raw
+        # Case-insensitive search filter + kernel/samba sources + download format=text
+        lg_q = json.loads(op_ok.open(f"{base}/api/system/logs?source=syslog&q=DROPBEAR").read())
+        assert lg_q["returned"] == 2 and "wlan0" not in lg_q["text"], lg_q
+        lg_k = json.loads(op_ok.open(f"{base}/api/system/logs?source=kernel&hide_noise=1").read())
+        assert lg_k["returned"] == 2 and lg_k["filtered_noise"] == 1 and "EXT4-fs" in lg_k["text"], lg_k
+        lg_smb = json.loads(op_ok.open(f"{base}/api/system/logs?source=samba").read())
+        assert lg_smb["returned"] == 1 and "4.22.11" in lg_smb["text"], lg_smb
+        dl_r = op_ok.open(f"{base}/api/system/logs?source=syslog&hide_noise=1&format=text")
+        assert dl_r.status == 200
+        assert "text/plain" in (dl_r.headers.get("Content-Type") or "")
+        assert 'filename="korraos-syslog.log"' in (dl_r.headers.get("Content-Disposition") or "")
+        assert b"Pubkey auth succeeded" in dl_r.read()
+        print("14f. System & Kernel Logs API (syslog merge, DVFS noise filter, search, dmesg/samba, download): PASS")
 
         # 15. Login brute-force rate limiting (5 fails -> 429)
         cj_bf = http.cookiejar.CookieJar()

@@ -1372,6 +1372,7 @@
         <button type="button" class="subtab" data-sys-tab="services"><span data-i18n="sys_tab_services">SSH, SMB &amp; WebDAV</span></button>
         <button type="button" class="subtab" data-sys-tab="security"><span data-i18n="sys_tab_security">Security &amp; TLS</span></button>
         <button type="button" class="subtab" data-sys-tab="ota"><span data-i18n="sys_tab_ota">Backup &amp; OTA</span></button>
+        <button type="button" class="subtab" data-sys-tab="logs"><span data-i18n="sys_tab_logs">Logs</span></button>
       </div>
 
       <div id="sys-pane-general" class="subpanel active">
@@ -1587,6 +1588,38 @@
               <span id="ota-msg" class="muted"></span>
             </div>
           </form>
+        </div>
+      </div>
+
+      <div id="sys-pane-logs" class="subpanel">
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+            <div class="card-h" style="margin:0" data-i18n="sys_logs_title">System &amp; Kernel Logs</div>
+            <span id="sys-logs-meta" class="pill mono">—</span>
+          </div>
+          <div class="actions" style="flex-wrap:wrap;gap:8px;align-items:center">
+            <select id="sys-logs-src" title="Log source">
+              <option value="syslog" data-i18n="sys_logs_src_syslog">System Log (/var/log/messages)</option>
+              <option value="kernel" data-i18n="sys_logs_src_kernel">Kernel (dmesg)</option>
+              <option value="samba">Samba (smbd)</option>
+              <option value="syncthing">Syncthing</option>
+              <option value="slsk">Soulseek (korra-slskd)</option>
+              <option value="debrid">Debrid (korra-debridd)</option>
+            </select>
+            <select id="sys-logs-lines" title="Lines">
+              <option value="100">100</option>
+              <option value="200" selected>200</option>
+              <option value="500">500</option>
+              <option value="1000">1000</option>
+            </select>
+            <input id="sys-logs-q" type="text" placeholder="Filter text..." style="flex:1;min-width:150px">
+            <label id="sys-logs-noise-wrap" class="row" style="font-size:12.5px"><input id="sys-logs-noise" type="checkbox" checked> <span data-i18n="sys_logs_noise">Hide DVFS/I2C noise</span></label>
+            <label class="row" style="font-size:12.5px"><input id="sys-logs-auto" type="checkbox"> <span data-i18n="sys_logs_auto">Auto (5s)</span></label>
+            <button id="btn-sys-logs-ref" type="button" class="btn sm primary" data-i18n="btn_refresh">Refresh</button>
+            <button id="btn-sys-logs-copy" type="button" class="btn sm ghost" data-i18n="btn_copy">Copy</button>
+            <a id="btn-sys-logs-dl" href="/api/system/logs?source=syslog&amp;lines=500&amp;format=text" class="btn sm ghost" data-i18n="sys_logs_dl">Download</a>
+          </div>
+          <pre id="sys-logs-pre" class="sync-log-box" style="max-height:64vh">—</pre>
         </div>
       </div>
     </section>

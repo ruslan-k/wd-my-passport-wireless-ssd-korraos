@@ -14,9 +14,9 @@ fi
 rm -f "${TARGET_DIR}/etc/init.d/S80dnsmasq" "${TARGET_DIR}/etc/init.d/S91smb" "${TARGET_DIR}/etc/init.d/S50dropbear" "${TARGET_DIR}/etc/init.d/S35iptables" "${TARGET_DIR}/etc/iptables.conf"
 chmod +x "${TARGET_DIR}"/etc/init.d/S* "${TARGET_DIR}"/usr/sbin/korra-* 2>/dev/null || true
 
-# Limit syslogd ring buffer / file rotation to prevent RAM/flash growth
+# Limit syslogd ring buffer / file rotation and skip kern.debug PMIC spam to preserve daemon history in RAM
 if [ -f "${TARGET_DIR}/etc/init.d/S01syslogd" ]; then
-    sed -i 's/SYSLOGD_ARGS=.*/SYSLOGD_ARGS="-s 256 -b 2"/' "${TARGET_DIR}/etc/init.d/S01syslogd" || true
+    sed -i 's/SYSLOGD_ARGS=.*/SYSLOGD_ARGS="-s 256 -b 2 -l 7"/' "${TARGET_DIR}/etc/init.d/S01syslogd" || true
 fi
 
 # Minify and pre-compress static Web UI assets at gzip -9 so korra-webd caches them in RAM with zero runtime deflate CPU
