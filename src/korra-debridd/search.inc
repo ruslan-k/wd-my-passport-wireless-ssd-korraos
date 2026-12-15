@@ -170,7 +170,7 @@ static bool sr_item(const char *b, const char *e, const search_indexer_t *ix, sr
             const char *np = memmem(t, tl, "name=", 5); const char *vp = memmem(t, tl, "value=", 6);
             if (np && np + 6 < q) { char qc = np[5]; const char *ve = memchr(np + 6, qc, (size_t)(q - np - 6)); if (ve) { size_t l = (size_t)(ve - np - 6); if (l >= sizeof(nm)) l = sizeof(nm)-1; memcpy(nm, np+6, l); nm[l]=0; } }
             if (vp && vp + 7 < q) { char qc = vp[6]; const char *ve = memchr(vp + 7, qc, (size_t)(q - vp - 7)); if (ve) { size_t l = (size_t)(ve - vp - 7); if (l >= sizeof(vl)) l = sizeof(vl)-1; memcpy(vl, vp+7, l); vl[l]=0; } }
-            if (!strncasecmp(nm, "infoHash", 8) || !strncasecmp(nm, "infohash", 8)) { char lw[64]; size_t ll=0; for (const char *a=vl; *a && ll<63; a++) lw[ll++]=(char)tolower((unsigned char)*a); lw[ll]=0; if (strlen(lw)==40 || strlen(lw)==32) snprintf(r->ih, sizeof(r->ih), "%s", lw); }
+            if (!strncasecmp(nm, "infoHash", 8) || !strncasecmp(nm, "infohash", 8)) { char lw[64]; size_t ll=0; for (const char *a=vl; *a && ll<63; a++) lw[ll++]=(char)tolower((unsigned char)*a); lw[ll]=0; if (strlen(lw)==40 || strlen(lw)==32) snprintf(r->ih, sizeof(r->ih), "%.47s", lw); }
             if (!strcasecmp(nm, "seeders")) r->seeds = atoll(vl);
             else if (!strcasecmp(nm, "peers")) r->peers = atoll(vl);
             else if (!strcasecmp(nm, "infohash")) { char lw[64]; snprintf(lw, sizeof(lw), "%.63s", vl); for (char *h = lw; *h; h++) *h = (char)tolower((unsigned char)*h); if (strlen(lw) == 32 || sr_hex(lw)) snprintf(r->ih, sizeof(r->ih), "%.47s", lw); }
@@ -234,7 +234,7 @@ static bool sr_apibay(const char *body, size_t bl, const search_indexer_t *ix, s
         }
         /* Apibay represents an empty search as one row with an all-zero info_hash. */
         if (clean && nm[0] && sr_hex(ih) && strspn(ih, "0") < 40 && sz >= 0 && strlen(nm) < 500) {
-            sr_result_t *r = &out[n++]; memset(r,0,sizeof(*r)); snprintf(r->title,sizeof(r->title),"%s",nm); snprintf(r->ih,sizeof(r->ih),"%s",ih);
+            sr_result_t *r = &out[n++]; memset(r,0,sizeof(*r)); snprintf(r->title,sizeof(r->title),"%s",nm); snprintf(r->ih,sizeof(r->ih),"%.47s",ih);
             r->size=sz; r->seeds=(int)sd; r->peers=(int)(sd+lc); snprintf(r->protocol,sizeof(r->protocol),"torrent"); r->idx=0;
             snprintf(r->idx_id,sizeof(r->idx_id),"%.47s",ix->id); snprintf(r->idx_name,sizeof(r->idx_name),"%.95s",ix->name);
             /* Apibay uses TPB codes, not Newznab codes. */
