@@ -8873,7 +8873,7 @@
       empty.style.cssText = 'grid-column:1/-1;text-align:center;padding:26px 18px';
       empty.innerHTML = `<div style="font-size:30px;margin-bottom:8px">🧭</div>` +
         `<div style="font-weight:700;font-size:15px;margin-bottom:6px">${tr('LastbookData Pack Not Found', 'Пак LastbookData не найден')}</div>` +
-        `<p class="muted" style="max-width:540px;margin:0 auto 14px">${tr('Download Lastbook Small (7.7 GB), Medium (67.5 GB) or All (388 GB) in Packs & Downloads — KorraOS automatically unzips it and indexes search.sqlite with native SQLite FTS5.', 'Скачайте Lastbook Small (7.7 GB), Medium (67.5 GB) или All (388 GB) во вкладке «Паки и загрузки» — KorraOS автоматически распакует архив и подключит полнотекстовый поиск SQLite FTS5.')}</p>`;
+        `<p class="muted" style="max-width:540px;margin:0 auto 14px">${tr('Download Lastbook All (Complete Library, 388 GB) in Packs & Downloads — KorraOS automatically unzips it and indexes search.sqlite with native SQLite FTS5.', 'Скачайте Lastbook All (Complete Library, 388 GB) во вкладке «Паки и загрузки» — KorraOS автоматически распакует архив и подключит полнотекстовый поиск SQLite FTS5.')}</p>`;
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'btn primary sm';

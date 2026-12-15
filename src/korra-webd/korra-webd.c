@@ -9828,20 +9828,6 @@ static const knowledge_pack_def_t g_knowledge_catalog[] = {
         "https://download.kiwix.org/zim/other/archlinux_en_all_maxi_2026-10.zim"
     },
     {
-        "lastbook-small", "lastbook", "lastbook",
-        "Lastbook Small (Survival Essentials + FTS5)",
-        "314 records: essential first aid, water, food, shelter & repair manuals + SQLite FTS5 search.",
-        "en", "Lastbook-Small-20261113.zip", 7691528852ULL,
-        "https://downloads.lastbook.org/Lastbook-Small-20261113.zip"
-    },
-    {
-        "lastbook-medium", "lastbook", "lastbook",
-        "Lastbook Medium (How-To Videos + All Manuals)",
-        "9,696 records: Small + core how-to videos, all PDF manuals, Wikibooks & California map.",
-        "en", "Lastbook-Medium.zip", 67492034038ULL,
-        "https://downloads.lastbook.org/Lastbook-Medium.zip"
-    },
-    {
         "lastbook-all", "lastbook", "lastbook",
         "Lastbook All (Complete Library)",
         "12,864 records: every video, PDF manual, encyclopedia & Wikipedia + US maps.",

@@ -482,7 +482,8 @@ def main():
         assert st == 200
         pd = json.loads(raw)
         pack_ids = {p["id"] for p in pd["packs"]}
-        assert "protomaps-world" in pack_ids and "wiki-ru-maxi" in pack_ids and "lastbook-small" in pack_ids
+        assert "protomaps-world" in pack_ids and "wiki-ru-maxi" in pack_ids and "lastbook-all" in pack_ids
+        assert "wiki-ru-nopic" not in pack_ids and "lastbook-small" not in pack_ids and "lastbook-medium" not in pack_ids
         world_p = [p for p in pd["packs"] if p["id"] == "protomaps-world"][0]
         assert world_p["installed"] is True
 
