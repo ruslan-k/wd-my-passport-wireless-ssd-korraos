@@ -25,6 +25,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -87,6 +88,12 @@ typedef struct {
     gnutls_session_t tls;
 #endif
 } client_conn_t;
+
+/* Readiness-driven keep-alive pool: idle/preconnected sockets never block the single-threaded loop */
+#define CONN_POOL_MAX     32
+#define CONN_HANDSHAKE_MS 10000
+#define CONN_IDLE_MS      20000
+#define CONN_MAX_REQS     1000
 
 static volatile sig_atomic_t g_running = 1;
 static int  g_sigchld_pipe[2]      = { -1, -1 };
@@ -382,7 +389,7 @@ static void send_http(int fd, int code, const char *status, const char *ctype,
     const char *csp = has_csp ? ""
         : "Content-Security-Policy: default-src 'self'; script-src 'self'; worker-src 'self' blob:; child-src 'self' blob:; frame-src 'self'; connect-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'\r\n";
     const char *conn_hdr = use_ka
-        ? "Connection: keep-alive\r\nKeep-Alive: timeout=2, max=64\r\n"
+        ? "Connection: keep-alive\r\nKeep-Alive: timeout=20, max=1000\r\n"
         : "Connection: close\r\n";
     const char *gz_hdr = did_dyn_gz
         ? ((extra_hdr && strcasestr(extra_hdr, "Vary:") != NULL)
@@ -11436,7 +11443,7 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     if (body_ok && strcmp(proto, "HTTP/1.1") == 0 &&
         !header_contains_ci(hdrs, "Connection", "close") &&
         body_init_len <= (size_t)content_len &&
-        g_client_conn.req_count < 63) {
+        g_client_conn.req_count < CONN_MAX_REQS) {
         g_client_conn.allow_keep_alive = true;
     }
 
@@ -11847,29 +11854,133 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     }
 }
 
-static void serve_conn_loop(int cfd, uint32_t peer_ip, int http_sfd, int tls_sfd) {
-    int one = 1;
-    (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    for (int req = 0; req < 64 && g_running; req++) {
-        g_client_conn.req_count = req;
-        handle_client(cfd, peer_ip);
-        if (!g_client_conn.keep_alive || g_client_conn.handed_off || !g_running) break;
+typedef struct {
+    int      fd;
+    bool     is_tls;
+    bool     ready;        /* TLS handshake done (always true for plain HTTP) */
+    uint32_t peer_ip;
+    int      req_count;
+    int64_t  deadline_ms;  /* close if no data arrives before this */
+    int64_t  last_ms;      /* LRU eviction order */
 #ifdef KORRA_TLS
-        if (g_client_conn.is_tls && g_client_conn.tls && gnutls_record_check_pending(g_client_conn.tls) > 0) {
-            continue;
-        }
+    gnutls_session_t tls;
 #endif
-        /* Wait briefly (300ms) for a burst follow-up request, yielding immediately if another client connects */
-        struct pollfd kp[3];
-        int kn = 0;
-        kp[kn].fd = cfd; kp[kn].events = POLLIN; kn++;
-        int hi = -1, ti = -1;
-        if (http_sfd >= 0) { hi = kn; kp[kn].fd = http_sfd; kp[kn].events = POLLIN; kn++; }
-        if (tls_sfd >= 0)  { ti = kn; kp[kn].fd = tls_sfd;  kp[kn].events = POLLIN; kn++; }
-        int krc = poll(kp, (nfds_t)kn, 300);
-        if (krc <= 0) break;
-        if ((hi >= 0 && (kp[hi].revents & POLLIN)) || (ti >= 0 && (kp[ti].revents & POLLIN))) break;
-        if (!(kp[0].revents & POLLIN) || (kp[0].revents & (POLLERR | POLLHUP | POLLNVAL))) break;
+} pooled_conn_t;
+
+static pooled_conn_t g_pool[CONN_POOL_MAX];
+static int g_pool_n = 0;
+static int g_pool_rr = 0;
+
+/* Forked workers must not keep pooled client sockets alive (would suppress FIN after parent closes them) */
+static void pool_atfork_child(void) {
+    for (int i = 0; i < g_pool_n; i++) close(g_pool[i].fd);
+    g_pool_n = 0;
+}
+
+static void pool_conn_close(pooled_conn_t *c, bool graceful) {
+#ifdef KORRA_TLS
+    if (c->is_tls && c->tls) {
+        if (c->ready && graceful) (void)gnutls_bye(c->tls, GNUTLS_SHUT_WR);
+        gnutls_deinit(c->tls);
+        c->tls = NULL;
+    }
+#endif
+    if (graceful) graceful_close_fd(c->fd);
+    else close(c->fd);
+    c->fd = -1;
+}
+
+static void pool_remove_at(int i) {
+    if (i < 0 || i >= g_pool_n) return;
+    g_pool[i] = g_pool[g_pool_n - 1];
+    g_pool_n--;
+}
+
+static void pool_add(const pooled_conn_t *c) {
+    if (g_pool_n >= CONN_POOL_MAX) {
+        int lru = 0;
+        for (int i = 1; i < g_pool_n; i++)
+            if (g_pool[i].last_ms < g_pool[lru].last_ms) lru = i;
+        pooled_conn_t old = g_pool[lru];
+        pool_remove_at(lru);
+        pool_conn_close(&old, false);
+    }
+    g_pool[g_pool_n++] = *c;
+}
+
+#ifdef KORRA_TLS
+static bool fd_readable_now(int fd) {
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+    return poll(&p, 1, 0) > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR));
+}
+#endif
+
+/* Serve one connection that has data ready; re-pool it if keep-alive survives */
+static void pool_serve(pooled_conn_t c) {
+#ifdef KORRA_TLS
+    if (c.is_tls && !c.ready) {
+        gnutls_handshake_set_timeout(c.tls, CONN_HANDSHAKE_MS);
+        int64_t hs_deadline = mono_now_ms() + CONN_HANDSHAKE_MS;
+        int hrc;
+        do {
+            hrc = gnutls_handshake(c.tls);
+        } while (hrc < 0 && gnutls_error_is_fatal(hrc) == 0 && mono_now_ms() < hs_deadline);
+        if (hrc != GNUTLS_E_SUCCESS) {
+            pool_conn_close(&c, false);
+            return;
+        }
+        c.ready = true;
+        if (gnutls_record_check_pending(c.tls) == 0 && !fd_readable_now(c.fd)) {
+            /* Preconnected socket: park it until the browser actually sends a request */
+            c.last_ms = mono_now_ms();
+            c.deadline_ms = c.last_ms + CONN_IDLE_MS;
+            pool_add(&c);
+            return;
+        }
+    }
+#endif
+    int one = 1;
+    (void)setsockopt(c.fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    for (;;) {
+        memset(&g_client_conn, 0, sizeof(g_client_conn));
+        g_client_conn.fd = c.fd;
+        g_client_conn.is_tls = c.is_tls;
+#ifdef KORRA_TLS
+        g_client_conn.tls = c.tls;
+#endif
+        g_client_conn.req_count = c.req_count;
+        handle_client(c.fd, c.peer_ip);
+        c.req_count++;
+        bool handed = g_client_conn.handed_off;
+        bool ka = g_client_conn.keep_alive && !handed && g_running;
+        g_client_conn.fd = -1;
+        g_client_conn.is_tls = false;
+        if (!ka) {
+            if (handed) {
+#ifdef KORRA_TLS
+                if (c.is_tls && c.tls) { gnutls_deinit(c.tls); c.tls = NULL; }
+#endif
+                close(c.fd);
+            } else {
+                pool_conn_close(&c, true);
+            }
+            return;
+        }
+#ifdef KORRA_TLS
+        if (c.is_tls && gnutls_record_check_pending(c.tls) > 0) continue;
+#endif
+        break;
+    }
+    c.last_ms = mono_now_ms();
+    c.deadline_ms = c.last_ms + CONN_IDLE_MS;
+    pool_add(&c);
+}
+
+static void pool_close_all(void) {
+    while (g_pool_n > 0) {
+        pooled_conn_t c = g_pool[g_pool_n - 1];
+        g_pool_n--;
+        pool_conn_close(&c, false);
     }
 }
 
@@ -11915,6 +12026,7 @@ int main(int argc, char **argv) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
+    (void)pthread_atfork(NULL, NULL, pool_atfork_child);
     /* Self-pipe SIGCHLD wakeup allows poll(..., -1) with 0 Hz idle wakeups while keeping waitpid() intact */
     if (pipe2(g_sigchld_pipe, O_NONBLOCK | O_CLOEXEC) == 0) {
         struct sigaction sc;
@@ -12005,7 +12117,7 @@ int main(int argc, char **argv) {
                 books_trigger_scan();
             }
         }
-        struct pollfd pfds[5];
+        struct pollfd pfds[5 + CONN_POOL_MAX];
         int nfds = 0;
         pfds[nfds].fd = http_sfd;
         pfds[nfds].events = POLLIN;
@@ -12048,10 +12160,62 @@ int main(int argc, char **argv) {
             int dms = (rem <= 0) ? 50 : (int)(rem * 1000);
             if (poll_ms < 0 || dms < poll_ms) poll_ms = dms;
         }
+        /* Pooled client connections (keep-alive idle, preconnected, awaiting TLS ClientHello) */
+        int pool_base = nfds, pool_cnt = g_pool_n;
+        {
+            int64_t now_ms = mono_now_ms();
+            for (int i = 0; i < pool_cnt; i++) {
+                pfds[nfds].fd = g_pool[i].fd;
+                pfds[nfds].events = POLLIN;
+                pfds[nfds].revents = 0;
+                nfds++;
+                int64_t dms = g_pool[i].deadline_ms - now_ms;
+                if (dms < 0) dms = 0;
+                if (poll_ms < 0 || dms < poll_ms) poll_ms = (int)dms;
+            }
+        }
         int rc = poll(pfds, (nfds_t)nfds, poll_ms);
         if (rc < 0) {
             if (errno == EINTR) continue;
             break;
+        }
+        /* Expire stale pooled sockets and pick one ready connection (round-robin) */
+        if (pool_cnt > 0) {
+            int64_t now_ms = mono_now_ms();
+            int pick_fd = -1;
+            for (int k = 0; k < pool_cnt; k++) {
+                int i = (g_pool_rr + k) % pool_cnt;
+                short re = pfds[pool_base + i].revents;
+                if ((re & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) && pick_fd < 0) {
+                    pick_fd = pfds[pool_base + i].fd;
+                    g_pool_rr = i + 1;
+                }
+            }
+            /* Close expired entries with no pending data (descending: swap-removal keeps lower indices aligned with pfds) */
+            for (int i = pool_cnt - 1; i >= 0; i--) {
+                if (pfds[pool_base + i].revents != 0) continue;
+                if (g_pool[i].deadline_ms <= now_ms) {
+                    pooled_conn_t c = g_pool[i];
+                    pool_remove_at(i);
+                    pool_conn_close(&c, false);
+                }
+            }
+            if (pick_fd >= 0) {
+                for (int i = 0; i < g_pool_n; i++) {
+                    if (g_pool[i].fd != pick_fd) continue;
+                    pooled_conn_t c = g_pool[i];
+                    pool_remove_at(i);
+                    short re = 0;
+                    for (int k = 0; k < pool_cnt; k++)
+                        if (pfds[pool_base + k].fd == pick_fd) { re = pfds[pool_base + k].revents; break; }
+                    if ((re & (POLLERR | POLLNVAL)) || ((re & POLLHUP) && !(re & POLLIN))) {
+                        pool_conn_close(&c, false);
+                    } else {
+                        pool_serve(c);
+                    }
+                    break;
+                }
+            }
         }
         if (rc == 0) continue;
         if (chld_idx >= 0 && (pfds[chld_idx].revents & POLLIN)) {
@@ -12072,14 +12236,15 @@ int main(int argc, char **argv) {
             int cfd = accept(http_sfd, (struct sockaddr *)&peer, &plen);
             if (cfd >= 0) {
                 (void)fcntl(cfd, F_SETFD, FD_CLOEXEC);
-                memset(&g_client_conn, 0, sizeof(g_client_conn));
-                g_client_conn.fd = cfd;
-                g_client_conn.is_tls = false;
-                serve_conn_loop(cfd, peer.sin_addr.s_addr, http_sfd, tls_sfd);
-                bool handed = g_client_conn.handed_off;
-                g_client_conn.fd = -1;
-                if (handed) close(cfd);
-                else graceful_close_fd(cfd);
+                pooled_conn_t c;
+                memset(&c, 0, sizeof(c));
+                c.fd = cfd;
+                c.is_tls = false;
+                c.ready = true;
+                c.peer_ip = peer.sin_addr.s_addr;
+                c.last_ms = mono_now_ms();
+                c.deadline_ms = c.last_ms + CONN_HANDSHAKE_MS;
+                pool_add(&c);
             }
         }
 #ifdef KORRA_TLS
@@ -12095,39 +12260,31 @@ int main(int argc, char **argv) {
                 struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
                 setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
                 setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-                bool handed = false;
                 gnutls_session_t tls = NULL;
                 if (gnutls_init(&tls, GNUTLS_SERVER) == GNUTLS_E_SUCCESS) {
                     gnutls_priority_set(tls, g_tls_prio);
                     gnutls_credentials_set(tls, GNUTLS_CRD_CERTIFICATE, g_tls_cred);
                     if (g_tls_ticket_ok) (void)gnutls_session_ticket_enable_server(tls, &g_tls_ticket_key);
                     gnutls_transport_set_int(tls, cfd);
-                    gnutls_handshake_set_timeout(tls, 10000);
-                    int64_t hs_deadline = mono_now_ms() + 10000;
-                    int hrc;
-                    do {
-                        hrc = gnutls_handshake(tls);
-                    } while (hrc < 0 && gnutls_error_is_fatal(hrc) == 0 && mono_now_ms() < hs_deadline);
-                    if (hrc < 0 && mono_now_ms() >= hs_deadline) hrc = GNUTLS_E_TIMEDOUT;
-                    if (hrc == GNUTLS_E_SUCCESS) {
-                        memset(&g_client_conn, 0, sizeof(g_client_conn));
-                        g_client_conn.fd = cfd;
-                        g_client_conn.is_tls = true;
-                        g_client_conn.tls = tls;
-                        serve_conn_loop(cfd, peer.sin_addr.s_addr, http_sfd, tls_sfd);
-                        handed = g_client_conn.handed_off;
-                        if (!handed) (void)gnutls_bye(tls, GNUTLS_SHUT_WR);
-                        g_client_conn.is_tls = false;
-                        g_client_conn.fd = -1;
-                    }
-                    gnutls_deinit(tls);
+                    /* Handshake runs only once the ClientHello is readable (never blocks on idle preconnects) */
+                    pooled_conn_t c;
+                    memset(&c, 0, sizeof(c));
+                    c.fd = cfd;
+                    c.is_tls = true;
+                    c.ready = false;
+                    c.tls = tls;
+                    c.peer_ip = peer.sin_addr.s_addr;
+                    c.last_ms = mono_now_ms();
+                    c.deadline_ms = c.last_ms + CONN_HANDSHAKE_MS;
+                    pool_add(&c);
+                } else {
+                    close(cfd);
                 }
-                if (handed) close(cfd);
-                else graceful_close_fd(cfd);
             }
         }
 #endif
     }
+    pool_close_all();
     books_watch_free();
     music_watch_free();
     knowledge_dl_shutdown_save();

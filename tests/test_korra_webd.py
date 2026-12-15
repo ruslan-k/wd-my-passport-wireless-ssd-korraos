@@ -142,7 +142,66 @@ def main():
             assert r2.status == 200 and dt < 0.15, f"Keep-Alive blocked 2nd client for {dt:.3f}s"
         finally:
             kc.close()
-        print(f"2. Static UI + gzip ({len(gz_bytes)}/{len(raw_js)} B) + ETag/304 + non-blocking Keep-Alive: PASS")
+        # 2d. Idle/preconnected sockets (Chrome speculative preconnect) must never stall other requests
+        import socket
+        idle = []
+        try:
+            for _ in range(3):
+                idle.append(socket.create_connection(("127.0.0.1", 18899), timeout=5))
+            tctx = ssl.create_default_context()
+            tctx.check_hostname = False
+            tctx.verify_mode = ssl.CERT_NONE
+            try:
+                socket.create_connection(("127.0.0.1", 18943), timeout=1).close()
+                have_tls = True
+            except OSError:
+                have_tls = False  # host build without GnuTLS
+            if have_tls:
+                for _ in range(2):
+                    raw = socket.create_connection(("127.0.0.1", 18943), timeout=5)
+                    idle.append(tctx.wrap_socket(raw))  # handshake done, then idle (no request)
+                idle.append(socket.create_connection(("127.0.0.1", 18943), timeout=5))  # TCP only, no ClientHello
+            time.sleep(0.1)
+            t0 = time.monotonic()
+            r3 = op.open(f"{base}/api/auth/status")
+            dt = time.monotonic() - t0
+            assert r3.status == 200 and dt < 0.5, f"Idle preconnected sockets blocked request for {dt:.3f}s"
+            if have_tls:
+                t0 = time.monotonic()
+                hs = http.client.HTTPSConnection("127.0.0.1", 18943, timeout=5, context=tctx)
+                hs.request("GET", "/api/auth/status")
+                hr = hs.getresponse()
+                hr.read()
+                dt = time.monotonic() - t0
+                assert hr.status == 200 and dt < 1.0, f"Idle sockets blocked HTTPS request for {dt:.3f}s"
+                hs.close()
+            # Interleaved keep-alive reuse across two connections (pooled, not closed on concurrency)
+            ka1 = http.client.HTTPConnection("127.0.0.1", 18899, timeout=5)
+            ka2 = http.client.HTTPConnection("127.0.0.1", 18899, timeout=5)
+            for _ in range(3):
+                for kk in (ka1, ka2):
+                    kk.request("GET", "/api/auth/status")
+                    rr = kk.getresponse()
+                    rr.read()
+                    assert rr.status == 200
+            fds = (ka1.sock.fileno(), ka2.sock.fileno())
+            ka1.request("GET", "/app.css")
+            rr = ka1.getresponse()
+            rr.read()
+            assert rr.status == 200 and ka1.sock.fileno() == fds[0]
+            ka1.close()
+            ka2.close()
+            # Idle socket that was already preconnected can still be used later
+            idle[0].sendall(b"GET /api/auth/status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            data = idle[0].recv(4096)
+            assert data.startswith(b"HTTP/1.1 200"), data[:64]
+        finally:
+            for sck in idle:
+                try:
+                    sck.close()
+                except OSError:
+                    pass
+        print(f"2. Static UI + gzip ({len(gz_bytes)}/{len(raw_js)} B) + ETag/304 + non-blocking Keep-Alive + idle-socket pool: PASS")
 
         # 3. Login + HttpOnly session cookie
         req = urllib.request.Request(
