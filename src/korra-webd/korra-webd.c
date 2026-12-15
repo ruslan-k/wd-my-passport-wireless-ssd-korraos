@@ -51,6 +51,7 @@
 #include "korra_books.h"
 #include "korra_music.h"
 #include "korra_syncthing.h"
+#include "korra_knowledge.h"
 #include "korra_exif.h"
 
 #define MAX_REQ_HDR   16384
@@ -365,12 +366,14 @@ static void send_http(int fd, int code, const char *status, const char *ctype,
         ? "Strict-Transport-Security: max-age=31536000\r\n" : "";
     bool has_cc = (extra_hdr && strcasestr(extra_hdr, "Cache-Control:") != NULL);
     bool has_csp = (extra_hdr && strcasestr(extra_hdr, "Content-Security-Policy:") != NULL);
+    bool has_xfo = (extra_hdr && strcasestr(extra_hdr, "X-Frame-Options:") != NULL);
     bool use_ka = (fd == g_client_conn.fd && g_client_conn.allow_keep_alive &&
                    !g_client_conn.handed_off && code < 400);
     if (fd == g_client_conn.fd) g_client_conn.keep_alive = use_ka;
     const char *cc = has_cc ? "" : "Cache-Control: no-store\r\n";
+    const char *xfo = has_xfo ? "" : "X-Frame-Options: DENY\r\n";
     const char *csp = has_csp ? ""
-        : "Content-Security-Policy: default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'\r\n";
+        : "Content-Security-Policy: default-src 'self'; script-src 'self'; worker-src 'self' blob:; child-src 'self' blob:; frame-src 'self'; connect-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'\r\n";
     const char *conn_hdr = use_ka
         ? "Connection: keep-alive\r\nKeep-Alive: timeout=2, max=16\r\n"
         : "Connection: close\r\n";
@@ -387,7 +390,7 @@ static void send_http(int fd, int code, const char *status, const char *ctype,
         "Content-Type: %s\r\n"
         "%s"
         "X-Content-Type-Options: nosniff\r\n"
-        "X-Frame-Options: DENY\r\n"
+        "%s"
         "Referrer-Policy: no-referrer\r\n"
         "%s"
         "%s"
@@ -395,7 +398,7 @@ static void send_http(int fd, int code, const char *status, const char *ctype,
         "%s"
         "%s"
         "%s\r\n",
-        code, status, ctype, cl_hdr, csp, hsts, cc, conn_hdr, gz_hdr, extra_hdr ? extra_hdr : "");
+        code, status, ctype, cl_hdr, xfo, csp, hsts, cc, conn_hdr, gz_hdr, extra_hdr ? extra_hdr : "");
     if (n > 0 && (size_t)n < sizeof(hdr)) (void)net_write_all(fd, hdr, (size_t)n);
     if (body && blen > 0) (void)net_write_all(fd, body, blen);
     if (dyn_gz) free(dyn_gz);
@@ -1452,7 +1455,7 @@ static void handle_overview(int fd) {
     host[sizeof(host) - 1] = '\0';
     json_escape(host, esc_host, sizeof(esc_host));
 
-    char out[2048];
+    char out[3072];
     snprintf(out, sizeof(out),
         "{\"hostname\":\"%s\",\"uptime_s\":%.0f,\"load\":[%.2f,%.2f,%.2f],\"cpu_khz\":%ld,"
         "\"mem\":{\"total_kb\":%ld,\"used_kb\":%ld,\"free_kb\":%ld,\"cached_kb\":%ld,"
@@ -2526,7 +2529,8 @@ static void handle_system_backup(int fd) {
         "trap 'rm -rf \"$stg\"' EXIT; "
         "printf 'KorraOS config backup (allowlist, secrets excluded)\\n' > \"$stg/MANIFEST.txt\"; "
         "for f in services.conf memory.conf power.conf pause-low time.conf firewall.conf import-history.jsonl "
-        "tls/tls.conf ssh/ssh.conf ssh/authorized_keys books/books.conf books/progress.json slsk/wishlist.conf; do "
+        "tls/tls.conf ssh/ssh.conf ssh/authorized_keys books/books.conf books/progress.json "
+        "knowledge/knowledge.conf knowledge/pins.json slsk/wishlist.conf; do "
         "src=\"$1/$f\"; "
         "if [ -f \"$src\" ] && [ ! -L \"$src\" ]; then "
         "d=\"$(dirname \"$f\")\"; [ \"$d\" != '.' ] && mkdir -p \"$stg/$d\"; "
@@ -2858,6 +2862,9 @@ static const char *mime_for(const char *path) {
     if (strcmp(ext, ".ico") == 0)  return "image/x-icon";
     if (strcmp(ext, ".json") == 0) return "application/json; charset=utf-8";
     if (strcmp(ext, ".png") == 0)  return "image/png";
+    if (strcmp(ext, ".pbf") == 0)  return "application/x-protobuf";
+    if (strcmp(ext, ".woff2") == 0) return "font/woff2";
+    if (strcmp(ext, ".pmtiles") == 0) return "application/octet-stream";
     return "application/octet-stream";
 }
 
@@ -5075,7 +5082,7 @@ static void handle_books_status(int fd) {
     korra_books_stats_t st;
     (void)korra_books_get_stats(cache_dir, &st);
     json_escape(c.books_dir, ed, sizeof(ed));
-    char out[1400];
+    char out[1536];
     snprintf(out, sizeof(out),
         "{\"ok\":true,\"books_dir\":\"%s\",\"opds_enabled\":%s,\"kosync_enabled\":%s,"
         "\"scanning\":%s,\"total_books\":%u,\"total_authors\":%u,\"total_bytes\":%llu,"
@@ -9439,6 +9446,1379 @@ static void send_https_redirect(int fd, const char *hdrs, const char *raw_target
     send_http(fd, 301, "Moved Permanently", "text/plain", extra, "Redirecting to HTTPS\n", 21);
 }
 
+/* ---- Offline Knowledge (OpenZIM, World PMTiles Maps, LastbookData, Pack Downloader) ---- */
+
+typedef struct {
+    char knowledge_dir[256];
+    char lastbook_dir[256];
+} web_knowledge_cfg_t;
+
+static void web_knowledge_cfg_load(web_knowledge_cfg_t *c) {
+    memset(c, 0, sizeof(*c));
+    snprintf(c->knowledge_dir, sizeof(c->knowledge_dir), "%.240s/Knowledge", g_data_root);
+    snprintf(c->lastbook_dir, sizeof(c->lastbook_dir), "%.240s/Lastbook", g_data_root);
+    char path[560];
+    snprintf(path, sizeof(path), "%s/knowledge/knowledge.conf", g_cfg_dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char *k = line, *v = eq + 1;
+        if (strcmp(k, "KNOWLEDGE_DIR") == 0 && v[0] == '/')
+            snprintf(c->knowledge_dir, sizeof(c->knowledge_dir), "%.255s", v);
+        else if (strcmp(k, "LASTBOOK_DIR") == 0 && v[0] == '/')
+            snprintf(c->lastbook_dir, sizeof(c->lastbook_dir), "%.255s", v);
+    }
+    fclose(f);
+}
+
+static bool web_knowledge_cfg_save(const web_knowledge_cfg_t *c) {
+    char dir[560], path[600], tmp[620];
+    snprintf(dir, sizeof(dir), "%s/knowledge", g_cfg_dir);
+    mkdir(dir, 0700);
+    chmod(dir, 0700);
+    snprintf(path, sizeof(path), "%s/knowledge.conf", dir);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    FILE *f = fdopen(fd, "w");
+    if (!f) { close(fd); unlink(tmp); return false; }
+    fprintf(f, "KNOWLEDGE_DIR=%s\nLASTBOOK_DIR=%s\n", c->knowledge_dir, c->lastbook_dir);
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+    if (rename(tmp, path) != 0) { unlink(tmp); return false; }
+    chmod(path, 0600);
+    return true;
+}
+
+/* Background Pack Downloader */
+typedef struct {
+    pid_t    pid;
+    char     state[16];     /* idle, downloading, extracting, done, error, cancelled */
+    char     pack_id[64];
+    char     target[16];
+    char     filename[256];
+    char     dest_path[768];
+    char     part_path[784];
+    char     stage_path[784];
+    char     url[1024];
+    char     error[128];
+    uint64_t expected_bytes;
+    uint64_t bytes_done;
+    uint64_t last_bytes;
+    int64_t  started_ms;
+    int64_t  last_poll_ms;
+    uint64_t speed_bps;
+} knowledge_dl_t;
+
+static knowledge_dl_t g_kn_dl = { .pid = -1, .state = "idle" };
+
+static void knowledge_dl_reap(void) {
+    if (g_kn_dl.pid <= 0) return;
+    int status = 0;
+    pid_t r = waitpid(g_kn_dl.pid, &status, WNOHANG);
+    if (r == g_kn_dl.pid) {
+        g_kn_dl.pid = -1;
+        g_kn_dl.speed_bps = 0;
+        unlink(g_kn_dl.stage_path);
+        if (strcmp(g_kn_dl.state, "cancelled") == 0) {
+            return;
+        }
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            snprintf(g_kn_dl.state, sizeof(g_kn_dl.state), "done");
+            struct stat st;
+            if (stat(g_kn_dl.dest_path, &st) == 0) g_kn_dl.bytes_done = (uint64_t)st.st_size;
+            g_kn_dl.error[0] = '\0';
+        } else {
+            snprintf(g_kn_dl.state, sizeof(g_kn_dl.state), "error");
+            snprintf(g_kn_dl.error, sizeof(g_kn_dl.error), "download_failed_rc_%d",
+                     WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        }
+    } else if (r == 0) {
+        if (g_kn_dl.stage_path[0] && access(g_kn_dl.stage_path, F_OK) == 0) {
+            snprintf(g_kn_dl.state, sizeof(g_kn_dl.state), "extracting");
+        }
+        struct stat st;
+        uint64_t cur = 0;
+        if (stat(g_kn_dl.part_path, &st) == 0) cur = (uint64_t)st.st_size;
+        else if (stat(g_kn_dl.dest_path, &st) == 0) cur = (uint64_t)st.st_size;
+        int64_t now = mono_now_ms();
+        if (g_kn_dl.last_poll_ms > 0 && now > g_kn_dl.last_poll_ms && cur >= g_kn_dl.last_bytes) {
+            int64_t dt = now - g_kn_dl.last_poll_ms;
+            if (dt >= 400) {
+                g_kn_dl.speed_bps = (uint64_t)(((cur - g_kn_dl.last_bytes) * 1000ULL) / (uint64_t)dt);
+                g_kn_dl.last_bytes = cur;
+                g_kn_dl.last_poll_ms = now;
+            }
+        } else if (g_kn_dl.last_poll_ms == 0) {
+            g_kn_dl.last_bytes = cur;
+            g_kn_dl.last_poll_ms = now;
+        }
+        g_kn_dl.bytes_done = cur;
+    }
+}
+
+typedef struct {
+    const char *id;
+    const char *category;   /* "maps", "zim", "lastbook" */
+    const char *target;     /* "maps", "zim", "lastbook" */
+    const char *title;
+    const char *desc;
+    const char *lang;
+    const char *filename;
+    uint64_t    size_bytes;
+    const char *url;
+} knowledge_pack_def_t;
+
+static const knowledge_pack_def_t g_knowledge_catalog[] = {
+    {
+        "protomaps-world", "maps", "maps",
+        "World Planet Map (OSM Vector, zoom 0-15)",
+        "Complete worldwide OpenStreetMap vector map down to street & building level in one .pmtiles file (Protomaps daily build).",
+        "mul", "world-planet.pmtiles", 140414102821ULL,
+        "https://build.protomaps.com/20261214.pmtiles"
+    },
+    {
+        "wiki-ru-maxi", "zim", "zim",
+        "Русская Википедия (с иллюстрациями)",
+        "Полная русскоязычная Википедия с фотографиями, схемами и формулами.",
+        "ru", "wikipedia_ru_all_maxi_2026-10.zim", 37105728413ULL,
+        "https://download.kiwix.org/zim/wikipedia/wikipedia_ru_all_maxi_2026-10.zim"
+    },
+    {
+        "wiki-ru-nopic", "zim", "zim",
+        "Русская Википедия (без картинок)",
+        "Полная русскоязычная Википедия (только текст, вдвое компактнее).",
+        "ru", "wikipedia_ru_all_nopic_2026-10.zim", 18431043573ULL,
+        "https://download.kiwix.org/zim/wikipedia/wikipedia_ru_all_nopic_2026-10.zim"
+    },
+    {
+        "wiki-en-maxi", "zim", "zim",
+        "English Wikipedia (Full with Images)",
+        "Complete English Wikipedia (7M+ articles with images & illustrations).",
+        "en", "wikipedia_en_all_maxi_2026-08.zim", 127418087648ULL,
+        "https://download.kiwix.org/zim/wikipedia/wikipedia_en_all_maxi_2026-08.zim"
+    },
+    {
+        "mdwiki-en", "zim", "zim",
+        "MDWiki Medical Encyclopedia",
+        "Offline clinical medical encyclopedia with illustrations for emergencies & healthcare.",
+        "en", "mdwiki_en_all_maxi_2025-11.zim", 2302838768ULL,
+        "https://download.kiwix.org/zim/other/mdwiki_en_all_maxi_2025-11.zim"
+    },
+    {
+        "ifixit-ru", "zim", "zim",
+        "iFixit — Руководства по ремонту (RU)",
+        "Пошаговые инструкции по ремонту электроники, бытовой техники и инструментов.",
+        "ru", "ifixit_ru_all_2026-03.zim", 3629972566ULL,
+        "https://download.kiwix.org/zim/ifixit/ifixit_ru_all_2026-03.zim"
+    },
+    {
+        "ifixit-en", "zim", "zim",
+        "iFixit Repair Guides (EN)",
+        "Complete English step-by-step repair manuals for electronics, appliances & vehicles.",
+        "en", "ifixit_en_all_2026-12.zim", 4261438116ULL,
+        "https://download.kiwix.org/zim/ifixit/ifixit_en_all_2026-12.zim"
+    },
+    {
+        "post-disaster-en", "zim", "zim",
+        "Post-Disaster Resource Library",
+        "Curated survival, first aid, water purification, agriculture, energy & shelter manuals.",
+        "en", "zimgit-post-disaster_en_2024-05.zim", 644665513ULL,
+        "https://download.kiwix.org/zim/other/zimgit-post-disaster_en_2024-05.zim"
+    },
+    {
+        "wiktionary-ru", "zim", "zim",
+        "Викисловарь (RU)",
+        "Полный русскоязычный толковый и переводной словарь.",
+        "ru", "wiktionary_ru_all_nopic_2026-09.zim", 2146353166ULL,
+        "https://download.kiwix.org/zim/wiktionary/wiktionary_ru_all_nopic_2026-09.zim"
+    },
+    {
+        "wikibooks-ru", "zim", "zim",
+        "Викиучебник (RU)",
+        "Коллекция свободных учебников и практических руководств на русском языке.",
+        "ru", "wikibooks_ru_all_maxi_2026-10.zim", 130568734ULL,
+        "https://download.kiwix.org/zim/wikibooks/wikibooks_ru_all_maxi_2026-10.zim"
+    },
+    {
+        "archwiki-en", "zim", "zim",
+        "ArchWiki Linux Reference",
+        "Compact comprehensive Linux administration & troubleshooting wiki.",
+        "en", "archlinux_en_all_maxi_2026-10.zim", 38311014ULL,
+        "https://download.kiwix.org/zim/other/archlinux_en_all_maxi_2026-10.zim"
+    },
+    {
+        "lastbook-small", "lastbook", "lastbook",
+        "Lastbook Small (Survival Essentials + FTS5)",
+        "314 records: essential first aid, water, food, shelter & repair manuals + SQLite FTS5 search.",
+        "en", "Lastbook-Small-20261113.zip", 7691528852ULL,
+        "https://downloads.lastbook.org/Lastbook-Small-20261113.zip"
+    },
+    {
+        "lastbook-medium", "lastbook", "lastbook",
+        "Lastbook Medium (How-To Videos + All Manuals)",
+        "9,696 records: Small + core how-to videos, all PDF manuals, Wikibooks & California map.",
+        "en", "Lastbook-Medium.zip", 67492034038ULL,
+        "https://downloads.lastbook.org/Lastbook-Medium.zip"
+    },
+    {
+        "lastbook-all", "lastbook", "lastbook",
+        "Lastbook All (Complete Library)",
+        "12,864 records: every video, PDF manual, encyclopedia & Wikipedia + US maps.",
+        "en", "Lastbook-All.zip", 387878571619ULL,
+        "https://downloads.lastbook.org/Lastbook-All.zip"
+    }
+};
+
+static bool json_append_fmt(char **buf, size_t *len, size_t *cap, const char *fmt, ...) {
+    va_list ap;
+    for (;;) {
+        va_start(ap, fmt);
+        int need = vsnprintf(*buf + *len, *cap - *len, fmt, ap);
+        va_end(ap);
+        if (need < 0) return false;
+        if (*len + (size_t)need < *cap) {
+            *len += (size_t)need;
+            return true;
+        }
+        size_t ncap = (*cap) * 2;
+        while (ncap <= *len + (size_t)need) ncap *= 2;
+        if (ncap > 4U * 1024U * 1024U) return false;
+        char *nb = realloc(*buf, ncap);
+        if (!nb) return false;
+        *buf = nb;
+        *cap = ncap;
+    }
+}
+
+static void percent_encode_url_path(const char *src, char *dst, size_t dsz) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t j = 0;
+    for (size_t i = 0; src[i] && j + 4 < dsz; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (isalnum(c) || c == '/' || c == '-' || c == '_' || c == '.' || c == '~' || c == ':' || c == '(' || c == ')') {
+            dst[j++] = (char)c;
+        } else {
+            dst[j++] = '%';
+            dst[j++] = hex[(c >> 4) & 0xF];
+            dst[j++] = hex[c & 0xF];
+        }
+    }
+    dst[j] = '\0';
+}
+
+static void handle_knowledge_status(int fd) {
+    knowledge_dl_reap();
+    web_knowledge_cfg_t cfg;
+    web_knowledge_cfg_load(&cfg);
+    korra_zim_entry_t *zims = NULL;
+    size_t zcnt = korra_knowledge_list_zims(cfg.knowledge_dir, cfg.lastbook_dir, &zims);
+    free(zims);
+    korra_pmtiles_info_t *maps = NULL;
+    size_t mcnt = korra_knowledge_list_maps(cfg.knowledge_dir, cfg.lastbook_dir, &maps);
+    free(maps);
+    korra_lb_status_t lb;
+    korra_lastbook_get_status(cfg.lastbook_dir, &lb);
+
+    uint64_t free_bytes = 0;
+    struct statvfs sv;
+    if (statvfs(g_data_root, &sv) == 0) {
+        free_bytes = (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize;
+    }
+
+    char ekd[520], elbd[520], efn[520], eerr[260], epk[130];
+    json_escape(cfg.knowledge_dir, ekd, sizeof(ekd));
+    json_escape(cfg.lastbook_dir, elbd, sizeof(elbd));
+    json_escape(g_kn_dl.filename, efn, sizeof(efn));
+    json_escape(g_kn_dl.error, eerr, sizeof(eerr));
+    json_escape(g_kn_dl.pack_id, epk, sizeof(epk));
+
+    char out[3072];
+    snprintf(out, sizeof(out),
+        "{\"ok\":true,\"knowledge_dir\":\"%s\",\"lastbook_dir\":\"%s\","
+        "\"zim_count\":%zu,\"map_count\":%zu,\"free_bytes\":%llu,"
+        "\"lastbook\":{\"installed\":%s,\"has_search_db\":%s,\"has_topics\":%s,\"topic_count\":%u},"
+        "\"download\":{\"state\":\"%s\",\"pack_id\":\"%s\",\"target\":\"%s\",\"filename\":\"%s\","
+        "\"bytes_done\":%llu,\"expected_bytes\":%llu,\"speed_bps\":%llu,\"error\":\"%s\"}}",
+        ekd, elbd, zcnt, mcnt, (unsigned long long)free_bytes,
+        lb.installed ? "true" : "false",
+        lb.has_search_db ? "true" : "false",
+        lb.has_topics ? "true" : "false",
+        lb.topic_count,
+        g_kn_dl.state, epk, g_kn_dl.target, efn,
+        (unsigned long long)g_kn_dl.bytes_done,
+        (unsigned long long)g_kn_dl.expected_bytes,
+        (unsigned long long)g_kn_dl.speed_bps,
+        eerr);
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_knowledge_config(int fd, const char *body) {
+    web_knowledge_cfg_t cfg;
+    web_knowledge_cfg_load(&cfg);
+    char kd[256] = "", lbd[256] = "";
+    if (json_get_str(body, "knowledge_dir", kd, sizeof(kd)) && kd[0] == '/' && !strstr(kd, "..")) {
+        snprintf(cfg.knowledge_dir, sizeof(cfg.knowledge_dir), "%.255s", kd);
+    }
+    if (json_get_str(body, "lastbook_dir", lbd, sizeof(lbd)) && lbd[0] == '/' && !strstr(lbd, "..")) {
+        snprintf(cfg.lastbook_dir, sizeof(cfg.lastbook_dir), "%.255s", lbd);
+    }
+    if (!web_knowledge_cfg_save(&cfg)) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
+        return;
+    }
+    korra_knowledge_zim_cache_clear();
+    handle_knowledge_status(fd);
+}
+
+static void handle_knowledge_zim_list(int fd) {
+    web_knowledge_cfg_t cfg;
+    web_knowledge_cfg_load(&cfg);
+    korra_zim_entry_t *list = NULL;
+    size_t cnt = korra_knowledge_list_zims(cfg.knowledge_dir, cfg.lastbook_dir, &list);
+
+    size_t cap = 4096, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) { free(list); send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    json_append_fmt(&buf, &len, &cap, "{\"ok\":true,\"zims\":[");
+    for (size_t i = 0; i < cnt; i++) {
+        char et[520], ed[1040], el[64], edate[64], efn[520], emain[1040];
+        json_escape(list[i].info.title, et, sizeof(et));
+        json_escape(list[i].info.description, ed, sizeof(ed));
+        json_escape(list[i].info.language, el, sizeof(el));
+        json_escape(list[i].info.date, edate, sizeof(edate));
+        json_escape(list[i].filename, efn, sizeof(efn));
+        json_escape(list[i].info.main_url, emain, sizeof(emain));
+        json_append_fmt(&buf, &len, &cap,
+            "%s{\"id\":\"%s\",\"filename\":\"%s\",\"source\":\"%s\","
+            "\"title\":\"%s\",\"description\":\"%s\",\"language\":\"%s\",\"date\":\"%s\","
+            "\"articles\":%u,\"size\":%llu,\"main_url\":\"%s\",\"has_icon\":%s}",
+            i ? "," : "", list[i].id, efn, list[i].source,
+            et, ed, el, edate,
+            list[i].info.article_count,
+            (unsigned long long)list[i].info.file_size,
+            emain, list[i].info.has_icon ? "true" : "false");
+    }
+    json_append_fmt(&buf, &len, &cap, "]}");
+    send_json(fd, 200, "OK", buf);
+    free(buf);
+    free(list);
+}
+
+static void handle_knowledge_zim_icon(int fd, const char *qs) {
+    char id[32] = "";
+    if (!query_param(qs, "id", id, sizeof(id)) || strlen(id) != 16) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
+        return;
+    }
+    web_knowledge_cfg_t cfg;
+    web_knowledge_cfg_load(&cfg);
+    char zpath[640];
+    if (!korra_knowledge_find_zim(cfg.knowledge_dir, cfg.lastbook_dir, id, zpath, sizeof(zpath))) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
+        return;
+    }
+    korra_zim_t *z = korra_knowledge_zim_acquire(zpath);
+    uint8_t *data = NULL;
+    size_t dlen = 0;
+    char mime[64] = "image/png";
+    if (!z || !korra_zim_get_icon(z, &data, &dlen, mime, sizeof(mime))) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
+        return;
+    }
+    send_http(fd, 200, "OK", mime, "Cache-Control: private, max-age=86400\r\n", data, dlen);
+    free(data);
+}
+
+static void handle_knowledge_zim_search(int fd, const char *qs) {
+    char id[32] = "", q[256] = "", lim_s[16] = "";
+    (void)query_param(qs, "id", id, sizeof(id));
+    if (!query_param(qs, "q", q, sizeof(q)) || !q[0]) {
+        send_json(fd, 200, "OK", "{\"ok\":true,\"hits\":[]}");
+        return;
+    }
+    size_t limit = 25;
+    if (query_param(qs, "limit", lim_s, sizeof(lim_s))) {
+        long lv = strtol(lim_s, NULL, 10);
+        if (lv >= 1 && lv <= 50) limit = (size_t)lv;
+    }
+
+    web_knowledge_cfg_t cfg;
+    web_knowledge_cfg_load(&cfg);
+
+    size_t cap = 4096, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) { send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    json_append_fmt(&buf, &len, &cap, "{\"ok\":true,\"hits\":[");
+    bool first = true;
+
+    if (strlen(id) == 16) {
+        char zpath[640];
+        if (korra_knowledge_find_zim(cfg.knowledge_dir, cfg.lastbook_dir, id, zpath, sizeof(zpath))) {
+            korra_zim_t *z = korra_knowledge_zim_acquire(zpath);
+            if (z) {
+                korra_zim_hit_t hits[50];
+                size_t nh = korra_zim_search(z, q, hits, limit);
+                for (size_t i = 0; i < nh; i++) {
+                    char et[520], eu[1040];
+                    json_escape(hits[i].title, et, sizeof(et));
+                    json_escape(hits[i].url, eu, sizeof(eu));
+                    json_append_fmt(&buf, &len, &cap,
+                        "%s{\"zim_id\":\"%s\",\"title\":\"%s\",\"url\":\"%s\"}",
+                        first ? "" : ",", id, et, eu);
+                    first = false;
+                }
+            }
+        }
+    } else {
+        /* Search across all installed ZIM archives */
+        korra_zim_entry_t *list = NULL;
+        size_t zcnt = korra_knowledge_list_zims(cfg.knowledge_dir, cfg.lastbook_dir, &list);
+        size_t per_zim = (zcnt > 1) ? (limit / zcnt + 4) : limit;
+        if (per_zim > 15) per_zim = 15;
+        size_t total = 0;
+        for (size_t zi = 0; zi < zcnt && total < limit; zi++) {
+            korra_zim_t *z = korra_knowledge_zim_acquire(list[zi].full_path);
+            if (!z) continue;
+            korra_zim_hit_t hits[20];
+            size_t nh = korra_zim_search(z, q, hits, per_zim);
+            char eztitle[520];
+            json_escape(list[zi].info.title, eztitle, sizeof(eztitle));
+            for (size_t i = 0; i < nh && total < limit; i++) {
+                char et[520], eu[1040];
+                json_escape(hits[i].title, et, sizeof(et));
+                json_escape(hits[i].url, eu, sizeof(eu));
+                json_append_fmt(&buf, &len, &cap,
+                    "%s{\"zim_id\":\"%s\",\"zim_title\":\"%s\",\"title\":\"%s\",\"url\":\"%s\"}",
+                    first ? "" : ",", list[zi].id, eztitle, et, eu);
+                first = false;
+                total++;
+            }
+        }
+        free(list);
+    }
+
+    json_append_fmt(&buf, &len, &cap, "]}");
+    send_json(fd, 200, "OK", buf);
+    free(buf);
+}
+
+static void handle_knowledge_zim_random(int fd, const char *qs) {
+    char id[32] = "";
+    if (!query_param(qs, "id", id, sizeof(id)) || strlen(id) != 16) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_id\"}");
+        return;
+    }
+    web_knowledge_cfg_t cfg;
+    web_knowledge_cfg_load(&cfg);
+    char zpath[640];
+    if (!korra_knowledge_find_zim(cfg.knowledge_dir, cfg.lastbook_dir, id, zpath, sizeof(zpath))) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}");
+        return;
+    }
+    korra_zim_t *z = korra_knowledge_zim_acquire(zpath);
+    korra_zim_hit_t hit;
+    if (!z || !korra_zim_random(z, &hit)) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"no_article\"}");
+        return;
+    }
+    char et[520], eu[1040], out[2048];
+    json_escape(hit.title, et, sizeof(et));
+    json_escape(hit.url, eu, sizeof(eu));
+    snprintf(out, sizeof(out), "{\"ok\":true,\"zim_id\":\"%s\",\"title\":\"%s\",\"url\":\"%s\"}", id, et, eu);
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_knowledge_zim_view(int fd, const char *target) {
+    /* target is /zim/<16-hex-id>/<path...> */
+    const char *p = target + 5;
+    const char *slash = strchr(p, '/');
+    char id[32] = "";
+    const char *raw_path = "";
+    if (slash) {
+        size_t idlen = (size_t)(slash - p);
+        if (idlen != 16) {
+            send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
+            return;
+        }
+        memcpy(id, p, 16);
+        id[16] = '\0';
+        raw_path = slash + 1;
+    } else {
+        if (strlen(p) != 16) {
+            send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
+            return;
+        }
+        memcpy(id, p, 16);
+        id[16] = '\0';
+    }
+    for (int i = 0; i < 16; i++) {
+        if (!isxdigit((unsigned char)id[i])) {
+            send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
+            return;
+        }
+    }
+
+    char decoded[PATH_MAX] = "";
+    if (raw_path[0] && !url_decode_path(raw_path, decoded, sizeof(decoded))) {
+        send_http(fd, 400, "Bad Request", "text/plain", NULL, "Bad Request\n", 12);
+        return;
+    }
+    if (strstr(decoded, "..") != NULL) {
+        send_http(fd, 400, "Bad Request", "text/plain", NULL, "Bad Request\n", 12);
+        return;
+    }
+
+    web_knowledge_cfg_t cfg;
+    web_knowledge_cfg_load(&cfg);
+    char zpath[640];
+    if (!korra_knowledge_find_zim(cfg.knowledge_dir, cfg.lastbook_dir, id, zpath, sizeof(zpath))) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "ZIM not found\n", 14);
+        return;
+    }
+    korra_zim_t *z = korra_knowledge_zim_acquire(zpath);
+    if (!z) {
+        send_http(fd, 500, "Error", "text/plain", NULL, "Failed to open ZIM\n", 19);
+        return;
+    }
+
+    uint8_t *data = NULL;
+    size_t dlen = 0;
+    char mime[96] = "application/octet-stream";
+    char redir[512] = "";
+    int rc = korra_zim_get_content(z, decoded, false, &data, &dlen, mime, sizeof(mime), redir, sizeof(redir));
+    if (rc == 2 && redir[0]) {
+        char enc[1200], extra[1536];
+        percent_encode_url_path(redir, enc, sizeof(enc));
+        snprintf(extra, sizeof(extra),
+            "Location: /zim/%s/%s\r\n"
+            "X-Frame-Options: SAMEORIGIN\r\n"
+            "Content-Security-Policy: default-src 'self' 'unsafe-inline' data: blob:; script-src 'none'; object-src 'none'; frame-ancestors 'self'\r\n",
+            id, enc);
+        send_http(fd, 302, "Found", "text/plain", extra, "", 0);
+        return;
+    }
+    if (rc != 1 || !data) {
+        send_http(fd, 404, "Not Found", "text/plain",
+            "X-Frame-Options: SAMEORIGIN\r\n"
+            "Content-Security-Policy: default-src 'none'; frame-ancestors 'self'\r\n",
+            "Article not found in ZIM archive.\n", 34);
+        return;
+    }
+
+    static const char *zim_hdrs =
+        "X-Frame-Options: SAMEORIGIN\r\n"
+        "Content-Security-Policy: default-src 'self' 'unsafe-inline' data: blob:; script-src 'none'; object-src 'none'; frame-ancestors 'self'\r\n"
+        "Cache-Control: private, max-age=3600\r\n";
+    send_http(fd, 200, "OK", mime, zim_hdrs, data, dlen);
+    free(data);
+}
+
+static void handle_knowledge_maps_list(int fd) {
+    web_knowledge_cfg_t cfg;
+    web_knowledge_cfg_load(&cfg);
+    korra_pmtiles_info_t *list = NULL;
+    size_t cnt = korra_knowledge_list_maps(cfg.knowledge_dir, cfg.lastbook_dir, &list);
+
+    size_t cap = 2048, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) { free(list); send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    json_append_fmt(&buf, &len, &cap, "{\"ok\":true,\"maps\":[");
+    for (size_t i = 0; i < cnt; i++) {
+        char efn[520], en[340], ed[520], ea[520];
+        json_escape(list[i].filename, efn, sizeof(efn));
+        json_escape(list[i].name, en, sizeof(en));
+        json_escape(list[i].description, ed, sizeof(ed));
+        json_escape(list[i].attribution, ea, sizeof(ea));
+        json_append_fmt(&buf, &len, &cap,
+            "%s{\"id\":\"%s\",\"filename\":\"%s\",\"name\":\"%s\",\"description\":\"%s\","
+            "\"attribution\":\"%s\",\"schema\":\"%s\",\"tile_type\":%u,\"size\":%llu,"
+            "\"min_zoom\":%u,\"max_zoom\":%u,\"center_zoom\":%u,"
+            "\"bounds\":[%.5f,%.5f,%.5f,%.5f],\"center\":[%.5f,%.5f]}",
+            i ? "," : "", list[i].id, efn, en, ed, ea, list[i].schema,
+            (unsigned)list[i].tile_type, (unsigned long long)list[i].file_size,
+            (unsigned)list[i].min_zoom, (unsigned)list[i].max_zoom, (unsigned)list[i].center_zoom,
+            list[i].min_lon, list[i].min_lat, list[i].max_lon, list[i].max_lat,
+            list[i].center_lon, list[i].center_lat);
+    }
+    json_append_fmt(&buf, &len, &cap, "]}");
+    send_json(fd, 200, "OK", buf);
+    free(buf);
+    free(list);
+}
+
+/* Serve .pmtiles with fast inline Keep-Alive HTTP Range (<= 256 KiB) + forked offload for larger reads */
+static void handle_knowledge_maps_pmtiles(int fd, const char *method, const char *qs, const char *hdrs) {
+    char id[32] = "";
+    if (!query_param(qs, "id", id, sizeof(id)) || strlen(id) != 16) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "Map not found\n", 14);
+        return;
+    }
+    web_knowledge_cfg_t cfg;
+    web_knowledge_cfg_load(&cfg);
+    char mpath[640];
+    if (!korra_knowledge_find_map(cfg.knowledge_dir, cfg.lastbook_dir, id, mpath, sizeof(mpath))) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "Map not found\n", 14);
+        return;
+    }
+    int ffd = open(mpath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (ffd < 0) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "Map open failed\n", 16);
+        return;
+    }
+    struct stat st;
+    if (fstat(ffd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(ffd);
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "Map invalid\n", 12);
+        return;
+    }
+
+    int64_t total = (int64_t)st.st_size;
+    int64_t start = 0, end = total > 0 ? total - 1 : 0;
+    bool partial = false;
+    const char *rng = strcasestr(hdrs, "\r\nRange:");
+    if (rng) {
+        const char *eq = strstr(rng, "bytes=");
+        if (eq) {
+            eq += 6;
+            const char *dash = strchr(eq, '-');
+            if (dash) {
+                if (dash == eq) {
+                    int64_t suf = strtoll(dash + 1, NULL, 10);
+                    if (suf > 0) { start = total > suf ? total - suf : 0; partial = true; }
+                } else {
+                    start = strtoll(eq, NULL, 10);
+                    if (isdigit((unsigned char)dash[1])) end = strtoll(dash + 1, NULL, 10);
+                    partial = true;
+                }
+            }
+        }
+    }
+    if (partial && (start < 0 || start >= total || end < start)) {
+        close(ffd);
+        char extra[128];
+        snprintf(extra, sizeof(extra), "Content-Range: bytes */%lld\r\n", (long long)total);
+        send_http(fd, 416, "Range Not Satisfiable", "text/plain", extra, "", 0);
+        return;
+    }
+    if (end >= total && total > 0) end = total - 1;
+    int64_t send_len = (total == 0) ? 0 : (end - start + 1);
+
+    char etag[64];
+    snprintf(etag, sizeof(etag), "\"%llx-%llx\"",
+             (unsigned long long)st.st_mtime, (unsigned long long)st.st_size);
+
+    if (strcmp(method, "HEAD") == 0) {
+        close(ffd);
+        char extra[256];
+        snprintf(extra, sizeof(extra),
+            "Accept-Ranges: bytes\r\nETag: %s\r\nContent-Length: %lld\r\nCache-Control: private, max-age=300\r\n",
+            etag, (long long)total);
+        char hdr[768];
+        int n = snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n%s"
+            "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n", extra);
+        if (n > 0 && (size_t)n < sizeof(hdr)) (void)net_write_all(fd, hdr, (size_t)n);
+        return;
+    }
+
+    /* Fast inline Keep-Alive path for PMTiles header, directory & vector tiles (<= 256 KiB) */
+    if (send_len <= 256 * 1024) {
+        uint8_t *buf = send_len > 0 ? malloc((size_t)send_len) : NULL;
+        if (send_len > 0 && !buf) {
+            close(ffd);
+            send_http(fd, 500, "Error", "text/plain", NULL, "OOM\n", 4);
+            return;
+        }
+        size_t got = 0;
+        while (got < (size_t)send_len) {
+            ssize_t r = pread(ffd, buf + got, (size_t)send_len - got, (off_t)(start + (int64_t)got));
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        close(ffd);
+        char extra[320];
+        if (partial) {
+            snprintf(extra, sizeof(extra),
+                "Content-Range: bytes %lld-%lld/%lld\r\nAccept-Ranges: bytes\r\n"
+                "ETag: %s\r\nCache-Control: private, max-age=300\r\n",
+                (long long)start, (long long)(start + (int64_t)got - (got > 0 ? 1 : 0)),
+                (long long)total, etag);
+            send_http(fd, 206, "Partial Content", "application/octet-stream", extra, buf, got);
+        } else {
+            snprintf(extra, sizeof(extra),
+                "Accept-Ranges: bytes\r\nETag: %s\r\nCache-Control: private, max-age=300\r\n", etag);
+            send_http(fd, 200, "OK", "application/octet-stream", extra, buf, got);
+        }
+        free(buf);
+        return;
+    }
+
+    /* Forked offload for large Range reads (> 256 KiB) */
+    reap_workers();
+    if (g_active_workers >= MAX_STREAM_WORKERS) {
+        close(ffd);
+        send_http(fd, 503, "Service Unavailable", "text/plain", "Retry-After: 3\r\n", "Busy\n", 5);
+        return;
+    }
+    char hdr[640];
+    int hn = partial
+        ? snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\n"
+            "Content-Range: bytes %lld-%lld/%lld\r\nAccept-Ranges: bytes\r\n"
+            "ETag: %s\r\nContent-Length: %lld\r\nX-Content-Type-Options: nosniff\r\n"
+            "Cache-Control: private, max-age=300\r\nConnection: close\r\n\r\n",
+            (long long)start, (long long)end, (long long)total, etag, (long long)send_len)
+        : snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+            "Accept-Ranges: bytes\r\nETag: %s\r\nContent-Length: %lld\r\n"
+            "X-Content-Type-Options: nosniff\r\nCache-Control: private, max-age=300\r\n"
+            "Connection: close\r\n\r\n",
+            etag, (long long)send_len);
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        close_worker_inherited_fds();
+        struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (hn > 0 && (size_t)hn < sizeof(hdr) && net_write_all(fd, hdr, (size_t)hn) == hn) {
+            stream_fd_to_client(fd, ffd, start, send_len);
+        }
+        close(ffd);
+#ifdef KORRA_TLS
+        if (g_client_conn.is_tls) {
+            (void)gnutls_bye(g_client_conn.tls, GNUTLS_SHUT_WR);
+            gnutls_deinit(g_client_conn.tls);
+        }
+#endif
+        graceful_close_fd(fd);
+        _exit(0);
+    } else if (pid > 0) {
+        register_worker_pid(pid);
+        close(ffd);
+        g_client_conn.handed_off = true;
+        return;
+    }
+    close(ffd);
+    send_http(fd, 500, "Error", "text/plain", NULL, "Fork failed\n", 12);
+}
+
+static void handle_knowledge_maps_glyphs(int fd, const char *target) {
+    /* target is /api/knowledge/maps/glyphs/<font>/<range>.pbf */
+    const char *rel_raw = target + 27;
+    char decoded[512] = "";
+    if (!url_decode_path(rel_raw, decoded, sizeof(decoded)) || !decoded[0] || strstr(decoded, "..") != NULL) {
+        send_http(fd, 400, "Bad Request", "text/plain", NULL, "Bad glyph path\n", 15);
+        return;
+    }
+    const char *slash = strchr(decoded, '/');
+    if (!slash || strchr(slash + 1, '/') != NULL) {
+        send_http(fd, 400, "Bad Request", "text/plain", NULL, "Bad glyph path\n", 15);
+        return;
+    }
+    const char *range_file = slash + 1;
+    size_t rlen = strlen(range_file);
+    if (rlen < 5 || strcmp(range_file + rlen - 4, ".pbf") != 0) {
+        send_http(fd, 400, "Bad Request", "text/plain", NULL, "Bad glyph ext\n", 14);
+        return;
+    }
+
+    web_knowledge_cfg_t cfg;
+    web_knowledge_cfg_load(&cfg);
+
+    char candidates[4][PATH_MAX];
+    int ncand = 0;
+    char ext_root[560];
+    snprintf(ext_root, sizeof(ext_root), "%.500s/Maps/glyphs", cfg.knowledge_dir);
+    if (resolve_jailed_path(ext_root, decoded, candidates[ncand], sizeof(candidates[ncand]), false))
+        ncand++;
+    char web_glyphs[PATH_MAX];
+    snprintf(web_glyphs, sizeof(web_glyphs), "%.3800s/glyphs", g_web_root);
+    if (resolve_jailed_path(web_glyphs, decoded, candidates[ncand], sizeof(candidates[ncand]), false))
+        ncand++;
+    /* Fallback to bundled Noto Sans Regular for Bold/Medium/Italic variants */
+    char fb_rel[256];
+    snprintf(fb_rel, sizeof(fb_rel), "Noto Sans Regular/%.180s", range_file);
+    if (resolve_jailed_path(web_glyphs, fb_rel, candidates[ncand], sizeof(candidates[ncand]), false))
+        ncand++;
+
+    for (int i = 0; i < ncand; i++) {
+        struct stat st;
+        if (lstat(candidates[i], &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 1024 * 1024)
+            continue;
+        int gfd = open(candidates[i], O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (gfd < 0) continue;
+        uint8_t *buf = malloc((size_t)st.st_size + 1);
+        if (!buf) { close(gfd); continue; }
+        ssize_t n = read(gfd, buf, (size_t)st.st_size);
+        close(gfd);
+        if (n >= 0) {
+            send_http(fd, 200, "OK", "application/x-protobuf",
+                      "Cache-Control: private, max-age=86400\r\n", buf, (size_t)n);
+            free(buf);
+            return;
+        }
+        free(buf);
+    }
+
+    /* Missing unicode block outside Latin/Cyrillic: return valid empty PBF cleanly */
+    send_http(fd, 200, "OK", "application/x-protobuf",
+              "Cache-Control: private, max-age=86400\r\n", "", 0);
+}
+
+static void handle_knowledge_maps_pins_get(int fd) {
+    char path[600];
+    snprintf(path, sizeof(path), "%s/knowledge/pins.json", g_cfg_dir);
+    int pfd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (pfd < 0) {
+        send_json(fd, 200, "OK", "{\"ok\":true,\"pins\":[]}");
+        return;
+    }
+    struct stat st;
+    if (fstat(pfd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 65536) {
+        close(pfd);
+        send_json(fd, 200, "OK", "{\"ok\":true,\"pins\":[]}");
+        return;
+    }
+    char *raw = malloc((size_t)st.st_size + 1);
+    if (!raw) { close(pfd); send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    ssize_t n = read(pfd, raw, (size_t)st.st_size);
+    close(pfd);
+    if (n <= 0 || raw[0] != '[') {
+        free(raw);
+        send_json(fd, 200, "OK", "{\"ok\":true,\"pins\":[]}");
+        return;
+    }
+    raw[n] = '\0';
+    size_t osz = (size_t)n + 32;
+    char *out = malloc(osz);
+    if (!out) { free(raw); send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    snprintf(out, osz, "{\"ok\":true,\"pins\":%s}", raw);
+    send_json(fd, 200, "OK", out);
+    free(out);
+    free(raw);
+}
+
+static void handle_knowledge_maps_pins_post(int fd, const char *body) {
+    /* Body must contain {"pins":[...]} (small JSON array <= 8 KiB) */
+    const char *p = strstr(body, "\"pins\"");
+    if (!p) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_pins\"}");
+        return;
+    }
+    p = strchr(p + 6, '[');
+    const char *end = p ? strrchr(p, ']') : NULL;
+    if (!p || !end || end < p) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_pins\"}");
+        return;
+    }
+    size_t alen = (size_t)(end - p + 1);
+    if (alen > 65536) {
+        send_json(fd, 413, "Payload Too Large", "{\"ok\":false,\"error\":\"too_large\"}");
+        return;
+    }
+
+    char dir[560], path[600], tmp[620];
+    snprintf(dir, sizeof(dir), "%s/knowledge", g_cfg_dir);
+    mkdir(dir, 0700);
+    chmod(dir, 0700);
+    snprintf(path, sizeof(path), "%s/pins.json", dir);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    int wfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (wfd < 0) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"write_failed\"}");
+        return;
+    }
+    ssize_t wn = write(wfd, p, alen);
+    fsync(wfd);
+    close(wfd);
+    if (wn != (ssize_t)alen || rename(tmp, path) != 0) {
+        unlink(tmp);
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
+        return;
+    }
+    chmod(path, 0600);
+    send_json(fd, 200, "OK", "{\"ok\":true}");
+}
+
+static void handle_knowledge_lastbook_status(int fd) {
+    web_knowledge_cfg_t cfg;
+    web_knowledge_cfg_load(&cfg);
+    korra_lb_status_t st;
+    korra_lastbook_get_status(cfg.lastbook_dir, &st);
+    char eroot[520], edata[520];
+    json_escape(st.root_dir, eroot, sizeof(eroot));
+    json_escape(st.data_dir, edata, sizeof(edata));
+    char out[1536];
+    snprintf(out, sizeof(out),
+        "{\"ok\":true,\"installed\":%s,\"root_dir\":\"%s\",\"data_dir\":\"%s\","
+        "\"has_search_db\":%s,\"has_topics\":%s,\"has_catalog\":%s,\"topic_count\":%u}",
+        st.installed ? "true" : "false", eroot, edata,
+        st.has_search_db ? "true" : "false",
+        st.has_topics ? "true" : "false",
+        st.has_catalog ? "true" : "false",
+        st.topic_count);
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_knowledge_lastbook_topics(int fd) {
+    web_knowledge_cfg_t cfg;
+    web_knowledge_cfg_load(&cfg);
+    char *topics = NULL;
+    size_t tlen = 0;
+    if (!korra_lastbook_read_topics_json(cfg.lastbook_dir, &topics, &tlen)) {
+        send_json(fd, 200, "OK", "{\"ok\":true,\"topics\":[]}");
+        return;
+    }
+    size_t osz = tlen + 40;
+    char *out = malloc(osz);
+    if (!out) { free(topics); send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    snprintf(out, osz, "{\"ok\":true,\"topics\":%s}", topics);
+    send_json(fd, 200, "OK", out);
+    free(out);
+    free(topics);
+}
+
+static void handle_knowledge_lastbook_search(int fd, const char *qs) {
+    char q[256] = "", lim_s[16] = "";
+    if (!query_param(qs, "q", q, sizeof(q)) || !q[0]) {
+        send_json(fd, 200, "OK", "{\"ok\":true,\"hits\":[]}");
+        return;
+    }
+    size_t limit = 30;
+    if (query_param(qs, "limit", lim_s, sizeof(lim_s))) {
+        long lv = strtol(lim_s, NULL, 10);
+        if (lv >= 1 && lv <= 50) limit = (size_t)lv;
+    }
+    web_knowledge_cfg_t cfg;
+    web_knowledge_cfg_load(&cfg);
+    korra_lb_hit_t hits[50];
+    size_t nh = korra_lastbook_search(cfg.lastbook_dir, q, hits, limit);
+
+    size_t cap = 4096, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) { send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    json_append_fmt(&buf, &len, &cap, "{\"ok\":true,\"hits\":[");
+    for (size_t i = 0; i < nh; i++) {
+        char ed[260], et[520], ec[200], ecat[200], ep[1040], es[1040];
+        json_escape(hits[i].doc_id, ed, sizeof(ed));
+        json_escape(hits[i].title, et, sizeof(et));
+        json_escape(hits[i].collection, ec, sizeof(ec));
+        json_escape(hits[i].category, ecat, sizeof(ecat));
+        json_escape(hits[i].path, ep, sizeof(ep));
+        json_escape(hits[i].snippet, es, sizeof(es));
+        json_append_fmt(&buf, &len, &cap,
+            "%s{\"doc_id\":\"%s\",\"title\":\"%s\",\"collection\":\"%s\","
+            "\"category\":\"%s\",\"path\":\"%s\",\"page\":%d,\"snippet\":\"%s\"}",
+            i ? "," : "", ed, et, ec, ecat, ep, hits[i].page, es);
+    }
+    json_append_fmt(&buf, &len, &cap, "]}");
+    send_json(fd, 200, "OK", buf);
+    free(buf);
+}
+
+static void handle_knowledge_lastbook_file(int fd, const char *qs, const char *hdrs) {
+    char rel[PATH_MAX] = "";
+    if (!query_param(qs, "path", rel, sizeof(rel)) || !rel[0]) {
+        send_http(fd, 400, "Bad Request", "text/plain", NULL, "Missing path\n", 13);
+        return;
+    }
+    web_knowledge_cfg_t cfg;
+    web_knowledge_cfg_load(&cfg);
+    korra_lb_status_t st;
+    korra_lastbook_get_status(cfg.lastbook_dir, &st);
+    if (!st.data_dir[0]) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "Lastbook not installed\n", 23);
+        return;
+    }
+
+    char full[PATH_MAX];
+    if (!resolve_jailed_path(st.data_dir, rel, full, sizeof(full), false)) {
+        send_http(fd, 403, "Forbidden", "text/plain", NULL, "Invalid path\n", 13);
+        return;
+    }
+    int ffd = open(full, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (ffd < 0) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
+        return;
+    }
+    struct stat sb;
+    if (fstat(ffd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+        close(ffd);
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "Not Found\n", 10);
+        return;
+    }
+
+    int64_t total = (int64_t)sb.st_size;
+    int64_t start = 0, end = total > 0 ? total - 1 : 0;
+    bool partial = false;
+    const char *rng = strcasestr(hdrs, "\r\nRange:");
+    if (rng) {
+        const char *eq = strstr(rng, "bytes=");
+        if (eq) {
+            eq += 6;
+            const char *dash = strchr(eq, '-');
+            if (dash) {
+                if (dash == eq) {
+                    int64_t suf = strtoll(dash + 1, NULL, 10);
+                    if (suf > 0) { start = total > suf ? total - suf : 0; partial = true; }
+                } else {
+                    start = strtoll(eq, NULL, 10);
+                    if (isdigit((unsigned char)dash[1])) end = strtoll(dash + 1, NULL, 10);
+                    partial = true;
+                }
+            }
+        }
+    }
+    if (partial && (start < 0 || start >= total || end < start)) {
+        close(ffd);
+        char extra[128];
+        snprintf(extra, sizeof(extra), "Content-Range: bytes */%lld\r\n", (long long)total);
+        send_http(fd, 416, "Range Not Satisfiable", "text/plain", extra, "", 0);
+        return;
+    }
+    if (end >= total && total > 0) end = total - 1;
+    int64_t send_len = (total == 0) ? 0 : (end - start + 1);
+    const char *mime = safe_preview_mime(full);
+
+    char hdr[768];
+    int hn = partial
+        ? snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: %s\r\n"
+            "Content-Range: bytes %lld-%lld/%lld\r\nAccept-Ranges: bytes\r\n"
+            "Content-Length: %lld\r\nX-Content-Type-Options: nosniff\r\n"
+            "X-Frame-Options: SAMEORIGIN\r\n"
+            "Content-Security-Policy: default-src 'none'; frame-ancestors 'self'\r\n"
+            "Cache-Control: private, max-age=300\r\nConnection: close\r\n\r\n",
+            mime, (long long)start, (long long)end, (long long)total, (long long)send_len)
+        : snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nAccept-Ranges: bytes\r\n"
+            "Content-Length: %lld\r\nX-Content-Type-Options: nosniff\r\n"
+            "X-Frame-Options: SAMEORIGIN\r\n"
+            "Content-Security-Policy: default-src 'none'; frame-ancestors 'self'\r\n"
+            "Cache-Control: private, max-age=300\r\nConnection: close\r\n\r\n",
+            mime, (long long)send_len);
+
+    if (send_len > 65536 || partial) {
+        reap_workers();
+        if (g_active_workers >= MAX_STREAM_WORKERS) {
+            close(ffd);
+            send_http(fd, 503, "Service Unavailable", "text/plain", "Retry-After: 5\r\n", "Busy\n", 5);
+            return;
+        }
+        pid_t pid = fork();
+        if (pid == 0) {
+            close_worker_inherited_fds();
+            struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            if (hn > 0 && (size_t)hn < sizeof(hdr) && net_write_all(fd, hdr, (size_t)hn) == hn) {
+                stream_fd_to_client(fd, ffd, start, send_len);
+            }
+            close(ffd);
+#ifdef KORRA_TLS
+            if (g_client_conn.is_tls) {
+                (void)gnutls_bye(g_client_conn.tls, GNUTLS_SHUT_WR);
+                gnutls_deinit(g_client_conn.tls);
+            }
+#endif
+            graceful_close_fd(fd);
+            _exit(0);
+        } else if (pid > 0) {
+            register_worker_pid(pid);
+            close(ffd);
+            g_client_conn.handed_off = true;
+            return;
+        }
+        close(ffd);
+        send_http(fd, 500, "Error", "text/plain", NULL, "Fork failed\n", 12);
+        return;
+    }
+
+    if (hn > 0 && (size_t)hn < sizeof(hdr) && net_write_all(fd, hdr, (size_t)hn) == hn) {
+        stream_fd_to_client(fd, ffd, start, send_len);
+    }
+    close(ffd);
+}
+
+static void knowledge_target_dir(const web_knowledge_cfg_t *cfg, const char *target,
+                                 char *out, size_t osz) {
+    if (strcmp(target, "zim") == 0) {
+        snprintf(out, osz, "%.255s/ZIM", cfg->knowledge_dir);
+    } else if (strcmp(target, "maps") == 0) {
+        snprintf(out, osz, "%.255s/Maps", cfg->knowledge_dir);
+    } else {
+        snprintf(out, osz, "%.255s", cfg->lastbook_dir);
+    }
+}
+
+static void handle_knowledge_packs(int fd) {
+    knowledge_dl_reap();
+    web_knowledge_cfg_t cfg;
+    web_knowledge_cfg_load(&cfg);
+    korra_lb_status_t lb;
+    korra_lastbook_get_status(cfg.lastbook_dir, &lb);
+
+    uint64_t free_bytes = 0;
+    struct statvfs sv;
+    if (statvfs(g_data_root, &sv) == 0) {
+        free_bytes = (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize;
+    }
+
+    size_t cap = 8192, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) { send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+
+    char efn[520], eerr[260], epk[130];
+    json_escape(g_kn_dl.filename, efn, sizeof(efn));
+    json_escape(g_kn_dl.error, eerr, sizeof(eerr));
+    json_escape(g_kn_dl.pack_id, epk, sizeof(epk));
+
+    json_append_fmt(&buf, &len, &cap,
+        "{\"ok\":true,\"free_bytes\":%llu,"
+        "\"download\":{\"state\":\"%s\",\"pack_id\":\"%s\",\"target\":\"%s\",\"filename\":\"%s\","
+        "\"bytes_done\":%llu,\"expected_bytes\":%llu,\"speed_bps\":%llu,\"error\":\"%s\"},\"packs\":[",
+        (unsigned long long)free_bytes,
+        g_kn_dl.state, epk, g_kn_dl.target, efn,
+        (unsigned long long)g_kn_dl.bytes_done,
+        (unsigned long long)g_kn_dl.expected_bytes,
+        (unsigned long long)g_kn_dl.speed_bps,
+        eerr);
+
+    size_t ncat = sizeof(g_knowledge_catalog) / sizeof(g_knowledge_catalog[0]);
+    for (size_t i = 0; i < ncat; i++) {
+        const knowledge_pack_def_t *p = &g_knowledge_catalog[i];
+        char dir[320], full[640], part[660];
+        knowledge_target_dir(&cfg, p->target, dir, sizeof(dir));
+        snprintf(full, sizeof(full), "%.300s/%.255s", dir, p->filename);
+        snprintf(part, sizeof(part), "%.630s.part", full);
+        struct stat st;
+        bool installed = (stat(full, &st) == 0 && S_ISREG(st.st_mode));
+        if (!installed && strcmp(p->category, "lastbook") == 0 && lb.installed) {
+            installed = true;
+        }
+        uint64_t partial_bytes = 0;
+        if (stat(part, &st) == 0 && S_ISREG(st.st_mode)) partial_bytes = (uint64_t)st.st_size;
+
+        char et[320], ed[520], eu[1200];
+        json_escape(p->title, et, sizeof(et));
+        json_escape(p->desc, ed, sizeof(ed));
+        json_escape(p->url, eu, sizeof(eu));
+        json_append_fmt(&buf, &len, &cap,
+            "%s{\"id\":\"%s\",\"category\":\"%s\",\"target\":\"%s\",\"lang\":\"%s\","
+            "\"title\":\"%s\",\"description\":\"%s\",\"filename\":\"%s\","
+            "\"size_bytes\":%llu,\"url\":\"%s\",\"installed\":%s,\"partial_bytes\":%llu}",
+            i ? "," : "", p->id, p->category, p->target, p->lang,
+            et, ed, p->filename,
+            (unsigned long long)p->size_bytes, eu,
+            installed ? "true" : "false", (unsigned long long)partial_bytes);
+    }
+    json_append_fmt(&buf, &len, &cap, "]}");
+    send_json(fd, 200, "OK", buf);
+    free(buf);
+}
+
+static void handle_knowledge_download(int fd, const char *body) {
+    knowledge_dl_reap();
+    if (g_kn_dl.pid > 0) {
+        send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"download_already_running\"}");
+        return;
+    }
+
+    char pack_id[64] = "", target[16] = "", filename[256] = "", url[1024] = "";
+    uint64_t expected = 0;
+
+    if (json_get_str(body, "pack_id", pack_id, sizeof(pack_id)) && pack_id[0]) {
+        bool found = false;
+        size_t ncat = sizeof(g_knowledge_catalog) / sizeof(g_knowledge_catalog[0]);
+        for (size_t i = 0; i < ncat; i++) {
+            if (strcmp(g_knowledge_catalog[i].id, pack_id) == 0) {
+                snprintf(target, sizeof(target), "%.15s", g_knowledge_catalog[i].target);
+                snprintf(filename, sizeof(filename), "%.255s", g_knowledge_catalog[i].filename);
+                snprintf(url, sizeof(url), "%.1023s", g_knowledge_catalog[i].url);
+                expected = g_knowledge_catalog[i].size_bytes;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"unknown_pack\"}");
+            return;
+        }
+    } else {
+        snprintf(pack_id, sizeof(pack_id), "custom");
+        if (!json_get_str(body, "target", target, sizeof(target)) ||
+            !json_get_str(body, "filename", filename, sizeof(filename)) ||
+            !json_get_str(body, "url", url, sizeof(url))) {
+            send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_fields\"}");
+            return;
+        }
+    }
+
+    if (!korra_knowledge_valid_filename(target, filename)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_filename\"}");
+        return;
+    }
+    if (!korra_knowledge_valid_url(url)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_url_https_only\"}");
+        return;
+    }
+
+    web_knowledge_cfg_t cfg;
+    web_knowledge_cfg_load(&cfg);
+    char dir[320];
+    knowledge_target_dir(&cfg, target, dir, sizeof(dir));
+    mkdir_p_simple(dir, 0755);
+
+    memset(&g_kn_dl, 0, sizeof(g_kn_dl));
+    g_kn_dl.pid = -1;
+    snprintf(g_kn_dl.state, sizeof(g_kn_dl.state), "downloading");
+    snprintf(g_kn_dl.pack_id, sizeof(g_kn_dl.pack_id), "%.63s", pack_id);
+    snprintf(g_kn_dl.target, sizeof(g_kn_dl.target), "%.15s", target);
+    snprintf(g_kn_dl.filename, sizeof(g_kn_dl.filename), "%.255s", filename);
+    snprintf(g_kn_dl.dest_path, sizeof(g_kn_dl.dest_path), "%.300s/%.255s", dir, filename);
+    snprintf(g_kn_dl.part_path, sizeof(g_kn_dl.part_path), "%.750s.part", g_kn_dl.dest_path);
+    snprintf(g_kn_dl.stage_path, sizeof(g_kn_dl.stage_path), "%.750s.extracting", g_kn_dl.dest_path);
+    snprintf(g_kn_dl.url, sizeof(g_kn_dl.url), "%.1023s", url);
+    g_kn_dl.expected_bytes = expected;
+    g_kn_dl.started_ms = mono_now_ms();
+    g_kn_dl.last_poll_ms = g_kn_dl.started_ms;
+
+    struct stat pst;
+    if (stat(g_kn_dl.part_path, &pst) == 0) {
+        g_kn_dl.bytes_done = (uint64_t)pst.st_size;
+        g_kn_dl.last_bytes = g_kn_dl.bytes_done;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        snprintf(g_kn_dl.state, sizeof(g_kn_dl.state), "error");
+        snprintf(g_kn_dl.error, sizeof(g_kn_dl.error), "fork_failed");
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"fork_failed\"}");
+        return;
+    }
+    if (pid == 0) {
+        setpgid(0, 0);
+        close_worker_inherited_fds();
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) close(dn);
+        }
+
+        pid_t cpid = fork();
+        if (cpid == 0) {
+            char *argv[] = {
+                "curl", "-fSL", "-C", "-",
+                "--retry", "3", "--retry-delay", "5",
+                "--connect-timeout", "20",
+                "--speed-time", "60", "--speed-limit", "1024",
+                "-o", g_kn_dl.part_path,
+                g_kn_dl.url, NULL
+            };
+            execvp("curl", argv);
+            _exit(127);
+        }
+        int cst = 0;
+        if (cpid < 0 || waitpid(cpid, &cst, 0) != cpid || !WIFEXITED(cst) || WEXITSTATUS(cst) != 0) {
+            _exit(WIFEXITED(cst) ? WEXITSTATUS(cst) : 1);
+        }
+        if (rename(g_kn_dl.part_path, g_kn_dl.dest_path) != 0) {
+            _exit(2);
+        }
+
+        /* Auto-extract Lastbook .zip pack if unzip is available */
+        size_t flen = strlen(g_kn_dl.filename);
+        if (strcmp(g_kn_dl.target, "lastbook") == 0 && flen > 4 &&
+            strcasecmp(g_kn_dl.filename + flen - 4, ".zip") == 0) {
+            int sfd = open(g_kn_dl.stage_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (sfd >= 0) close(sfd);
+            pid_t upid = fork();
+            if (upid == 0) {
+                char *uargv[] = { "unzip", "-o", "-q", g_kn_dl.dest_path, "-d", dir, NULL };
+                execvp("unzip", uargv);
+                _exit(127);
+            }
+            int ust = 0;
+            if (upid > 0 && waitpid(upid, &ust, 0) == upid && WIFEXITED(ust) && WEXITSTATUS(ust) == 0) {
+                unlink(g_kn_dl.dest_path);
+            }
+            unlink(g_kn_dl.stage_path);
+        }
+        _exit(0);
+    }
+
+    g_kn_dl.pid = pid;
+    send_json(fd, 202, "Accepted", "{\"ok\":true,\"started\":true}");
+}
+
+static void handle_knowledge_download_cancel(int fd, const char *body) {
+    knowledge_dl_reap();
+    long rm_part = 0;
+    (void)json_get_int(body, "remove_partial", &rm_part);
+    if (g_kn_dl.pid > 0) {
+        snprintf(g_kn_dl.state, sizeof(g_kn_dl.state), "cancelled");
+        kill(-g_kn_dl.pid, SIGTERM);
+        kill(g_kn_dl.pid, SIGTERM);
+        for (int i = 0; i < 10; i++) {
+            int st = 0;
+            if (waitpid(g_kn_dl.pid, &st, WNOHANG) == g_kn_dl.pid) {
+                g_kn_dl.pid = -1;
+                break;
+            }
+            usleep(50000);
+        }
+        if (g_kn_dl.pid > 0) {
+            kill(-g_kn_dl.pid, SIGKILL);
+            waitpid(g_kn_dl.pid, NULL, 0);
+            g_kn_dl.pid = -1;
+        }
+        unlink(g_kn_dl.stage_path);
+        g_kn_dl.speed_bps = 0;
+    }
+    if (rm_part && g_kn_dl.part_path[0]) {
+        unlink(g_kn_dl.part_path);
+        g_kn_dl.bytes_done = 0;
+    }
+    send_json(fd, 200, "OK", "{\"ok\":true}");
+}
+
+static void handle_knowledge_delete(int fd, const char *body) {
+    char kind[16] = "", id[32] = "";
+    if (!json_get_str(body, "kind", kind, sizeof(kind)) ||
+        !json_get_str(body, "id", id, sizeof(id)) || strlen(id) != 16) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_params\"}");
+        return;
+    }
+    web_knowledge_cfg_t cfg;
+    web_knowledge_cfg_load(&cfg);
+    char path[640];
+    bool found = false;
+    if (strcmp(kind, "zim") == 0) {
+        found = korra_knowledge_find_zim(cfg.knowledge_dir, cfg.lastbook_dir, id, path, sizeof(path));
+    } else if (strcmp(kind, "map") == 0) {
+        found = korra_knowledge_find_map(cfg.knowledge_dir, cfg.lastbook_dir, id, path, sizeof(path));
+    }
+    if (!found) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}");
+        return;
+    }
+    korra_knowledge_zim_cache_clear();
+    if (unlink(path) != 0) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"unlink_failed\"}");
+        return;
+    }
+    send_json(fd, 200, "OK", "{\"ok\":true}");
+}
+
 /* ---- HTTP Connection Handler ---- */
 
 static void handle_client(int cfd, uint32_t peer_ip) {
@@ -9616,6 +10996,21 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     }
     if (strncmp(target, "/koreader/", 10) == 0) {
         handle_koreader_sync(cfd, method, target, hdrs, body, peer_ip);
+        return;
+    }
+
+    /* Sandboxed OpenZIM article & asset viewer (/zim/<id>/<path>) */
+    if (strncmp(target, "/zim/", 5) == 0) {
+        if (!is_authenticated(hdrs)) {
+            send_http(cfd, 401, "Unauthorized", "text/plain", NULL, "Auth required\n", 14);
+            return;
+        }
+        if (strcmp(method, "GET") == 0) {
+            touch_web_activity();
+            handle_knowledge_zim_view(cfd, target);
+        } else {
+            send_http(cfd, 405, "Method Not Allowed", "text/plain", NULL, "Method Not Allowed\n", 19);
+        }
         return;
     }
 
@@ -9811,6 +11206,45 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_audiobooks_delete(cfd, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/audiobooks/delete-track") == 0) {
         handle_audiobooks_delete_track(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/knowledge/status") == 0) {
+        handle_knowledge_status(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/knowledge/config") == 0) {
+        handle_knowledge_config(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/knowledge/zim/list") == 0) {
+        handle_knowledge_zim_list(cfd);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/knowledge/zim/icon") == 0) {
+        handle_knowledge_zim_icon(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/knowledge/zim/search") == 0) {
+        handle_knowledge_zim_search(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/knowledge/zim/random") == 0) {
+        handle_knowledge_zim_random(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/knowledge/maps/list") == 0) {
+        handle_knowledge_maps_list(cfd);
+    } else if ((strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0) &&
+               strcmp(target, "/api/knowledge/maps/pmtiles") == 0) {
+        handle_knowledge_maps_pmtiles(cfd, method, qs, hdrs);
+    } else if (strcmp(method, "GET") == 0 && strncmp(target, "/api/knowledge/maps/glyphs/", 27) == 0) {
+        handle_knowledge_maps_glyphs(cfd, target);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/knowledge/maps/pins") == 0) {
+        handle_knowledge_maps_pins_get(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/knowledge/maps/pins") == 0) {
+        handle_knowledge_maps_pins_post(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/knowledge/lastbook/status") == 0) {
+        handle_knowledge_lastbook_status(cfd);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/knowledge/lastbook/topics") == 0) {
+        handle_knowledge_lastbook_topics(cfd);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/knowledge/lastbook/search") == 0) {
+        handle_knowledge_lastbook_search(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/knowledge/lastbook/file") == 0) {
+        handle_knowledge_lastbook_file(cfd, qs, hdrs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/knowledge/packs") == 0) {
+        handle_knowledge_packs(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/knowledge/download") == 0) {
+        handle_knowledge_download(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/knowledge/download/cancel") == 0) {
+        handle_knowledge_download_cancel(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/knowledge/delete") == 0) {
+        handle_knowledge_delete(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/backup") == 0) {
         handle_system_backup(cfd);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/ssh") == 0) {
@@ -10072,6 +11506,7 @@ int main(int argc, char **argv) {
     while (g_running) {
         (void)books_is_scanning();
         (void)music_is_scanning();
+        knowledge_dl_reap();
         reap_workers();
         if (g_music_rescan_at > 0) {
             time_t now = time(NULL);
@@ -10218,6 +11653,7 @@ int main(int argc, char **argv) {
     }
     books_watch_free();
     music_watch_free();
+    korra_knowledge_zim_cache_clear();
     if (tls_sfd >= 0) close(tls_sfd);
     close(http_sfd);
 #ifdef KORRA_TLS

@@ -96,8 +96,11 @@ BR2_PRIMARY_SITE_ONLY=n
 # File sharing (SMB2/SMB3 only — no AD DC, no smbtorture)
 BR2_PACKAGE_SAMBA4=y
 
-# Archive extraction for CBR comics (RAR4/RAR5)
+# Archive extraction for CBR comics (RAR4/RAR5) & Offline Knowledge (OpenZIM Zstd/LZMA2 + Lastbook SQLite FTS5)
 BR2_PACKAGE_UNRAR=y
+BR2_PACKAGE_ZSTD=y
+BR2_PACKAGE_XZ=y
+BR2_PACKAGE_SQLITE=y
 
 # KorraOS native daemons
 BR2_PACKAGE_KORRA_HWD=y

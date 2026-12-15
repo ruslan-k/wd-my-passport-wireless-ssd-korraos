@@ -29,6 +29,10 @@
 #ifdef TEST_WITH_BOOKS
 #include "korra_books.h"
 #endif
+#ifdef TEST_WITH_KNOWLEDGE
+#include "korra_zim.h"
+#include "korra_knowledge.h"
+#endif
 
 static void wr_be16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)(v & 0xFF); }
 static void wr_be32(uint8_t *p, uint32_t v) {
@@ -288,12 +292,119 @@ static void test_books_zip_overflow(void) {
 }
 #endif
 
+#ifdef TEST_WITH_KNOWLEDGE
+static void wr_le64(uint8_t *p, uint64_t v) {
+    wr_le32(p, (uint32_t)(v & 0xFFFFFFFFULL));
+    wr_le32(p + 4, (uint32_t)(v >> 32));
+}
+
+static void test_knowledge_overflow(void) {
+    char tmp[] = "/tmp/korra-kn-32-XXXXXX";
+    assert(mkdtemp(tmp) != NULL);
+
+    /* 1. Crafted ZIM header with overflowing articleCount & urlPtrPos */
+    uint8_t zbad[256];
+    memset(zbad, 0, sizeof(zbad));
+    wr_le32(zbad + 0, 0x044D495AU);   /* ZIM\x04 */
+    wr_le16(zbad + 4, 6);             /* major 6 */
+    wr_le16(zbad + 6, 1);             /* minor 1 */
+    wr_le32(zbad + 24, 0xFFFFFFFFU);  /* articleCount huge -> wraps 32-bit! */
+    wr_le32(zbad + 28, 1);
+    wr_le64(zbad + 32, 0xFFFFFFFFFFFFFFF0ULL); /* urlPtrPos wraps 64-bit! */
+    wr_le64(zbad + 48, 80);
+    wr_le64(zbad + 56, 80);
+    uint16_t maj = 0, min = 0;
+    uint32_t ac = 0, cc = 0;
+    assert(korra_zim_parse_header_buf(zbad, sizeof(zbad), &maj, &min, &ac, &cc));
+    assert(maj == 6 && min == 1 && ac == 0xFFFFFFFFU);
+
+    char zp[320];
+    snprintf(zp, sizeof(zp), "%s/bad.zim", tmp);
+    write_file(zp, zbad, sizeof(zbad));
+    assert(korra_zim_open(zp) == NULL); /* Must cleanly reject out-of-bounds table */
+
+    /* 2. Crafted ZIM with valid header but malicious cluster blob offsets wrapping 32/64-bit */
+    uint8_t zc[512];
+    memset(zc, 0, sizeof(zc));
+    wr_le32(zc + 0, 0x044D495AU);
+    wr_le16(zc + 4, 6);
+    wr_le16(zc + 6, 0);
+    wr_le32(zc + 24, 1);    /* 1 article */
+    wr_le32(zc + 28, 1);    /* 1 cluster */
+    wr_le64(zc + 32, 100);  /* urlPtrPos */
+    wr_le64(zc + 40, 0);
+    wr_le64(zc + 48, 108);  /* clusterPtrPos */
+    wr_le64(zc + 56, 80);   /* mimeListPos */
+    wr_le32(zc + 64, 0);    /* mainPage */
+    memcpy(zc + 80, "text/html\0\0", 11);
+    wr_le64(zc + 100, 128); /* urlPtr[0] -> 128 */
+    wr_le64(zc + 108, 200); /* clusterPtr[0] -> 200 */
+    /* dirent at 128 */
+    wr_le16(zc + 128, 0);   /* mime 0 */
+    zc[130] = 0;            /* paramLen */
+    zc[131] = 'C';          /* ns */
+    wr_le32(zc + 132, 0);   /* rev */
+    wr_le32(zc + 136, 0);   /* cluster 0 */
+    wr_le32(zc + 140, 0);   /* blob 0 */
+    memcpy(zc + 144, "idx\0Idx\0", 8);
+    /* uncompressed extended cluster at 200 with wrapping 64-bit offsets */
+    zc[200] = 0x11; /* extended=1, comp=1 */
+    wr_le64(zc + 201, 16);
+    wr_le64(zc + 209, 0xFFFFFFFFFFFFFFFEULL); /* wraps! */
+    snprintf(zp, sizeof(zp), "%s/badcluster.zim", tmp);
+    write_file(zp, zc, sizeof(zc));
+    korra_zim_t *zh = korra_zim_open(zp);
+    assert(zh != NULL);
+    uint8_t *out = NULL;
+    size_t olen = 0;
+    char mime[64], redir[256];
+    assert(korra_zim_get_content(zh, "idx", true, &out, &olen, mime, sizeof(mime), redir, sizeof(redir)) == -1);
+    assert(out == NULL);
+    korra_zim_close(zh);
+
+    /* 3. Crafted PMTiles v3 header with overflowing metadata offset/length */
+    uint8_t pm[256];
+    memset(pm, 0, sizeof(pm));
+    memcpy(pm, "PMTiles", 7);
+    pm[7] = 3;
+    wr_le64(pm + 24, 0xFFFFFFFFFFFFFFF0ULL); /* meta_off wraps! */
+    wr_le64(pm + 32, 64);                    /* meta_len */
+    pm[97] = 2; /* gzip */
+    pm[99] = 1; /* MVT */
+    pm[100] = 0; pm[101] = 15;
+    korra_pmtiles_info_t pinfo;
+    memset(&pinfo, 0, sizeof(pinfo));
+    assert(korra_pmtiles_parse_header_buf(pm, sizeof(pm), &pinfo));
+    assert(pinfo.version == 3 && pinfo.max_zoom == 15);
+    snprintf(zp, sizeof(zp), "%s/bad.pmtiles", tmp);
+    write_file(zp, pm, sizeof(pm));
+    assert(korra_pmtiles_inspect(zp, &pinfo)); /* header valid, malformed metadata safely ignored */
+
+    /* 4. Validators reject traversal / non-HTTPS */
+    assert(!korra_knowledge_valid_filename("zim", "../evil.zim"));
+    assert(!korra_knowledge_valid_filename("zim", "evil.sh"));
+    assert(!korra_knowledge_valid_filename("maps", "world.zim"));
+    assert(korra_knowledge_valid_filename("maps", "world-planet.pmtiles"));
+    assert(!korra_knowledge_valid_url("http://example.com/a.zim"));
+    assert(!korra_knowledge_valid_url("file:///etc/passwd"));
+    assert(korra_knowledge_valid_url("https://build.protomaps.com/20261214.pmtiles"));
+
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmp);
+    assert(system(cmd) == 0);
+    printf("  [PASS] OpenZIM v5/v6 & PMTiles v3 32/64-bit overflow & validator checks\n");
+}
+#endif
+
 int main(void) {
     printf("Running KorraOS 32-bit/ARMv7 parser security tests (sizeof(size_t)=%zu)...\n", sizeof(size_t));
     test_exif_overflows();
     test_music_parsers_overflow();
 #ifdef TEST_WITH_BOOKS
     test_books_zip_overflow();
+#endif
+#ifdef TEST_WITH_KNOWLEDGE
+    test_knowledge_overflow();
 #endif
     printf("ALL 32-BIT PARSER SECURITY TESTS PASSED!\n");
     return 0;

@@ -1,0 +1,519 @@
+#!/usr/bin/env python3
+"""End-to-end test suite for KorraOS Offline Knowledge subsystem:
+  - Native OpenZIM v6.1 reader (uncompressed + Zstd + LZMA2/XZ clusters, redirects,
+    UTF-8 Cyrillic & English titleOrdered/v1 search, random article, sandboxed iframe CSP)
+  - World Offline Maps (.pmtiles v3 header + gzip Protomaps metadata, HEAD/Range 206/416,
+    offline Cyrillic/Latin .pbf glyphs + fallback, persistent offline pins + backup)
+  - LastbookData (SQLite FTS5 search + curated topics JSON + jailed Range file serving)
+  - Pack catalog & HTTPS/filename downloader security validation + delete
+"""
+import gzip
+import http.client
+import json
+import lzma
+import os
+import shutil
+import socket
+import sqlite3
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.parse
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WEBD_BIN = os.path.join(REPO_ROOT, "src", "korra-webd", "korra-webd")
+WEBUI_DIR = os.path.join(REPO_ROOT, "webui")
+
+
+def find_free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def zstd_compress(data: bytes) -> bytes:
+    """Compress bytes using system zstd CLI (or zstandard module) for genuine Zstd cluster testing."""
+    try:
+        import zstandard
+        return zstandard.ZstdCompressor().compress(data)
+    except Exception:
+        pass
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin:
+        r = subprocess.run([zstd_bin, "-q", "-c"], input=data, stdout=subprocess.PIPE, check=True)
+        return r.stdout
+    return None
+
+
+def build_cluster_payload(blobs):
+    """Build standard 32-bit offset ZIM cluster payload."""
+    n = len(blobs)
+    off = (n + 1) * 4
+    hdr = bytearray()
+    for b in blobs:
+        hdr += struct.pack("<I", off)
+        off += len(b)
+    hdr += struct.pack("<I", off)
+    return bytes(hdr) + b"".join(blobs)
+
+
+def build_synthetic_zim_v6(path: str):
+    """Create a fully compliant OpenZIM v6.1 archive exercising:
+      - Cluster 0: uncompressed (HTML main page, PNG icon, metadata, X/listing/titleOrdered/v1)
+      - Cluster 1: Zstd-compressed (if zstd available, else uncompressed) with Cyrillic article & CSS
+      - Cluster 2: LZMA2/XZ-compressed with English survival article
+      - Redirect entry (C/Home -> C/Main_Page)
+    """
+    mimes = ["text/html;raw=true", "text/css", "text/plain", "image/png", "application/octet-stream"]
+    mime_blob = b"\x00".join(m.encode("utf-8") for m in mimes) + b"\x00\x00"
+
+    png_1x1 = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\x0f\x00"
+        b"\x01\x01\x01\x00\x18\xdd\x8d\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+
+    main_html = b"<!doctype html><html><head><link rel='stylesheet' href='style.css'></head><body><h1>Korra Offline Wiki</h1><a href='\xd0\x9c\xd0\xbe\xd1\x81\xd0\xba\xd0\xb2\xd0\xb0'>Moscow</a></body></html>"
+    moscow_html = "<!doctype html><html><body><h1>Москва</h1><p>Столица России — тест Zstd + UTF-8.</p></body></html>".encode("utf-8")
+    css_data = b"body { font-family: sans-serif; }"
+    water_html = b"<!doctype html><html><body><h1>Water Purification</h1><p>Boil water for 1 minute (LZMA2 cluster).</p></body></html>"
+
+    # Entries list (will be sorted by (ns, url) as OpenZIM requires!)
+    # Format: (ns, url, title, kind, mime_idx, cluster, blob_data_or_redirect_target)
+    raw_entries = [
+        ("C", "Home", "Home", "redir", 0xFFFF, 0, ("C", "Main_Page")),
+        ("C", "Main_Page", "Main Page", "blob", 0, 0, main_html),
+        ("C", "Water_Purification", "Water Purification", "blob", 2, 0, water_html),
+        ("C", "style.css", "style.css", "blob", 1, 1, css_data),
+        ("C", "Москва", "Москва", "blob", 0, 1, moscow_html),
+        ("M", "Date", "Date", "blob", 2, 0, b"2026-12-14"),
+        ("M", "Description", "Description", "blob", 2, 0, b"Synthetic OpenZIM v6.1 Test Archive"),
+        ("M", "Illustration_48x48@1", "Illustration_48x48@1", "blob", 3, 0, png_1x1),
+        ("M", "Language", "Language", "blob", 2, 0, b"rus"),
+        ("M", "Title", "Title", "blob", 2, 0, b"Test Wiki RU/EN"),
+        ("X", "listing/titleOrdered/v1", "listing/titleOrdered/v1", "title_idx", 4, 0, None),
+    ]
+    # Sort strictly by (ns byte, url bytes)
+    raw_entries.sort(key=lambda x: (ord(x[0]), x[1].encode("utf-8")))
+
+    # Map (ns, url) -> url_idx
+    idx_map = {(e[0], e[1]): i for i, e in enumerate(raw_entries)}
+
+    # Build X/listing/titleOrdered/v1 (content entries sorted by UTF-8 title bytes)
+    content_for_title = [
+        (e[2].encode("utf-8"), idx_map[(e[0], e[1])])
+        for e in raw_entries
+        if e[0] == "C" and e[3] in ("blob", "redir")
+    ]
+    content_for_title.sort(key=lambda x: x[0])
+    title_ordered_bytes = b"".join(struct.pack("<I", uidx) for _, uidx in content_for_title)
+
+    # Assemble blobs per cluster
+    clusters_blobs = {0: [], 1: [], 2: []}
+    entry_loc = {}
+    for i, e in enumerate(raw_entries):
+        if e[3] == "blob":
+            cnum = e[5]
+            bnum = len(clusters_blobs[cnum])
+            clusters_blobs[cnum].append(e[6])
+            entry_loc[i] = (cnum, bnum)
+        elif e[3] == "title_idx":
+            cnum = 0
+            bnum = len(clusters_blobs[cnum])
+            clusters_blobs[cnum].append(title_ordered_bytes)
+            entry_loc[i] = (cnum, bnum)
+
+    # Build compressed cluster bytes
+    c0_raw = b"\x01" + build_cluster_payload(clusters_blobs[0])  # uncompressed
+    c1_payload = build_cluster_payload(clusters_blobs[1])
+    c1_zstd = zstd_compress(c1_payload)
+    if c1_zstd is not None:
+        c1_raw = b"\x05" + c1_zstd  # Zstd cluster!
+        used_zstd = True
+    else:
+        c1_raw = b"\x01" + c1_payload
+        used_zstd = False
+    c2_payload = build_cluster_payload(clusters_blobs[2])
+    c2_raw = b"\x04" + lzma.compress(c2_payload, format=lzma.FORMAT_XZ)  # LZMA2/XZ cluster!
+
+    # Serialize directory entries
+    dirents_raw = []
+    for i, e in enumerate(raw_entries):
+        ns, url, title, kind, mime_idx, _, target = e
+        if kind == "redir":
+            t_idx = idx_map[target]
+            de = struct.pack("<HBBII", 0xFFFF, 0, ord(ns), 0, t_idx)
+        else:
+            cnum, bnum = entry_loc[i]
+            de = struct.pack("<HBBIII", mime_idx, 0, ord(ns), 0, cnum, bnum)
+        de += url.encode("utf-8") + b"\x00" + title.encode("utf-8") + b"\x00"
+        dirents_raw.append(de)
+
+    # Layout:
+    # [0..80) header
+    # [80..) mime_blob
+    # urlPtrPos: N * 8
+    # clusterPtrPos: 3 * 8
+    # dirents...
+    # clusters...
+    # 16-byte checksum
+    n_ent = len(raw_entries)
+    mime_pos = 80
+    url_ptr_pos = mime_pos + len(mime_blob)
+    cluster_ptr_pos = url_ptr_pos + n_ent * 8
+    dirents_start = cluster_ptr_pos + 3 * 8
+
+    url_ptrs = []
+    cur = dirents_start
+    for de in dirents_raw:
+        url_ptrs.append(cur)
+        cur += len(de)
+
+    clusters_start = cur
+    c_ptrs = [clusters_start, clusters_start + len(c0_raw), clusters_start + len(c0_raw) + len(c1_raw)]
+    checksum_pos = c_ptrs[2] + len(c2_raw)
+
+    main_idx = idx_map[("C", "Home")]  # points to redirect -> tests main page redirect chain!
+    header = struct.pack(
+        "<IHH16sIIQQQQIIQ",
+        0x044D495A, 6, 1, b"\x11" * 16,
+        n_ent, 3,
+        url_ptr_pos, 0, cluster_ptr_pos, mime_pos,
+        main_idx, 0xFFFFFFFF, checksum_pos,
+    )
+    assert len(header) == 80
+
+    with open(path, "wb") as f:
+        f.write(header)
+        f.write(mime_blob)
+        for p in url_ptrs:
+            f.write(struct.pack("<Q", p))
+        for p in c_ptrs:
+            f.write(struct.pack("<Q", p))
+        for de in dirents_raw:
+            f.write(de)
+        f.write(c0_raw)
+        f.write(c1_raw)
+        f.write(c2_raw)
+        f.write(b"\x00" * 16)
+    return used_zstd
+
+
+def build_synthetic_pmtiles_v3(path: str):
+    """Build a valid PMTiles v3 file with gzipped Protomaps JSON metadata."""
+    meta = json.dumps({
+        "name": "Protomaps World Planet Test",
+        "description": "Synthetic worldwide vector tiles",
+        "attribution": "OpenStreetMap",
+        "vector_layers": [{"id": "earth"}, {"id": "water"}, {"id": "roads"}, {"id": "places"}],
+    }).encode("utf-8")
+    meta_gz = gzip.compress(meta)
+    meta_off = 127
+    hdr = bytearray(127)
+    hdr[0:7] = b"PMTiles"
+    hdr[7] = 3
+    struct.pack_into("<Q", hdr, 24, meta_off)
+    struct.pack_into("<Q", hdr, 32, len(meta_gz))
+    hdr[97] = 2  # internal_compression = gzip
+    hdr[98] = 2  # tile_compression = gzip
+    hdr[99] = 1  # tile_type = MVT
+    hdr[100] = 0
+    hdr[101] = 15
+    struct.pack_into("<i", hdr, 102, int(-180 * 1e7))
+    struct.pack_into("<i", hdr, 106, int(-85 * 1e7))
+    struct.pack_into("<i", hdr, 110, int(180 * 1e7))
+    struct.pack_into("<i", hdr, 114, int(85 * 1e7))
+    hdr[118] = 4
+    struct.pack_into("<i", hdr, 119, int(44.8271 * 1e7))
+    struct.pack_into("<i", hdr, 123, int(41.7151 * 1e7))
+
+    with open(path, "wb") as f:
+        f.write(hdr)
+        f.write(meta_gz)
+        f.write(b"\xAB" * 4096)
+
+
+def build_synthetic_lastbook(lb_root: str):
+    """Create a realistic LastbookData directory with FTS5 search.sqlite, topics JSON, and PDF."""
+    data_dir = os.path.join(lb_root, "library-data")
+    topics_dir = os.path.join(lb_root, "content", "topics")
+    docs_dir = os.path.join(data_dir, "docs")
+    os.makedirs(topics_dir, exist_ok=True)
+    os.makedirs(docs_dir, exist_ok=True)
+
+    pdf_path = os.path.join(docs_dir, "water_guide.pdf")
+    with open(pdf_path, "wb") as f:
+        f.write(b"%PDF-1.4\n% Synthetic Lastbook survival water purification manual\n" + b"0" * 1024)
+
+    with open(os.path.join(topics_dir, "water.json"), "w", encoding="utf-8") as f:
+        json.dump({
+            "id": "water",
+            "title": "Water Purification",
+            "summary": "Make surface water safe to drink in emergencies.",
+            "steps": ["Filter sediment through clean cloth.", "Bring to a rolling boil for 1 minute."],
+            "documents": [{"title": "Emergency Water Guide", "path": "docs/water_guide.pdf", "page": 4}],
+        }, f)
+
+    db_path = os.path.join(data_dir, "search.sqlite")
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        'CREATE VIRTUAL TABLE pages USING fts5('
+        'doc_id UNINDEXED, title, collection, category, path UNINDEXED, page UNINDEXED, body, '
+        'tokenize="unicode61")'
+    )
+    conn.execute(
+        "INSERT INTO pages VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            "water-001", "Emergency Water Purification Manual", "survival", "water",
+            "docs/water_guide.pdf", 4,
+            "Always boil surface water at a rolling boil for at least 1 minute or use solar SODIS disinfection."
+        ),
+    )
+    conn.execute(
+        "INSERT INTO pages VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            "med-001", "Field First Aid Handbook", "medical", "first-aid",
+            "docs/water_guide.pdf", 2,
+            "Apply direct firm pressure to control arterial bleeding before applying a tourniquet."
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+def req(port, method, path, body=None, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    hdrs = dict(headers or {})
+    if body is not None and isinstance(body, (dict, list)):
+        body = json.dumps(body).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    conn.request(method, path, body=body, headers=hdrs)
+    resp = conn.getresponse()
+    data = resp.read()
+    resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+    conn.close()
+    return resp.status, resp_hdrs, data
+
+
+def main():
+    if not os.path.exists(WEBD_BIN):
+        print("FAIL: korra-webd binary not built", file=sys.stderr)
+        return 1
+
+    tmp = tempfile.mkdtemp(prefix="korra-kn-test-")
+    proc = None
+    try:
+        cfg_dir = os.path.join(tmp, "config")
+        data_dir = os.path.join(tmp, "data")
+        zim_dir = os.path.join(data_dir, "Knowledge", "ZIM")
+        maps_dir = os.path.join(data_dir, "Knowledge", "Maps")
+        lb_dir = os.path.join(data_dir, "Lastbook")
+        os.makedirs(cfg_dir, exist_ok=True)
+        os.makedirs(zim_dir, exist_ok=True)
+        os.makedirs(maps_dir, exist_ok=True)
+        os.makedirs(lb_dir, exist_ok=True)
+
+        zim_path = os.path.join(zim_dir, "test_wiki.zim")
+        used_zstd = build_synthetic_zim_v6(zim_path)
+        pm_path = os.path.join(maps_dir, "world-planet.pmtiles")
+        build_synthetic_pmtiles_v3(pm_path)
+        build_synthetic_lastbook(lb_dir)
+
+        port = find_free_port()
+        proc = subprocess.Popen(
+            [WEBD_BIN, "--port", str(port), "--web-root", WEBUI_DIR,
+             "--cfg-dir", cfg_dir, "--data-root", data_dir],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+
+        # Wait for server ready
+        for _ in range(40):
+            try:
+                st, _, _ = req(port, "GET", "/api/auth/status")
+                if st == 200:
+                    break
+            except Exception:
+                time.sleep(0.05)
+
+        # Login
+        st, hdrs, _ = req(port, "POST", "/api/auth/login", {"username": "admin", "password": "korra"})
+        assert st == 200, f"login failed: {st}"
+        cookie = hdrs["set-cookie"].split(";")[0]
+        auth = {"Cookie": cookie, "Origin": f"http://127.0.0.1:{port}"}
+
+        # 1. Status
+        st, _, raw = req(port, "GET", "/api/knowledge/status", headers=auth)
+        assert st == 200
+        d = json.loads(raw)
+        assert d["ok"] and d["zim_count"] == 1 and d["map_count"] == 1
+        assert d["lastbook"]["installed"] and d["lastbook"]["has_search_db"] and d["lastbook"]["topic_count"] == 1
+        print(f"  [PASS] /api/knowledge/status (zstd_cluster={used_zstd})")
+
+        # 2. ZIM list + icon + search (Cyrillic lowercase & English) + random + sandboxed view + redirect + traversal
+        st, _, raw = req(port, "GET", "/api/knowledge/zim/list", headers=auth)
+        assert st == 200
+        zims = json.loads(raw)["zims"]
+        assert len(zims) == 1
+        zid = zims[0]["id"]
+        assert zims[0]["title"] == "Test Wiki RU/EN"
+        assert zims[0]["has_icon"] is True
+        assert zims[0]["main_url"] == "Main_Page"
+
+        st, rh, raw = req(port, "GET", f"/api/knowledge/zim/icon?id={zid}", headers=auth)
+        assert st == 200 and rh["content-type"] == "image/png" and raw.startswith(b"\x89PNG")
+
+        # Lowercase Cyrillic prefix search -> must find "Москва"!
+        st, _, raw = req(port, "GET", f"/api/knowledge/zim/search?id={zid}&q={urllib.parse.quote('моск')}", headers=auth)
+        assert st == 200
+        hits = json.loads(raw)["hits"]
+        assert any(h["title"] == "Москва" for h in hits), f"Cyrillic search missed: {hits}"
+
+        # Lowercase English prefix search -> must find "Water Purification"!
+        st, _, raw = req(port, "GET", f"/api/knowledge/zim/search?q=water", headers=auth)
+        assert st == 200
+        hits = json.loads(raw)["hits"]
+        assert any(h["title"] == "Water Purification" for h in hits), f"English search missed: {hits}"
+
+        # Random article
+        st, _, raw = req(port, "GET", f"/api/knowledge/zim/random?id={zid}", headers=auth)
+        assert st == 200 and json.loads(raw)["ok"]
+
+        # Unauthenticated /zim/ MUST return 401
+        st, _, _ = req(port, "GET", f"/zim/{zid}/Main_Page")
+        assert st == 401
+
+        # Root /zim/<id>/ redirects to canonical Main_Page
+        st, rh, _ = req(port, "GET", f"/zim/{zid}/", headers=auth)
+        assert st == 302 and rh["location"] == f"/zim/{zid}/Main_Page", f"bad redir: {st} {rh}"
+
+        # Zstd-compressed Cyrillic article + sandboxed CSP + SAMEORIGIN
+        st, rh, raw = req(port, "GET", f"/zim/{zid}/{urllib.parse.quote('Москва')}", headers=auth)
+        assert st == 200, f"Zstd Cyrillic view failed: {st}"
+        assert "Столица России" in raw.decode("utf-8")
+        assert rh.get("x-frame-options") == "SAMEORIGIN"
+        assert "script-src 'none'" in rh.get("content-security-policy", "")
+        assert "frame-ancestors 'self'" in rh.get("content-security-policy", "")
+
+        # LZMA2/XZ-compressed article
+        st, rh, raw = req(port, "GET", f"/zim/{zid}/Water_Purification", headers=auth)
+        assert st == 200 and b"LZMA2 cluster" in raw
+
+        # Traversal rejected
+        st, _, _ = req(port, "GET", f"/zim/{zid}/..%2Fetc%2Fpasswd", headers=auth)
+        assert st in (400, 404)
+        print("  [PASS] OpenZIM v6.1 (uncompressed + Zstd + LZMA2, Cyrillic search, redirect, sandboxed CSP)")
+
+        # 3. Maps list + PMTiles HEAD/Range 206/416 + offline glyphs + pins + backup
+        st, _, raw = req(port, "GET", "/api/knowledge/maps/list", headers=auth)
+        assert st == 200
+        maps = json.loads(raw)["maps"]
+        assert len(maps) == 1
+        mid = maps[0]["id"]
+        assert maps[0]["schema"] == "protomaps"
+        assert maps[0]["name"] == "Protomaps World Planet Test"
+        assert maps[0]["min_zoom"] == 0 and maps[0]["max_zoom"] == 15
+
+        st, rh, _ = req(port, "HEAD", f"/api/knowledge/maps/pmtiles?id={mid}", headers=auth)
+        assert st == 200 and rh.get("accept-ranges") == "bytes" and "etag" in rh
+
+        st, rh, raw = req(port, "GET", f"/api/knowledge/maps/pmtiles?id={mid}",
+                          headers={**auth, "Range": "bytes=0-126"})
+        assert st == 206 and len(raw) == 127 and raw.startswith(b"PMTiles\x03")
+        assert rh.get("content-range", "").startswith("bytes 0-126/")
+
+        st, _, _ = req(port, "GET", f"/api/knowledge/maps/pmtiles?id={mid}",
+                       headers={**auth, "Range": "bytes=999999-1000000"})
+        assert st == 416
+
+        # Offline Cyrillic PBF glyph + Bold fallback + missing block empty 200 + traversal block
+        st, rh, raw = req(port, "GET", "/api/knowledge/maps/glyphs/Noto%20Sans%20Regular/1024-1279.pbf", headers=auth)
+        assert st == 200 and rh["content-type"] == "application/x-protobuf" and len(raw) > 1000
+        st, rh, raw = req(port, "GET", "/api/knowledge/maps/glyphs/Noto%20Sans%20Bold/0-255.pbf", headers=auth)
+        assert st == 200 and len(raw) > 1000
+        st, rh, raw = req(port, "GET", "/api/knowledge/maps/glyphs/Noto%20Sans%20Regular/65000-65255.pbf", headers=auth)
+        assert st == 200 and len(raw) == 0
+        st, _, _ = req(port, "GET", "/api/knowledge/maps/glyphs/..%2F..%2Fetc/0-255.pbf", headers=auth)
+        assert st == 400
+
+        # Offline map pins CRUD + config backup allowlist check
+        pin_payload = {"pins": [{"id": "p1", "name": "Tbilisi Base", "note": "Home", "lat": 41.7151, "lon": 44.8271}]}
+        st, _, raw = req(port, "POST", "/api/knowledge/maps/pins", pin_payload, headers=auth)
+        assert st == 200 and json.loads(raw)["ok"]
+        st, _, raw = req(port, "GET", "/api/knowledge/maps/pins", headers=auth)
+        assert st == 200 and json.loads(raw)["pins"][0]["name"] == "Tbilisi Base"
+
+        st, _, raw = req(port, "GET", "/api/system/backup", headers=auth)
+        assert st == 200
+        bk_path = os.path.join(tmp, "backup.tar.gz")
+        with open(bk_path, "wb") as f:
+            f.write(raw)
+        with tarfile.open(bk_path, "r:gz") as tf:
+            names = tf.getnames()
+            assert any("knowledge/pins.json" in n for n in names), f"pins.json missing from backup: {names}"
+        print("  [PASS] World PMTiles v3 (metadata, HEAD/Range 206/416, offline Cyrillic glyphs, pins + backup)")
+
+        # 4. LastbookData (status, topics, SQLite FTS5 search, jailed Range PDF serving)
+        st, _, raw = req(port, "GET", "/api/knowledge/lastbook/topics", headers=auth)
+        assert st == 200
+        topics = json.loads(raw)["topics"]
+        assert len(topics) == 1 and topics[0]["id"] == "water"
+
+        st, _, raw = req(port, "GET", "/api/knowledge/lastbook/search?q=boil+water", headers=auth)
+        assert st == 200
+        lb_hits = json.loads(raw)["hits"]
+        assert len(lb_hits) == 1 and lb_hits[0]["page"] == 4 and "[boil]" in lb_hits[0]["snippet"].lower(), f"bad fts5: {lb_hits}"
+
+        # Punctuation / FTS5-operator injection safety check
+        st, _, raw = req(port, "GET", f"/api/knowledge/lastbook/search?q={urllib.parse.quote('water-filter (test)? OR NOT \"bad')}", headers=auth)
+        assert st == 200 and json.loads(raw)["ok"]
+
+        st, rh, raw = req(port, "GET", "/api/knowledge/lastbook/file?path=docs/water_guide.pdf",
+                          headers={**auth, "Range": "bytes=0-15"})
+        assert st == 206 and raw.startswith(b"%PDF-1.4")
+        st, _, _ = req(port, "GET", "/api/knowledge/lastbook/file?path=../../etc/passwd", headers=auth)
+        assert st == 403
+        print("  [PASS] LastbookData (topics JSON, SQLite FTS5 BM25 + snippet, jailed Range PDF + traversal block)")
+
+        # 5. Pack Catalog + Downloader security validation + Delete
+        st, _, raw = req(port, "GET", "/api/knowledge/packs", headers=auth)
+        assert st == 200
+        pd = json.loads(raw)
+        pack_ids = {p["id"] for p in pd["packs"]}
+        assert "protomaps-world" in pack_ids and "wiki-ru-maxi" in pack_ids and "lastbook-small" in pack_ids
+        world_p = [p for p in pd["packs"] if p["id"] == "protomaps-world"][0]
+        assert world_p["installed"] is True
+
+        # Reject non-HTTPS and bad filenames
+        st, _, _ = req(port, "POST", "/api/knowledge/download",
+                       {"url": "http://example.com/a.zim", "target": "zim", "filename": "a.zim"}, headers=auth)
+        assert st == 400
+        st, _, _ = req(port, "POST", "/api/knowledge/download",
+                       {"url": "https://example.com/a.zim", "target": "zim", "filename": "../evil.zim"}, headers=auth)
+        assert st == 400
+        st, _, _ = req(port, "POST", "/api/knowledge/download",
+                       {"url": "https://example.com/a.sh", "target": "zim", "filename": "evil.sh"}, headers=auth)
+        assert st == 400
+
+        # Delete ZIM cleanly
+        st, _, raw = req(port, "POST", "/api/knowledge/delete", {"kind": "zim", "id": zid}, headers=auth)
+        assert st == 200 and json.loads(raw)["ok"]
+        assert not os.path.exists(zim_path)
+        print("  [PASS] Pack Catalog, HTTPS/filename validation & ZIM delete")
+
+        print("ALL KNOWLEDGE SUBSYSTEM TESTS PASSED!")
+        return 0
+    finally:
+        if proc:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                proc.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

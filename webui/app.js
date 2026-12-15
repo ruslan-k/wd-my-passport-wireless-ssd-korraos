@@ -34,7 +34,15 @@
       sync_scan_progress: 'Hash progress (uses extra RAM)', sync_ignore_perms: 'Ignore permission changes', sync_fld_watch: 'Watch for Changes (inotify)', sync_fld_share: 'Share With Devices',
       sync_dev_id_lbl: 'Remote Device ID', sync_dev_name: 'Device Name',
       sync_dev_auto: 'Auto-accept folders shared by this device', btn_cancel: 'Cancel',
-      nav_network: 'Network', nav_import: 'SD / USB Import', nav_slsk: 'Soulseek', nav_debrid: 'Debrid', nav_music: 'Music', nav_audiobooks: 'Audiobooks', nav_books: 'Books', nav_system: 'System',
+      nav_network: 'Network', nav_import: 'SD / USB Import', nav_slsk: 'Soulseek', nav_debrid: 'Debrid', nav_music: 'Music', nav_audiobooks: 'Audiobooks', nav_books: 'Books', nav_knowledge: 'Knowledge', nav_system: 'System',
+      kn_tab_wiki: 'Wiki (ZIM)', kn_tab_map: 'World Map', kn_tab_lastbook: 'Survival / Lastbook', kn_tab_packs: 'Packs & Downloads',
+      kn_cfg_title: 'Offline Knowledge Directories', kn_cfg_kdir: 'Knowledge Directory (ZIM/ & Maps/)', kn_cfg_ldir: 'Lastbook Directory (LastbookData)',
+      kn_random: 'Random', kn_map_none_title: 'No Offline World Map Installed',
+      kn_map_none_hint: 'Download the Protomaps Full World Planet (.pmtiles, 130.8 GiB, zoom 0–15) or place any .pmtiles archive in /mnt/data/Knowledge/Maps/.',
+      kn_dl_world_btn: 'Download World Planet (130.8 GiB)', kn_open_packs: 'Open Pack Catalog',
+      kn_pin: 'Pin', kn_saved_pins: 'Saved Pins', kn_lb_title: 'Lastbook Survival Library (SQLite FTS5)', kn_search: 'Search',
+      kn_cat_all: 'All Packs', kn_cat_maps: 'World Maps', kn_cat_zim: 'Wikipedia & ZIM', kn_cat_lastbook: 'Lastbook',
+      kn_custom_dl_title: 'Custom HTTPS Pack Download (.zim / .pmtiles / .zip)', kn_c_target: 'Category', kn_c_fname: 'Filename',
       ab_nothing: 'Select an audiobook folder to play', ab_repeat_one: 'Repeat track', ab_btn_back: '← All Audiobooks', ab_btn_play: '▶ Play', ab_btn_resume: '▶ Resume', ab_btn_restart: '↺ From Start', ab_col_track: 'Track / Chapter',
       sys_tab_general: 'Power & Time', sys_tab_memory: 'Memory & ZRAM', sys_tab_services: 'SSH, SMB & WebDAV', sys_tab_security: 'Security & TLS', sys_tab_ota: 'Backup & OTA', sys_tab_logs: 'Logs',
       sys_logs_title: 'System & Kernel Logs', sys_logs_noise: 'Hide DVFS/I2C noise', sys_logs_auto: 'Auto (5s)', sys_logs_dl: 'Download',
@@ -183,7 +191,15 @@
       sync_scan_progress: 'Прогресс хеширования (требует больше ОЗУ)', sync_ignore_perms: 'Игнорировать изменения прав доступа', sync_fld_watch: 'Отслеживать изменения (inotify)', sync_fld_share: 'Общий доступ с устройствами',
       sync_dev_id_lbl: 'ID удалённого устройства', sync_dev_name: 'Имя устройства',
       sync_dev_auto: 'Автоматически принимать папки от этого устройства', btn_cancel: 'Отмена',
-      nav_network: 'Сеть', nav_import: 'Импорт SD / USB', nav_slsk: 'Soulseek', nav_debrid: 'Debrid', nav_music: 'Музыка', nav_audiobooks: 'Аудиокниги', nav_books: 'Книги', nav_system: 'Система',
+      nav_network: 'Сеть', nav_import: 'Импорт SD / USB', nav_slsk: 'Soulseek', nav_debrid: 'Debrid', nav_music: 'Музыка', nav_audiobooks: 'Аудиокниги', nav_books: 'Книги', nav_knowledge: 'База знаний', nav_system: 'Система',
+      kn_tab_wiki: 'Вики (ZIM)', kn_tab_map: 'Карта мира', kn_tab_lastbook: 'Выживание / Lastbook', kn_tab_packs: 'Паки и загрузки',
+      kn_cfg_title: 'Папки офлайн-базы знаний', kn_cfg_kdir: 'Папка базы знаний (ZIM/ и Maps/)', kn_cfg_ldir: 'Папка Lastbook (LastbookData)',
+      kn_random: 'Случайная', kn_map_none_title: 'Офлайн-карта мира ещё не установлена',
+      kn_map_none_hint: 'Скачайте полную векторную карту всего мира Protomaps (.pmtiles, 130.8 GiB, zoom 0–15) или положите свой .pmtiles в /mnt/data/Knowledge/Maps/.',
+      kn_dl_world_btn: 'Скачать карту всего мира (130.8 GiB)', kn_open_packs: 'Открыть каталог паков',
+      kn_pin: 'Метка', kn_saved_pins: 'Сохранённые метки', kn_lb_title: 'Библиотека выживания Lastbook (SQLite FTS5)', kn_search: 'Поиск',
+      kn_cat_all: 'Все паки', kn_cat_maps: 'Карты мира', kn_cat_zim: 'Википедия и ZIM', kn_cat_lastbook: 'Lastbook',
+      kn_custom_dl_title: 'Загрузка своего пака по HTTPS (.zim / .pmtiles / .zip)', kn_c_target: 'Категория', kn_c_fname: 'Имя файла',
       ab_nothing: 'Выберите папку аудиокниги для воспроизведения', ab_repeat_one: 'Повтор трека', ab_btn_back: '← Все аудиокниги', ab_btn_play: '▶ Слушать', ab_btn_resume: '▶ Продолжить', ab_btn_restart: '↺ Сначала', ab_col_track: 'Трек / Глава',
       sys_tab_general: 'Питание и время', sys_tab_memory: 'Память и ZRAM', sys_tab_services: 'SSH, SMB и WebDAV', sys_tab_security: 'Безопасность и TLS', sys_tab_ota: 'Бэкап и OTA', sys_tab_logs: 'Логи',
       sys_logs_title: 'Системные логи и ядро', sys_logs_noise: 'Скрыть шум DVFS/I2C', sys_logs_auto: 'Авто (5с)', sys_logs_dl: 'Скачать',
@@ -1274,6 +1290,7 @@
       }
       if (tab === 'audiobooks') loadAudiobooks();
       if (tab === 'books') { refreshBooksStatus(); loadBooks(0); }
+      if (tab === 'knowledge') { initKnowledgeTab(); } else { stopKnowledgeDlPoll(); }
       if (tab === 'system') {
         if (lastOverviewHw) { renderBatProtect(lastOverviewHw); refreshResources(lastOverviewHw); }
         const activeSys = document.querySelector('#sys-subtabs .subtab.active');
@@ -3104,7 +3121,7 @@
   }
 
   function brSaveProgress(immediate = false, explicitFinished = undefined) {
-    if (!br.open || !br.book) return;
+    if (!br.open || !br.book || br.book.readonly) return;
     const payload = {
       id: br.book.id,
       pct: Math.max(0, Math.min(1, br.pct || 0)),
@@ -3903,8 +3920,9 @@
     brSetStageMsg(tr('Loading PDF reader...', 'Загрузка PDF-ридера...'), false);
     try {
       const pdfjs = await ensurePdfJs();
+      const pdfUrl = book.customUrl || `/api/books/download?id=${book.id}&inline=1`;
       const doc = await pdfjs.getDocument({
-        url: `/api/books/download?id=${book.id}&inline=1`,
+        url: pdfUrl,
         withCredentials: true,
         disableAutoFetch: true,
         disableStream: false,
@@ -3969,7 +3987,8 @@
 
     $('br-title').textContent = book.title || 'Book';
     $('br-sub').textContent = `${book.author || ''} · ${(book.fmt || '').toUpperCase()}`;
-    $('br-dl').href = `/api/books/download?id=${book.id}`;
+    $('br-dl').href = book.customUrl || `/api/books/download?id=${book.id}`;
+    $('br-read-btn').classList.toggle('hidden', !!book.readonly);
     $('br-toc-btn').classList.add('hidden');
     $('br-toc-drawer').classList.add('hidden');
     $('br-ctrl-text').classList.add('hidden');
@@ -8044,6 +8063,1052 @@
   });
   updateAbRepeatUi();
   applyAbRateUi();
+
+  // ---- Offline Knowledge (OpenZIM, World PMTiles Maps, LastbookData, Pack Downloader) ----
+  let knTab = 'wiki';
+  let knPackCat = 'all';
+  let knZims = [];
+  let knCurZimId = '';
+  let knMaps = [];
+  let knCurMapId = '';
+  let knPins = [];
+  let knPacks = [];
+  let knDlTimer = null;
+  let knMapLibrePromise = null;
+  let knPmtilesProto = null;
+  let knMap = null;
+  let knMapDark = localStorage.getItem('korra_map_theme') !== 'light';
+  let knPinMode = false;
+  let knRulerMode = false;
+  let knRulerPts = [];
+  let knMapMarkers = [];
+  let knRulerMarkers = [];
+  let knZimSearchDeb = null;
+  let knLbLoaded = false;
+
+  const KN_WORLD_CITIES = [
+    ['Tbilisi', 'Тбилиси', 44.8271, 41.7151, 11], ['Batumi', 'Батуми', 41.6367, 41.6168, 12],
+    ['Kutaisi', 'Кутаиси', 42.7058, 42.2679, 12], ['Moscow', 'Москва', 37.6173, 55.7558, 10],
+    ['Saint Petersburg', 'Санкт-Петербург', 30.3351, 59.9343, 10], ['Novosibirsk', 'Новосибирск', 82.9346, 55.0084, 10],
+    ['Yekaterinburg', 'Екатеринбург', 60.6057, 56.8389, 10], ['Kazan', 'Казань', 49.1221, 55.7887, 11],
+    ['Sochi', 'Сочи', 39.7257, 43.5855, 11], ['Vladivostok', 'Владивосток', 131.8855, 43.1155, 11],
+    ['Yerevan', 'Ереван', 44.5152, 40.1872, 11], ['Baku', 'Баку', 49.8671, 40.4093, 11],
+    ['Almaty', 'Алматы', 76.8897, 43.2389, 11], ['Astana', 'Астана', 71.4491, 51.1694, 11],
+    ['Tashkent', 'Ташкент', 69.2401, 41.2995, 11], ['Bishkek', 'Бишкек', 74.5698, 42.8746, 11],
+    ['Minsk', 'Минск', 27.5615, 53.9006, 11], ['Kyiv', 'Киев', 30.5234, 50.4501, 10],
+    ['Istanbul', 'Стамбул', 28.9784, 41.0082, 10], ['Ankara', 'Анкара', 32.8597, 39.9334, 11],
+    ['Antalya', 'Анталья', 30.7133, 36.8969, 11], ['Dubai', 'Дубай', 55.2708, 25.2048, 11],
+    ['Tel Aviv', 'Тель-Авив', 34.7818, 32.0853, 11], ['Cairo', 'Каир', 31.2357, 30.0444, 10],
+    ['London', 'Лондон', -0.1276, 51.5072, 10], ['Paris', 'Париж', 2.3522, 48.8566, 11],
+    ['Berlin', 'Берлин', 13.4050, 52.5200, 11], ['Munich', 'Мюнхен', 11.5820, 48.1351, 11],
+    ['Amsterdam', 'Амстердам', 4.9041, 52.3676, 11], ['Rome', 'Рим', 12.4964, 41.9028, 11],
+    ['Milan', 'Милан', 9.1900, 45.4642, 11], ['Madrid', 'Мадрид', -3.7038, 40.4168, 11],
+    ['Barcelona', 'Барселона', 2.1734, 41.3851, 11], ['Lisbon', 'Лиссабон', -9.1393, 38.7223, 11],
+    ['Vienna', 'Вена', 16.3738, 48.2082, 11], ['Prague', 'Прага', 14.4378, 50.0755, 11],
+    ['Warsaw', 'Варшава', 21.0122, 52.2297, 11], ['Budapest', 'Будапешт', 19.0402, 47.4979, 11],
+    ['Belgrade', 'Белград', 20.4489, 44.7866, 11], ['Athens', 'Афины', 23.7275, 37.9838, 11],
+    ['Zurich', 'Цюрих', 8.5417, 47.3769, 11], ['Stockholm', 'Стокгольм', 18.0686, 59.3293, 11],
+    ['Helsinki', 'Хельсинки', 24.9384, 60.1699, 11], ['Oslo', 'Осло', 10.7522, 59.9139, 11],
+    ['Reykjavik', 'Рейкьявик', -21.9426, 64.1466, 11], ['New York', 'Нью-Йорк', -74.0060, 40.7128, 10],
+    ['Los Angeles', 'Лос-Анджелес', -118.2437, 34.0522, 10], ['San Francisco', 'Сан-Франциско', -122.4194, 37.7749, 11],
+    ['Chicago', 'Чикаго', -87.6298, 41.8781, 10], ['Miami', 'Майами', -80.1918, 25.7617, 11],
+    ['Toronto', 'Торонто', -79.3832, 43.6532, 10], ['Vancouver', 'Ванкувер', -123.1207, 49.2827, 11],
+    ['Mexico City', 'Мехико', -99.1332, 19.4326, 10], ['Sao Paulo', 'Сан-Паулу', -46.6333, -23.5505, 10],
+    ['Buenos Aires', 'Буэнос-Айрес', -58.3816, -34.6037, 10], ['Tokyo', 'Токио', 139.6917, 35.6895, 10],
+    ['Osaka', 'Осака', 135.5023, 34.6937, 11], ['Seoul', 'Сеул', 126.9780, 37.5665, 10],
+    ['Beijing', 'Пекин', 116.4074, 39.9042, 10], ['Shanghai', 'Шанхай', 121.4737, 31.2304, 10],
+    ['Hong Kong', 'Гонконг', 114.1694, 22.3193, 11], ['Taipei', 'Тайбэй', 121.5654, 25.0330, 11],
+    ['Singapore', 'Сингапур', 103.8198, 1.3521, 11], ['Bangkok', 'Бангкок', 100.5018, 13.7563, 10],
+    ['Bali (Denpasar)', 'Бали (Денпасар)', 115.2126, -8.6705, 10], ['Delhi', 'Дели', 77.2090, 28.6139, 10],
+    ['Mumbai', 'Мумбаи', 72.8777, 19.0760, 10], ['Sydney', 'Сидней', 151.2093, -33.8688, 10],
+    ['Melbourne', 'Мельбурн', 144.9631, -37.8136, 10], ['Auckland', 'Окленд', 174.7633, -36.8485, 11],
+    ['Cape Town', 'Кейптаун', 18.4241, -33.9249, 11], ['Nairobi', 'Найроби', 36.8219, -1.2921, 11],
+  ];
+
+  function stopKnowledgeDlPoll() {
+    if (knDlTimer) { clearInterval(knDlTimer); knDlTimer = null; }
+  }
+
+  function startKnowledgeDlPoll() {
+    if (knDlTimer) return;
+    knDlTimer = setInterval(() => { refreshKnowledgePacks(true); }, 2000);
+  }
+
+  function switchKnowledgeTab(name) {
+    knTab = name;
+    document.querySelectorAll('#kn-subtabs .subtab').forEach((b) => b.classList.toggle('active', b.dataset.knTab === name));
+    document.querySelectorAll('#tab-knowledge .subpanel').forEach((p) => p.classList.toggle('active', p.id === `kn-pane-${name}`));
+    if (name === 'wiki') refreshKnowledgeZims();
+    if (name === 'map') { refreshKnowledgeMaps(); }
+    if (name === 'lastbook') refreshKnowledgeLastbook();
+    if (name === 'packs') refreshKnowledgePacks(false);
+  }
+  document.querySelectorAll('#kn-subtabs .subtab').forEach((b) => {
+    b.onclick = () => switchKnowledgeTab(b.dataset.knTab);
+  });
+
+  async function refreshKnowledgeStatus() {
+    const d = await api('/api/knowledge/status');
+    if (!d || !d.ok) return;
+    if ($('kn-kdir')) $('kn-kdir').value = d.knowledge_dir || '';
+    if ($('kn-ldir')) $('kn-ldir').value = d.lastbook_dir || '';
+    if ($('kn-status-pill')) {
+      $('kn-status-pill').textContent = `${d.zim_count || 0} ZIM · ${d.map_count || 0} ${tr('maps', 'карт')}${d.lastbook && d.lastbook.installed ? ' · Lastbook ✓' : ''}`;
+    }
+    if (d.download && (d.download.state === 'downloading' || d.download.state === 'extracting')) {
+      renderKnowledgeDlCard(d.download);
+      startKnowledgeDlPoll();
+    }
+  }
+
+  function initKnowledgeTab() {
+    refreshKnowledgeStatus();
+    switchKnowledgeTab(knTab);
+  }
+
+  $('btn-kn-cfg-toggle').onclick = () => { $('kn-cfg-wrap').classList.toggle('hidden'); };
+  $('kn-cfg-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const res = await api('/api/knowledge/config', {
+      method: 'POST',
+      body: JSON.stringify({
+        knowledge_dir: $('kn-kdir').value.trim(),
+        lastbook_dir: $('kn-ldir').value.trim(),
+      })
+    });
+    $('kn-cfg-msg').textContent = res.ok ? tr('Saved.', 'Сохранено.') : `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
+    if (res.ok) { knLbLoaded = false; initKnowledgeTab(); }
+  };
+
+  // ---- ZIM Wiki ----
+  function openZimArticle(zimId, urlPath, titleHint) {
+    knCurZimId = zimId;
+    const z = knZims.find((x) => x.id === zimId);
+    const enc = (urlPath || '').split('/').map((seg) => encodeURIComponent(seg)).join('/');
+    $('kn-zim-reader').classList.remove('hidden');
+    $('kn-zim-cur-title').textContent = titleHint ? `${titleHint}${z ? ' — ' + z.title : ''}` : (z ? z.title : 'ZIM');
+    $('kn-zim-frame').src = `/zim/${zimId}/${enc}`;
+    $('kn-zim-hits').classList.add('hidden');
+    $('kn-zim-reader').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  async function refreshKnowledgeZims() {
+    const d = await api('/api/knowledge/zim/list');
+    if (!d || !d.ok) return;
+    knZims = d.zims || [];
+    const sel = $('kn-zim-sel');
+    const prevVal = sel.value;
+    sel.textContent = '';
+    const optAll = document.createElement('option');
+    optAll.value = '';
+    optAll.textContent = tr(`All installed ZIMs (${knZims.length})`, `Все ZIM-архивы (${knZims.length})`);
+    sel.appendChild(optAll);
+    knZims.forEach((z) => {
+      const o = document.createElement('option');
+      o.value = z.id;
+      o.textContent = `${z.title} (${fmtBytes(z.size)})`;
+      sel.appendChild(o);
+    });
+    if (prevVal && knZims.some((z) => z.id === prevVal)) sel.value = prevVal;
+
+    const grid = $('kn-zim-grid');
+    grid.textContent = '';
+    if (!knZims.length) {
+      const empty = document.createElement('div');
+      empty.className = 'card';
+      empty.style.cssText = 'grid-column:1/-1;text-align:center;padding:28px 18px';
+      empty.innerHTML = `<div style="font-size:30px;margin-bottom:8px">📚</div>` +
+        `<div style="font-weight:700;font-size:15px;margin-bottom:6px">${tr('No Offline ZIM Encyclopedias Installed', 'Офлайн-энциклопедии (ZIM) ещё не установлены')}</div>` +
+        `<p class="muted" style="max-width:520px;margin:0 auto 14px">${tr('Download Russian/English Wikipedia, MDWiki Medical, iFixit Repair or Post-Disaster manuals directly to your SSD, or place .zim files into /mnt/data/Knowledge/ZIM/.', 'Скачайте Русскую/Английскую Википедию, медицинскую энциклопедию MDWiki, руководства iFixit или Post-Disaster прямо на SSD, либо скопируйте .zim файлы в /mnt/data/Knowledge/ZIM/.')}</p>`;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn primary sm';
+      btn.textContent = tr('Browse Offline Packs →', 'Открыть каталог паков →');
+      btn.onclick = () => switchKnowledgeTab('packs');
+      empty.appendChild(btn);
+      grid.appendChild(empty);
+      return;
+    }
+
+    knZims.forEach((z) => {
+      const card = document.createElement('div');
+      card.className = 'card kn-card';
+      const top = document.createElement('div');
+      top.className = 'kn-card-top';
+      if (z.has_icon) {
+        const img = document.createElement('img');
+        img.className = 'kn-icon';
+        img.src = `/api/knowledge/zim/icon?id=${z.id}`;
+        img.alt = '';
+        img.loading = 'lazy';
+        top.appendChild(img);
+      } else {
+        const ic = document.createElement('div');
+        ic.className = 'kn-icon';
+        ic.textContent = '📖';
+        top.appendChild(ic);
+      }
+      const txt = document.createElement('div');
+      txt.style.minWidth = '0';
+      const ttl = document.createElement('div');
+      ttl.className = 'kn-title';
+      ttl.textContent = z.title || z.filename;
+      const desc = document.createElement('div');
+      desc.className = 'kn-desc';
+      desc.textContent = z.description || z.filename;
+      txt.append(ttl, desc);
+      top.appendChild(txt);
+
+      const meta = document.createElement('div');
+      meta.className = 'kn-meta';
+      if (z.language) { const p = document.createElement('span'); p.className = 'pill'; p.textContent = z.language.toUpperCase(); meta.appendChild(p); }
+      const pSz = document.createElement('span'); pSz.className = 'pill mono'; pSz.textContent = fmtBytes(z.size); meta.appendChild(pSz);
+      const pArt = document.createElement('span'); pArt.textContent = `${Number(z.articles || 0).toLocaleString()} ${tr('entries', 'записей')}`; meta.appendChild(pArt);
+      if (z.date) { const pDt = document.createElement('span'); pDt.textContent = z.date; meta.appendChild(pDt); }
+
+      const acts = document.createElement('div');
+      acts.className = 'actions';
+      acts.style.cssText = 'margin:4px 0 0;justify-content:space-between';
+      const leftA = document.createElement('div');
+      leftA.style.cssText = 'display:flex;gap:6px';
+      const bOpen = document.createElement('button');
+      bOpen.type = 'button';
+      bOpen.className = 'btn primary sm';
+      bOpen.textContent = tr('Open', 'Открыть');
+      bOpen.onclick = () => openZimArticle(z.id, z.main_url || '', z.title);
+      const bRand = document.createElement('button');
+      bRand.type = 'button';
+      bRand.className = 'btn ghost sm';
+      bRand.textContent = '🎲';
+      bRand.title = tr('Random article', 'Случайная статья');
+      bRand.onclick = () => openRandomZim(z.id);
+      leftA.append(bOpen, bRand);
+
+      const bDel = document.createElement('button');
+      bDel.type = 'button';
+      bDel.className = 'btn ghost sm';
+      bDel.textContent = '✕';
+      bDel.title = tr('Delete ZIM file', 'Удалить ZIM-файл');
+      bDel.onclick = async () => {
+        if (!confirm(tr(`Delete "${z.filename}" (${fmtBytes(z.size)}) from SSD?`, `Удалить «${z.filename}» (${fmtBytes(z.size)}) с диска?`))) return;
+        const r = await api('/api/knowledge/delete', { method: 'POST', body: JSON.stringify({ kind: 'zim', id: z.id }) });
+        if (r.ok) {
+          if (knCurZimId === z.id) { $('kn-zim-reader').classList.add('hidden'); $('kn-zim-frame').src = 'about:blank'; }
+          refreshKnowledgeZims();
+          refreshKnowledgeStatus();
+        }
+      };
+      acts.append(leftA, bDel);
+      card.append(top, meta, acts);
+      grid.appendChild(card);
+    });
+  }
+
+  async function runZimSearch() {
+    const q = $('kn-zim-q').value.trim();
+    const box = $('kn-zim-hits');
+    if (q.length < 2) { box.classList.add('hidden'); box.textContent = ''; return; }
+    const zid = $('kn-zim-sel').value;
+    const url = `/api/knowledge/zim/search?q=${encodeURIComponent(q)}&limit=25${zid ? '&id=' + encodeURIComponent(zid) : ''}`;
+    const d = await api(url);
+    box.textContent = '';
+    if (!d || !d.ok || !d.hits || !d.hits.length) {
+      const m = document.createElement('div');
+      m.className = 'muted';
+      m.style.padding = '6px';
+      m.textContent = tr('No matching articles.', 'Статьи не найдены.');
+      box.appendChild(m);
+      box.classList.remove('hidden');
+      return;
+    }
+    d.hits.forEach((h) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'kn-hit';
+      const t = document.createElement('div');
+      t.className = 'kn-hit-t';
+      const sp = document.createElement('span');
+      sp.textContent = h.title || h.url;
+      t.appendChild(sp);
+      if (h.zim_title) {
+        const tag = document.createElement('span');
+        tag.className = 'pill';
+        tag.textContent = h.zim_title;
+        t.appendChild(tag);
+      }
+      b.appendChild(t);
+      b.onclick = () => openZimArticle(h.zim_id, h.url, h.title);
+      box.appendChild(b);
+    });
+    box.classList.remove('hidden');
+  }
+
+  async function openRandomZim(zimId) {
+    const id = zimId || $('kn-zim-sel').value || (knZims[0] && knZims[0].id);
+    if (!id) return;
+    const d = await api(`/api/knowledge/zim/random?id=${encodeURIComponent(id)}`);
+    if (d && d.ok && d.url) openZimArticle(id, d.url, d.title);
+  }
+
+  $('kn-zim-q').oninput = () => { clearTimeout(knZimSearchDeb); knZimSearchDeb = setTimeout(runZimSearch, 180); };
+  $('kn-zim-q').onkeydown = (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); runZimSearch(); } };
+  $('kn-zim-sel').onchange = () => { if ($('kn-zim-q').value.trim().length >= 2) runZimSearch(); };
+  $('btn-kn-zim-rand').onclick = () => openRandomZim('');
+  $('btn-kn-zim-ref').onclick = () => { refreshKnowledgeZims(); refreshKnowledgeStatus(); };
+  $('kn-zim-back').onclick = () => { try { $('kn-zim-frame').contentWindow.history.back(); } catch (_) {} };
+  $('kn-zim-fwd').onclick = () => { try { $('kn-zim-frame').contentWindow.history.forward(); } catch (_) {} };
+  $('kn-zim-home').onclick = () => {
+    const z = knZims.find((x) => x.id === knCurZimId);
+    if (z) openZimArticle(z.id, z.main_url || '', z.title);
+  };
+  $('kn-zim-rand2').onclick = () => openRandomZim(knCurZimId);
+  $('kn-zim-fs').onclick = () => { $('kn-zim-reader').classList.toggle('fullscreen'); };
+  $('kn-zim-close').onclick = () => {
+    $('kn-zim-reader').classList.remove('fullscreen');
+    $('kn-zim-reader').classList.add('hidden');
+    $('kn-zim-frame').src = 'about:blank';
+  };
+
+  // ---- World Offline Map (MapLibre GL JS CSP + PMTiles) ----
+  function loadScriptOnce(src) {
+    return new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = src;
+      s.onload = resolve;
+      s.onerror = () => reject(new Error(`Failed to load ${src}`));
+      document.head.appendChild(s);
+    });
+  }
+
+  function ensureMapLibre() {
+    if (window.maplibregl && window.pmtiles) return Promise.resolve();
+    if (!knMapLibrePromise) {
+      knMapLibrePromise = (async () => {
+        if (!document.querySelector('link[href="/maplibre-gl.css"]')) {
+          const lnk = document.createElement('link');
+          lnk.rel = 'stylesheet';
+          lnk.href = '/maplibre-gl.css';
+          document.head.appendChild(lnk);
+        }
+        await loadScriptOnce('/maplibre-gl-csp.js');
+        if (window.maplibregl) window.maplibregl.workerUrl = '/maplibre-gl-csp-worker.js';
+        await loadScriptOnce('/pmtiles.min.js');
+        if (!knPmtilesProto && window.pmtiles && window.maplibregl) {
+          knPmtilesProto = new window.pmtiles.Protocol();
+          window.maplibregl.addProtocol('pmtiles', knPmtilesProto.tile);
+        }
+      })().catch((e) => { knMapLibrePromise = null; throw e; });
+    }
+    return knMapLibrePromise;
+  }
+
+  function buildOfflineMapStyle(mapInfo, dark) {
+    const pmUrl = `pmtiles://${location.origin}/api/knowledge/maps/pmtiles?id=${mapInfo.id}`;
+    const glyphsUrl = `${location.origin}/api/knowledge/maps/glyphs/{fontstack}/{range}.pbf`;
+    const labelExpr = lang === 'ru'
+      ? ['coalesce', ['get', 'name:ru'], ['get', 'name'], ['get', 'name:en']]
+      : ['coalesce', ['get', 'name:en'], ['get', 'name'], ['get', 'name:ru']];
+
+    if (mapInfo.schema === 'raster' || mapInfo.tile_type !== 1) {
+      return {
+        version: 8,
+        glyphs: glyphsUrl,
+        sources: { base: { type: 'raster', url: pmUrl, tileSize: 256 } },
+        layers: [{ id: 'bg', type: 'background', paint: { 'background-color': dark ? '#0b1220' : '#dbeafe' } },
+                 { id: 'raster', type: 'raster', source: 'base' }]
+      };
+    }
+
+    const c = dark ? {
+      bg: '#0d1624', earth: '#151f2e', water: '#0c2340', park: '#162d26',
+      land: '#1a2433', bldg: '#212e42', bldgOut: '#2b3c54',
+      border: '#475569', minor: '#263449', major: '#3b4e6b', hwy: '#b45309', hwyCase: '#1e293b',
+      rail: '#475569', txt: '#e2e8f0', txtSub: '#94a3b8', halo: '#0b1220'
+    } : {
+      bg: '#cfe4f7', earth: '#f3f1ea', water: '#a8d1f0', park: '#d4e8c8',
+      land: '#e8e5dc', bldg: '#dcd8ce', bldgOut: '#c7c2b6',
+      border: '#94a3b8', minor: '#ffffff', major: '#fde68a', hwy: '#f59e0b', hwyCase: '#d97706',
+      rail: '#94a3b8', txt: '#1e293b', txtSub: '#475569', halo: '#ffffff'
+    };
+
+    if (mapInfo.schema === 'openmaptiles') {
+      return {
+        version: 8,
+        glyphs: glyphsUrl,
+        sources: { omt: { type: 'vector', url: pmUrl } },
+        layers: [
+          { id: 'bg', type: 'background', paint: { 'background-color': c.earth } },
+          { id: 'landcover', type: 'fill', source: 'omt', 'source-layer': 'landcover', paint: { 'fill-color': c.park, 'fill-opacity': 0.55 } },
+          { id: 'park', type: 'fill', source: 'omt', 'source-layer': 'park', paint: { 'fill-color': c.park } },
+          { id: 'water', type: 'fill', source: 'omt', 'source-layer': 'water', paint: { 'fill-color': c.water } },
+          { id: 'waterway', type: 'line', source: 'omt', 'source-layer': 'waterway', paint: { 'line-color': c.water, 'line-width': 1.5 } },
+          { id: 'building', type: 'fill', source: 'omt', 'source-layer': 'building', minzoom: 13, paint: { 'fill-color': c.bldg, 'fill-outline-color': c.bldgOut } },
+          { id: 'roads-minor', type: 'line', source: 'omt', 'source-layer': 'transportation', filter: ['!in', 'class', 'motorway', 'trunk', 'primary', 'rail'], paint: { 'line-color': c.minor, 'line-width': ['interpolate', ['linear'], ['zoom'], 10, 0.5, 15, 3] } },
+          { id: 'roads-major', type: 'line', source: 'omt', 'source-layer': 'transportation', filter: ['in', 'class', 'primary', 'secondary', 'trunk'], paint: { 'line-color': c.major, 'line-width': ['interpolate', ['linear'], ['zoom'], 6, 0.8, 14, 4] } },
+          { id: 'roads-hwy', type: 'line', source: 'omt', 'source-layer': 'transportation', filter: ['==', 'class', 'motorway'], paint: { 'line-color': c.hwy, 'line-width': ['interpolate', ['linear'], ['zoom'], 5, 1, 14, 5] } },
+          { id: 'boundary', type: 'line', source: 'omt', 'source-layer': 'boundary', filter: ['<=', 'admin_level', 4], paint: { 'line-color': c.border, 'line-width': 1.2, 'line-dasharray': [3, 2] } },
+          { id: 'road-lbl', type: 'symbol', source: 'omt', 'source-layer': 'transportation_name', minzoom: 13, layout: { 'symbol-placement': 'line', 'text-field': labelExpr, 'text-font': ['Noto Sans Regular'], 'text-size': 11 }, paint: { 'text-color': c.txtSub, 'text-halo-color': c.halo, 'text-halo-width': 1.5 } },
+          { id: 'place-lbl', type: 'symbol', source: 'omt', 'source-layer': 'place', layout: { 'text-field': labelExpr, 'text-font': ['Noto Sans Regular'], 'text-size': ['interpolate', ['linear'], ['zoom'], 2, 10, 8, 13, 13, 15] }, paint: { 'text-color': c.txt, 'text-halo-color': c.halo, 'text-halo-width': 1.8 } }
+        ]
+      };
+    }
+
+    /* Protomaps v4 vector basemap schema (Full World Planet default) */
+    return {
+      version: 8,
+      glyphs: glyphsUrl,
+      sources: { protomaps: { type: 'vector', url: pmUrl } },
+      layers: [
+        { id: 'bg', type: 'background', paint: { 'background-color': c.water } },
+        { id: 'earth', type: 'fill', source: 'protomaps', 'source-layer': 'earth', paint: { 'fill-color': c.earth } },
+        { id: 'landcover', type: 'fill', source: 'protomaps', 'source-layer': 'landcover', paint: { 'fill-color': c.park, 'fill-opacity': 0.45 } },
+        { id: 'landuse', type: 'fill', source: 'protomaps', 'source-layer': 'landuse', paint: { 'fill-color': ['match', ['get', 'kind'], ['park', 'forest', 'nature_reserve', 'grass', 'wood', 'garden'], c.park, c.land], 'fill-opacity': 0.55 } },
+        { id: 'water', type: 'fill', source: 'protomaps', 'source-layer': 'water', paint: { 'fill-color': c.water } },
+        { id: 'water-line', type: 'line', source: 'protomaps', 'source-layer': 'water', filter: ['==', '$type', 'LineString'], paint: { 'line-color': c.water, 'line-width': ['interpolate', ['linear'], ['zoom'], 6, 0.7, 14, 3] } },
+        { id: 'buildings', type: 'fill', source: 'protomaps', 'source-layer': 'buildings', minzoom: 13, paint: { 'fill-color': c.bldg, 'fill-outline-color': c.bldgOut } },
+        { id: 'roads-minor', type: 'line', source: 'protomaps', 'source-layer': 'roads', filter: ['in', 'kind', 'minor_road', 'other', 'path'], minzoom: 11, paint: { 'line-color': c.minor, 'line-width': ['interpolate', ['linear'], ['zoom'], 11, 0.6, 15, 3.2] } },
+        { id: 'roads-rail', type: 'line', source: 'protomaps', 'source-layer': 'roads', filter: ['==', 'kind', 'rail'], minzoom: 9, paint: { 'line-color': c.rail, 'line-width': 1, 'line-dasharray': [4, 3] } },
+        { id: 'roads-major', type: 'line', source: 'protomaps', 'source-layer': 'roads', filter: ['==', 'kind', 'major_road'], paint: { 'line-color': c.major, 'line-width': ['interpolate', ['linear'], ['zoom'], 6, 0.7, 14, 4.2] } },
+        { id: 'roads-hwy', type: 'line', source: 'protomaps', 'source-layer': 'roads', filter: ['==', 'kind', 'highway'], paint: { 'line-color': c.hwy, 'line-width': ['interpolate', ['linear'], ['zoom'], 4, 0.9, 14, 5.5] } },
+        { id: 'boundaries', type: 'line', source: 'protomaps', 'source-layer': 'boundaries', paint: { 'line-color': c.border, 'line-width': ['interpolate', ['linear'], ['zoom'], 2, 0.8, 8, 1.5], 'line-dasharray': [3, 2] } },
+        { id: 'roads-lbl', type: 'symbol', source: 'protomaps', 'source-layer': 'roads', minzoom: 13, layout: { 'symbol-placement': 'line', 'text-field': labelExpr, 'text-font': ['Noto Sans Regular'], 'text-size': 11, 'text-max-angle': 30 }, paint: { 'text-color': c.txtSub, 'text-halo-color': c.halo, 'text-halo-width': 1.5 } },
+        { id: 'pois-lbl', type: 'symbol', source: 'protomaps', 'source-layer': 'pois', minzoom: 14, layout: { 'text-field': labelExpr, 'text-font': ['Noto Sans Regular'], 'text-size': 10.5, 'text-offset': [0, 0.8] }, paint: { 'text-color': c.txtSub, 'text-halo-color': c.halo, 'text-halo-width': 1.4 } },
+        { id: 'places-lbl', type: 'symbol', source: 'protomaps', 'source-layer': 'places', layout: { 'text-field': labelExpr, 'text-font': ['Noto Sans Regular'], 'text-size': ['match', ['get', 'kind'], 'country', 14, 'region', 12.5, 'locality', ['interpolate', ['linear'], ['zoom'], 4, 10, 10, 14], 11], 'text-max-width': 8 }, paint: { 'text-color': c.txt, 'text-halo-color': c.halo, 'text-halo-width': 1.8 } }
+      ]
+    };
+  }
+
+  function haversineMeters(a, b) {
+    const R = 6371000;
+    const toRad = (d) => d * Math.PI / 180;
+    const dLat = toRad(b[1] - a[1]);
+    const dLon = toRad(b[0] - a[0]);
+    const s = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(a[1])) * Math.cos(toRad(b[1])) * Math.sin(dLon / 2) ** 2;
+    return 2 * R * Math.asin(Math.min(1, Math.sqrt(s)));
+  }
+
+  function updateRulerOverlay() {
+    knRulerMarkers.forEach((m) => m.remove());
+    knRulerMarkers = [];
+    const hud = $('kn-map-ruler-hud');
+    if (!knMap || !knRulerMode) { hud.classList.add('hidden'); return; }
+    if (knMap.getSource('kn-ruler-src')) {
+      knMap.getSource('kn-ruler-src').setData({
+        type: 'Feature',
+        geometry: { type: 'LineString', coordinates: knRulerPts }
+      });
+    }
+    knRulerPts.forEach((pt) => {
+      const el = document.createElement('div');
+      el.style.cssText = 'width:10px;height:10px;border-radius:50%;background:#38bdf8;border:2px solid #0f172a';
+      knRulerMarkers.push(new window.maplibregl.Marker({ element: el }).setLngLat(pt).addTo(knMap));
+    });
+    let totalM = 0;
+    for (let i = 1; i < knRulerPts.length; i++) totalM += haversineMeters(knRulerPts[i - 1], knRulerPts[i]);
+    const distStr = totalM >= 1000 ? `${(totalM / 1000).toFixed(2)} km` : `${Math.round(totalM)} m`;
+    hud.textContent = '';
+    const sp = document.createElement('span');
+    sp.textContent = knRulerPts.length < 2
+      ? tr('Click points on map to measure distance', 'Нажимайте точки на карте для измерения расстояния')
+      : `${tr('Distance', 'Расстояние')}: ${distStr} (${knRulerPts.length} pts)`;
+    const clr = document.createElement('button');
+    clr.type = 'button';
+    clr.className = 'btn ghost sm';
+    clr.style.padding = '2px 7px';
+    clr.textContent = tr('Clear', 'Сброс');
+    clr.onclick = () => { knRulerPts = []; updateRulerOverlay(); };
+    hud.append(sp, clr);
+    hud.classList.remove('hidden');
+  }
+
+  function addRulerLayerToMap() {
+    if (!knMap || knMap.getSource('kn-ruler-src')) return;
+    knMap.addSource('kn-ruler-src', {
+      type: 'geojson',
+      data: { type: 'Feature', geometry: { type: 'LineString', coordinates: knRulerPts } }
+    });
+    knMap.addLayer({
+      id: 'kn-ruler-line',
+      type: 'line',
+      source: 'kn-ruler-src',
+      paint: { 'line-color': '#38bdf8', 'line-width': 3, 'line-dasharray': [2, 1.5] }
+    });
+  }
+
+  function renderMapPins() {
+    $('kn-pins-cnt').textContent = String(knPins.length);
+    const list = $('kn-pins-list');
+    list.textContent = '';
+    if (!knPins.length) {
+      const m = document.createElement('div');
+      m.className = 'muted';
+      m.style.padding = '8px';
+      m.textContent = tr('No saved pins yet. Click 📌 Pin then tap the map.', 'Нет сохранённых меток. Нажмите 📌 Метка и кликните на карту.');
+      list.appendChild(m);
+    } else {
+      knPins.forEach((p) => {
+        const it = document.createElement('div');
+        it.className = 'kn-pin-item';
+        const info = document.createElement('div');
+        const nm = document.createElement('div');
+        nm.style.fontWeight = '600';
+        nm.style.fontSize = '13px';
+        nm.textContent = p.name || 'Pin';
+        const sub = document.createElement('div');
+        sub.className = 'muted mono';
+        sub.style.fontSize = '11px';
+        sub.textContent = `${Number(p.lat).toFixed(4)}, ${Number(p.lon).toFixed(4)}${p.note ? ' · ' + p.note : ''}`;
+        info.append(nm, sub);
+        info.onclick = () => { if (knMap) knMap.flyTo({ center: [p.lon, p.lat], zoom: Math.max(knMap.getZoom(), 12) }); };
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'btn ghost sm';
+        del.textContent = '✕';
+        del.onclick = async (ev) => {
+          ev.stopPropagation();
+          knPins = knPins.filter((x) => x.id !== p.id);
+          await saveMapPins();
+          renderMapPins();
+        };
+        it.append(info, del);
+        list.appendChild(it);
+      });
+    }
+
+    knMapMarkers.forEach((m) => m.remove());
+    knMapMarkers = [];
+    if (!knMap || !window.maplibregl) return;
+    knPins.forEach((p) => {
+      const popup = new window.maplibregl.Popup({ offset: 20 }).setText(`${p.name}${p.note ? ' — ' + p.note : ''}`);
+      const mk = new window.maplibregl.Marker({ color: '#3b82f6' })
+        .setLngLat([p.lon, p.lat])
+        .setPopup(popup)
+        .addTo(knMap);
+      knMapMarkers.push(mk);
+    });
+  }
+
+  async function loadMapPins() {
+    const d = await api('/api/knowledge/maps/pins');
+    knPins = (d && d.ok && Array.isArray(d.pins)) ? d.pins : [];
+    renderMapPins();
+  }
+
+  async function saveMapPins() {
+    await api('/api/knowledge/maps/pins', {
+      method: 'POST',
+      body: JSON.stringify({ pins: knPins.slice(0, 200) })
+    });
+  }
+
+  async function mountOfflineMap(mapInfo) {
+    if (!mapInfo) return;
+    knCurMapId = mapInfo.id;
+    await ensureMapLibre();
+    const style = buildOfflineMapStyle(mapInfo, knMapDark);
+    $('btn-kn-map-theme').textContent = knMapDark ? '☀️' : '🌙';
+
+    if (knMap) {
+      knMap.setStyle(style);
+      knMap.once('styledata', () => { addRulerLayerToMap(); updateRulerOverlay(); });
+      knMap.resize();
+      return;
+    }
+
+    const startCenter = (mapInfo.center && (mapInfo.center[0] !== 0 || mapInfo.center[1] !== 0))
+      ? mapInfo.center : [37.6173, 48.0];
+    const startZoom = Math.max(mapInfo.min_zoom || 1, Math.min(mapInfo.center_zoom || 3, 12));
+
+    knMap = new window.maplibregl.Map({
+      container: 'kn-map-canvas',
+      style,
+      center: startCenter,
+      zoom: startZoom,
+      minZoom: mapInfo.min_zoom || 0,
+      maxZoom: Math.max(mapInfo.max_zoom || 15, 16),
+      attributionControl: false,
+    });
+    knMap.addControl(new window.maplibregl.NavigationControl(), 'top-left');
+    knMap.addControl(new window.maplibregl.ScaleControl({ unit: 'metric' }), 'bottom-right');
+
+    const updateHud = () => {
+      const c = knMap.getCenter();
+      $('kn-map-hud').textContent = `${c.lat.toFixed(4)}, ${c.lng.toFixed(4)} · z${knMap.getZoom().toFixed(1)}`;
+    };
+    knMap.on('move', updateHud);
+    knMap.on('load', () => {
+      updateHud();
+      addRulerLayerToMap();
+      renderMapPins();
+    });
+    knMap.on('click', async (ev) => {
+      if (knRulerMode) {
+        knRulerPts.push([ev.lngLat.lng, ev.lngLat.lat]);
+        updateRulerOverlay();
+        return;
+      }
+      if (knPinMode) {
+        knPinMode = false;
+        $('btn-kn-map-pin').classList.remove('primary');
+        const name = prompt(tr('Pin name:', 'Название метки:'), tr('Waypoint', 'Точка'));
+        if (!name || !name.trim()) return;
+        const note = prompt(tr('Note (optional):', 'Заметка (необязательно):'), '') || '';
+        knPins.push({
+          id: `${Date.now().toString(36)}`,
+          name: name.trim().slice(0, 80),
+          note: note.trim().slice(0, 140),
+          lat: Number(ev.lngLat.lat.toFixed(6)),
+          lon: Number(ev.lngLat.lng.toFixed(6)),
+        });
+        await saveMapPins();
+        renderMapPins();
+      }
+    });
+  }
+
+  async function refreshKnowledgeMaps() {
+    const d = await api('/api/knowledge/maps/list');
+    if (!d || !d.ok) return;
+    knMaps = d.maps || [];
+    if (!knMaps.length) {
+      $('kn-map-empty').classList.remove('hidden');
+      $('kn-map-wrap').classList.add('hidden');
+      return;
+    }
+    $('kn-map-empty').classList.add('hidden');
+    $('kn-map-wrap').classList.remove('hidden');
+    const sel = $('kn-map-sel');
+    sel.textContent = '';
+    knMaps.forEach((m) => {
+      const o = document.createElement('option');
+      o.value = m.id;
+      o.textContent = `${m.name} (${fmtBytes(m.size)})`;
+      sel.appendChild(o);
+    });
+    const chosen = knMaps.find((m) => m.id === knCurMapId) || knMaps[0];
+    sel.value = chosen.id;
+    await loadMapPins();
+    await mountOfflineMap(chosen);
+    setTimeout(() => { if (knMap) knMap.resize(); }, 80);
+  }
+
+  $('kn-map-sel').onchange = () => {
+    const m = knMaps.find((x) => x.id === $('kn-map-sel').value);
+    if (m) mountOfflineMap(m);
+  };
+  $('btn-kn-map-theme').onclick = () => {
+    knMapDark = !knMapDark;
+    localStorage.setItem('korra_map_theme', knMapDark ? 'dark' : 'light');
+    const m = knMaps.find((x) => x.id === knCurMapId);
+    if (m) mountOfflineMap(m);
+  };
+  $('btn-kn-map-pin').onclick = () => {
+    knPinMode = !knPinMode;
+    if (knPinMode) { knRulerMode = false; $('btn-kn-map-ruler').classList.remove('primary'); updateRulerOverlay(); }
+    $('btn-kn-map-pin').classList.toggle('primary', knPinMode);
+  };
+  $('btn-kn-map-ruler').onclick = () => {
+    knRulerMode = !knRulerMode;
+    if (knRulerMode) { knPinMode = false; $('btn-kn-map-pin').classList.remove('primary'); knRulerPts = []; }
+    $('btn-kn-map-ruler').classList.toggle('primary', knRulerMode);
+    updateRulerOverlay();
+  };
+  $('btn-kn-map-pins-toggle').onclick = () => { $('kn-pins-drawer').classList.toggle('hidden'); };
+  $('btn-kn-pins-close').onclick = () => { $('kn-pins-drawer').classList.add('hidden'); };
+  $('btn-kn-map-fs').onclick = () => {
+    $('kn-map-wrap').classList.toggle('fullscreen');
+    setTimeout(() => { if (knMap) knMap.resize(); }, 60);
+  };
+  $('btn-kn-map-gps').onclick = () => {
+    if (!navigator.geolocation || !knMap) return;
+    navigator.geolocation.getCurrentPosition((pos) => {
+      knMap.flyTo({ center: [pos.coords.longitude, pos.coords.latitude], zoom: 13 });
+    }, () => {}, { enableHighAccuracy: true, timeout: 8000 });
+  };
+  $('btn-kn-open-packs-map').onclick = () => { knPackCat = 'maps'; switchKnowledgeTab('packs'); };
+  $('btn-kn-dl-world').onclick = async () => {
+    await startKnowledgePackDownload('protomaps-world');
+    switchKnowledgeTab('packs');
+  };
+
+  $('kn-map-q').oninput = () => {
+    const q = $('kn-map-q').value.trim().toLowerCase();
+    const ac = $('kn-map-ac');
+    ac.textContent = '';
+    if (!q) { ac.classList.add('hidden'); return; }
+    const hits = [];
+    knPins.forEach((p) => {
+      if ((p.name || '').toLowerCase().includes(q) || (p.note || '').toLowerCase().includes(q)) {
+        hits.push({ label: `★ ${p.name}`, sub: 'Pin', lon: p.lon, lat: p.lat, z: 13 });
+      }
+    });
+    KN_WORLD_CITIES.forEach(([en, ru, lon, lat, z]) => {
+      if (en.toLowerCase().includes(q) || ru.toLowerCase().includes(q)) {
+        hits.push({ label: lang === 'ru' ? `${ru} (${en})` : `${en} (${ru})`, sub: `${lat.toFixed(1)}, ${lon.toFixed(1)}`, lon, lat, z });
+      }
+    });
+    /* Also allow raw "lat, lon" jump */
+    const coord = q.match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
+    if (coord) {
+      const la = parseFloat(coord[1]), lo = parseFloat(coord[2]);
+      if (Math.abs(la) <= 90 && Math.abs(lo) <= 180) {
+        hits.unshift({ label: `📍 ${la.toFixed(4)}, ${lo.toFixed(4)}`, sub: 'GPS', lon: lo, lat: la, z: 12 });
+      }
+    }
+    if (!hits.length) { ac.classList.add('hidden'); return; }
+    hits.slice(0, 12).forEach((h) => {
+      const d = document.createElement('div');
+      d.className = 'kn-map-ac-item';
+      const s1 = document.createElement('span'); s1.textContent = h.label;
+      const s2 = document.createElement('span'); s2.className = 'muted mono'; s2.textContent = h.sub;
+      d.append(s1, s2);
+      d.onclick = () => {
+        ac.classList.add('hidden');
+        $('kn-map-q').value = '';
+        if (knMap) knMap.flyTo({ center: [h.lon, h.lat], zoom: h.z });
+      };
+      ac.appendChild(d);
+    });
+    ac.classList.remove('hidden');
+  };
+
+  // ---- Lastbook Survival Library ----
+  function openLastbookFile(relPath, title, collection, page) {
+    const ext = (relPath.split('.').pop() || '').toLowerCase();
+    const url = `/api/knowledge/lastbook/file?path=${encodeURIComponent(relPath)}`;
+    if (ext === 'pdf') {
+      openBookReader({
+        id: 'lastbook-pdf',
+        title: title || relPath.split('/').pop(),
+        author: collection || 'Lastbook',
+        fmt: 'pdf',
+        customUrl: url,
+        readonly: true,
+        progress: { page: Math.max(1, Number(page) || 1) }
+      });
+    } else if (['mp4', 'webm', 'mkv', 'm4v', 'mov'].includes(ext)) {
+      $('kn-lb-video-title').textContent = title || relPath.split('/').pop();
+      $('kn-lb-video').src = url;
+      $('kn-lb-video-wrap').classList.remove('hidden');
+      $('kn-lb-video').play().catch(() => {});
+    } else {
+      window.open(url, '_blank', 'noopener');
+    }
+  }
+
+  $('btn-kn-lb-video-close').onclick = () => {
+    $('kn-lb-video').pause();
+    $('kn-lb-video').removeAttribute('src');
+    $('kn-lb-video-wrap').classList.add('hidden');
+  };
+
+  function appendHighlightedSnippet(parent, text) {
+    const parts = String(text || '').split(/(\[[^\]]+\])/g);
+    parts.forEach((p) => {
+      if (p.startsWith('[') && p.endsWith(']') && p.length > 2) {
+        const m = document.createElement('mark');
+        m.textContent = p.slice(1, -1);
+        parent.appendChild(m);
+      } else {
+        parent.appendChild(document.createTextNode(p));
+      }
+    });
+  }
+
+  async function runLastbookSearch() {
+    const q = $('kn-lb-q').value.trim();
+    const box = $('kn-lb-hits');
+    box.textContent = '';
+    if (q.length < 2) { box.classList.add('hidden'); return; }
+    const d = await api(`/api/knowledge/lastbook/search?q=${encodeURIComponent(q)}&limit=30`);
+    if (!d || !d.ok || !d.hits || !d.hits.length) {
+      const m = document.createElement('div');
+      m.className = 'muted';
+      m.style.padding = '6px';
+      m.textContent = tr('No matches in Lastbook FTS5 index.', 'Ничего не найдено в индексе Lastbook FTS5.');
+      box.appendChild(m);
+      box.classList.remove('hidden');
+      return;
+    }
+    d.hits.forEach((h) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'kn-hit';
+      const head = document.createElement('div');
+      head.className = 'kn-hit-t';
+      const t = document.createElement('span');
+      t.textContent = h.title || h.path;
+      const meta = document.createElement('span');
+      meta.className = 'pill mono';
+      meta.textContent = `${h.category || h.collection || 'doc'}${h.page > 0 ? ' · p.' + h.page : ''}`;
+      head.append(t, meta);
+      const sn = document.createElement('div');
+      sn.className = 'kn-hit-s';
+      appendHighlightedSnippet(sn, h.snippet || h.path);
+      btn.append(head, sn);
+      btn.onclick = () => openLastbookFile(h.path, h.title, h.collection, h.page);
+      box.appendChild(btn);
+    });
+    box.classList.remove('hidden');
+  }
+
+  $('btn-kn-lb-search').onclick = runLastbookSearch;
+  $('kn-lb-q').onkeydown = (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); runLastbookSearch(); } };
+
+  async function refreshKnowledgeLastbook() {
+    const st = await api('/api/knowledge/lastbook/status');
+    const badge = $('kn-lb-badge');
+    const grid = $('kn-lb-topics');
+    const det = $('kn-lb-topic-detail');
+    det.classList.add('hidden');
+    grid.textContent = '';
+
+    if (!st || !st.ok || !st.installed) {
+      badge.textContent = tr('Not Installed', 'Не установлен');
+      badge.className = 'pill';
+      const empty = document.createElement('div');
+      empty.className = 'card';
+      empty.style.cssText = 'grid-column:1/-1;text-align:center;padding:26px 18px';
+      empty.innerHTML = `<div style="font-size:30px;margin-bottom:8px">🧭</div>` +
+        `<div style="font-weight:700;font-size:15px;margin-bottom:6px">${tr('LastbookData Pack Not Found', 'Пак LastbookData не найден')}</div>` +
+        `<p class="muted" style="max-width:540px;margin:0 auto 14px">${tr('Download Lastbook Small (7.7 GB), Medium (67.5 GB) or All (388 GB) in Packs & Downloads — KorraOS automatically unzips it and indexes search.sqlite with native SQLite FTS5.', 'Скачайте Lastbook Small (7.7 GB), Medium (67.5 GB) или All (388 GB) во вкладке «Паки и загрузки» — KorraOS автоматически распакует архив и подключит полнотекстовый поиск SQLite FTS5.')}</p>`;
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'btn primary sm';
+      b.textContent = tr('Open Lastbook Packs →', 'Открыть паки Lastbook →');
+      b.onclick = () => { knPackCat = 'lastbook'; switchKnowledgeTab('packs'); };
+      empty.appendChild(b);
+      grid.appendChild(empty);
+      return;
+    }
+
+    badge.textContent = st.has_search_db
+      ? tr(`FTS5 Ready · ${st.topic_count || 0} topics`, `FTS5 готов · ${st.topic_count || 0} тем`)
+      : tr('Installed', 'Установлен');
+    badge.className = 'pill kn-badge-ok';
+
+    const td = await api('/api/knowledge/lastbook/topics');
+    const topics = (td && td.ok && Array.isArray(td.topics)) ? td.topics : [];
+    topics.forEach((tp) => {
+      const card = document.createElement('div');
+      card.className = 'card kn-card';
+      card.style.cursor = 'pointer';
+      const title = document.createElement('div');
+      title.className = 'kn-title';
+      title.textContent = tp.title || tp.name || tp.id || 'Topic';
+      const desc = document.createElement('div');
+      desc.className = 'kn-desc';
+      desc.textContent = tp.summary || tp.subtitle || tp.description || '';
+      card.append(title, desc);
+      card.onclick = () => {
+        det.textContent = '';
+        const h = document.createElement('div');
+        h.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px';
+        const ht = document.createElement('strong');
+        ht.textContent = tp.title || tp.name || 'Topic';
+        const hc = document.createElement('button');
+        hc.type = 'button'; hc.className = 'btn ghost sm'; hc.textContent = '✕';
+        hc.onclick = () => det.classList.add('hidden');
+        h.append(ht, hc);
+        det.appendChild(h);
+        if (tp.summary || tp.subtitle) {
+          const p = document.createElement('p');
+          p.className = 'muted';
+          p.textContent = tp.summary || tp.subtitle;
+          det.appendChild(p);
+        }
+        const steps = tp.steps || tp.immediate || tp.actions || [];
+        if (Array.isArray(steps) && steps.length) {
+          const ol = document.createElement('ol');
+          ol.className = 'kn-topic-steps';
+          steps.forEach((s) => {
+            const li = document.createElement('li');
+            li.textContent = typeof s === 'string' ? s : (s.text || s.title || s.step || JSON.stringify(s));
+            ol.appendChild(li);
+          });
+          det.appendChild(ol);
+        }
+        const docs = tp.documents || tp.items || tp.sources || [];
+        if (Array.isArray(docs) && docs.length) {
+          const dwrap = document.createElement('div');
+          dwrap.className = 'kn-hits';
+          docs.forEach((doc) => {
+            if (!doc || !doc.path) return;
+            const b = document.createElement('button');
+            b.type = 'button'; b.className = 'kn-hit';
+            b.textContent = `${doc.title || doc.path}${doc.page ? ' · p.' + doc.page : ''}`;
+            b.onclick = () => openLastbookFile(doc.path, doc.title, tp.title, doc.page || 1);
+            dwrap.appendChild(b);
+          });
+          if (dwrap.childElementCount) det.appendChild(dwrap);
+        }
+        det.classList.remove('hidden');
+        det.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      };
+      grid.appendChild(card);
+    });
+    knLbLoaded = true;
+  }
+
+  // ---- Packs & Resumable Downloader ----
+  function renderKnowledgeDlCard(dl) {
+    const card = $('kn-dl-card');
+    if (!dl || dl.state === 'idle') {
+      card.classList.add('hidden');
+      stopKnowledgeDlPoll();
+      return;
+    }
+    card.classList.remove('hidden');
+    const pct = dl.expected_bytes > 0 ? Math.min(100, (dl.bytes_done / dl.expected_bytes) * 100) : 0;
+    $('kn-dl-bar').style.width = `${pct.toFixed(1)}%`;
+    if (dl.state === 'downloading') {
+      $('kn-dl-title').textContent = `${tr('Downloading', 'Загрузка')}: ${dl.filename}`;
+      $('kn-dl-speed').textContent = dl.speed_bps > 0 ? `${fmtBytes(dl.speed_bps)}/s` : '…';
+      let eta = '';
+      if (dl.speed_bps > 0 && dl.expected_bytes > dl.bytes_done) {
+        const sec = Math.round((dl.expected_bytes - dl.bytes_done) / dl.speed_bps);
+        const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60);
+        eta = ` · ETA ${h > 0 ? h + 'h ' : ''}${m}m`;
+      }
+      $('kn-dl-meta').textContent = `${fmtBytes(dl.bytes_done)}${dl.expected_bytes ? ' / ' + fmtBytes(dl.expected_bytes) + ' (' + pct.toFixed(1) + '%)' : ''}${eta}`;
+      $('btn-kn-dl-cancel').classList.remove('hidden');
+      startKnowledgeDlPoll();
+    } else if (dl.state === 'extracting') {
+      $('kn-dl-title').textContent = `${tr('Extracting archive', 'Распаковка архива')}: ${dl.filename}`;
+      $('kn-dl-speed').textContent = 'unzip';
+      $('kn-dl-bar').style.width = '100%';
+      $('kn-dl-meta').textContent = tr('Unpacking LastbookData on SSD...', 'Распаковка LastbookData на SSD...');
+      $('btn-kn-dl-cancel').classList.remove('hidden');
+      startKnowledgeDlPoll();
+    } else if (dl.state === 'done') {
+      $('kn-dl-title').textContent = `✓ ${tr('Completed', 'Готово')}: ${dl.filename}`;
+      $('kn-dl-speed').textContent = '100%';
+      $('kn-dl-bar').style.width = '100%';
+      $('kn-dl-meta').textContent = fmtBytes(dl.bytes_done);
+      $('btn-kn-dl-cancel').classList.add('hidden');
+      stopKnowledgeDlPoll();
+      refreshKnowledgeStatus();
+    } else {
+      $('kn-dl-title').textContent = `${dl.state === 'cancelled' ? tr('Paused / Cancelled', 'Приостановлено') : tr('Download Error', 'Ошибка загрузки')}: ${dl.filename}`;
+      $('kn-dl-speed').textContent = dl.error || dl.state;
+      $('kn-dl-meta').textContent = `${fmtBytes(dl.bytes_done)} ${tr('saved (.part resumable)', 'сохранено (доступна докачка)')}`;
+      $('btn-kn-dl-cancel').classList.add('hidden');
+      stopKnowledgeDlPoll();
+    }
+  }
+
+  async function startKnowledgePackDownload(packId) {
+    const r = await api('/api/knowledge/download', {
+      method: 'POST',
+      body: JSON.stringify({ pack_id: packId })
+    });
+    if (!r.ok) {
+      alert(r.error === 'download_already_running'
+        ? tr('Another pack download is already running.', 'Другая загрузка уже идёт.')
+        : `${tr('Error', 'Ошибка')}: ${r.error || 'failed'}`);
+      return;
+    }
+    refreshKnowledgePacks(false);
+    startKnowledgeDlPoll();
+  }
+
+  function renderKnowledgePacksGrid(dl) {
+    document.querySelectorAll('#kn-pack-filters button').forEach((b) => {
+      const act = b.dataset.knCat === knPackCat;
+      b.classList.toggle('primary', act);
+      b.classList.toggle('ghost', !act);
+    });
+    const grid = $('kn-packs-grid');
+    grid.textContent = '';
+    const busy = dl && (dl.state === 'downloading' || dl.state === 'extracting');
+    const items = knPacks.filter((p) => knPackCat === 'all' || p.category === knPackCat);
+    items.forEach((p) => {
+      const card = document.createElement('div');
+      card.className = 'card kn-card';
+      const top = document.createElement('div');
+      top.className = 'kn-card-top';
+      const ic = document.createElement('div');
+      ic.className = 'kn-icon';
+      ic.textContent = p.category === 'maps' ? '🌍' : (p.category === 'lastbook' ? '🧭' : '📚');
+      const txt = document.createElement('div');
+      txt.style.minWidth = '0';
+      const ttl = document.createElement('div');
+      ttl.className = 'kn-title';
+      ttl.textContent = p.title;
+      const desc = document.createElement('div');
+      desc.className = 'kn-desc';
+      desc.textContent = p.description;
+      txt.append(ttl, desc);
+      top.append(ic, txt);
+
+      const meta = document.createElement('div');
+      meta.className = 'kn-meta';
+      const pSz = document.createElement('span'); pSz.className = 'pill mono'; pSz.textContent = fmtBytes(p.size_bytes); meta.appendChild(pSz);
+      const pLang = document.createElement('span'); pLang.className = 'pill'; pLang.textContent = (p.lang || 'mul').toUpperCase(); meta.appendChild(pLang);
+      if (p.installed) {
+        const ok = document.createElement('span'); ok.className = 'pill kn-badge-ok'; ok.textContent = tr('Installed ✓', 'Установлен ✓'); meta.appendChild(ok);
+      } else if (p.partial_bytes > 0) {
+        const pt = document.createElement('span'); pt.className = 'pill kn-badge-part mono';
+        pt.textContent = `${tr('Partial', 'Часть')} ${fmtBytes(p.partial_bytes)}`;
+        meta.appendChild(pt);
+      }
+
+      const acts = document.createElement('div');
+      acts.className = 'actions';
+      acts.style.cssText = 'margin:4px 0 0;justify-content:space-between';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = p.installed ? 'btn ghost sm' : 'btn primary sm';
+      btn.disabled = busy;
+      btn.textContent = p.installed
+        ? tr('Re-download', 'Перекачать')
+        : (p.partial_bytes > 0 ? tr('Resume Download', 'Докачать') : tr('Download to SSD', 'Скачать на SSD'));
+      btn.onclick = () => startKnowledgePackDownload(p.id);
+      const fn = document.createElement('span');
+      fn.className = 'muted mono';
+      fn.style.cssText = 'font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:150px';
+      fn.textContent = p.filename;
+      fn.title = p.filename;
+      acts.append(btn, fn);
+      card.append(top, meta, acts);
+      grid.appendChild(card);
+    });
+  }
+
+  async function refreshKnowledgePacks(pollOnly) {
+    const d = await api('/api/knowledge/packs');
+    if (!d || !d.ok) return;
+    if ($('kn-free-pill')) $('kn-free-pill').textContent = `${tr('Free SSD', 'Свободно')}: ${fmtBytes(d.free_bytes || 0)}`;
+    renderKnowledgeDlCard(d.download);
+    if (!pollOnly || !knPacks.length || (d.download && d.download.state === 'done')) {
+      knPacks = d.packs || [];
+      renderKnowledgePacksGrid(d.download);
+    }
+  }
+
+  document.querySelectorAll('#kn-pack-filters button').forEach((b) => {
+    b.onclick = () => { knPackCat = b.dataset.knCat; refreshKnowledgePacks(false); };
+  });
+  $('btn-kn-packs-ref').onclick = () => refreshKnowledgePacks(false);
+  $('btn-kn-dl-cancel').onclick = async () => {
+    const drop = confirm(tr('Keep partial file for resume later? Click OK to cancel and keep .part, or Cancel to stay.', 'Остановить загрузку? (Недокачанный .part файл сохранится для докачки позже.)'));
+    if (!drop) return;
+    await api('/api/knowledge/download/cancel', { method: 'POST', body: JSON.stringify({ remove_partial: 0 }) });
+    refreshKnowledgePacks(false);
+  };
+  $('kn-custom-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const res = await api('/api/knowledge/download', {
+      method: 'POST',
+      body: JSON.stringify({
+        url: $('kn-c-url').value.trim(),
+        target: $('kn-c-target').value,
+        filename: $('kn-c-fname').value.trim(),
+      })
+    });
+    $('kn-c-msg').textContent = res.ok ? tr('Started!', 'Запущено!') : `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
+    if (res.ok) { refreshKnowledgePacks(false); startKnowledgeDlPoll(); }
+  };
 
   $('btn-reboot').onclick = async () => {
     if (confirm('Reboot KorraOS?')) await api('/api/system/power', { method: 'POST', body: JSON.stringify({ action: 'reboot' }) });

@@ -44,6 +44,7 @@
       <button data-tab="music" data-i18n="nav_music">Music</button>
       <button data-tab="audiobooks" data-i18n="nav_audiobooks">Audiobooks</button>
       <button data-tab="books" data-i18n="nav_books">Books</button>
+      <button data-tab="knowledge" data-i18n="nav_knowledge">Knowledge</button>
       <button data-tab="system" data-i18n="nav_system">System</button>
     </nav>
     <div class="sidebar-foot">
@@ -1372,6 +1373,183 @@
             </div>
           </div>
         </form>
+      </div>
+    </section>
+
+    <section id="tab-knowledge" class="tab">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+        <div id="kn-subtabs" class="subtabs" style="margin-bottom:0">
+          <button type="button" class="subtab active" data-kn-tab="wiki" data-i18n="kn_tab_wiki">Wiki (ZIM)</button>
+          <button type="button" class="subtab" data-kn-tab="map" data-i18n="kn_tab_map">World Map</button>
+          <button type="button" class="subtab" data-kn-tab="lastbook" data-i18n="kn_tab_lastbook">Survival / Lastbook</button>
+          <button type="button" class="subtab" data-kn-tab="packs" data-i18n="kn_tab_packs">Packs &amp; Downloads</button>
+        </div>
+        <div class="actions" style="margin:0;gap:6px">
+          <span id="kn-status-pill" class="pill mono">—</span>
+          <button id="btn-kn-cfg-toggle" type="button" class="btn ghost sm" title="Folders">⚙</button>
+        </div>
+      </div>
+
+      <div id="kn-cfg-wrap" class="card hidden" style="margin-bottom:12px">
+        <div class="card-h" data-i18n="kn_cfg_title">Offline Knowledge Directories</div>
+        <form id="kn-cfg-form" class="grid" style="align-items:end">
+          <label class="field"><span data-i18n="kn_cfg_kdir">Knowledge Directory (ZIM/ &amp; Maps/)</span><input id="kn-kdir" type="text" placeholder="/mnt/data/Knowledge"></label>
+          <label class="field"><span data-i18n="kn_cfg_ldir">Lastbook Directory (LastbookData)</span><input id="kn-ldir" type="text" placeholder="/mnt/data/Lastbook"></label>
+          <div class="actions" style="margin:0">
+            <button type="submit" class="btn primary sm" data-i18n="btn_save">Save</button>
+            <span id="kn-cfg-msg" class="muted"></span>
+          </div>
+        </form>
+      </div>
+
+      <!-- Subtab 1: OpenZIM Wiki Reader -->
+      <div id="kn-pane-wiki" class="subpanel active">
+        <div class="card" style="margin-bottom:12px">
+          <div class="actions" style="margin:0;flex-wrap:wrap;gap:8px;align-items:center">
+            <select id="kn-zim-sel" style="min-width:190px;max-width:280px">
+              <option value="">All installed ZIM archives</option>
+            </select>
+            <input id="kn-zim-q" type="search" placeholder="Search offline Wikipedia, medical, repair guides..." style="flex:1;min-width:200px">
+            <button id="btn-kn-zim-rand" type="button" class="btn sm ghost" title="Random article">🎲 <span data-i18n="kn_random">Random</span></button>
+            <button id="btn-kn-zim-ref" type="button" class="btn sm ghost" data-i18n="btn_refresh">Refresh</button>
+          </div>
+          <div id="kn-zim-hits" class="kn-hits hidden"></div>
+        </div>
+
+        <div id="kn-zim-reader" class="card kn-reader hidden" style="margin-bottom:12px;padding:0;overflow:hidden">
+          <div class="kn-reader-bar">
+            <div class="actions" style="margin:0;gap:6px">
+              <button id="kn-zim-back" type="button" class="btn ghost sm" title="Back">←</button>
+              <button id="kn-zim-fwd" type="button" class="btn ghost sm" title="Forward">→</button>
+              <button id="kn-zim-home" type="button" class="btn ghost sm" title="Home">⌂</button>
+              <button id="kn-zim-rand2" type="button" class="btn ghost sm" title="Random">🎲</button>
+              <span id="kn-zim-cur-title" class="kn-reader-title">—</span>
+            </div>
+            <div class="actions" style="margin:0;gap:6px">
+              <button id="kn-zim-fs" type="button" class="btn ghost sm" title="Fullscreen">⛶</button>
+              <button id="kn-zim-close" type="button" class="btn sm" title="Close">✕</button>
+            </div>
+          </div>
+          <iframe id="kn-zim-frame" class="kn-zim-frame" sandbox="allow-same-origin" title="Offline ZIM Article"></iframe>
+        </div>
+
+        <div id="kn-zim-grid" class="kn-grid"></div>
+      </div>
+
+      <!-- Subtab 2: World Offline Vector Map (.pmtiles + MapLibre GL JS) -->
+      <div id="kn-pane-map" class="subpanel">
+        <div id="kn-map-empty" class="card hidden" style="margin-bottom:12px;text-align:center;padding:28px 18px">
+          <div style="font-size:32px;margin-bottom:8px">🌍</div>
+          <div style="font-size:16px;font-weight:700;margin-bottom:6px" data-i18n="kn_map_none_title">No Offline World Map Installed</div>
+          <p class="muted" style="max-width:540px;margin:0 auto 14px" data-i18n="kn_map_none_hint">Download the Protomaps Full World Planet (.pmtiles, 130.8 GiB, zoom 0–15) or place any .pmtiles archive in /mnt/data/Knowledge/Maps/.</p>
+          <div class="actions" style="justify-content:center;gap:10px">
+            <button id="btn-kn-dl-world" type="button" class="btn primary sm" data-i18n="kn_dl_world_btn">Download World Planet (130.8 GiB)</button>
+            <button id="btn-kn-open-packs-map" type="button" class="btn sm ghost" data-i18n="kn_open_packs">Open Pack Catalog</button>
+          </div>
+        </div>
+
+        <div id="kn-map-wrap" class="card kn-map-card hidden" style="padding:0;overflow:hidden">
+          <div class="kn-map-bar">
+            <select id="kn-map-sel" style="max-width:210px"></select>
+            <div class="kn-map-search-wrap">
+              <input id="kn-map-q" type="search" placeholder="Jump to city or pin..." autocomplete="off">
+              <div id="kn-map-ac" class="kn-map-ac hidden"></div>
+            </div>
+            <button id="btn-kn-map-theme" type="button" class="btn ghost sm" title="Toggle Dark/Light Map">🌙</button>
+            <button id="btn-kn-map-gps" type="button" class="btn ghost sm" title="My Location">📍</button>
+            <button id="btn-kn-map-pin" type="button" class="btn ghost sm" title="Drop Offline Pin">📌 <span data-i18n="kn_pin">Pin</span></button>
+            <button id="btn-kn-map-ruler" type="button" class="btn ghost sm" title="Measure Distance">📏</button>
+            <button id="btn-kn-map-pins-toggle" type="button" class="btn ghost sm" title="Saved Pins">★ <span id="kn-pins-cnt">0</span></button>
+            <button id="btn-kn-map-fs" type="button" class="btn ghost sm" title="Fullscreen">⛶</button>
+          </div>
+          <div class="kn-map-stage">
+            <div id="kn-map-canvas" class="kn-map-canvas"></div>
+            <div id="kn-map-hud" class="kn-map-hud mono">0.0000, 0.0000 · z2</div>
+            <div id="kn-map-ruler-hud" class="kn-map-ruler-hud hidden"></div>
+            <aside id="kn-pins-drawer" class="kn-pins-drawer hidden">
+              <div class="kn-pins-head">
+                <strong data-i18n="kn_saved_pins">Saved Pins</strong>
+                <button id="btn-kn-pins-close" type="button" class="btn ghost sm">✕</button>
+              </div>
+              <div id="kn-pins-list" class="kn-pins-list"></div>
+            </aside>
+          </div>
+        </div>
+      </div>
+
+      <!-- Subtab 3: Lastbook Survival Guides & SQLite FTS5 Search -->
+      <div id="kn-pane-lastbook" class="subpanel">
+        <div class="card" style="margin-bottom:12px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+            <div class="card-h" style="margin:0" data-i18n="kn_lb_title">Lastbook Survival Library (SQLite FTS5)</div>
+            <span id="kn-lb-badge" class="pill">—</span>
+          </div>
+          <div class="actions" style="margin:0;gap:8px;flex-wrap:wrap">
+            <input id="kn-lb-q" type="search" placeholder="Full-text search across manuals, PDFs & guides (e.g. water filtration, suture, solar)..." style="flex:1;min-width:220px">
+            <button id="btn-kn-lb-search" type="button" class="btn primary sm" data-i18n="kn_search">Search</button>
+          </div>
+          <div id="kn-lb-hits" class="kn-hits hidden" style="margin-top:10px"></div>
+        </div>
+
+        <div id="kn-lb-video-wrap" class="card hidden" style="margin-bottom:12px">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+            <strong id="kn-lb-video-title">Video</strong>
+            <button id="btn-kn-lb-video-close" type="button" class="btn sm ghost">✕</button>
+          </div>
+          <video id="kn-lb-video" controls style="width:100%;max-height:65vh;border-radius:8px;background:#000"></video>
+        </div>
+
+        <div id="kn-lb-topic-detail" class="card hidden" style="margin-bottom:12px"></div>
+        <div id="kn-lb-topics" class="kn-grid"></div>
+      </div>
+
+      <!-- Subtab 4: Offline Packs & Resumable Downloader -->
+      <div id="kn-pane-packs" class="subpanel">
+        <div id="kn-dl-card" class="card hidden" style="margin-bottom:12px;border-color:var(--accent)">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+            <strong id="kn-dl-title">Downloading...</strong>
+            <div class="actions" style="margin:0;gap:6px">
+              <span id="kn-dl-speed" class="pill mono">—</span>
+              <button id="btn-kn-dl-cancel" type="button" class="btn sm danger" data-i18n="btn_cancel">Cancel</button>
+            </div>
+          </div>
+          <div class="bar"><div id="kn-dl-bar" class="fill accent" style="width:0%"></div></div>
+          <div id="kn-dl-meta" class="muted mono" style="margin-top:6px;font-size:12px">—</div>
+        </div>
+
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+          <div id="kn-pack-filters" class="actions" style="margin:0;gap:6px;flex-wrap:wrap">
+            <button type="button" class="btn sm primary" data-kn-cat="all" data-i18n="kn_cat_all">All Packs</button>
+            <button type="button" class="btn sm ghost" data-kn-cat="maps" data-i18n="kn_cat_maps">World Maps</button>
+            <button type="button" class="btn sm ghost" data-kn-cat="zim" data-i18n="kn_cat_zim">Wikipedia &amp; ZIM</button>
+            <button type="button" class="btn sm ghost" data-kn-cat="lastbook" data-i18n="kn_cat_lastbook">Lastbook</button>
+          </div>
+          <div class="actions" style="margin:0;gap:8px">
+            <span id="kn-free-pill" class="pill mono">—</span>
+            <button id="btn-kn-packs-ref" type="button" class="btn sm ghost" data-i18n="btn_refresh">Refresh</button>
+          </div>
+        </div>
+
+        <div id="kn-packs-grid" class="kn-grid"></div>
+
+        <details class="card" style="margin-top:12px">
+          <summary style="cursor:pointer;font-weight:600" data-i18n="kn_custom_dl_title">Custom HTTPS Pack Download (.zim / .pmtiles / .zip)</summary>
+          <form id="kn-custom-form" class="grid" style="margin-top:10px;align-items:end">
+            <label class="field"><span>HTTPS URL</span><input id="kn-c-url" type="url" placeholder="https://download.kiwix.org/zim/..." required></label>
+            <label class="field"><span data-i18n="kn_c_target">Category</span>
+              <select id="kn-c-target">
+                <option value="zim">ZIM Archive (/Knowledge/ZIM)</option>
+                <option value="maps">PMTiles Map (/Knowledge/Maps)</option>
+                <option value="lastbook">Lastbook Pack (/Lastbook)</option>
+              </select>
+            </label>
+            <label class="field"><span data-i18n="kn_c_fname">Filename</span><input id="kn-c-fname" type="text" placeholder="custom.zim" required></label>
+            <div class="actions" style="margin:0">
+              <button type="submit" class="btn primary sm" data-i18n="btn_download">Download</button>
+              <span id="kn-c-msg" class="muted"></span>
+            </div>
+          </form>
+        </details>
       </div>
     </section>
 

@@ -358,7 +358,8 @@ def main() -> int:
         path = os.path.join(target, name)
         if not os.path.isfile(path):
             continue
-        if name.endswith(".min.js") or name.endswith(".min.css"):
+        if (name.endswith(".min.js") or name.endswith(".min.css") or
+                name.startswith("maplibre-gl")):
             continue
         ext = os.path.splitext(name)[1].lower()
         if ext not in (".js", ".css", ".html"):

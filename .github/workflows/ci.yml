@@ -10,8 +10,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install GnuTLS and zlib dev headers
-        run: sudo apt-get update && sudo apt-get install -y libgnutls28-dev zlib1g-dev pkg-config
+      - name: Install GnuTLS, zlib, zstd, lzma and sqlite3 dev headers
+        run: sudo apt-get update && sudo apt-get install -y libgnutls28-dev zlib1g-dev libzstd-dev liblzma-dev libsqlite3-dev pkg-config
       - name: Build and test korra-hwd
         run: make -C src/korra-hwd test all clean
       - name: Build and test korra-mdnsd (mDNS / Bonjour responder)
@@ -41,6 +41,7 @@ jobs:
           python3 tests/test_korra_audiobooks.py
           python3 tests/test_korra_music.py
           python3 tests/test_korra_debridd.py
+          python3 tests/test_korra_knowledge.py
           make -C src/korra-webd clean
           make -C src/korra-debridd clean
       - name: Build and test korra-ota-verify (Ed25519 + SHA-256 signed OTA)
@@ -52,9 +53,10 @@ jobs:
         run: |
           sudo apt-get install -y gcc-arm-linux-gnueabihf qemu-user
           cc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror \
-             -std=gnu11 -D_FILE_OFFSET_BITS=64 -DTEST_WITH_BOOKS -Isrc/korra-webd \
+             -std=gnu11 -D_FILE_OFFSET_BITS=64 -DTEST_WITH_BOOKS -DTEST_WITH_KNOWLEDGE -DKORRA_ZSTD -DKORRA_LZMA -Isrc/korra-webd \
              tests/test_parsers_32bit.c src/korra-webd/korra_music.c src/korra-webd/korra_books.c \
-             -lz -o /tmp/test_parsers_asan
+             src/korra-webd/korra_zim.c src/korra-webd/korra_knowledge.c \
+             -lz -lzstd -llzma -o /tmp/test_parsers_asan
           /tmp/test_parsers_asan
           arm-linux-gnueabihf-gcc -O2 -Wall -Wextra -Werror -std=gnu11 -D_FILE_OFFSET_BITS=64 -static \
              -Isrc/korra-webd tests/test_parsers_32bit.c src/korra-webd/korra_music.c \
@@ -85,6 +87,7 @@ jobs:
           python3 tests/test_korra_audiobooks.py
           python3 tests/test_korra_music.py
           python3 tests/test_korra_debridd.py
+          python3 tests/test_korra_knowledge.py
           make -C src/korra-webd clean
           make -C src/korra-debridd clean
           make -C src/korra-hwd clean
@@ -101,13 +104,13 @@ jobs:
             sh -n "$s"
             shellcheck -S error "$s"
           done
-      - name: Verify frontend asset size budget (core < 1 MiB, total < 3 MiB)
+      - name: Verify frontend asset size budget (core < 1 MiB, total < 5 MiB)
         run: |
-          CORE_SZ=$(find webui -maxdepth 1 -type f ! -name 'pdf*.min.js' -printf '%s\n' | awk '{s+=$1} END{print s+0}')
+          CORE_SZ=$(find webui -maxdepth 1 -type f ! -name 'pdf*.min.js' ! -name 'maplibre-gl*' ! -name 'pmtiles.min.js' -printf '%s\n' | awk '{s+=$1} END{print s+0}')
           SZ=$(du -sb webui | awk '{print $1}')
-          echo "webui core bytes: $CORE_SZ, total bytes (with lazy PDF.js): $SZ"
+          echo "webui core bytes: $CORE_SZ, total bytes (with lazy PDF.js + MapLibre + PMTiles + offline glyphs): $SZ"
           test "$CORE_SZ" -lt 1048576
-          test "$SZ" -lt 3145728
+          test "$SZ" -lt 5242880
       - name: Check for accidental secrets / private identifiers
         run: |
           ! grep -rnE "welc0me|B1801260|S5SSNJ|1820B180" . --exclude-dir=.git --exclude-dir=.github
