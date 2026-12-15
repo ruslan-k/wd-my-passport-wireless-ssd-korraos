@@ -8,7 +8,7 @@ DAEMON = ROOT / "src" / "korra-debridd" / "korra-debridd"
 HASH = ("f00ba4" * 6 + "1234567890123456")[:40]
 TNS = "{http://torznab.com/schemas/2015/feed}attr"
 SEEN = []
-RELEASE = f"""<?xml version="1.0"?><rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel><title>Fixture</title><item><title>Fixture &amp; Movie 2026</title><link>http://feed.example/1.dl</link><guid>item-1</guid><pubDate>Tue, 15 Dec 2026 08:00:00 GMT</pubDate><category>2040</category><size>12345</size><enclosure url="http://feed.example/1.nzb" length="12345" type="application/x-nzb"/><torznab:attr name="seeders" value="42"/><torznab:attr name="peers" value="48"/><torznab:attr name="infohash" value="{HASH}"/></item><item><title>NZB fixture &lt;book&gt;</title><link>http://feed.example/2.nzb</link><enclosure url="http://feed.example/2.nzb" length="5555"/></item><item><title>Unsafe link</title><link>javascript:alert(1)</link></item></channel></rss>"""
+RELEASE = f"""<?xml version="1.0"?><rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/"><channel><title>Fixture</title><item><title>Fixture &amp; Movie 2026</title><link>http://feed.example/getnzb/1.nzb&amp;i=123&amp;r=testtoken</link><guid>item-1</guid><pubDate>Tue, 15 Dec 2026 08:00:00 GMT</pubDate><category>2040</category><size>12345</size><enclosure url="http://feed.example/1.nzb" length="12345" type="application/x-nzb"/><torznab:attr name="seeders" value="42"/><torznab:attr name="peers" value="48"/><torznab:attr name="infohash" value="{HASH}"/></item><item><title>NZB fixture &lt;book&gt;</title><link>http://feed.example/2.nzb</link><enclosure url="http://feed.example/2.nzb" length="5555"/></item><item><title>Unsafe link</title><link>javascript:alert(1)</link></item></channel></rss>"""
 CAPS = """<?xml version="1.0"?><caps><searching><search available="true" supportedParams="q"/></searching></caps>"""
 
 class Feed(BaseHTTPRequestHandler):
@@ -16,7 +16,17 @@ class Feed(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlparse(self.path); q = urllib.parse.parse_qs(u.query)
         SEEN.append((u.path, q, self.headers.get("User-Agent", ""), self.headers.get("Authorization", "")))
-        if u.path == '/q.php':
+        if u.path.startswith('/search/'):
+            body, ct = '<div id="index">Результатов поиска 0</div>', 'text/html'
+            if urllib.parse.unquote(u.path) == '/search/0/0/100/0/ОС Ubuntu/':
+                body = f'''<div id="index"><table><tr><td><a href="magnet:?xt=urn:btih:{HASH.upper()}&amp;dn=test">M</a>
+                    <a href="/torrent/42/ubuntu">ОС &amp; Ubuntu </a></td><td align="right">29<img alt="C" /></td>
+                    <td align="right">1.5&nbsp;GB</td>
+                    <td><span class="green"><img />&nbsp;12</span><span class="red">&nbsp;3</span></td></tr>
+                    <tr><td><a href="magnet:?xt=urn:btih:invalid">M</a><a href="/torrent/43/invalid">Bad</a></td></tr></table></div>'''
+            if u.path.endswith('/challenge/'):
+                body = '<html>Login</html>'
+        elif u.path == '/q.php':
             rows = [{'id':'0', 'name':'No results returned', 'info_hash':'0'*40,
                      'size':'0', 'seeders':'0', 'total_found':'1'}]
             if q.get('q') == ['real']:
@@ -47,7 +57,7 @@ def main():
         conf = root / "debrid.conf"
         port = str(conf) + ".sock"
         conf.write_text("\n".join([
-            f"DEBRID_SEARCH_INDEXERS=tz|TorrentZ|torrent|torznab|{base}/tz|tzkey123;nz|NZBZ|usenet|newznab|{base}/nz/api.php|nzkey123;rss|RawFeed|torrent|torznab|{base}/rss;ap|Apibay|torrent|apibay|{base}",
+            f"DEBRID_SEARCH_INDEXERS=tz|TorrentZ|torrent|torznab|{base}/tz|tzkey123;nz|NZBZ|usenet|newznab|{base}/nz/api.php|nzkey123;rss|RawFeed|torrent|torznab|{base}/rss;ap|Apibay|torrent|apibay|{base};ru|RuTor|torrent|rutor|{base}/;rt|RuTracker|torrent|rutracker|https://disk.yandex.ru/d/EPd4aUMWzv2aSQ|",
             f"DEBRID_DOWNLOAD_DIR={root}", f"DEBRID_INCOMPLETE_DIR={root}/.incomplete",
             "DEBRID_SEARCH_KEY=fixture-owner-search-key",
         ]) + "\n"); conf.chmod(0o600)
@@ -71,9 +81,38 @@ def main():
             st, b = req(port, "/api/v1/caps?apikey=wrong"); assert (st) == 401 and b"<error" in b, (st, b)
             st, b = req(port, "/api/v1/caps?apikey=" + key); assert st == 200, b
             caps = ET.fromstring(b)
-            assert caps.tag == "caps" and len(caps.findall("indexer")) == 4
+            assert caps.tag == "caps" and len(caps.findall("indexer")) == 6
             names = {x.get("id"): (x.get("name"), x.get("protocol")) for x in caps.findall("indexer")}
             assert names["tz"] == ("TorrentZ", "torrent") and names["nz"] == ("NZBZ", "usenet"), names
+            ru = '/api/v1/search?apikey=' + key + '&indexer=ru&q='
+            st, b = req(port, ru + urllib.parse.quote('ОС Ubuntu'))
+            results = ET.fromstring(b).findall('./channel/item')
+            assert st == 200 and len(results) == 1, (st, len(results))
+            hit = results[0]
+            assert hit.findtext('title') == 'ОС & Ubuntu' and hit.findtext('size') == str(3 * 2**29)
+            assert hit.findtext('link') == 'magnet:?xt=urn:btih:' + HASH
+            attrs = {a.get('name'):a.get('value') for a in hit.findall(TNS)}
+            assert (attrs['indexerId'], attrs['protocol'], attrs['seeders'], attrs['peers']) == ('ru','torrent','12','15')
+            assert req(port, ru + 'challenge')[0] == 502
+            st, b = req(port, ru + 'missing')
+            assert st == 200 and not ET.fromstring(b).findall('./channel/item')
+            import sqlite3
+            offline = '/api/v1/search?apikey=' + key + '&indexer=rt&q='
+            assert req(port, offline + 'ubuntu')[0] == 503
+            cache = root / 'rutracker'
+            cache.mkdir(exist_ok=True)
+            db = sqlite3.connect(cache / 'search.db')
+            db.execute('CREATE VIRTUAL TABLE topics USING fts5(title,hash UNINDEXED,bytes UNINDEXED,detail=none,columnsize=0)')
+            db.execute('INSERT INTO topics VALUES (?,?,?)', ('ОС Ubuntu & Linux', HASH, 5400000000))
+            db.commit(); db.close(); SEEN.clear()
+            st, b = req(port, offline + urllib.parse.quote('ubuntu ОС'))
+            hit = ET.fromstring(b).find('./channel/item')
+            assert st == 200 and hit.findtext('title') == 'ОС Ubuntu & Linux'
+            assert hit.findtext('link') == 'magnet:?xt=urn:btih:' + HASH and hit.findtext('size') == '5400000000'
+            for text in ['ubuntu OR windows', '***', 'unrelated']:
+                st, b = req(port, offline + urllib.parse.quote(text))
+                assert st == 200 and not ET.fromstring(b).findall('./channel/item')
+            assert not SEEN
             # A valid empty response must not generate a downloadable placeholder.
             for query, count in [('fungicides', 0), ('real', 1)]:
                 st, b = req(port, '/api/v1/search?apikey=' + key + '&indexer=ap&q=' + query)
@@ -87,17 +126,20 @@ def main():
             st, b = req(port, "/api/v1/search?apikey=" + key + "&q=Fixture%20Movie&cat=2000&limit=5&offset=0")
             assert st == 200, (st, b[:500])
             doc = ET.fromstring(b); items = doc.findall("./channel/item")
-            assert len(items) == 2, (len(items), b[:500], SEEN)
-            titles = [i.findtext("title") for i in items]
-            assert titles[0] == "Fixture & Movie 2026" and any(t == "NZB fixture <book>" for t in titles), titles
-            got = items[0]
+            # Keep the actual Newznab grab URL even when a feed also provides a GUID.
+            assert len(items) == 3, (len(items), b[:500], SEEN)
+            links = [i.findtext("link") for i in items]
+            assert links.count("magnet:?xt=urn:btih:" + HASH) == 1, links
+            api_link = "http://feed.example/getnzb/1.nzb&i=123&r=testtoken"
+            assert links.count(api_link) == 1 and any(l == "http://feed.example/2.nzb" for l in links), links
+            got = next(i for i in items if i.findtext("link") == api_link)
             assert got.find("guid").get("isPermaLink") == "false"
-            assert got.findtext("link") == "http://feed.example/1.dl" and got.find("enclosure").get("url") == "http://feed.example/1.dl"
+            assert got.find("enclosure").get("url") == api_link, got.findtext("link")
             at = {a.get("name"): a.get("value") for a in got.findall(TNS)}
             assert at.get("seeders") == "42" and at.get("peers") == "48", at
             assert at.get("infohash") == HASH, ("infohash missing", at, ET.tostring(got)[:700])
-            assert all("javascript:" not in (i.findtext("link") or "") for i in items)
-            assert all("apikey" not in (i.findtext("link") or "") for i in items)
+            assert all("javascript:" not in (l or "") for l in links)
+            assert all("apikey" not in (l or "") for l in links)
             # Indexer gets its own key; the feed must not see the incoming client key.
             assert all(q.get("apikey") != [key] for _, q, _, _ in SEEN), SEEN
             assert sum(1 for _, q, _, _ in SEEN if q.get("apikey") == ["tzkey123"]) == 1
@@ -109,10 +151,9 @@ def main():
             # offset and limit subtract server-side, never passed through to indexers
             st, b2 = req(port, "/api/v1/search?apikey=" + key + "&q=Fixture%20Movie&limit=1&offset=1")
             it2 = ET.fromstring(b2).findall("./channel/item")
-            assert len(it2) == 1 and it2[0].findtext("title") != titles[0]
+            assert len(it2) == 1 and it2[0].findtext("link") != items[0].findtext("link"), ET.tostring(it2[0])[:200]
             total = int(ET.fromstring(b).find("./channel/{http://www.newznab.com/DTD/2010/feeds/attributes/}response").get("total"))
-            assert total == len(items) == 2, (total, len(items))
-            assert total == len(items)
+            assert total == len(items) == 3, (total, len(items))
             # bad params, caps key scope, method and path enforcement
             assert req(port, "/api/v1/search?apikey=" + key)[0] == 400
             assert req(port, "/api/v1/search?apikey=" + key + "&q=x&limit=0")[0] == 400

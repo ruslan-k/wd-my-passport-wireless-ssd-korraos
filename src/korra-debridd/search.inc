@@ -5,13 +5,17 @@ void dlog(const char *fmt, ...);
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/time.h>
+#include <sys/wait.h>
+#include <sqlite3.h>
+#define RU_DIR "/mnt/data/.korraos/debrid/rutracker"
+#define RU_CONFIG "/config/korraos/debrid/debrid.conf"
 
 
 struct g_br_ctx {
     pthread_mutex_t mu;
     search_indexer_t idx[SI_MAX];
     int nidx;
-    char socket_path[108];
+    char socket_path[108], cache_db[560];
     char key[96], key_path[540], cfg_path[512];
     int fd;
     pthread_t thr;
@@ -199,6 +203,14 @@ static bool sr_item(const char *b, const char *e, const search_indexer_t *ix, sr
     }
     if (!r->category[0]) { char ct[128]; if (sr_xml_val(b, e, "category", ct, sizeof(ct)) && isdigit((unsigned char)ct[0])) snprintf(r->category, sizeof(r->category), "%s", ct); }
     if (!r->dl[0] && r->ih[0]) snprintf(r->dl, sizeof(r->dl), "magnet:?xt=urn:btih:%s", r->ih);
+    /* Torrent feeds: a magnet needs no fetching and works on every debrid; prefer it over site links. */
+    if (!strcmp(ix->protocol, "torrent") && r->ih[0])
+        snprintf(r->dl, sizeof(r->dl), "magnet:?xt=urn:btih:%s", r->ih);
+    /* A GUID is not a replacement for an indexer-signed grab URL. */
+    if (!r->dl[0] && !strcmp(ix->type, "newznab") && g[0] && strlen(g) <= 128 &&
+        strspn(g, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.") == strlen(g)) {
+        snprintf(r->dl, sizeof(r->dl), "%.511s%ct=get&id=%.128s", ix->url, strchr(ix->url, '?') ? '&' : '?', g);
+    }
     if (!r->dl[0]) return false;
     if (!r->pubdate[0]) snprintf(r->pubdate, sizeof(r->pubdate), "Thu, 01 Jan 2026 00:00:00 GMT");
     snprintf(r->idx_id, sizeof(r->idx_id), "%.47s", ix->id); snprintf(r->idx_name, sizeof(r->idx_name), "%.95s", ix->name); snprintf(r->protocol, sizeof(r->protocol), "%.15s", ix->protocol);
@@ -297,6 +309,69 @@ static void sr_yts(char *body, const search_indexer_t *ix, sr_result_t *all, int
     }
 }
 
+/* RuTor returns one magnet per table row. Comment cells are optional, so use markers. */
+static long sr_rutor_count(const char *row, const char *span) {
+    const char *p = strstr(row, span);
+    const char *end = p ? strstr(p, "</span>") : NULL;
+    if (!end) return 0;
+    while (end > p && isdigit((unsigned char)end[-1])) end--;
+    long count = strtol(end, NULL, 10);
+    return count > 100000000 ? 0 : count;
+}
+
+static bool sr_rutor(char *body, const search_indexer_t *ix, sr_result_t *all, int *count, int limit) {
+    char *p = strstr(body, "id=\"index\"");
+    if (!p) return false;
+    int first = *count;
+    bool empty = strstr(p, "Результатов поиска 0") != NULL;
+    while (*count < limit && (p = strstr(p, "<tr"))) {
+        char *row = p, *end = strstr(p, "</tr>");
+        if (!end) break;
+        *end = 0;
+        p = end + 5;
+        const char *prefix = "href=\"magnet:?xt=urn:btih:";
+        const char *hash = strstr(row, prefix), *title = strstr(row, "href=\"/torrent/");
+        if (!hash || !title || !(title = strchr(title, '>'))) continue;
+        hash += strlen(prefix);
+        if (strcspn(hash, "&\"") != 40 || !hash[40] || strspn(hash, "0") == 40) continue;
+        sr_result_t r = {0};
+        memcpy(r.ih, hash, 40);
+        if (!sr_hex(r.ih)) continue;
+        for (char *h = r.ih; *h; h++) *h = (char)tolower((unsigned char)*h);
+        title++;
+        size_t n = strcspn(title, "<");
+        while (n && isspace((unsigned char)title[n-1])) n--;
+        if (!n || n >= sizeof(r.title)) continue;
+        char *decoded = sr_unesc(title, n, sizeof(r.title)-1);
+        if (!decoded) continue;
+        strcpy(r.title, decoded);
+        free(decoded);
+        if (!r.title[0]) continue;
+        const char *cell = title;
+        while ((cell = strstr(cell, "<td align=\"right\">"))) {
+            cell = strchr(cell, '>') + 1;
+            char *unit;
+            double value = strtod(cell, &unit);
+            if (strncmp(unit, "&nbsp;", 6)) continue;
+            unit += 6;
+            const char *units = "BKMGT";
+            const char *scale = strchr(units, toupper((unsigned char)*unit));
+            if (scale && *unit && value > 0 && value < 1000000) {
+                r.size = (int64_t)(value * (1ULL << (10 * (scale - units))));
+                break;
+            }
+        }
+        r.seeds = sr_rutor_count(row, "class=\"green\"");
+        r.peers = r.seeds + sr_rutor_count(row, "class=\"red\"");
+        strcpy(r.idx_id, ix->id);
+        strcpy(r.idx_name, ix->name);
+        strcpy(r.protocol, "torrent");
+        snprintf(r.dl, sizeof(r.dl), "magnet:?xt=urn:btih:%s", r.ih);
+        all[(*count)++] = r;
+    }
+    return *count > first || empty;
+}
+
 static size_t sr_esc(const char *in, char *out, size_t osz) {
     size_t w = 0;
     for (const unsigned char *p = (const unsigned char *)in; p && *p && w + 8 < osz; p++) {
@@ -340,6 +415,103 @@ static bool sr_before(const sr_result_t *a, const sr_result_t *b, const char *so
     return a->seeds > b->seeds || (a->seeds == b->seeds && a->size > b->size);
 }
 
+/* FTS5 is queried locally. Open per search so atomic cache replacement never
+ * disrupts an existing reader. Quote tokens: user text is not an FTS program. */
+static bool sr_local(g_br_ctx_t *s, const search_indexer_t *ix, const char *q,
+                     sr_result_t *all, int *count, int limit, const sr_filters_t *filters) {
+    char match[1600]; size_t used = 0;
+    const unsigned char *p = (const unsigned char *)q;
+    while (*p) {
+        if (*p < 128 && !isalnum(*p)) { p++; continue; }
+        const unsigned char *start = p;
+        while (*p >= 128 || isalnum(*p)) p++;
+        size_t n = (size_t)(p-start);
+        if (used+n+4 >= sizeof(match)) return false;
+        if (used) match[used++]=' ';
+        match[used++]='"'; memcpy(match+used,start,n); used+=n; match[used++]='"';
+    }
+    if (!used) return true;
+    match[used]=0;
+    sqlite3 *db = NULL; sqlite3_stmt *stmt = NULL; int rc = SQLITE_ERROR;
+    if (sqlite3_open_v2(s->cache_db,&db,SQLITE_OPEN_READONLY|SQLITE_OPEN_NOFOLLOW,NULL)) goto out;
+    sqlite3_db_config(db,SQLITE_DBCONFIG_TRUSTED_SCHEMA,0,NULL);
+    if (sqlite3_prepare_v2(db,"SELECT title,hash,bytes FROM topics WHERE topics MATCH ? LIMIT 500",-1,&stmt,NULL) ||
+        sqlite3_bind_text(stmt,1,match,-1,SQLITE_STATIC)) goto out;
+    while (*count < limit && (rc=sqlite3_step(stmt)) == SQLITE_ROW) {
+        const char *title = (const char *)sqlite3_column_text(stmt,0);
+        const char *hash = (const char *)sqlite3_column_text(stmt,1);
+        if (!title || !*title || !hash || !sr_hex(hash)) continue;
+        sr_result_t hit = {.seeds=-1,.peers=-1,.size=sqlite3_column_int64(stmt,2)};
+        size_t len = strlen(title);
+        if (len >= sizeof(hit.title)) {
+            len = sizeof(hit.title)-1;
+            while (len && (title[len]&0xc0)==0x80) len--;
+        }
+        memcpy(hit.title,title,len);
+        strcpy(hit.ih,hash);
+        for (char *h=hit.ih;*h;h++) *h=(char)tolower((unsigned char)*h);
+        strcpy(hit.idx_name,ix->name); strcpy(hit.idx_id,ix->id); strcpy(hit.protocol,"torrent");
+        snprintf(hit.dl,sizeof(hit.dl),"magnet:?xt=urn:btih:%s",hit.ih);
+        if (sr_matches(&hit,filters)) all[(*count)++]=hit;
+    }
+out:
+    sqlite3_finalize(stmt); sqlite3_close(db);
+    return rc == SQLITE_DONE || rc == SQLITE_ROW;
+}
+
+/* The main loop owns the child and reaps it. No cron or separate service. */
+static pid_t ru_pid;
+static time_t ru_due;
+static const char *ru_state = "disabled";
+static int ru_tick(g_br_ctx_t *s, bool stopping) {
+    bool enabled = false;
+    if (s && !stopping && !strcmp(s->cfg_path,RU_CONFIG)) {
+        for (int i=0;i<s->nidx;i++) if (!strcmp(s->idx[i].type,"rutracker")) enabled=true;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC,&ts);
+    if (!enabled) {
+        if (ru_pid > 0) {
+            kill(ru_pid,SIGTERM);
+            while (waitpid(ru_pid,NULL,0)<0 && errno==EINTR) {}
+            ru_pid=0;
+        }
+        ru_state="disabled"; ru_due=0;
+        return -1;
+    }
+    if (ru_pid > 0) {
+        int status=0;
+        pid_t r=waitpid(ru_pid,&status,WNOHANG);
+        if (!r || (r<0 && errno==EINTR)) return 3000;
+        bool ok=r>0 && WIFEXITED(status) && !WEXITSTATUS(status);
+        ru_state=ok ? "ready" : "retry";
+        ru_due=ts.tv_sec+(ok ? 86400 : 3600);
+        ru_pid=0;
+    }
+    if (ts.tv_sec >= ru_due) {
+        ru_pid=fork();
+        if (!ru_pid) {
+            for (int fd=3;fd<1024;fd++) close(fd);
+            execl("/usr/sbin/korra-rucache","korra-rucache",RU_DIR,(char *)NULL);
+            _exit(127);
+        }
+        if (ru_pid>0) { ru_state="updating"; return 3000; }
+        ru_pid=0; ru_due=ts.tv_sec+3600; ru_state="retry";
+    }
+    return (int)(ru_due-ts.tv_sec)*1000;
+}
+
+static void ru_status(char *out, size_t cap) {
+    sqlite3 *db=NULL; sqlite3_stmt *st=NULL;
+    int rows=0, date=0;
+    if (strcmp(ru_state,"disabled") && !sqlite3_open_v2(RU_DIR "/search.db",&db,SQLITE_OPEN_READONLY|SQLITE_OPEN_NOFOLLOW,NULL) &&
+        !sqlite3_prepare_v2(db,"SELECT rows, CAST(substr(name,5,8) AS INTEGER) FROM version",-1,&st,NULL) && sqlite3_step(st)==SQLITE_ROW) {
+        rows=sqlite3_column_int(st,0); date=sqlite3_column_int(st,1);
+    }
+    sqlite3_finalize(st); sqlite3_close(db);
+    snprintf(out,cap,"\"rutracker\":{\"state\":\"%s\",\"version\":%d,\"rows\":%d}",ru_state,date,rows);
+}
+
 static void sr_query(g_br_ctx_t *s, int fd, const char *t, const char *q, const char *cat, const char *imdb, const char *season, const char *ep, const char *off, const char *lim, const char *indexer, const sr_filters_t *f, const search_indexer_t *probe) {
     int maxlim = lim && *lim ? atoi(lim) : 50; if (maxlim < 1) maxlim = 50; if (maxlim > 100) maxlim = 100;
     int start = off && *off ? atoi(off) : 0; if (start < 0) start = 0;
@@ -375,15 +547,28 @@ static void sr_query(g_br_ctx_t *s, int fd, const char *t, const char *q, const 
             double el = (double)(ts1.tv_sec - ts0.tv_sec) + (double)(ts1.tv_nsec - ts0.tv_nsec) / 1e9;
             if (el > 75.0) { dlog("Search: deadline after %.0fs, skipping %d remaining indexers", el, nidx - i); break; }
         }
+        if (!strcmp(ix->type,"rutracker")) {
+            int stop = nall + perlim + (nidx==1 ? start : 0);
+            bool ok = sr_local(s,ix,probe ? "ubuntu" : q,all,&nall,stop<500 ? stop : 500,f);
+            if (probe) {
+                const char *msg = ok && nall ? "{\"ok\":true,\"status\":200}" : "{\"ok\":false,\"error\":\"cache_not_ready\"}";
+                sr_reply(fd,200,"OK","application/json",msg,strlen(msg)); free(all); return;
+            }
+            if (!ok && nidx==1) { free(all); sr_err(fd,503,"Unavailable",100,"cache_not_ready"); return; }
+            if (ok) any_ok=true;
+            continue;
+        }
         bool apib = !strcasecmp(ix->type, "apibay");
         bool yts = !strcmp(ix->type, "yts"), nyaa = !strcmp(ix->type, "nyaa");
+        bool rutor = !strcmp(ix->type, "rutor");
         char u[2048];
-        if (apib || yts || nyaa) {
+        if (apib || yts || nyaa || rutor) {
             char eq[1200]; dhttp_url_encode(q, eq, sizeof(eq));
             size_t end = strlen(ix->url);
             while (end && ix->url[end-1] == '/') ix->url[--end] = 0;
             const char *path = yts ? "/api/v2/list_movies.json?query_term=" : nyaa ? "/?page=rss&q=" : "/q.php?q=";
-            snprintf(u, sizeof(u), "%s%s%s", ix->url, path, eq);
+            if (rutor) snprintf(u, sizeof(u), "%s/search/0/0/100/0/%s/", ix->url, eq);
+            else snprintf(u, sizeof(u), "%s%s%s", ix->url, path, eq);
         } else {
             char b[512], eq[360], ec[180], ek[256]; snprintf(b, sizeof(b), "%.480s", ix->url); size_t l = strlen(b); while (l && b[l-1] == '/') b[--l] = 0;
             dhttp_url_encode(q, eq, sizeof(eq)); dhttp_url_encode(cat ? cat : "", ec, sizeof(ec)); dhttp_url_encode(ix->key, ek, sizeof(ek));
@@ -398,9 +583,10 @@ static void sr_query(g_br_ctx_t *s, int fd, const char *t, const char *q, const 
         bool ok = dhttp_request("GET", u, NULL, NULL, NULL, 0, 2 * 1024 * 1024, &r);
         int st = r.status; char *body = (ok && r.body && st == 200) ? strdup(r.body) : NULL;
         dhttp_resp_free(&r);
+        bool ru_ok = rutor && body && sr_rutor(body, ix, all, &nall, nall + perlim < 500 ? nall + perlim : 500);
         if (probe) {
             char status[16];
-            bool valid = body && (yts ? (json_get_str(body, "status", status, sizeof(status)) && !strcmp(status,"ok") && json_find_key(body,"movie_count")) : apib ? (strchr(body, '[') && strstr(body, "\"info_hash\"")) :
+            bool valid = body && (rutor ? ru_ok && nall > 0 : yts ? (json_get_str(body, "status", status, sizeof(status)) && !strcmp(status,"ok") && json_find_key(body,"movie_count")) : apib ? (strchr(body, '[') && strstr(body, "\"info_hash\"")) :
                 (strstr(body, "<rss") && strstr(body, "<channel") && strstr(body, "</rss>") && !strstr(body, "<error")));
             char msg[144];
             snprintf(msg, sizeof(msg), "{\"ok\":%s,\"status\":%d,\"error\":\"%s\"}", valid ? "true" : "false", st,
@@ -411,13 +597,14 @@ static void sr_query(g_br_ctx_t *s, int fd, const char *t, const char *q, const 
             return;
         }
         if (!body) { dlog("Search indexer '%s' failed (ok=%d status=%d)", ix->id, ok, st); continue; }
+        if (rutor && !ru_ok) { free(body); continue; }
         any_ok = true;
         if (yts) {
             sr_yts(body, ix, all, &nall, nall + perlim < 500 ? nall + perlim : 500);
         } else if (apib) {
             sr_result_t tmp[120]; int nn = 0;
             if (sr_apibay(body, strlen(body), ix, tmp, &nn, 120)) {  for (int k = 0; k < nn && nall < 500; k++) all[nall++] = tmp[k]; }
-        } else {
+        } else if (!rutor) {
             if (strstr(body, "<!DOCTYPE") || strstr(body, "<!ENTITY")) { free(body); continue; }
             const char *p = body, *end = body + strlen(body), *it; int cnt = 0;
             while ((it = memmem(p, (size_t)(end - p), "<item", 5)) && cnt < 120 && nall < 500) {
@@ -614,6 +801,12 @@ g_br_ctx_t *search_create(const char *cfg_path) {
     s->fd = -1;
     snprintf(s->cfg_path, sizeof(s->cfg_path), "%.500s", cfg_path ? cfg_path : "");
     snprintf(s->key_path, sizeof(s->key_path), "%.500s.search.key", s->cfg_path);
+    strcpy(s->cache_db, RU_DIR "/search.db");
+    if (strcmp(s->cfg_path, RU_CONFIG)) {
+        const char *slash = strrchr(s->cfg_path, '/');
+        snprintf(s->cache_db,sizeof(s->cache_db),"%.*srutracker/search.db",
+                 slash ? (int)(slash-s->cfg_path+1) : 0, s->cfg_path);
+    }
     pthread_mutex_init(&s->mu, NULL);
     sr_load(s);
     FILE *k = fopen(s->key_path, "r");

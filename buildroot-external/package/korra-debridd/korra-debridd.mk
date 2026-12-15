@@ -2,7 +2,7 @@ KORRA_DEBRIDD_VERSION = 1.5.0
 KORRA_DEBRIDD_SITE = $(BR2_EXTERNAL_KORRAOS_PATH)/../src/korra-debridd
 KORRA_DEBRIDD_SITE_METHOD = local
 KORRA_DEBRIDD_LICENSE = MIT
-KORRA_DEBRIDD_DEPENDENCIES = gnutls
+KORRA_DEBRIDD_DEPENDENCIES = gnutls libarchive xz libcurl sqlite
 
 define KORRA_DEBRIDD_BUILD_CMDS
 	rm -f $(@D)/korra-debridd
@@ -14,6 +14,7 @@ endef
 
 define KORRA_DEBRIDD_INSTALL_TARGET_CMDS
 	$(INSTALL) -D -m 0755 $(@D)/korra-debridd $(TARGET_DIR)/usr/sbin/korra-debridd
+	$(INSTALL) -D -m 0755 $(@D)/korra-rucache $(TARGET_DIR)/usr/sbin/korra-rucache
 endef
 
 $(eval $(generic-package))

@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install GnuTLS, zlib, zstd, lzma and sqlite3 dev headers
-        run: sudo apt-get update && sudo apt-get install -y libgnutls28-dev zlib1g-dev libzstd-dev liblzma-dev libsqlite3-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libgnutls28-dev zlib1g-dev libzstd-dev liblzma-dev libsqlite3-dev libarchive-dev libcurl4-gnutls-dev pkg-config
       - name: Build and test korra-hwd
         run: make -C src/korra-hwd test all clean
       - name: Build and test korra-mdnsd (mDNS / Bonjour responder)

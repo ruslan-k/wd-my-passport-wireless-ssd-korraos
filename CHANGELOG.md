@@ -6,13 +6,17 @@ All notable changes to KorraOS are documented here.
 
 - **Search indexers directly from Debrid → Downloads.** A native Torznab/Newznab/Apibay search built into `korra-debridd` (no extra daemon or port) fans out to all configured indexers with per-source limits, a shared deadline, deduplication and seed ordering. Results offer one-click *Download via Debrid*.
 - **Add and manage indexers like Prowlarr, without Prowlarr.** A searchable catalog (direct YTS, Nyaa, AnimeTosho, generic Torznab/Newznab and 20+ usenet presets) with editable fields and a **Test** button that probes the exact feed before saving. Direct sources need no external service; existing Prowlarr proxy entries keep working.
-- **Search filters:** source indexer, protocol, category, title resolution, GiB size range, minimum seeders and sort order. Settings rows filter instantly by name/type/protocol and direct-vs-Prowlarr; saving always persists the full set.
+- **RuTor and RuTracker:** search RuTor directly or add RuTracker for offline search. Its SQLite FTS5 cache checks Yandex Disk daily for a new CSV export, verifies the archive SHA-256 and keeps the last working index during updates. Allow 3 GiB free on the data drive for an import. The export does not include live seeder counts.
+- **TorBox NZB downloads:** fetch Newznab grabs on the device and upload the NZB as a file instead of submitting a web link. Reject invalid responses and keep URL parameters out of filenames.
+- **Search filters:** changing the sort order or filters now updates loaded results without another search. Reset restores the original list. Settings rows filter instantly by name/type/protocol and direct-vs-Prowlarr; saving always persists the full set.
 - **Private by default:** the Torznab listener moved from a loopback TCP port to a mode-0600 Unix socket (`debrid.conf.sock`); the loopback-port setting is gone. Keys never leave the device; status exposes `has_key` only, and a blank key keeps the stored one.
 - **Supported Debrid Services shows only configured services** with all eight providers still available through **Add**; removal moved to a confirmed **×** control aligned at phone and desktop widths.
 - **Knowledge downloads survive restarts.** The active transfer is the first durable queue record, a supervisor owns an `fcntl` lock and survives `korra-webd` restarts and crashes, cold boots resume `.part` files via verified HTTP ranges, manual pause persists, and FIFO order is kept. Installed packs no longer show *Add to Queue*.
 - **Apibay empty-search fix:** its `No results returned` placeholder row (all-zero info-hash) is no longer rendered as a downloadable result.
 - **UI alignment pass:** buttons and fields share one 38px control height across Debrid, Files, Soulseek, Music, Vault, Knowledge and System, in EN and RU, from 360px to desktop; provider capability badges render uniformly active (TorBox shows Torrent/Magnet/Web/NZB all highlighted).
 - Coverage: `test_korra_search.py`, extended debridd/knowledge suites (T12–T16, durable-queue scenarios) run in both normal and ASan/UBSan CI jobs.
+
+## [1.4.0] — 2026-12-15 (Audiobookshelf clients)
 
 - Connect compatible players directly to the Audiobooks library. Browse and search, fetch covers, stream with byte-range seeking and download individual audio files. No separate Audiobookshelf server is required.
 - Create a separate **Audiobookshelf** app password for each client. Revoking it invalidates that client’s tokens. Admin, OPDS and WebDAV credentials do not grant access to this API.

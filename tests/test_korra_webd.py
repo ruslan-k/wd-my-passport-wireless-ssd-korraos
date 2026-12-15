@@ -69,6 +69,7 @@ def main():
     env["KORRA_BAT_HISTORY"] = bat_hist_file
     proc = subprocess.Popen([
         BIN, "--port", "18899", "--tls-port", "18943",
+        "--debrid-sock", os.path.join(tmpd, "fake-debrid.sock"),
         "--web-root", os.path.join(REPO, "webui"),
         "--data-root", os.path.join(tmpd, "data"),
         "--cfg-dir", os.path.join(tmpd, "cfg"),
@@ -699,6 +700,29 @@ def main():
             raise AssertionError("Expected 400/403 on NUL byte path")
         except urllib.error.HTTPError as e:
             assert e.code in (400, 403), e.code
+        # Test the kind that webd actually forwards to the daemon.
+        import threading
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+            srv.bind(os.path.join(tmpd, "fake-debrid.sock"))
+            srv.listen(1)
+            srv.settimeout(5)
+            def echo_kind():
+                conn, _ = srv.accept()
+                with conn, conn.makefile('rb') as stream:
+                    cmd = stream.readline(4800).decode().split('\t')
+                    conn.sendall(json.dumps({"kind": cmd[1]}).encode() + b'\n')
+            for suffix, expected in [('/getnzb/item.nzb&i=123&r=test', 'nzb'), ('/getnzb/id?r=test', 'nzb'),
+                                     ('/api?t=nzb&id=123', 'nzb'), ('/file.NZB?token=test', 'nzb'),
+                                     ('/file.nzb.html', 'url'), ('/file?format=nzb', 'url'), ('/file', 'url')]:
+                thread = threading.Thread(target=echo_kind)
+                thread.start()
+                data = json.dumps({"provider":"torbox", "source":"https://www.nzb.example" + suffix}).encode()
+                result = json.loads(op2.open(urllib.request.Request(f"{base}/api/debrid/add", data=data,
+                                    headers={"Content-Type":"application/json"})).read())
+                thread.join(5)
+                assert result.get('kind') == expected, (suffix, result)
+        print("14d-nzb. Debrid add NZB link classification: PASS")
+
         lo = json.loads(op2.open(urllib.request.Request(f"{base}/api/auth/logout", data=b"", method="POST")).read())
         assert lo["ok"] is True
         try:

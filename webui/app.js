@@ -4258,7 +4258,7 @@
     const saved = debridLastProvs.filter(p => p.has_key);
     const select = $('debrid-add-prov');
     const current = select.value;
-    select.replaceChildren(...saved.map(p => new Option(p.name + (p.nzb ? ' · NZB' : ''), p.id)));
+    select.replaceChildren(...saved.map(p => new Option(p.name, p.id)));
     select.disabled = !saved.length;
     if (saved.some(p => p.id === current)) select.value = current;
     else if (saved.some(p => p.id === st.active)) select.value = st.active;
@@ -4366,6 +4366,8 @@
   const ixCatalog = [
     ['The Pirate Bay · Apibay', 'apibay', 'https://apibay.org'],
     ['Nyaa.si', 'nyaa', 'https://nyaa.si'],
+    ['RuTor', 'rutor', 'https://rutor.is'],
+    ['RuTracker', 'rutracker', 'https://disk.yandex.ru/d/EPd4aUMWzv2aSQ'],
     ['YTS', 'yts', 'https://yts.bz'],
     ['AnimeTosho', 'torznab', 'https://feed.animetosho.org/api'],
     ['Anthelion', 'torznab', 'https://anthelion.me/api.php'],
@@ -4394,6 +4396,7 @@
     return b;
   }
   function ixKind(ix) {
+    if (ix.type === 'rutracker') return tr('Torrent · Local FTS5 cache','Торренты · Локальный кэш FTS5');
     return ix.type === 'newznab' ? 'Usenet · Newznab' : ix.type === 'torznab' ? 'Torrent · Torznab' : 'Torrent · ' + ix.type.toUpperCase();
   }
   function pickDebrid(services) {
@@ -4434,7 +4437,7 @@
     try {
       const r = await api('/api/debrid/indexer/test', {method:'POST', body:JSON.stringify({indexer:ixLine(ix)})});
       feedback.className = 'ix-result ' + (r.ok ? 'ok-txt' : 'err-txt');
-      feedback.textContent = r.ok ? '✓ OK' : r.error === 'http_error' ? `HTTP ${r.status}` : (r.error || tr('Failed','Ошибка'));
+      feedback.textContent = r.ok ? '✓ OK' : r.error === 'cache_not_ready' ? tr('Cache not ready','Кэш не готов') : r.error === 'http_error' ? `HTTP ${r.status}` : (r.error || tr('Failed','Ошибка'));
     } catch (_) {
       feedback.textContent = tr('No response','Нет ответа');
     } finally { btn.disabled = false; }
@@ -4444,10 +4447,12 @@
     $('debrid-choices').classList.add('hidden'); editor.classList.remove('hidden');
     $('debrid-picker-title').textContent = ixKind(ix);
     name.value = ix.name; url.value = ix.url; key.value = ix.key || '';
+    url.readOnly = ix.type === 'rutracker';
     key.closest('label').classList.toggle('hidden', !['newznab','torznab'].includes(ix.type));
     key.placeholder = ix.has_key ? tr('Leave blank to keep the key','Пустое поле сохранит ключ') : '';
     $('ix-apply').textContent = adding ? tr('Add','Добавить') : tr('Apply','Применить');
-    feedback.textContent = '';
+    feedback.className = 'ix-result muted';
+    feedback.textContent = url.readOnly ? tr('Yandex Disk · checked daily after saving. Test checks the local cache.', 'Яндекс Диск · проверка раз в сутки после сохранения. Тест проверяет локальный кэш.') : '';
     editor.oninput = () => { feedback.textContent = ''; };
     const draft = () => {
       if (!editor.reportValidity()) return null;
@@ -4511,6 +4516,12 @@
       const name = document.createElement('strong'), desc = document.createElement('small');
       name.textContent = ix.name;
       desc.textContent = ixKind(ix) + (/^prl\d+$/.test(ix.id) ? ' · Prowlarr' : '') + (ix.has_key || ix.key ? ' · 🔑' : '');
+      if (ix.type === 'rutracker') {
+        const cache = st?.rutracker;
+        if (cache?.rows) desc.textContent += ` · ${cache.version} · ${cache.rows.toLocaleString()}`;
+        if (cache?.state === 'updating') desc.textContent += tr(' · Updating…',' · Обновление…');
+        if (cache?.state === 'retry') desc.textContent += tr(' · Update failed, retry in 1 h',' · Сбой обновления, повтор через час');
+      }
       edit.title = tr('Edit ', 'Изменить ') + ix.name; edit.append(name, desc); edit.onclick = () => editIndexer(ix,false);
       const result = document.createElement('span'); result.className = 'ix-result'; result.setAttribute('role','status');
       const test = document.createElement('button'); test.className = 'btn sm ix-test'; test.type = 'button';
@@ -4848,16 +4859,17 @@
     msg.textContent = `${tr('Error', 'Ошибка')}: ${(r && r.error) || 'failed'}`;
   }
 
-  async function submitDebridAdd(force) {
+  async function submitDebridAdd(force, result) {
     const prov = $('debrid-add-prov').value;
+    const msg = $(result ? 'debrid-search-msg' : 'debrid-add-msg');
     if (!prov) {
-      $('debrid-add-msg').textContent = tr('Add a service in Settings first.', 'Сначала добавьте сервис в настройках.');
+      msg.className = 'err-txt';
+      msg.textContent = tr('Add a service in Settings first.', 'Сначала добавьте сервис в настройках.');
       return;
     }
     const dest = $('debrid-add-dest').value.trim().replace(/\/+$/, '') || debridDefaultDir;
-    const src = $('debrid-add-src').value.trim();
-    const file = $('debrid-add-file').files[0];
-    const msg = $('debrid-add-msg');
+    const src = result ? result.link : $('debrid-add-src').value.trim();
+    const file = !result && $('debrid-add-file').files[0];
 
     if (!file && !src) {
       msg.className = 'err-txt';
@@ -4900,6 +4912,7 @@
     msg.className = 'muted';
     msg.textContent = tr('Submitting...', 'Отправка...');
     const payload = { provider: prov, dest_dir: dest, source: src };
+    if (result?.usenet) payload.kind = 'nzb';
     if (force) payload.force = 1;
     const r = await api('/api/debrid/add', {
       method: 'POST',
@@ -4908,10 +4921,10 @@
     if (r.ok) {
       msg.className = 'ok-txt';
       msg.textContent = `${tr('Queued task', 'Добавлено в очередь')} #${r.id} → ${dest}`;
-      $('debrid-add-src').value = '';
+      if (!result) $('debrid-add-src').value = '';
       refreshDebridTasks();
     } else {
-      showDebridAddError(msg, r, () => submitDebridAdd(true));
+      showDebridAddError(msg, r, () => submitDebridAdd(true, result));
     }
   }
 
@@ -4935,33 +4948,50 @@
     searchSource.value = options.some(ix => ix.id === previous) ? previous : '';
     updateSeedInput();
   }
-  searchProtocol.onchange = updateSearchSources;
-  searchSource.onchange = updateSeedInput;
+  let searchRows = null;
   $('sf-reset').onclick = () => {
     $('sf-fields').querySelectorAll('input, select').forEach(el => { el.value = ''; });
     updateSearchSources();
     $('sf-fields').dispatchEvent(new Event('input'));
   };
-  $('sf-fields').oninput = () => {
+  $('sf-fields').oninput = (ev) => {
+    if (ev.target === searchProtocol) updateSearchSources();
+    if (ev.target === searchSource) updateSeedInput();
     const min = $('sf-minsize'), max = $('sf-maxsize');
     max.setCustomValidity(max.value && +min.value > +max.value ?
       tr('Maximum is below minimum.', 'Верхняя граница меньше нижней.') : '');
-    if ($('debrid-search-results').childElementCount) {
-      $('debrid-search-results').replaceChildren();
-      msg('debrid-search-msg', tr('Filters changed. Search again.', 'Фильтры изменены. Запустите поиск ещё раз.'));
-    }
+    renderSearchResults();
   };
-  function searchParams(q) {
-    const params = new URLSearchParams({q});
+  function searchFilters() {
+    const params = {};
     for (const name of ['indexer','protocol','cat','quality','sort','minsize','maxsize','seeds']) {
       const field = $('sf-' + name);
       if (!field.value || field.disabled) continue;
       const value = name.endsWith('size') ? Math.round(+field.value * 1024 ** 3) : name === 'seeds' ? +field.value : field.value;
-      params.set(name === 'seeds' ? 'minseeds' : name, value);
+      params[name === 'seeds' ? 'minseeds' : name] = value;
     }
-    return params.toString();
+    return params;
   }
-  function debridSearchRow(item) {
+  function renderSearchResults() {
+    if (!searchRows || $('sf-fields').querySelector(':invalid')) return;
+    const f = searchFilters();
+    const rows = searchRows.filter(r =>
+      (!f.indexer || r.indexer === f.indexer) && (!f.protocol || r.protocol === f.protocol) &&
+      (!f.cat || r.category[0] === f.cat[0]) &&
+      (!f.quality || r.title.toLowerCase().includes(f.quality) || (f.quality === '2160p' && /4k/i.test(r.title))) &&
+      (!f.minsize || r.size >= f.minsize) && (!f.maxsize || (r.size > 0 && r.size <= f.maxsize)) &&
+      (!f.minseeds || r.seeds >= f.minseeds));
+    if (f.sort === 'largest') rows.sort((a,b) => b.size - a.size);
+    if (f.sort === 'smallest') rows.sort((a,b) => (a.size || Infinity) - (b.size || Infinity));
+    if (f.sort === 'title') rows.sort((a,b) => a.title.localeCompare(b.title, undefined, {sensitivity:'base'}));
+    if (f.sort === 'seeds') rows.sort((a,b) => b.seeds - a.seeds || (a.seeds >= 0 ? b.size - a.size : 0));
+    const out = $('debrid-search-results');
+    out.replaceChildren(...rows.map(r => r.row));
+    out.scrollTop = 0;
+    msg('debrid-search-msg', rows.length ? `${rows.length} ${tr('results', 'результатов')}` :
+      tr('No matches. Try different filters.', 'Нет совпадений. Попробуйте изменить фильтры.'));
+  }
+  function debridSearchRow(item, category) {
     const link = item.querySelector('link') ? item.querySelector('link').textContent : '';
     const title = item.querySelector('title') ? item.querySelector('title').textContent : '';
     const size = item.querySelector('size') ? +item.querySelector('size').textContent : 0;
@@ -4987,13 +5017,14 @@
     btn.className = 'btn sm primary';
     btn.textContent = tr('Download via Debrid', 'Скачать через Debrid');
     btn.disabled = !link;
-    btn.onclick = () => {
-      $('debrid-add-src').value = link;
-      submitDebridAdd(false);
-      msg('debrid-search-msg', `${tr('Queued', 'В очереди')}: ${title}`, 'ok-txt');
+    btn.onclick = async () => {
+      btn.disabled = true;
+      try { await submitDebridAdd(false, {link, usenet}); }
+      finally { btn.disabled = false; }
     };
     row.appendChild(btn);
-    return row;
+    return {row, title, size, indexer: aget('indexerId'), protocol: aget('protocol'),
+      category: aget('category') || category || '', seeds: usenet ? -1 : +seeders};
   }
   function msg(id, text, cls) {
     const el = $(id);
@@ -5006,12 +5037,13 @@
     ev.preventDefault();
     const q = $('debrid-search-q').value.trim();
     if (!q) return;
-    const out = $('debrid-search-results');
-    out.textContent = '';
-    msg('debrid-search-msg', tr('Searching...', 'Поиск...'));
     const submit = ev.currentTarget.querySelector('[type=submit]');
     if (submit.disabled) return;
-    const params = searchParams(q);
+    searchRows = null;
+    $('debrid-search-results').replaceChildren();
+    msg('debrid-search-msg', tr('Searching...', 'Поиск...'));
+    const filters = searchFilters();
+    const params = new URLSearchParams({q, ...filters});
     submit.disabled = true;
     let xml = null;
     try {
@@ -5022,7 +5054,7 @@
       msg('debrid-search-msg', tr('Network error', 'Ошибка сети'), 'err-txt');
       return;
     } finally { submit.disabled = false; }
-    if (params !== searchParams($('debrid-search-q').value.trim())) {
+    if (q !== $('debrid-search-q').value.trim()) {
       msg('debrid-search-msg', tr('Search changed. Search again.', 'Условия изменены. Запустите поиск ещё раз.'));
       return;
     }
@@ -5038,13 +5070,8 @@
       msg('debrid-search-msg', error.getAttribute('description') || tr('Invalid response', 'Неверный ответ'), 'err-txt');
       return;
     }
-    const items = Array.from(doc.querySelectorAll('item'));
-    if (!items.length) {
-      msg('debrid-search-msg', tr('No matches. Try different filters.', 'Нет совпадений. Попробуйте изменить фильтры.'));
-      return;
-    }
-    msg('debrid-search-msg', `${items.length} ${tr('results', 'результатов')}`);
-    items.slice(0, 100).forEach((it) => out.appendChild(debridSearchRow(it)));
+    searchRows = Array.from(doc.querySelectorAll('item')).slice(0, 100).map(it => debridSearchRow(it, filters.cat));
+    renderSearchResults();
   };
 
   $('debrid-cfg-form').onsubmit = async (ev) => {

@@ -1,6 +1,11 @@
 config BR2_PACKAGE_KORRA_DEBRIDD
 	bool "korra-debridd"
+	depends on BR2_USE_WCHAR
 	select BR2_PACKAGE_GNUTLS
+	select BR2_PACKAGE_LIBARCHIVE
+	select BR2_PACKAGE_XZ
+	select BR2_PACKAGE_LIBCURL
+	select BR2_PACKAGE_SQLITE
 	help
 	  Ultra-lightweight native C Debrid download daemon for KorraOS
 	  supporting TorBox, Real-Debrid, AllDebrid, Premiumize, Debrid-Link,

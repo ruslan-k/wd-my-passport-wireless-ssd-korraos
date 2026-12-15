@@ -7,12 +7,15 @@ TLS_CFLAGS ?= -DKORRA_TLS $(shell pkg-config --cflags gnutls)
 TLS_LDFLAGS ?= $(shell pkg-config --libs gnutls)
 endif
 
-all: korra-debridd
+all: korra-debridd korra-rucache
+
+korra-rucache: korra-rucache.c
+	$(CC) $(CFLAGS) $(TLS_CFLAGS) -o $@ $< $(LDFLAGS) $(TLS_LDFLAGS) -larchive -lcurl -lsqlite3
 
 korra-debridd: korra-debridd.c debrid_http.c search.inc korra_search.h debrid_http.h
-	$(CC) $(CFLAGS) $(TLS_CFLAGS) -o $@ korra-debridd.c debrid_http.c $(LDFLAGS) $(TLS_LDFLAGS)
+	$(CC) $(CFLAGS) $(TLS_CFLAGS) -o $@ korra-debridd.c debrid_http.c $(LDFLAGS) $(TLS_LDFLAGS) -lsqlite3
 
 clean:
-	rm -f korra-debridd
+	rm -f korra-debridd korra-rucache
 
 .PHONY: all clean

@@ -3900,7 +3900,8 @@ static bool web_debrid_ix_split(char *rec, char *id, size_t idsz, char *nm, size
     if (!web_debrid_ix_id_ok(id) || !web_debrid_ix_field_ok(nm, false) ||
         (strcmp(proto, "torrent") && strcmp(proto, "usenet")) ||
         (strcmp(typ, "torznab") && strcmp(typ, "newznab") && strcmp(typ, "apibay") &&
-         strcmp(typ, "yts") && strcmp(typ, "nyaa")) ||
+         strcmp(typ, "yts") && strcmp(typ, "nyaa") && strcmp(typ, "rutor") && strcmp(typ, "rutracker")) ||
+        (!strcmp(typ, "rutracker") && (strcmp(url, "https://disk.yandex.ru/d/EPd4aUMWzv2aSQ") || *key)) ||
         (!strcmp(proto, "usenet") != !strcmp(typ, "newznab")) ||
         !url_ok || !strcspn(strstr(url, "://") + 3, "/:?#") || strpbrk(url, "@?#\\\"") ||
         !web_debrid_ix_field_ok(url, true) ||
@@ -4134,17 +4135,26 @@ static void handle_debrid_add(int fd, const char *body) {
             snprintf(kind, sizeof(kind), "magnet");
         } else {
             const char *q = strchr(source, '?');
-            size_t plen = q ? (size_t)(q - source) : strlen(source);
-            if (plen > 4 && strncasecmp(source + plen - 4, ".nzb", 4) == 0)
-                snprintf(kind, sizeof(kind), "nzb");
-            else
-                snprintf(kind, sizeof(kind), "url");
+            const char *path = strstr(source, "://");
+            path = path ? strchr(path + 3, '/') : NULL;
+            const char *grab = path ? strcasestr(path, "/getnzb/") : NULL;
+            size_t plen = strcspn(source, "?&#");
+            char mode[16];
+            bool nzb = (plen > 4 && !strncasecmp(source + plen - 4, ".nzb", 4)) ||
+                       (grab && (!q || grab < q)) ||
+                       (q && query_param(q + 1, "t", mode, sizeof(mode)) && !strcasecmp(mode, "nzb"));
+            snprintf(kind, sizeof(kind), nzb ? "nzb" : "url");
         }
     } else if (strcmp(kind, "magnet") != 0 && strcmp(kind, "nzb") != 0 && strcmp(kind, "url") != 0) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_kind\"}");
         return;
     }
 
+    /* Only /upload may enqueue a local file path. */
+    if (!strcmp(kind, "nzb") && strncasecmp(source, "https://", 8) && strncasecmp(source, "http://", 7)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_nzb_url\"}");
+        return;
+    }
     long force_n = 0;
     bool force = (json_get_int(body, "force", &force_n) && force_n != 0) ||
                  (strstr(body, "\"force\":true") != NULL) ||

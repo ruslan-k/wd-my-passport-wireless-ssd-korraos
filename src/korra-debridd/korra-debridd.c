@@ -1037,6 +1037,57 @@ static bool submit_task_to_cloud(debrid_task_t *t, const char *key, char *err, s
     if (is_file) {
         fdata = read_entire_file(t->source, 64 * 1024 * 1024, &flen);
         if (!fdata) { snprintf(err, esz, "upload_file_missing"); return false; }
+    } else if (is_nzb) {
+        /* Fetch signed links verbatim. Only sign a keyless grab at the exact configured API. */
+        char fetch_url[1024];
+        if (!sr_url(t->source) || strlen(t->source) >= sizeof(fetch_url)) {
+            snprintf(err, esz, "invalid_nzb_url");
+            return false;
+        }
+        strcpy(fetch_url, t->source);
+        if (g_search) {
+            pthread_mutex_lock(&g_search->mu);
+            for (int si = 0; si < g_search->nidx; si++) {
+                const search_indexer_t *ix = &g_search->idx[si];
+                size_t bl = strlen(ix->url);
+                if (strcmp(ix->type, "newznab") || !ix->key[0] || !bl || strncmp(fetch_url, ix->url, bl)) continue;
+                const char *q = fetch_url + bl;
+                if (*q != (strchr(ix->url, '?') ? '&' : '?') ||
+                    (strncmp(q+1, "t=nzb&id=", 9) && strncmp(q+1, "t=get&id=", 9)) ||
+                    !q[10] || strpbrk(q+10, "&?#")) continue;
+                char encoded[3 * sizeof(ix->key) + 1];
+                dhttp_url_encode(ix->key, encoded, sizeof(encoded));
+                size_t fl = strlen(fetch_url);
+                if (fl + 8 + strlen(encoded) >= sizeof(fetch_url)) fetch_url[0] = 0;
+                else { strcat(fetch_url, "&apikey="); strcat(fetch_url, encoded); }
+                break;
+            }
+            pthread_mutex_unlock(&g_search->mu);
+        }
+        dhttp_resp_t fr;
+        if (!dhttp_request("GET", fetch_url, NULL, NULL, NULL, 0, 8 * 1024 * 1024, &fr)) {
+            snprintf(err, esz, "nzb_fetch_failed: %s", fr.error[0] ? fr.error : "request_failed");
+            dhttp_resp_free(&fr);
+            return false;
+        }
+        if (fr.status < 200 || fr.status >= 300 || !fr.body || fr.body_len == 0) {
+            snprintf(err, esz, "nzb_fetch_failed http=%d", fr.status);
+            dhttp_resp_free(&fr);
+            return false;
+        }
+        /* HTTP 200 can also carry a login page, quota error or truncated XML. */
+        const char *root = strstr(fr.body, "<nzb");
+        if (!root || !(root[4] == '>' || isspace((unsigned char)root[4])) ||
+            !strstr(root, "<file") || !strstr(root, "</nzb>") || memchr(fr.body, 0, fr.body_len)) {
+            snprintf(err, esz, "nzb_invalid_response");
+            dhttp_resp_free(&fr);
+            return false;
+        }
+        fdata = (uint8_t *)fr.body;
+        flen = fr.body_len;
+        /* Never use a URL tail as a multipart filename: .nzb&i=...&r=... leaks tokens and fails extension checks. */
+        strcpy(t->orig_file, "download.nzb");
+        is_file = true;
     }
 
     dhttp_resp_t r;
@@ -2376,7 +2427,8 @@ static void handle_cmd(int cfd, char *cmd) {
 
     if (strcmp(cmd, "status") == 0) {
         pthread_mutex_lock(&g_mu);
-        char edl[600], einc[620], buf[1600];
+        char edl[600], einc[620], buf[2048], ru[144];
+        ru_status(ru,sizeof(ru));
         json_esc(g_cfg.download_dir, edl, sizeof(edl));
         json_esc(g_cfg.incomplete_dir, einc, sizeof(einc));
         int active_cnt = 0;
@@ -2386,10 +2438,10 @@ static void handle_cmd(int cfd, char *cmd) {
         }
         snprintf(buf, sizeof(buf),
             "{\"ok\":true,\"active\":\"%s\",\"download_dir\":\"%s\",\"incomplete_dir\":\"%s\","
-            "\"pause_on_battery\":%s,\"active_tasks\":%d,\"rss_kb\":%llu,\"providers\":[",
+            "\"pause_on_battery\":%s,\"active_tasks\":%d,\"rss_kb\":%llu,%s,\"providers\":[",
             g_cfg.active_prov, edl, einc,
             g_cfg.pause_on_battery ? "true" : "false", active_cnt,
-            (unsigned long long)read_rss_kb());
+            (unsigned long long)read_rss_kb(), ru);
         sb_add(&out, &olen, &ocap, buf);
         for (int i = 0; i < PROV_COUNT; i++) {
             snprintf(buf, sizeof(buf),
@@ -2574,6 +2626,7 @@ static void handle_cmd(int cfd, char *cmd) {
                         snprintf(slot->dest_dir, sizeof(slot->dest_dir), "%.511s", dest[0] ? dest : g_cfg.download_dir);
                         snprintf(slot->dedup_key, sizeof(slot->dedup_key), "%s", dkey);
                         if (orig[0]) snprintf(slot->name, sizeof(slot->name), "%.255s", orig);
+                        else if (!strcmp(eff_kind, "nzb")) snprintf(slot->name, sizeof(slot->name), "NZB #%d", slot->id);
                         else {
                             /* Extract dn= display name from magnet if present */
                             const char *dn = strstr(src, "dn=");
@@ -3033,7 +3086,7 @@ int main(int argc, char **argv) {
             dlog("Reloaded config (active=%s, dir=%s)", g_cfg.active_prov, g_cfg.download_dir);
         }
         struct pollfd pf = { .fd = g_ctrl_fd, .events = POLLIN };
-        int rc = poll(&pf, 1, -1);
+        int rc = poll(&pf, 1, ru_tick(g_search,false));
         if (rc > 0 && (pf.revents & POLLIN)) {
             int cfd = accept(g_ctrl_fd, NULL, NULL);
             if (cfd >= 0) {
@@ -3054,6 +3107,7 @@ int main(int argc, char **argv) {
     pthread_cond_broadcast(&g_cloud_cv);
     pthread_cond_broadcast(&g_dl_cv);
     pthread_mutex_unlock(&g_mu);
+    ru_tick(g_search,true);
     pthread_join(ctid, NULL);
     pthread_join(dtid, NULL);
     for (int i = 0; i < MAX_TASKS; i++) task_free_files(&g_tasks[i]);

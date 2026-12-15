@@ -50,6 +50,7 @@ class MockDebridState:
         self.nzb_uploads = 0
         self.magnet_submits = 0
         self.webdl_submits = 0
+        self.get_qs = []
         self.slow_cid = None
         self.items = {
             "101": {"kind": "torrents", "name": "Demo.Movie.2026", "file_id": "1",
@@ -164,6 +165,18 @@ def make_mock_handler(state: MockDebridState, port: int):
                     "success": True,
                     "data": f"http://127.0.0.1:{port}/cdn/{cid}",
                 })
+            if u.path.startswith("/getnzb/") or u.path == "/api":
+                if u.path == "/api":
+                    state.get_qs.append((u.path, qs))
+                if u.path.endswith('/bad.nzb'):
+                    return self._send_json(200, {"error": "quota"})
+                nzb_doc = b'<?xml version="1.0" encoding="UTF-8"?><nzb><file subject="Ubuntu.iso"/></nzb>'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-nzb")
+                self.send_header("Content-Length", str(len(nzb_doc)))
+                self.end_headers()
+                self.wfile.write(nzb_doc)
+                return
             if u.path.startswith("/cdn/"):
                 cid = u.path.split("/")[-1]
                 it = state.items.get(cid)
@@ -213,6 +226,9 @@ def make_mock_handler(state: MockDebridState, port: int):
                     return self._send_json(200, {"success": True, "data": {"torrent_id": 101}})
                 return self._send_json(400, {"success": False, "detail": "bad_torrent"})
             if u.path == "/usenet/createusenetdownload":
+                filename = body.partition(b'name="file"; filename="')[2].partition(b'"')[0]
+                if not filename.endswith(b'.nzb') or b'&' in filename or b'?' in filename:
+                    return self._send_json(400, {"success": False, "detail": "Invalid file type. Please provide a valid nzb file."})
                 if b"<nzb>" in body:
                     state.nzb_uploads += 1
                     return self._send_json(200, {"success": True, "data": {"usenetdownload_id": 201}})
@@ -279,6 +295,11 @@ def main():
         state = MockDebridState()
         mock_srv = ThreadingHTTPServer(("127.0.0.1", mock_port), make_mock_handler(state, mock_port))
         threading.Thread(target=mock_srv.serve_forever, daemon=True).start()
+
+        (cfg_dir / "debrid").mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "debrid" / "debrid.conf").write_text(
+            f"DEBRID_SEARCH_INDEXERS=ma|MockAPI|usenet|newznab|http://127.0.0.1:{mock_port}/api|ixkey999\n"
+        )
 
         debrid_proc = subprocess.Popen(
             [str(DEBRID_BIN), "--config", str(cfg_dir / "debrid" / "debrid.conf"),
@@ -456,6 +477,44 @@ def main():
         out_web = Path(dl_default) / "Archive.zip"
         assert out_web.exists() and hashlib.sha256(out_web.read_bytes()).hexdigest() == hashlib.sha256(PAYLOAD_WEBDL).hexdigest()
         print("[PASS] T7: Web / file-hoster URL download via TorBox webdl API + SHA-256")
+
+        # T7b: Newznab NZB link — webd must classify it "nzb"; the daemon then fetches it locally and uploads the file
+        nzb_before = state.nzb_uploads
+        nzb_url_dest = str(data_dir / "NZBUrl")
+        st, raw = http_req(
+            web_port, "POST", "/api/debrid/add",
+            body=json.dumps({"provider": "torbox", "dest_dir": nzb_url_dest, "force": 1, "source": f"http://127.0.0.1:{mock_port}/getnzb/x.nzb&i=123&r=testtoken"}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        assert st == 200 and json.loads(raw).get("ok") is True, raw
+        t7b = wait_task_done(web_port, json.loads(raw)["id"])
+        assert t7b["state"] == "completed", t7b
+        assert state.nzb_uploads == nzb_before + 1, (state.nzb_uploads, nzb_before)
+        print("[PASS] T7b: Newznab NZB URL auto-classified nzb, fetched locally, uploaded to TorBox usenet")
+
+        # T7c: keyless indexer API link — the daemon attaches the stored apikey at fetch time
+        state.get_qs.clear()
+        st, raw = http_req(
+            web_port, "POST", "/api/debrid/add",
+            body=json.dumps({"provider": "torbox", "dest_dir": nzb_url_dest, "force": 1,
+                             "source": f"http://127.0.0.1:{mock_port}/api?t=nzb&id=5"}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        assert st == 200 and json.loads(raw).get("ok") is True, raw
+        t7c = wait_task_done(web_port, json.loads(raw)["id"])
+        assert t7c["state"] == "completed", t7c
+        assert state.nzb_uploads == nzb_before + 2, (state.nzb_uploads, nzb_before)
+        api_hits = [q for p, q in state.get_qs if p == "/api"]
+        assert api_hits and api_hits[-1].get("apikey") == ["ixkey999"], state.get_qs
+        assert api_hits[-1].get("t") == ["nzb"] and api_hits[-1].get("id") == ["5"], api_hits
+        print("[PASS] T7c: keyless API NZB link auto-appends the indexer apikey at fetch time")
+
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "source": f"http://127.0.0.1:{mock_port}/getnzb/bad.nzb"}).encode())
+        bad = wait_task_done(web_port, json.loads(raw)["id"])
+        assert bad["state"] == "failed" and bad["error"] == "nzb_invalid_response", bad
+        assert b'testtoken' not in http_req(web_port, "GET", "/api/debrid/logs")[1]
+        print("[PASS] T7d: indexer error is not sent to TorBox; signed URL absent from logs")
 
         # T8: Parallel cloud submit/poll while SSD download is in progress (2-thread worker)
         out_web.unlink()
