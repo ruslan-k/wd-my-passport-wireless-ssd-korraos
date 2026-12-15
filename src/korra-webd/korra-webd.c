@@ -9623,7 +9623,14 @@ static void knowledge_queue_load(void) {
         snprintf(it->url, sizeof(it->url), "%.1023s", cols[5]);
     }
     fclose(f);
-    if (g_kn_queue_len > 0) g_kn_queue_paused = true; /* Require user Resume after reboot/restart */
+    if (g_kn_queue_len > 0) {
+        if (access("/run/korra-knowledge-autoresume", F_OK) == 0) {
+            unlink("/run/korra-knowledge-autoresume");
+            g_kn_queue_paused = false;
+        } else {
+            g_kn_queue_paused = true; /* Require user Resume after cold reboot */
+        }
+    }
 }
 
 static const char *knowledge_find_ca_bundle(void) {
@@ -9759,21 +9766,14 @@ static const knowledge_pack_def_t g_knowledge_catalog[] = {
     },
     {
         "wiki-ru-maxi", "zim", "zim",
-        "Русская Википедия (с иллюстрациями)",
+        "Русская Википедия",
         "Полная русскоязычная Википедия с фотографиями, схемами и формулами.",
         "ru", "wikipedia_ru_all_maxi_2026-10.zim", 37105728413ULL,
         "https://download.kiwix.org/zim/wikipedia/wikipedia_ru_all_maxi_2026-10.zim"
     },
     {
-        "wiki-ru-nopic", "zim", "zim",
-        "Русская Википедия (без картинок)",
-        "Полная русскоязычная Википедия (только текст, вдвое компактнее).",
-        "ru", "wikipedia_ru_all_nopic_2026-10.zim", 18431043573ULL,
-        "https://download.kiwix.org/zim/wikipedia/wikipedia_ru_all_nopic_2026-10.zim"
-    },
-    {
         "wiki-en-maxi", "zim", "zim",
-        "English Wikipedia (Full with Images)",
+        "English Wikipedia",
         "Complete English Wikipedia (7M+ articles with images & illustrations).",
         "en", "wikipedia_en_all_maxi_2026-08.zim", 127418087648ULL,
         "https://download.kiwix.org/zim/wikipedia/wikipedia_en_all_maxi_2026-08.zim"
@@ -10906,6 +10906,28 @@ static void knowledge_dl_stop_active(bool remove_partial) {
     }
 }
 
+static void knowledge_dl_shutdown_save(void) {
+    if (g_kn_dl.pid <= 0) return;
+    if (g_kn_queue_len < KNOWLEDGE_QUEUE_MAX && g_kn_dl.filename[0] && g_kn_dl.url[0]) {
+        if (g_kn_queue_len > 0) {
+            memmove(&g_kn_queue[1], &g_kn_queue[0], g_kn_queue_len * sizeof(g_kn_queue[0]));
+        }
+        knowledge_qitem_t *it = &g_kn_queue[0];
+        memset(it, 0, sizeof(*it));
+        snprintf(it->qid, sizeof(it->qid), "%08x%08x", (unsigned)time(NULL), g_kn_qid_seq++);
+        snprintf(it->pack_id, sizeof(it->pack_id), "%.63s", g_kn_dl.pack_id);
+        snprintf(it->target, sizeof(it->target), "%.15s", g_kn_dl.target);
+        snprintf(it->filename, sizeof(it->filename), "%.255s", g_kn_dl.filename);
+        snprintf(it->url, sizeof(it->url), "%.1023s", g_kn_dl.url);
+        it->expected_bytes = g_kn_dl.expected_bytes;
+        g_kn_queue_len++;
+        knowledge_queue_save();
+        int afd = open("/run/korra-knowledge-autoresume", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (afd >= 0) close(afd);
+    }
+    knowledge_dl_stop_active(false);
+}
+
 static void handle_knowledge_packs(int fd) {
     knowledge_dl_reap();
     web_knowledge_cfg_t cfg;
@@ -12001,6 +12023,7 @@ int main(int argc, char **argv) {
     }
     books_watch_free();
     music_watch_free();
+    knowledge_dl_shutdown_save();
     korra_knowledge_zim_cache_clear();
     if (tls_sfd >= 0) close(tls_sfd);
     close(http_sfd);
