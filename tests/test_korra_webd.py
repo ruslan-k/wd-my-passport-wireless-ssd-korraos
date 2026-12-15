@@ -688,9 +688,9 @@ def main():
         assert vs2["ok"] is True and vs2["pos"] == 0, vs2
         print("14c3. Video playback resume (/api/files/video-state in .korraos/video, 0 files in Videos/): PASS")
 
-        # 14d. Oversized JSON (413), NUL-byte URL (400/403), and Logout
+        # 14d. Oversized JSON (413; must exceed the 32 KiB per-connection body cap), NUL-byte URL (400/403), and Logout
         try:
-            op2.open(urllib.request.Request(f"{base}/api/files/mkdir", data=b"A" * 9000, method="POST"))
+            op2.open(urllib.request.Request(f"{base}/api/files/mkdir", data=b"A" * 40000, method="POST"))
             raise AssertionError("Expected 413 on oversized JSON")
         except urllib.error.HTTPError as e:
             assert e.code == 413, e.code
