@@ -8357,7 +8357,10 @@
   }
 
   async function openRandomZim(zimId) {
-    const id = zimId || $('kn-zim-sel').value || (knZims[0] && knZims[0].id);
+    let id = zimId || $('kn-zim-sel').value;
+    if (!id && knZims.length) {
+      id = knZims[Math.floor(Math.random() * knZims.length)].id;
+    }
     if (!id) return;
     const d = await api(`/api/knowledge/zim/random?id=${encodeURIComponent(id)}`);
     if (d && d.ok && d.url) openZimArticle(id, d.url, d.title);

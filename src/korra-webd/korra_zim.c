@@ -1178,6 +1178,20 @@ bool korra_zim_random(korra_zim_t *z, korra_zim_hit_t *out) {
         if (de.mime_type >= z->mime_count) continue;
         if (!zim_is_content_entry(z, &de)) continue;
 
+        /* Skip mwoffliner HTML meta-refresh redirect stubs (e.g. <meta http-equiv="refresh" ...>)
+           on the first 48 attempts so Random lands on real articles */
+        if (attempt < 48) {
+            uint8_t *sample = NULL;
+            size_t slen = 0;
+            if (zim_read_blob(z, de.cluster_num, de.blob_num, &sample, &slen)) {
+                bool is_stub = (slen < 1024 && sample &&
+                                (strcasestr((const char *)sample, "http-equiv=\"refresh\"") != NULL ||
+                                 strcasestr((const char *)sample, "http-equiv='refresh'") != NULL));
+                free(sample);
+                if (is_stub) continue;
+            }
+        }
+
         memset(out, 0, sizeof(*out));
         zim_format_canonical_url(z, &de, out->url, sizeof(out->url));
         snprintf(out->title, sizeof(out->title), "%.255s", de.title);

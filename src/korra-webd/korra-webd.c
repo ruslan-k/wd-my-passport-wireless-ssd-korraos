@@ -10133,6 +10133,77 @@ static void handle_knowledge_zim_random(int fd, const char *qs) {
     send_json(fd, 200, "OK", out);
 }
 
+/* Detect small mwoffliner HTML meta-refresh redirect stubs:
+   <meta http-equiv="refresh" content="0;URL='./Target#Anchor'" />
+   and extract a safe relative target path (+ optional #fragment) for HTTP 302. */
+static bool extract_zim_meta_refresh(const uint8_t *data, size_t dlen, const char *cur_path,
+                                     char *path_out, size_t psz, char *frag_out, size_t fsz) {
+    path_out[0] = '\0';
+    frag_out[0] = '\0';
+    if (!data || dlen == 0 || dlen > 1536) return false;
+    char buf[1537];
+    memcpy(buf, data, dlen);
+    buf[dlen] = '\0';
+    const char *m = strcasestr(buf, "http-equiv");
+    if (!m) return false;
+    const char *rf = strcasestr(m, "refresh");
+    if (!rf || (size_t)(rf - m) > 32) return false;
+    const char *u = strcasestr(rf, "url=");
+    if (!u || (size_t)(u - rf) > 64) return false;
+    u += 4;
+    while (*u == ' ' || *u == '\t') u++;
+    char quote = '\0';
+    if (*u == '\'' || *u == '"') { quote = *u++; }
+    char raw[512];
+    size_t j = 0;
+    while (*u && j + 1 < sizeof(raw)) {
+        if (quote && *u == quote) break;
+        if (!quote && (*u == '"' || *u == '\'' || *u == '>' || *u == ' ' || *u == '\r' || *u == '\n')) break;
+        raw[j++] = *u++;
+    }
+    raw[j] = '\0';
+    if (!raw[0]) return false;
+    /* Reject external schemes or protocol-relative URLs */
+    if (strncasecmp(raw, "http:", 5) == 0 || strncasecmp(raw, "https:", 6) == 0 ||
+        strncasecmp(raw, "javascript:", 11) == 0 || strncmp(raw, "//", 2) == 0)
+        return false;
+
+    /* Split optional #fragment */
+    char *hash = strchr(raw, '#');
+    if (hash) {
+        *hash++ = '\0';
+        snprintf(frag_out, fsz, "%.255s", hash);
+    }
+    /* Decode any %XX in raw target so percent_encode_url_path won't double-encode */
+    char dec_raw[512];
+    if (!url_decode_path(raw, dec_raw, sizeof(dec_raw))) return false;
+
+    /* Resolve relative path against cur_path's directory */
+    char base[512] = "";
+    if (cur_path && cur_path[0]) {
+        snprintf(base, sizeof(base), "%.511s", cur_path);
+        char *sl = strrchr(base, '/');
+        if (sl) *sl = '\0';
+        else base[0] = '\0';
+    }
+    const char *rp = dec_raw;
+    if (*rp == '/') {
+        base[0] = '\0';
+        while (*rp == '/') rp++;
+    }
+    while (strncmp(rp, "./", 2) == 0) rp += 2;
+    while (strncmp(rp, "../", 3) == 0) {
+        rp += 3;
+        char *sl = strrchr(base, '/');
+        if (sl) *sl = '\0';
+        else base[0] = '\0';
+    }
+    if (!rp[0] || strstr(rp, "..") != NULL) return false;
+    if (base[0]) snprintf(path_out, psz, "%.255s/%.254s", base, rp);
+    else snprintf(path_out, psz, "%.510s", rp);
+    return path_out[0] != '\0';
+}
+
 static void handle_knowledge_zim_view(int fd, const char *target, const char *hdrs) {
     /* target is /zim/<16-hex-id>/<path...> */
     const char *p = target + 5;
@@ -10208,6 +10279,28 @@ static void handle_knowledge_zim_view(int fd, const char *target, const char *hd
             "Content-Security-Policy: default-src 'none'; frame-ancestors 'self'\r\n",
             "Article not found in ZIM archive.\n", 34);
         return;
+    }
+
+    /* Convert tiny mwoffliner HTML meta-refresh stubs into real HTTP 302 redirects (preserving #anchor) */
+    if (strncmp(mime, "text/html", 9) == 0 && dlen <= 1536) {
+        char mtarget[512], mfrag[256];
+        if (extract_zim_meta_refresh(data, dlen, decoded, mtarget, sizeof(mtarget), mfrag, sizeof(mfrag)) &&
+            strcmp(mtarget, decoded) != 0) {
+            char enc[1200], fenc[384] = "", extra[2048];
+            percent_encode_url_path(mtarget, enc, sizeof(enc));
+            if (mfrag[0]) {
+                fenc[0] = '#';
+                percent_encode_url_path(mfrag, fenc + 1, sizeof(fenc) - 1);
+            }
+            snprintf(extra, sizeof(extra),
+                "Location: /zim/%s/%s%s\r\n"
+                "X-Frame-Options: SAMEORIGIN\r\n"
+                "Content-Security-Policy: default-src 'self' 'unsafe-inline' data: blob:; script-src 'none'; object-src 'none'; frame-ancestors 'self'\r\n",
+                id, enc, fenc);
+            free(data);
+            send_http(fd, 302, "Found", "text/plain", extra, "", 0);
+            return;
+        }
     }
 
     /* ZIM entries are content-immutable per archive: support ETag/304 so CSS/fonts/images cache instantly */

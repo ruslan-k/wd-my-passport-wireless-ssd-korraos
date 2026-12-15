@@ -80,10 +80,12 @@ def build_synthetic_zim_v6(path: str):
     moscow_html = "<!doctype html><html><body><h1>Москва</h1><p>Столица России — тест Zstd + UTF-8.</p></body></html>".encode("utf-8")
     css_data = b"body { font-family: sans-serif; }"
     water_html = b"<!doctype html><html><body><h1>Water Purification</h1><p>Boil water for 1 minute (LZMA2 cluster).</p></body></html>"
+    meta_stub_html = b'<html><head><title>Alias</title><meta http-equiv="refresh" content="0;URL=\'./Water_Purification#boil\'" /></head><body><a href="./Water_Purification#boil">Alias</a></body></html>'
 
     # Entries list (will be sorted by (ns, url) as OpenZIM requires!)
     # Format: (ns, url, title, kind, mime_idx, cluster, blob_data_or_redirect_target)
     raw_entries = [
+        ("C", "Alias", "Alias", "blob", 0, 0, meta_stub_html),
         ("C", "Home", "Home", "redir", 0xFFFF, 0, ("C", "Main_Page")),
         ("C", "Main_Page", "Main Page", "blob", 0, 0, main_html),
         ("C", "Water_Purification", "Water Purification", "blob", 2, 0, water_html),
@@ -388,6 +390,10 @@ def main():
         # Root /zim/<id>/ redirects to canonical Main_Page
         st, rh, _ = req(port, "GET", f"/zim/{zid}/", headers=auth)
         assert st == 302 and rh["location"] == f"/zim/{zid}/Main_Page", f"bad redir: {st} {rh}"
+
+        # MediaWiki/mwoffliner HTML meta-refresh redirect stub -> HTTP 302 preserving #anchor
+        st, rh, _ = req(port, "GET", f"/zim/{zid}/Alias", headers=auth)
+        assert st == 302 and rh["location"] == f"/zim/{zid}/Water_Purification#boil", f"bad meta redir: {st} {rh}"
 
         # Zstd-compressed Cyrillic article + sandboxed CSP + SAMEORIGIN
         st, rh, raw = req(port, "GET", f"/zim/{zid}/{urllib.parse.quote('Москва')}", headers=auth)
