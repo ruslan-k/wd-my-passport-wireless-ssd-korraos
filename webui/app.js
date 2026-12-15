@@ -4280,10 +4280,10 @@
       const nm = document.createElement('div');
       nm.className = 'debrid-prov-name';
       nm.textContent = p.name;
-      if (p.torrent) { const t = document.createElement('span'); t.className = 'tag-pill'; t.textContent = 'Torrent'; nm.appendChild(t); }
-      if (p.magnet) { const t = document.createElement('span'); t.className = 'tag-pill'; t.textContent = 'Magnet'; nm.appendChild(t); }
-      { const t = document.createElement('span'); t.className = 'tag-pill'; t.textContent = 'Web'; nm.appendChild(t); }
-      if (p.nzb) { const t = document.createElement('span'); t.className = 'tag-pill nzb'; t.textContent = 'NZB'; nm.appendChild(t); }
+      if (p.torrent) { const t = document.createElement('span'); t.className = 'tag-pill cap'; t.textContent = 'Torrent'; nm.appendChild(t); }
+      if (p.magnet) { const t = document.createElement('span'); t.className = 'tag-pill cap'; t.textContent = 'Magnet'; nm.appendChild(t); }
+      { const t = document.createElement('span'); t.className = 'tag-pill cap'; t.textContent = 'Web'; nm.appendChild(t); }
+      if (p.nzb) { const t = document.createElement('span'); t.className = 'tag-pill cap'; t.textContent = 'NZB'; nm.appendChild(t); }
       if (p.has_key) {
         const t = document.createElement('span');
         t.className = 'tag-pill saved';

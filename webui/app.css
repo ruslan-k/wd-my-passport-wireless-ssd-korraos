@@ -159,6 +159,7 @@ form.grid > .field { min-width: 0; }
 .debrid-prov-name { font-weight: 600; font-size: 13.5px; display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .tag-pill { font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 6px; border: 1px solid var(--border); color: var(--muted); background: var(--panel); text-transform: uppercase; }
 .tag-pill.nzb { border-color: var(--accent2); color: var(--accent2); }
+.tag-pill.cap { border-color: var(--accent2); color: var(--accent2); }
 .tag-pill.saved { border-color: #22c55e; color: #22c55e; }
 .debrid-prov-ctrl { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .debrid-prov-ctrl input { flex: 1; min-width: 190px; background: var(--panel); border: 1px solid var(--border); color: var(--text); padding: 7px 10px; border-radius: 8px; font: inherit; }

@@ -11,7 +11,7 @@ All notable changes to KorraOS are documented here.
 - **Supported Debrid Services shows only configured services** with all eight providers still available through **Add**; removal moved to a confirmed **×** control aligned at phone and desktop widths.
 - **Knowledge downloads survive restarts.** The active transfer is the first durable queue record, a supervisor owns an `fcntl` lock and survives `korra-webd` restarts and crashes, cold boots resume `.part` files via verified HTTP ranges, manual pause persists, and FIFO order is kept. Installed packs no longer show *Add to Queue*.
 - **Apibay empty-search fix:** its `No results returned` placeholder row (all-zero info-hash) is no longer rendered as a downloadable result.
-- **UI alignment pass:** buttons and fields share one 38px control height across Debrid, Files, Soulseek, Music, Vault, Knowledge and System, in EN and RU, from 360px to desktop.
+- **UI alignment pass:** buttons and fields share one 38px control height across Debrid, Files, Soulseek, Music, Vault, Knowledge and System, in EN and RU, from 360px to desktop; provider capability badges render uniformly active (TorBox shows Torrent/Magnet/Web/NZB all highlighted).
 - Coverage: `test_korra_search.py`, extended debridd/knowledge suites (T12–T16, durable-queue scenarios) run in both normal and ASan/UBSan CI jobs.
 
 - Connect compatible players directly to the Audiobooks library. Browse and search, fetch covers, stream with byte-range seeking and download individual audio files. No separate Audiobookshelf server is required.
