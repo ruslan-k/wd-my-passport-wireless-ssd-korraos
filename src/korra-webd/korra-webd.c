@@ -42,6 +42,7 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/prctl.h>
 #include <time.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -3120,7 +3121,7 @@ static void web_slsk_cfg_load(web_slsk_cfg_t *c) {
     snprintf(path, sizeof(path), "%s/slsk/slsk.conf", g_cfg_dir);
     FILE *f = fopen(path, "r");
     if (!f) return;
-    char line[512];
+    char line[4352];
     while (fgets(line, sizeof(line), f)) {
         size_t n = strlen(line);
         while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
@@ -3572,6 +3573,8 @@ typedef struct {
     int  incomplete_explicit;
     int  pause_on_battery;
     char keys[8][256];
+    char search_indexers[16384]; /* id|name|protocol|type|url|key ; ... */
+
 } web_debrid_cfg_t;
 
 static int web_debrid_find_prov(const char *id) {
@@ -3593,7 +3596,7 @@ static void web_debrid_cfg_load(web_debrid_cfg_t *c) {
     snprintf(path, sizeof(path), "%s/debrid/debrid.conf", g_cfg_dir);
     FILE *f = fopen(path, "r");
     if (!f) return;
-    char line[512];
+    char line[20480];
     while (fgets(line, sizeof(line), f)) {
         size_t n = strlen(line);
         while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
@@ -3610,6 +3613,9 @@ static void web_debrid_cfg_load(web_debrid_cfg_t *c) {
             c->incomplete_explicit = 1;
         } else if (strcmp(k, "DEBRID_PAUSE_ON_BATTERY") == 0) {
             c->pause_on_battery = atoi(v) ? 1 : 0;
+        } else if (strcmp(k, "DEBRID_SEARCH_INDEXERS") == 0) {
+            snprintf(c->search_indexers, sizeof(c->search_indexers), "%.16383s", v);
+
         } else {
             for (int i = 0; i < 8; i++) {
                 if (strcmp(k, g_web_debrid_provs[i].cfg_key) == 0) {
@@ -3680,17 +3686,151 @@ static void handle_debrid_proxy_simple(int fd, const char *cmd, int timeout_sec,
     }
 }
 
+
+static int web_debrid_ix_json(const char *line, char *out, size_t osz);
+
+/* Private search IPC. Never return the request or upstream response to a probe. */
+static void url_encode_str(const char *in, char *out, size_t osz);
+static void handle_debrid_search(int fd, const char *qs, const char *probe) {
+    char q[400] = "", t[16] = "search", tv[16] = "", key[96] = "";
+    if (!query_param(qs, "q", q, sizeof(q)) || !q[0]) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_q\"}");
+        return;
+    }
+    if (query_param(qs, "t", tv, sizeof(tv)) && tv[0]) {
+        if (strcmp(tv, "search") && strcmp(tv, "tvsearch") && strcmp(tv, "movie") && strcmp(tv, "music") && strcmp(tv, "book"))
+            tv[0] = 0;
+        snprintf(t, sizeof(t), "%.15s", tv[0] ? tv : "search");
+    }
+
+    char kpath[600];
+    snprintf(kpath, sizeof(kpath), "%s/debrid/debrid.conf.search.key", g_cfg_dir);
+    int kfd = open(kpath, O_RDONLY | O_NOFOLLOW);
+    if (kfd >= 0) {
+        ssize_t n = read(kfd, key, sizeof(key) - 1);
+        close(kfd);
+        if (n > 0) { key[n] = 0; key[strcspn(key, "\r\n")] = 0; }
+    }
+
+
+    char eq[1200], et[32], ek[192];
+    url_encode_str(q, eq, sizeof(eq));
+    url_encode_str(t, et, sizeof(et));
+    url_encode_str(key, ek, sizeof(ek));
+    if (!key[0]) {
+        send_json(fd, 200, "OK", "{\"ok\":false,\"error\":\"search_disabled\"}");
+        return;
+    }
+    /* Forward only search parameters; never accept credentials or raw query fragments. */
+    static const char *const fields[] = {"indexer", "protocol", "cat", "minsize", "maxsize", "minseeds", "quality", "sort"};
+    char filters[640] = "";
+    size_t used = 0;
+    for (size_t i = 0; i < sizeof(fields)/sizeof(*fields); i++) {
+        char value[64];
+        if (!query_param(qs, fields[i], value, sizeof(value)) || !value[0]) continue;
+        if (strlen(value) > 47 || strspn(value, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != strlen(value)) {
+            send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_filter\"}");
+            return;
+        }
+        used += (size_t)snprintf(filters + used, sizeof(filters) - used, "&%s=%s", fields[i], value);
+        if (used >= sizeof(filters)) {
+            send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"filters_too_long\"}");
+            return;
+        }
+    }
+    char req[3200];
+    int rl = snprintf(req, sizeof(req),
+        "GET /api/v1/search?t=%s&q=%s%s&limit=100&apikey=%s HTTP/1.0\r\nHost: local\r\n%s%sConnection: close\r\n\r\n",
+        et, eq, filters, ek, probe ? probe : "", probe ? "\r\n" : "");
+    if (rl <= 0 || (size_t)rl >= sizeof(req)) { send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"query_too_long\"}"); return; }
+
+    struct sockaddr_un sa = { .sun_family = AF_UNIX };
+    if (snprintf(sa.sun_path, sizeof(sa.sun_path), "%s/debrid/debrid.conf.sock", g_cfg_dir) >= (int)sizeof(sa.sun_path)) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"bad_socket_path\"}");
+        return;
+    }
+    int sfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (sfd < 0) { send_json(fd, 200, "OK", "{\"ok\":false,\"error\":\"search_unavailable\"}"); return; }
+    struct timeval tv2 = { 90, 0 };
+    setsockopt(sfd, SOL_SOCKET, SO_RCVTIMEO, &tv2, sizeof(tv2));
+    setsockopt(sfd, SOL_SOCKET, SO_SNDTIMEO, &tv2, sizeof(tv2));
+    if (connect(sfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        close(sfd);
+        send_json(fd, 200, "OK", "{\"ok\":false,\"error\":\"daemon_not_running\"}");
+        return;
+    }
+    if (write_all(sfd, req, (size_t)rl) != rl) {
+        close(sfd);
+        send_json(fd, 200, "OK", "{\"ok\":false,\"error\":\"search_unavailable\"}");
+        return;
+    }
+    size_t cap = 128 * 1024, len = 0;
+    char *buf = malloc(cap);
+    while (buf) {
+        if (len + 4096 > cap) {
+            if (cap >= 2 * 1024 * 1024) break;
+            char *nb = realloc(buf, cap * 2);
+            if (!nb) break;
+            buf = nb; cap *= 2;
+        }
+        ssize_t n = net_read(sfd, buf + len, cap - len - 1);
+        if (n <= 0) break;
+        len += (size_t)n;
+    }
+    close(sfd);
+    if (!buf || len == 0) {
+        free(buf);
+        send_json(fd, 200, "OK", "{\"ok\":false,\"error\":\"search_unavailable\"}");
+        return;
+    }
+    buf[len] = 0;
+    char *body = strstr(buf, "\r\n\r\n");
+    int code = 200;
+    if (!body) {
+        free(buf);
+        send_json(fd, 200, "OK", "{\"ok\":false,\"error\":\"bad_search_response\"}");
+        return;
+    }
+    if (sscanf(buf, "HTTP/%*f %d", &code) != 1 && sscanf(buf, "HTTP/%*d.%*d %d", &code) != 1) code = 200;
+    if (code < 200 || code > 599) code = 200;
+    *body = 0;
+    body += 4;
+    size_t blen = len - (size_t)(body - buf);
+    send_http(fd, code, code == 200 ? "OK" : "Error", probe ? "application/json" : "application/xml; charset=utf-8", NULL, body, blen);
+    free(buf);
+}
+
 static void handle_debrid_status(int fd) {
     char *resp = NULL;
     size_t rlen = 0;
     if (debrid_ipc_query("status\n", 4, &resp, &rlen)) {
+        web_debrid_cfg_t sc;
+        web_debrid_cfg_load(&sc);
+        char sj[65536];
+        if (web_debrid_ix_json(sc.search_indexers, sj, sizeof(sj)) > 0 && rlen >= 2) {
+            size_t body = rlen;
+            while (body > 0 && (resp[body-1] == ' ' || resp[body-1] == '\n' || resp[body-1] == '\r')) body--;
+            if (body > 0 && resp[body-1] == '}') {
+                char *nb = malloc(rlen + strlen(sj) + 4);
+                if (nb) {
+                    size_t cut = body - 1;
+                    memcpy(nb, resp, cut);
+                    nb[cut] = 0;
+                    if (cut > 1 && nb[cut-1] != '{') strcat(nb, ",");
+                    strcat(nb, sj);
+                    strcat(nb, "}");
+                    free(resp);
+                    resp = nb; rlen = strlen(nb);
+                }
+            }
+        }
         send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, resp, rlen);
         free(resp);
         return;
     }
     web_debrid_cfg_t c;
     web_debrid_cfg_load(&c);
-    char edl[540], einc[620], out[4096];
+    char edl[540], einc[620], out[65536];
     json_escape(c.download_dir, edl, sizeof(edl));
     json_escape(c.incomplete_dir, einc, sizeof(einc));
     int pos = snprintf(out, sizeof(out),
@@ -3706,10 +3846,120 @@ static void handle_debrid_status(int fd) {
             g_web_debrid_provs[i].nzb ? "true" : "false",
             c.keys[i][0] ? "true" : "false");
     }
+    char sj[65536];
+    int sl = web_debrid_ix_json(c.search_indexers, sj, sizeof(sj));
     if (pos > 0 && (size_t)pos + 4 < sizeof(out)) {
-        snprintf(out + pos, sizeof(out) - (size_t)pos, "]}");
+        out[pos++] = ']';
+        out[pos] = 0;
     }
+    if (sl > 0 && pos > 0 && (size_t)pos + (size_t)sl + 3 < sizeof(out)) {
+        out[pos++] = ','; memcpy(out + pos, sj, (size_t)sl); pos += sl; out[pos++] = '}'; out[pos] = 0;
+    } else if (pos > 0 && (size_t)pos + 2 < sizeof(out))
+        pos += snprintf(out + pos, sizeof(out) - (size_t)pos, "}");
     send_json(fd, 200, "OK", out);
+}
+
+/* ---- indexer search settings ---- */
+static bool web_debrid_ix_field_ok(const char *v, bool no_ws) {
+    for (const char *c = v; *c; c++) {
+        unsigned char u = (unsigned char)*c;
+        if (u < 0x20 || *c == '|' || *c == ';' || *c == '=' ) return false;
+        if (no_ws && (u == ' ' || u == '\t' || u == '\r' || u == '\n')) return false;
+    }
+    return true;
+}
+
+static bool web_debrid_ix_id_ok(const char *v) {
+    if (!v[0] || strlen(v) > 47) return false;
+    for (const char *c = v; *c; c++)
+        if (!isalnum((unsigned char)*c) && *c != '_' && *c != '-') return false;
+    return true;
+}
+
+/* parse one "id|name|protocol|type|url|key" record; returns false if malformed */
+static bool web_debrid_ix_split(char *rec, char *id, size_t idsz, char *nm, size_t nmsz,
+                               char *proto, size_t psz, char *typ, size_t tsz,
+                               char *url, size_t usz, char *key, size_t ksz) {
+    char *f[6] = {0};
+    int nf = 0;
+    for (char *c = rec; *c && nf < 6; ) {
+        char *bar = strchr(c, '|');
+        if (bar && nf == 5) return false;
+        if (bar) *bar = 0;
+        f[nf++] = c;
+        if (!bar) break;
+        c = bar + 1;
+    }
+    if (nf < 5 || !*f[1] || strlen(f[0]) >= idsz || strlen(f[1]) >= nmsz ||
+        strlen(f[2]) >= psz || strlen(f[3]) >= tsz || strlen(f[4]) >= usz ||
+        (f[5] && strlen(f[5]) >= ksz)) return false;
+    snprintf(id, idsz, "%.47s", f[0]); snprintf(nm, nmsz, "%.95s", f[1]);
+    snprintf(proto, psz, "%.15s", f[2]); snprintf(typ, tsz, "%.15s", f[3]);
+    snprintf(url, usz, "%.511s", f[4]); snprintf(key, ksz, "%.255s", f[5] ? f[5] : "");
+    bool url_ok = !strncmp(url, "http://", 7) || !strncmp(url, "https://", 8);
+    if (!web_debrid_ix_id_ok(id) || !web_debrid_ix_field_ok(nm, false) ||
+        (strcmp(proto, "torrent") && strcmp(proto, "usenet")) ||
+        (strcmp(typ, "torznab") && strcmp(typ, "newznab") && strcmp(typ, "apibay") &&
+         strcmp(typ, "yts") && strcmp(typ, "nyaa")) ||
+        (!strcmp(proto, "usenet") != !strcmp(typ, "newznab")) ||
+        !url_ok || !strcspn(strstr(url, "://") + 3, "/:?#") || strpbrk(url, "@?#\\\"") ||
+        !web_debrid_ix_field_ok(url, true) ||
+        !web_debrid_ix_field_ok(key, true)) return false;
+    return true;
+}
+
+/* find stored key for indexer id in an existing indexers line; empty = none */
+static void web_debrid_ix_stored_key(const char *line, const char *id, const char *endpoint, char *key, size_t ksz) {
+    key[0] = 0;
+    if (!line[0]) return;
+    char tmp[16384];
+    snprintf(tmp, sizeof(tmp), "%.16383s", line);
+    char *save = NULL;
+    for (char *tok = strtok_r(tmp, ";", &save); tok; tok = strtok_r(NULL, ";", &save)) {
+        char tid[48], nm[96], proto[16], typ[16], url[512], tk[256];
+        if (!web_debrid_ix_split(tok, tid, sizeof(tid), nm, sizeof(nm), proto, sizeof(proto),
+                                 typ, sizeof(typ), url, sizeof(url), tk, sizeof(tk))) continue;
+        if (!strcmp(tid, id) && !strcmp(url, endpoint)) { snprintf(key, ksz, "%.255s", tk); return; }
+    }
+}
+
+/* Probe drafts and saved entries identically. Only reuse keys on the original endpoint. */
+static void handle_debrid_ix_test(int fd, const char *body) {
+    char raw[1024], id[48], name[96], proto[16], type[16], url[512], key[256];
+    if (!json_get_str(body, "indexer", raw, sizeof(raw)) ||
+        !web_debrid_ix_split(raw, id, sizeof(id), name, sizeof(name), proto, sizeof(proto),
+                             type, sizeof(type), url, sizeof(url), key, sizeof(key))) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_indexer\"}");
+        return;
+    }
+    if (!key[0]) {
+        web_debrid_cfg_t c;
+        web_debrid_cfg_load(&c);
+        web_debrid_ix_stored_key(c.search_indexers, id, url, key, sizeof(key));
+    }
+    char header[840];
+    snprintf(header, sizeof(header), "X-Korra-Probe: %s|%s|%s", type, url, key);
+    handle_debrid_search(fd, "q=ubuntu", header);
+}
+
+/* JSON fragment for the settings/status UI: keys are never exposed */
+static int web_debrid_ix_json(const char *line, char *out, size_t osz) {
+    int pos = snprintf(out, osz, "\"search\":{\"indexers\":[");
+    char tmp[16384];
+    snprintf(tmp, sizeof(tmp), "%.16383s", line);
+    char *save = NULL; int first = 1;
+    for (char *tok = strtok_r(tmp, ";", &save); tok && pos > 0 && (size_t)pos + 400 < osz; tok = strtok_r(NULL, ";", &save)) {
+        char tid[48], nm[96], proto[16], typ[16], url[512], tk[256];
+        if (!web_debrid_ix_split(tok, tid, sizeof(tid), nm, sizeof(nm), proto, sizeof(proto),
+                                 typ, sizeof(typ), url, sizeof(url), tk, sizeof(tk))) continue;
+        char eid[200], enm[300], eurl[1200];
+        json_escape(tid, eid, sizeof(eid)); json_escape(nm, enm, sizeof(enm)); json_escape(url, eurl, sizeof(eurl));
+        pos += snprintf(out + pos, osz - (size_t)pos, "%s{\"id\":\"%s\",\"name\":\"%s\",\"protocol\":\"%s\",\"type\":\"%s\",\"url\":\"%s\",\"has_key\":%s}",
+                        first ? "" : ",", eid, enm, proto, typ, eurl, tk[0] ? "true" : "false");
+        first = 0;
+    }
+    if (pos > 0 && (size_t)pos + 2 < osz) pos += snprintf(out + pos, osz - (size_t)pos, "]}");
+    return pos;
 }
 
 static void handle_debrid_config(int fd, const char *body) {
@@ -3737,6 +3987,43 @@ static void handle_debrid_config(int fd, const char *body) {
         snprintf(c.incomplete_dir, sizeof(c.incomplete_dir), "%.299s", tmp_s);
         c.incomplete_explicit = 1;
     }
+
+    char raw_ix[16385];
+    if (json_get_str(body, "search_indexers", raw_ix, sizeof(raw_ix))) {
+        if (strlen(raw_ix) >= sizeof(c.search_indexers)) {
+            send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"indexers_too_long\"}");
+            return;
+        }
+        char merged[16384], ids[96][48]; size_t mp = 0; int nix = 0;
+        char *save = NULL;
+        merged[0] = 0;
+        for (char *tok = strtok_r(raw_ix, ";", &save); tok; tok = strtok_r(NULL, ";", &save)) {
+            char id[48], nm[96], proto[16], typ[16], url[512], key[256];
+            if (!web_debrid_ix_split(tok, id, sizeof(id), nm, sizeof(nm), proto, sizeof(proto),
+                                     typ, sizeof(typ), url, sizeof(url), key, sizeof(key))) {
+                send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_indexer\"}");
+                return;
+            }
+            if (!key[0]) web_debrid_ix_stored_key(c.search_indexers, id, url, key, sizeof(key));
+            size_t need = strlen(id) + strlen(nm) + strlen(proto) + strlen(typ) + strlen(url) + strlen(key) + 8;
+            for (int j = 0; j < nix; j++) {
+                if (!strcasecmp(ids[j], id)) {
+                    send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"duplicate_indexer\"}");
+                    return;
+                }
+            }
+            if (nix >= 96 || mp + need + 2 >= sizeof(merged)) {
+                send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"too_many_indexers\"}");
+                return;
+            }
+            strcpy(ids[nix], id);
+            if (nix) merged[mp++] = ';';
+            mp += (size_t)snprintf(merged + mp, sizeof(merged) - mp, "%s|%s|%s|%s|%s|%s", id, nm, proto, typ, url, key);
+            nix++;
+        }
+        snprintf(c.search_indexers, sizeof(c.search_indexers), "%s", merged);
+    }
+
 
     for (int i = 0; i < 8; i++) {
         long clr = 0;
@@ -3766,7 +4053,7 @@ static void handle_debrid_config(int fd, const char *body) {
     int cfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (cfd < 0) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}"); return; }
 
-    char buf[4096];
+    char buf[20480];
     int pos = snprintf(buf, sizeof(buf),
         "DEBRID_ACTIVE=%s\nDEBRID_DOWNLOAD_DIR=%s\nDEBRID_INCOMPLETE_DIR=%s\nDEBRID_PAUSE_ON_BATTERY=%d\n",
         c.active, c.download_dir, c.incomplete_dir, c.pause_on_battery);
@@ -3776,6 +4063,9 @@ static void handle_debrid_config(int fd, const char *body) {
                             g_web_debrid_provs[i].cfg_key, c.keys[i]);
         }
     }
+    if (c.search_indexers[0] && pos > 0 && (size_t)pos + strlen(c.search_indexers) + 32 < sizeof(buf))
+        pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "DEBRID_SEARCH_INDEXERS=%s\n", c.search_indexers);
+
     bool wok = (pos > 0 && write_all(cfd, buf, (size_t)pos) == pos);
     secure_zero(buf, sizeof(buf));
     secure_zero(&c, sizeof(c));
@@ -9555,7 +9845,10 @@ typedef struct {
 } knowledge_dl_t;
 
 static knowledge_dl_t    g_kn_dl = { .pid = -1, .state = "idle" };
-static knowledge_qitem_t g_kn_queue[KNOWLEDGE_QUEUE_MAX];
+/* The active transfer is also the first record on disk, never a volatile dequeue. */
+static knowledge_qitem_t g_kn_current;
+static knowledge_qitem_t g_kn_queue[KNOWLEDGE_QUEUE_MAX + 1];
+static bool g_kn_adopted;
 static size_t            g_kn_queue_len = 0;
 static bool              g_kn_queue_loaded = false;
 static bool              g_kn_queue_paused = false;
@@ -9583,7 +9876,7 @@ static void knowledge_hist_push(const char *pack_id, const char *filename,
     h->bytes_done = bytes_done;
 }
 
-static void knowledge_queue_save(void) {
+static bool knowledge_queue_save(void) {
     char dir[560], path[600], tmp[620];
     snprintf(dir, sizeof(dir), "%s/knowledge", g_cfg_dir);
     mkdir(dir, 0700);
@@ -9591,20 +9884,20 @@ static void knowledge_queue_save(void) {
     snprintf(path, sizeof(path), "%s/queue.tsv", dir);
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     int wfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
-    if (wfd < 0) return;
+    if (wfd < 0) return false;
     FILE *f = fdopen(wfd, "w");
-    if (!f) { close(wfd); unlink(tmp); return; }
-    for (size_t i = 0; i < g_kn_queue_len; i++) {
-        fprintf(f, "%s\t%s\t%s\t%s\t%llu\t%s\n",
-                g_kn_queue[i].qid, g_kn_queue[i].pack_id, g_kn_queue[i].target,
-                g_kn_queue[i].filename, (unsigned long long)g_kn_queue[i].expected_bytes,
-                g_kn_queue[i].url);
+    if (!f) { close(wfd); unlink(tmp); return false; }
+    if (g_kn_queue_paused) fputs("#paused\n", f);
+    for (int i = g_kn_current.qid[0] ? -1 : 0; i < (int)g_kn_queue_len; i++) {
+        const knowledge_qitem_t *it = i < 0 ? &g_kn_current : &g_kn_queue[i];
+        fprintf(f, "%s\t%s\t%s\t%s\t%llu\t%s\n", it->qid, it->pack_id, it->target,
+                it->filename, (unsigned long long)it->expected_bytes, it->url);
     }
-    fflush(f);
-    fsync(fileno(f));
-    fclose(f);
-    if (rename(tmp, path) != 0) unlink(tmp);
-    else chmod(path, 0600);
+    bool ok = !ferror(f) && !fflush(f) && !fsync(wfd);
+    if (fclose(f) || !ok || rename(tmp, path)) { unlink(tmp); return false; }
+    int dfd = open(dir, O_DIRECTORY | O_RDONLY);
+    if (dfd >= 0) { (void)fsync(dfd); close(dfd); }
+    return true;
 }
 
 static void knowledge_queue_load(void) {
@@ -9615,7 +9908,8 @@ static void knowledge_queue_load(void) {
     FILE *f = fopen(path, "r");
     if (!f) return;
     char line[1600];
-    while (g_kn_queue_len < KNOWLEDGE_QUEUE_MAX && fgets(line, sizeof(line), f)) {
+    while (g_kn_queue_len < KNOWLEDGE_QUEUE_MAX + 1 && fgets(line, sizeof(line), f)) {
+        if (!strcmp(line, "#paused\n")) { g_kn_queue_paused = true; continue; }
         line[strcspn(line, "\r\n")] = '\0';
         char *cols[6] = { NULL };
         int ci = 0;
@@ -9633,6 +9927,7 @@ static void knowledge_queue_load(void) {
         knowledge_qitem_t *it = &g_kn_queue[g_kn_queue_len++];
         memset(it, 0, sizeof(*it));
         snprintf(it->qid, sizeof(it->qid), "%.16s", cols[0]);
+
         snprintf(it->pack_id, sizeof(it->pack_id), "%.63s", cols[1]);
         snprintf(it->target, sizeof(it->target), "%.15s", cols[2]);
         snprintf(it->filename, sizeof(it->filename), "%.255s", cols[3]);
@@ -9640,14 +9935,26 @@ static void knowledge_queue_load(void) {
         snprintf(it->url, sizeof(it->url), "%.1023s", cols[5]);
     }
     fclose(f);
-    if (g_kn_queue_len > 0) {
-        if (access("/run/korra-knowledge-autoresume", F_OK) == 0) {
-            unlink("/run/korra-knowledge-autoresume");
-            g_kn_queue_paused = false;
-        } else {
-            g_kn_queue_paused = true; /* Require user Resume after cold reboot */
-        }
-    }
+    /* Legacy TSV rows without an explicit pause resume on boot, too. */
+}
+
+/* Only the download supervisor holds this POSIX lock. A restarted webd can
+ * follow it without trusting a stale PID or opening the partial a second time. */
+static int knowledge_worker_file(void) {
+    char path[600];
+    snprintf(path, sizeof(path), "%s/knowledge/transfer.lock", g_cfg_dir);
+    return open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+}
+
+static pid_t knowledge_owner(int fd) {
+    struct flock lk = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+    if (fd < 0 || fcntl(fd, F_GETLK, &lk)) return -1;
+    return lk.l_type == F_UNLCK ? 0 : lk.l_pid;
+}
+
+static bool knowledge_completed(int fd) {
+    char id[17] = {0};
+    return pread(fd, id, 16, 0) == 16 && !strcmp(id, g_kn_current.qid);
 }
 
 static const char *knowledge_find_ca_bundle(void) {
@@ -9693,8 +10000,12 @@ static void knowledge_queue_advance(void) {
         memmove(&g_kn_queue[0], &g_kn_queue[1], (g_kn_queue_len - 1) * sizeof(g_kn_queue[0]));
     }
     g_kn_queue_len--;
-    knowledge_queue_save();
-    (void)knowledge_dl_start_item(&next);
+    if (!knowledge_dl_start_item(&next)) {
+        memmove(g_kn_queue + 1, g_kn_queue, g_kn_queue_len * sizeof(next));
+        g_kn_queue[0] = next;
+        g_kn_queue_len++;
+        g_kn_queue_paused = true;
+    }
 }
 
 static void knowledge_dl_reap(void) {
@@ -9704,7 +10015,14 @@ static void knowledge_dl_reap(void) {
         return;
     }
     int status = 0;
-    pid_t r = waitpid(g_kn_dl.pid, &status, WNOHANG);
+    pid_t r;
+    if (g_kn_adopted) {
+        int lock = knowledge_worker_file();
+        pid_t owner = knowledge_owner(lock);
+        r = owner == 0 ? g_kn_dl.pid : 0;
+        if (r && !knowledge_completed(lock)) status = 1 << 8;
+        if (lock >= 0) close(lock);
+    } else r = waitpid(g_kn_dl.pid, &status, WNOHANG);
     if (r == g_kn_dl.pid) {
         g_kn_dl.pid = -1;
         g_kn_dl.speed_bps = 0;
@@ -9733,6 +10051,8 @@ static void knowledge_dl_reap(void) {
             }
             knowledge_hist_push(g_kn_dl.pack_id, g_kn_dl.filename, "error", g_kn_dl.bytes_done, g_kn_dl.error);
         }
+        g_kn_current.qid[0] = 0;
+        knowledge_queue_save();
         /* Auto-advance queue to next pack */
         if (!g_kn_queue_paused && g_kn_queue_len > 0) {
             knowledge_queue_advance();
@@ -10902,24 +11222,56 @@ static bool knowledge_dl_start_item(const knowledge_qitem_t *it) {
     g_kn_dl.expected_bytes = it->expected_bytes;
     g_kn_dl.started_ms = mono_now_ms();
     g_kn_dl.last_poll_ms = g_kn_dl.started_ms;
-    unlink(g_kn_dl.err_path);
-
     struct stat pst;
     if (stat(g_kn_dl.part_path, &pst) == 0) {
         g_kn_dl.bytes_done = (uint64_t)pst.st_size;
         g_kn_dl.last_bytes = g_kn_dl.bytes_done;
     }
 
+    g_kn_current = *it;
+    if (!knowledge_queue_save()) {
+        g_kn_current.qid[0] = 0;
+        snprintf(g_kn_dl.state, sizeof(g_kn_dl.state), "error");
+        snprintf(g_kn_dl.error, sizeof(g_kn_dl.error), "queue_save_failed");
+        return false;
+    }
+    int lock = knowledge_worker_file();
+    pid_t owner = knowledge_owner(lock);
+    g_kn_adopted = owner > 0;
+    if (g_kn_adopted) {
+        close(lock);
+        g_kn_dl.pid = owner;
+        return true;
+    }
+    unlink(g_kn_dl.err_path);
     const char *ca_bundle = knowledge_find_ca_bundle();
-    pid_t pid = fork();
+    pid_t pid = owner < 0 ? -1 : fork();
+    if (pid != 0 && lock >= 0) close(lock);
     if (pid < 0) {
+        g_kn_current.qid[0] = 0;
         snprintf(g_kn_dl.state, sizeof(g_kn_dl.state), "error");
         snprintf(g_kn_dl.error, sizeof(g_kn_dl.error), "fork_failed");
         return false;
     }
     if (pid == 0) {
         setpgid(0, 0);
-        close_worker_inherited_fds();
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGCHLD, SIG_DFL);
+        /* Unlike response workers this one must not retain any webd sockets or ZIMs. */
+        DIR *fds = opendir("/proc/self/fd");
+        if (fds) {
+            struct dirent *ent;
+            while ((ent = readdir(fds))) {
+                int f = atoi(ent->d_name);
+                if (f > 2 && f != dirfd(fds) && f != lock) close(f);
+            }
+            closedir(fds);
+        } else close_worker_inherited_fds();
+        struct flock lk = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
+        if (fcntl(lock, F_SETLK, &lk)) _exit(1);
+        if (knowledge_completed(lock)) _exit(0);
+        if (ftruncate(lock, 0)) _exit(1);
         int dn = open("/dev/null", O_RDWR);
         if (dn >= 0) {
             dup2(dn, STDIN_FILENO);
@@ -10928,8 +11280,15 @@ static bool knowledge_dl_start_item(const knowledge_qitem_t *it) {
             if (dn > 2) close(dn);
         }
 
+        pid_t supervisor = getpid();
+        unsigned delay = 5;
+        /* Networking may come up well after the data volume on a cold boot.
+         * Restart curl with a fresh offset, not a stale -C offset after a broken stream. */
+retry_transfer:
+        ;
         pid_t cpid = fork();
         if (cpid == 0) {
+            if (prctl(PR_SET_PDEATHSIG, SIGTERM) || getppid() != supervisor) _exit(1);
             int efd = open(g_kn_dl.err_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
             if (efd >= 0) {
                 dup2(efd, STDERR_FILENO);
@@ -10942,7 +11301,8 @@ static bool knowledge_dl_start_item(const knowledge_qitem_t *it) {
             argv[ai++] = "-C";
             argv[ai++] = "-";
             argv[ai++] = "--retry";
-            argv[ai++] = "3";
+            argv[ai++] = "12";
+            argv[ai++] = "--retry-connrefused";
             argv[ai++] = "--retry-delay";
             argv[ai++] = "5";
             argv[ai++] = "--connect-timeout";
@@ -10963,9 +11323,14 @@ static bool knowledge_dl_start_item(const knowledge_qitem_t *it) {
             _exit(127);
         }
         int cst = 0;
-        if (cpid < 0 || waitpid(cpid, &cst, 0) != cpid || !WIFEXITED(cst) || WEXITSTATUS(cst) != 0) {
-            _exit(WIFEXITED(cst) ? WEXITSTATUS(cst) : 1);
+        if (cpid < 0 || waitpid(cpid, &cst, 0) != cpid || !WIFEXITED(cst)) _exit(1);
+        int rc = WEXITSTATUS(cst);
+        if (rc == 5 || rc == 6 || rc == 7 || rc == 18 || rc == 28 || rc == 52 || rc == 55 || rc == 56) {
+            sleep(delay);
+            delay = delay < 30 ? delay * 2 : 60;
+            goto retry_transfer;
         }
+        if (rc) _exit(rc);
         if (rename(g_kn_dl.part_path, g_kn_dl.dest_path) != 0) {
             _exit(2);
         }
@@ -10988,6 +11353,7 @@ static bool knowledge_dl_start_item(const knowledge_qitem_t *it) {
             }
             unlink(g_kn_dl.stage_path);
         }
+        if (pwrite(lock, it->qid, 16, 0) == 16) (void)fsync(lock);
         _exit(0);
     }
 
@@ -10998,21 +11364,25 @@ static bool knowledge_dl_start_item(const knowledge_qitem_t *it) {
 static void knowledge_dl_stop_active(bool remove_partial) {
     if (g_kn_dl.pid > 0) {
         snprintf(g_kn_dl.state, sizeof(g_kn_dl.state), "cancelled");
-        kill(-g_kn_dl.pid, SIGTERM);
-        kill(g_kn_dl.pid, SIGTERM);
-        for (int i = 0; i < 10; i++) {
-            int st = 0;
-            if (waitpid(g_kn_dl.pid, &st, WNOHANG) == g_kn_dl.pid) {
-                g_kn_dl.pid = -1;
-                break;
+        int lock = knowledge_worker_file();
+        pid_t pid = g_kn_dl.pid;
+        if (!g_kn_adopted || knowledge_owner(lock) == pid) {
+            kill(-pid, SIGTERM);
+            kill(pid, SIGTERM);
+            for (int i = 0; i < 10; i++) {
+                if (g_kn_adopted ? knowledge_owner(lock) != pid : waitpid(pid, NULL, WNOHANG) == pid) {
+                    pid = -1;
+                    break;
+                }
+                usleep(50000);
             }
-            usleep(50000);
+            if (pid > 0 && (!g_kn_adopted || knowledge_owner(lock) == pid)) {
+                kill(-pid, SIGKILL);
+                if (!g_kn_adopted) waitpid(pid, NULL, 0);
+            }
         }
-        if (g_kn_dl.pid > 0) {
-            kill(-g_kn_dl.pid, SIGKILL);
-            waitpid(g_kn_dl.pid, NULL, 0);
-            g_kn_dl.pid = -1;
-        }
+        if (lock >= 0) close(lock);
+        g_kn_dl.pid = -1;
         unlink(g_kn_dl.stage_path);
         unlink(g_kn_dl.err_path);
         g_kn_dl.speed_bps = 0;
@@ -11023,27 +11393,7 @@ static void knowledge_dl_stop_active(bool remove_partial) {
     }
 }
 
-static void knowledge_dl_shutdown_save(void) {
-    if (g_kn_dl.pid <= 0) return;
-    if (g_kn_queue_len < KNOWLEDGE_QUEUE_MAX && g_kn_dl.filename[0] && g_kn_dl.url[0]) {
-        if (g_kn_queue_len > 0) {
-            memmove(&g_kn_queue[1], &g_kn_queue[0], g_kn_queue_len * sizeof(g_kn_queue[0]));
-        }
-        knowledge_qitem_t *it = &g_kn_queue[0];
-        memset(it, 0, sizeof(*it));
-        snprintf(it->qid, sizeof(it->qid), "%08x%08x", (unsigned)time(NULL), g_kn_qid_seq++);
-        snprintf(it->pack_id, sizeof(it->pack_id), "%.63s", g_kn_dl.pack_id);
-        snprintf(it->target, sizeof(it->target), "%.15s", g_kn_dl.target);
-        snprintf(it->filename, sizeof(it->filename), "%.255s", g_kn_dl.filename);
-        snprintf(it->url, sizeof(it->url), "%.1023s", g_kn_dl.url);
-        it->expected_bytes = g_kn_dl.expected_bytes;
-        g_kn_queue_len++;
-        knowledge_queue_save();
-        int afd = open("/run/korra-knowledge-autoresume", O_WRONLY | O_CREAT | O_TRUNC, 0600);
-        if (afd >= 0) close(afd);
-    }
-    knowledge_dl_stop_active(false);
-}
+
 
 static void handle_knowledge_packs(int fd) {
     knowledge_dl_reap();
@@ -11184,7 +11534,12 @@ static void handle_knowledge_download(int fd, const char *body) {
 
     knowledge_qitem_t it;
     memset(&it, 0, sizeof(it));
-    snprintf(it.qid, sizeof(it.qid), "%08x%08x", (unsigned)time(NULL), g_kn_qid_seq++);
+    uint32_t random_id[2];
+    if (!read_urandom((uint8_t *)random_id, sizeof(random_id))) {
+        random_id[0] = (uint32_t)time(NULL);
+        random_id[1] = g_kn_qid_seq++;
+    }
+    snprintf(it.qid, sizeof(it.qid), "%08x%08x", random_id[0], random_id[1]);
     snprintf(it.pack_id, sizeof(it.pack_id), "%.63s", pack_id);
     snprintf(it.target, sizeof(it.target), "%.15s", target);
     snprintf(it.filename, sizeof(it.filename), "%.255s", filename);
@@ -11194,7 +11549,7 @@ static void handle_knowledge_download(int fd, const char *body) {
     /* Start immediately if idle (and not explicitly queue-only while paused); otherwise enqueue */
     long force_queue = 0;
     (void)json_get_int(body, "enqueue_only", &force_queue);
-    if (g_kn_dl.pid <= 0 && !force_queue) {
+    if (g_kn_dl.pid <= 0 && !force_queue && g_kn_queue_len <= KNOWLEDGE_QUEUE_MAX) {
         g_kn_queue_paused = false;
         if (!knowledge_dl_start_item(&it)) {
             send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"fork_failed\"}");
@@ -11209,7 +11564,11 @@ static void handle_knowledge_download(int fd, const char *body) {
         return;
     }
     g_kn_queue[g_kn_queue_len++] = it;
-    knowledge_queue_save();
+    if (!knowledge_queue_save()) {
+        g_kn_queue_len--;
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"queue_save_failed\"}");
+        return;
+    }
 
     char out[160];
     snprintf(out, sizeof(out), "{\"ok\":true,\"started\":false,\"queued\":true,\"qid\":\"%s\",\"position\":%zu}",
@@ -11261,17 +11620,27 @@ static void handle_knowledge_download_cancel(int fd, const char *body) {
         knowledge_queue_save();
     } else if (strcmp(action, "resume") == 0) {
         g_kn_queue_paused = false;
+        knowledge_queue_save();
         if (g_kn_dl.pid <= 0 && g_kn_queue_len > 0) {
             knowledge_queue_advance();
         }
     } else if (strcmp(action, "skip") == 0) {
         knowledge_dl_stop_active(rm_part != 0);
+        g_kn_current.qid[0] = 0;
         g_kn_queue_paused = false;
+        knowledge_queue_save();
         if (g_kn_queue_len > 0) knowledge_queue_advance();
     } else {
         /* Default "cancel" / "pause": stop active download (keep .part unless remove_partial) and pause queue */
         g_kn_queue_paused = true;
         knowledge_dl_stop_active(rm_part != 0);
+        if (g_kn_current.qid[0] && !strcmp(action, "pause") && !rm_part) {
+            memmove(g_kn_queue + 1, g_kn_queue, g_kn_queue_len * sizeof(g_kn_queue[0]));
+            g_kn_queue[0] = g_kn_current;
+            g_kn_queue_len++;
+        }
+        g_kn_current.qid[0] = 0;
+        knowledge_queue_save();
     }
     send_json(fd, 200, "OK", "{\"ok\":true}");
 }
@@ -11449,7 +11818,7 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     }
 
     /* Small JSON request body */
-    char body[8192] = {0};
+    char body[32768] = {0};
     bool body_ok = true;
     if (content_len >= (int64_t)sizeof(body)) {
         send_json(cfd, 413, "Payload Too Large", "{\"ok\":false,\"error\":\"payload_too_large\"}");
@@ -11634,6 +12003,10 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_slsk_proxy_simple(cfd, "logs\n", "{\"ok\":true,\"lines\":[]}");
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/slsk/logs/clear") == 0) {
         handle_slsk_proxy_simple(cfd, "logs_clear\n", "{\"ok\":true}");
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/debrid/search") == 0) {
+        handle_debrid_search(cfd, qs, NULL);
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/debrid/indexer/test")) {
+        handle_debrid_ix_test(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/debrid/status") == 0) {
         handle_debrid_status(cfd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/debrid/config") == 0) {
@@ -12188,7 +12561,8 @@ int main(int argc, char **argv) {
             nfds++;
         }
 
-        int poll_ms = (chld_idx >= 0) ? -1 : 1000;
+        /* A reattached supervisor sends SIGCHLD to init, not this process. */
+        int poll_ms = (chld_idx < 0 || (g_kn_adopted && g_kn_dl.pid > 0)) ? 1000 : -1;
         if (g_music_rescan_at > 0) {
             time_t rem = g_music_rescan_at - time(NULL);
             int dms = (rem <= 0) ? 50 : (int)(rem * 1000);
@@ -12326,7 +12700,7 @@ int main(int argc, char **argv) {
     pool_close_all();
     books_watch_free();
     music_watch_free();
-    knowledge_dl_shutdown_save();
+    /* The transfer supervisor survives webd. The active row is already durable. */
     korra_knowledge_zim_cache_clear();
     if (tls_sfd >= 0) close(tls_sfd);
     close(http_sfd);

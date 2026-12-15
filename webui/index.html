@@ -539,6 +539,69 @@
       </div>
 
       <div id="debrid-pane-downloads" class="subpanel active">
+        <form id="debrid-search-form" class="card" style="margin-bottom:12px">
+          <div class="ix-heading" style="margin:0">
+            <div class="card-h" data-i18n="debrid_search_title">Search Indexers</div>
+            <button type="button" class="btn ghost sm" id="sf-reset" data-i18n="sf_reset">Reset filters</button>
+          </div>
+          <div class="debrid-form-row" style="align-items:end">
+            <label class="field" style="flex:3;min-width:220px">
+              <span data-i18n="debrid_search_lbl">Query (movies, TV, music, books)</span>
+              <input id="debrid-search-q" type="text" autocomplete="off" spellcheck="false" placeholder="ubuntu, show s02, artist...">
+            </label>
+            <div class="actions">
+              <button type="submit" class="btn primary sm" data-i18n="btn_debrid_search">Search</button>
+            </div>
+          </div>
+          <div id="sf-fields" class="ix-filters">
+            <label class="field"><span data-i18n="sf_protocol">Protocol</span>
+              <select id="sf-protocol">
+                <option value="" data-i18n="sf_all">All</option>
+                <option value="torrent" >Torrent</option>
+                <option value="usenet" >Usenet / NZB</option>
+              </select>
+            </label>
+            <label class="field"><span data-i18n="sf_indexer">Indexer</span>
+              <select id="sf-indexer">
+                <option value="" data-i18n="sf_all">All</option>
+              </select>
+            </label>
+            <label class="field"><span data-i18n="sf_category">Category</span>
+              <select id="sf-cat">
+                <option value="" data-i18n="sf_all">All</option>
+                <option value="2000" data-i18n="sf_movie">Movies</option>
+                <option value="5000" data-i18n="sf_tv">TV series</option>
+                <option value="3000" data-i18n="sf_audio">Audio</option>
+                <option value="7000" data-i18n="sf_book">Books</option>
+                <option value="4000" >PC</option>
+              </select>
+            </label>
+            <label class="field"><span data-i18n="sf_quality">Resolution in title</span>
+              <select id="sf-quality">
+                <option value="" data-i18n="sf_all">All</option>
+                <option value="480p" >480p</option>
+                <option value="720p" >720p</option>
+                <option value="1080p" >1080p</option>
+                <option value="2160p" >2160p / 4K</option>
+              </select>
+            </label>
+            <label class="field"><span data-i18n="sf_minsize">Min size, GiB</span><input id="sf-minsize" type="number" min="0" step="any" max="8388607" placeholder="—"></label>
+            <label class="field"><span data-i18n="sf_maxsize">Max size, GiB</span><input id="sf-maxsize" type="number" min="0" step="any" max="8388607" placeholder="—"></label>
+            <label class="field"><span data-i18n="sf_seeds">Min seeders</span><input id="sf-seeds" type="number" min="0" step="1" max="99999999" placeholder="—"></label>
+            <label class="field"><span data-i18n="sf_sort">Sort by</span>
+              <select id="sf-sort">
+                <option value="" data-i18n="sf_default">Default</option>
+                <option value="seeds" data-i18n="sf_most">Most seeders</option>
+                <option value="largest" data-i18n="sf_large">Largest first</option>
+                <option value="smallest" data-i18n="sf_small">Smallest first</option>
+                <option value="title" data-i18n="sf_title">Title A–Z</option>
+              </select>
+            </label>
+          </div>
+          <div id="debrid-search-msg" class="muted" role="status"></div>
+          <div id="debrid-search-results" class="debrid-search-list"></div>
+        </form>
+
         <form id="debrid-add-form" class="card" style="margin-bottom:12px">
           <div class="card-h" data-i18n="debrid_add_title">Add Download</div>
           <div class="debrid-form-row">
@@ -636,8 +699,35 @@
             </label>
           </div>
           <label class="row"><input id="debrid-bat" type="checkbox" checked> <span data-i18n="debrid_pause_bat">Pause local downloads on low battery</span></label>
-          <div class="card-h" style="margin-top:8px" data-i18n="debrid_provs_hdr">Supported Debrid Services</div>
+          <div class="ix-heading">
+            <div class="card-h" data-i18n="debrid_provs_hdr">Supported Debrid Services</div>
+            <button type="button" id="btn-debrid-prov-add" class="btn sm" data-i18n="debrid_pick_add">+ Add</button>
+          </div>
           <div id="debrid-prov-list" class="debrid-prov-list"></div>
+          <div class="ix-heading">
+            <div class="card-h"><span data-i18n="debrid_ix_hdr">Search indexers</span> · <span id="ix-count"></span></div>
+            <button type="button" id="btn-debrid-ix-add" class="btn sm" data-i18n="btn_debrid_ix_add">+ Add indexer</button>
+          </div>
+          <div class="ix-filters" id="ix-filters">
+            <label class="field"><span data-i18n="sf_name">Name or type</span><input type="search" id="ix-find" autocomplete="off" spellcheck="false"></label>
+            <label class="field"><span data-i18n="sf_protocol">Protocol</span>
+              <select id="ix-protocol">
+                <option value="" data-i18n="sf_all">All</option>
+                <option value="torrent" >Torrent</option>
+                <option value="usenet" >Usenet / NZB</option>
+              </select>
+            </label>
+            <label class="field"><span data-i18n="sf_connection">Connection</span>
+              <select id="ix-connection">
+                <option value="" data-i18n="sf_all">All</option>
+                <option value="direct" data-i18n="sf_direct">Direct</option>
+                <option value="prl" >Prowlarr</option>
+              </select>
+            </label>
+            <button type="button" class="btn ghost sm" id="ix-reset" data-i18n="sf_reset">Reset filters</button>
+          </div>
+          <div id="ix-none" class="muted hidden" data-i18n="sf_noix">No matching indexers</div>
+          <div id="debrid-ix-list"></div>
           <div class="actions" style="margin-top:8px">
             <button type="submit" class="btn primary sm" data-i18n="btn_slsk_save">Save &amp; Apply</button>
             <span id="debrid-cfg-msg" class="muted"></span>
@@ -645,6 +735,21 @@
         </form>
       </div>
 
+      <dialog id="debrid-picker" aria-labelledby="debrid-picker-title">
+        <div class="ix-heading"><strong id="debrid-picker-title"></strong><button class="btn sm ix-x" type="button" id="ix-close" aria-label="Close">×</button></div>
+        <div id="debrid-choices">
+          <div class="field"><input type="search" id="debrid-filter" autocomplete="off" aria-label="Filter"></div>
+          <div id="debrid-options"></div>
+        </div>
+        <form id="ix-editor" class="hidden">
+          <label class="field"><span data-i18n="debrid_ix_name">Name</span><input id="ix-name" required maxlength="95" autocomplete="off"></label>
+          <label class="field"><span data-i18n="debrid_ix_url">API URL</span><input id="ix-url" required type="url" maxlength="480" spellcheck="false" autocomplete="off"></label>
+          <label class="field"><span data-i18n="debrid_ix_key">API Key</span><input id="ix-key" type="password" maxlength="255" autocomplete="new-password"></label>
+          <span id="ix-feedback" role="status"></span>
+          <div class="ix-heading"><button type="button" id="ix-test" class="btn sm" data-i18n="ix_test">Test</button>
+            <button class="btn primary" type="submit" id="ix-apply"></button></div>
+        </form>
+      </dialog>
       <div id="debrid-pane-logs" class="subpanel">
         <div class="card">
           <div class="card-h" style="display:flex;justify-content:space-between;align-items:center">

@@ -14,6 +14,7 @@ import http.client
 import json
 import os
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -66,6 +67,18 @@ class MockDebridState:
         }
 
 
+
+TORZNAB_RSS = (
+    '<?xml version="1.0"?><rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>'
+    '<item><title>Fixture &amp; Movie 2026</title><link>magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567</link>'
+    '<guid>item-1</guid><size>12345</size><category>2040</category>'
+    '<torznab:attr name="seeders" value="42"/><torznab:attr name="peers" value="48"/>'
+    '<torznab:attr name="infohash" value="0123456789abcdef0123456789abcdef01234567"/></item>'
+    '</channel></rss>'
+).encode()
+
+TORZNAB_KEYS = []
+
 def make_mock_handler(state: MockDebridState, port: int):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -85,6 +98,25 @@ def make_mock_handler(state: MockDebridState, port: int):
         def do_GET(self):
             u = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(u.query)
+            if u.path == '/api/v2/list_movies.json' and qs.get('query_term'):
+                return self._send_json(200, {'status':'ok','data':{'movie_count':1,'movies':[
+                    {'title_long':'Fixture Movie (2021)','torrents':[{'quality':'720p','hash':'a'*40,
+                        'size_bytes':77777,'seeds':17,'peers':2}]}]}})
+            if u.path == '/nyaa/' and qs.get('page') == ['rss']:
+                feed = b'<rss xmlns:nyaa="urn:nyaa"><channel><item><title>Fixture Anime</title><nyaa:infoHash>' + b'b'*40 + b'</nyaa:infoHash><nyaa:seeders>55</nyaa:seeders></item></channel></rss>'
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(feed)))
+                self.end_headers()
+                self.wfile.write(feed)
+                return
+            if u.path.startswith("/torznab"):
+                TORZNAB_KEYS.append(qs.get("apikey", [""])[0])
+                self.send_response(200)
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(TORZNAB_RSS)))
+                self.end_headers()
+                self.wfile.write(TORZNAB_RSS)
+                return
             if u.path == "/user/me":
                 if not self._auth_ok():
                     return self._send_json(401, {"success": False, "detail": "invalid_token"})
@@ -649,6 +681,105 @@ def main():
         assert tmd["state"] == "completed" and tmd["dest_dir"] == mid_dir, tmd
         assert (Path(mid_dir) / "Archive.zip").exists() and not (Path(dl_default) / "Archive.zip").exists()
         print("[PASS] T11: Move to directory (completed atomic SSD move, history update & mid-download retarget) verified")
+
+        # T12: Indexer search via korra-debridd Torznab listener, proxied through webd
+        with conf_file.open("a") as f:
+            f.write("DEBRID_SEARCH_INDEXERS=mz|MockZ|torrent|torznab|http://127.0.0.1:%d/torznab\n" % mock_port)
+        debrid_proc.send_signal(signal.SIGHUP)
+        time.sleep(0.5)
+        st, raw = http_req(web_port, "GET", "/api/debrid/search?q=" + urllib.parse.quote("Fixture Movie"))
+        assert st == 200, (st, raw[:300])
+        xs = raw.decode()
+        assert "<item>" in xs and "Fixture &amp; Movie 2026" in xs, xs[:300]
+        assert "seeders" in xs and "S:" not in xs
+        assert "apikey" not in xs and API_KEY not in xs, "client key leaked into search response"
+        # Unauthenticated UI session must not proxy searches
+        print("[PASS] T12: /api/debrid/search proxy returns Torznab items, keys hidden")
+
+        # T13: indexer settings through the config API: save, key keep-on-blank, validation, no key leak
+        TORZNAB_KEYS.clear()
+        ix_line = f"mz|MockZ|torrent|torznab|http://127.0.0.1:{mock_port}/torznab|secret-indexer-key-1"
+        st2, raw2 = http_req(web_port, "POST", "/api/debrid/config", json.dumps({"search_indexers": ix_line}).encode())
+        assert st2 == 200, (st2, raw2[:300])
+        js2 = json.loads(raw2)
+        assert js2.get("ok") is True, js2
+        srch = js2.get("search") or {}
+        assert any(x.get("id") == "mz" and x.get("has_key") is True for x in srch.get("indexers", [])), srch
+        assert "secret-indexer-key-1" not in raw2.decode()
+
+        st3, raw3 = http_req(web_port, "GET", "/api/debrid/search?q=" + urllib.parse.quote("Fixture Movie"))
+        assert st3 == 200 and b"<item>" in raw3, (st3, raw3[:200])
+        assert TORZNAB_KEYS and TORZNAB_KEYS[-1] == "secret-indexer-key-1", TORZNAB_KEYS
+
+        # blank key + same id keeps the stored key
+        ix_keep = f"mz|MockZ|torrent|torznab|http://127.0.0.1:{mock_port}/torznab|"
+        st4, raw4 = http_req(web_port, "POST", "/api/debrid/config", json.dumps({"search_indexers": ix_keep}).encode())
+        assert st4 == 200 and json.loads(raw4).get("ok") is True, (st4, raw4[:200])
+        TORZNAB_KEYS.clear()
+        st5, raw5 = http_req(web_port, "GET", "/api/debrid/search?q=" + urllib.parse.quote("Fixture Movie"))
+        assert st5 == 200 and b"<item>" in raw5, (st5, raw5[:200])
+        assert TORZNAB_KEYS and TORZNAB_KEYS[-1] == "secret-indexer-key-1", TORZNAB_KEYS
+
+        # https indexer URLs must be accepted (regression: only http:// was)
+        st6b, raw6b = http_req(web_port, "POST", "/api/debrid/config",
+                               json.dumps({"search_indexers": "hz|HttpZ|torrent|torznab|https://example.invalid/api"}).encode())
+        assert st6b == 200 and json.loads(raw6b).get("ok") is True, (st6b, raw6b[:200])
+        st6c, raw6c = http_req(web_port, "POST", "/api/debrid/config",
+                               json.dumps({"search_indexers": ix_line}).encode())
+        assert st6c == 200, (st6c, raw6c[:200])
+
+        # malformed indexer rejected, config untouched
+        st6, raw6 = http_req(web_port, "POST", "/api/debrid/config", json.dumps({"search_indexers": "x|X|torrent|torznab|notaurl"}).encode())
+        assert st6 == 400 and b"invalid_indexer" in raw6, (st6, raw6[:200])
+        print("[PASS] T13: indexer settings saved via API, key kept on blank, keys never exposed")
+        # Probe a single saved or unsaved feed, without updating the config.
+        original = conf_file.read_bytes()
+        def probe(line):
+            code, data = http_req(web_port, 'POST', '/api/debrid/indexer/test',
+                                  json.dumps({'indexer':line}).encode())
+            assert code == 200 and b'secret-indexer-key' not in data, code
+            return json.loads(data)
+        assert probe(ix_keep)['ok'] and TORZNAB_KEYS[-1] == 'secret-indexer-key-1'
+        assert probe(ix_line.replace('key-1','key-2'))['ok'] and TORZNAB_KEYS[-1] == 'secret-indexer-key-2'
+        assert not probe(ix_keep.replace('/torznab','/user/me'))['ok']
+        assert conf_file.read_bytes() == original
+        assert 'port' not in json.loads(raw2)['search']
+        print('[PASS] T14: single-feed probe, draft, saved key, failure, no side effects')
+        local = f'http://127.0.0.1:{mock_port}'
+        direct = [f'y|YTS|torrent|yts|{local}|', f'n|Nyaa|torrent|nyaa|{local}/nyaa|']
+        code, _ = http_req(web_port, 'POST', '/api/debrid/config', json.dumps({'search_indexers':';'.join(direct)}).encode())
+        assert code == 200, code
+        assert all(probe(x)['ok'] for x in direct)
+        code, data = http_req(web_port, 'GET', '/api/debrid/search?q=Fixture')
+        assert code == 200 and b'Fixture Anime' in data and b'Fixture Movie' in data and b'720p' in data
+        assert b'urn:btih:' + b'a'*40 in data and b'urn:btih:' + b'b'*40 in data
+        print('[PASS] T15: direct YTS and Nyaa search without a Prowlarr service')
+        # WebUI filters must narrow the fan-out, not just hide rows on the first page.
+        direct.append(f'z|Feed|usenet|newznab|{local}/torznab|')
+        code, _ = http_req(web_port, 'POST', '/api/debrid/config', json.dumps({'search_indexers':';'.join(direct)}).encode())
+        assert code == 200
+        def filtered(args, expected=200):
+            status, body = http_req(web_port, 'GET', '/api/debrid/search?q=Fixture&' + args)
+            assert status == expected, (args, status)
+            return body
+        before = len(TORZNAB_KEYS)
+        result = filtered('indexer=y&protocol=torrent&cat=2000&minsize=77777&maxsize=77777&minseeds=17&quality=720p')
+        assert result.count(b'<item>') == 1 and b'Fixture Movie' in result
+        assert b'name="indexerId" value="y"' in result and len(TORZNAB_KEYS) == before
+        assert b'Fixture Movie' not in filtered('protocol=torrent&minseeds=18')
+        assert b'<item>' not in filtered('indexer=y&maxsize=77776')
+        assert b'<item>' not in filtered('indexer=y&quality=1080p')
+        assert b'<item>' not in filtered('indexer=y&cat=7000')
+        assert b'<item>' not in filtered('indexer=n&minsize=1')
+        assert len(TORZNAB_KEYS) == before
+        result = filtered('protocol=usenet&cat=2000')
+        assert b'Fixture Movie' not in result and b'Fixture Anime' not in result and b'name="protocol" value="usenet"' in result
+        assert len(TORZNAB_KEYS) == before + 1
+        ordered = filtered('sort=smallest')
+        assert 0 < ordered.find(b'Fixture &amp; Movie') < ordered.find(b'Fixture Movie')
+        for args in ('minsize=100&maxsize=50', 'minseeds=-1', 'protocol=wrong', 'indexer=y%26cat%3D2000'):
+            filtered(args, 400)
+        print('[PASS] T16: source, protocol, category, size, resolution and seed filters')
         print("ALL DEBRID TESTS PASSED")
     finally:
         for p in (webd_proc, debrid_proc):

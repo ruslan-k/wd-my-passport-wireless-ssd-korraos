@@ -473,7 +473,8 @@ def main():
         assert len(lb_hits) == 1 and lb_hits[0]["page"] == 4 and "[boil]" in lb_hits[0]["snippet"].lower(), f"bad fts5: {lb_hits}"
 
         # Punctuation / FTS5-operator injection safety check
-        st, _, raw = req(port, "GET", f"/api/knowledge/lastbook/search?q={urllib.parse.quote('water-filter (test)? OR NOT \"bad')}", headers=auth)
+        query = urllib.parse.quote('water-filter (test)? OR NOT "bad')
+        st, _, raw = req(port, "GET", f"/api/knowledge/lastbook/search?q={query}", headers=auth)
         assert st == 200 and json.loads(raw)["ok"]
 
         st, rh, raw = req(port, "GET", "/api/knowledge/lastbook/file?path=docs/water_guide.pdf",
@@ -539,6 +540,80 @@ def main():
         assert st == 200
         st, _, raw = req(port, "GET", "/api/knowledge/status", headers=auth)
         assert json.loads(raw)["queue_count"] == 0
+
+        # Stand-in for a slow range-capable server; exercise actual webd forks and restarts.
+        from pathlib import Path
+        tool = Path(tmp, 'curl')
+        tool.write_text("""#!/usr/bin/env python3
+import pathlib, sys, time
+assert sys.argv[sys.argv.index('-C') + 1] == '-'
+p = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+with open(p, 'ab') as out:
+    out.write(b'first' if not out.tell() else b'resumed')
+while not pathlib.Path(__file__).with_suffix('.finish').exists(): time.sleep(.04)
+""")
+        tool.chmod(0o700)
+        def restart(crash=False):
+            nonlocal proc, auth
+            assert proc is not None
+            (proc.kill if crash else proc.terminate)()
+            proc.wait(timeout=4)
+            proc = subprocess.Popen(proc.args, env=dict(os.environ, PATH=tmp+':'+os.environ['PATH']),
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            for _ in range(80):
+                try:
+                    st, h, _ = req(port, 'POST', '/api/auth/login', {'username':'admin','password':'korra'})
+                    assert st == 200
+                    auth['Cookie'] = h['set-cookie'].split(';')[0]
+                    return
+                except OSError:
+                    time.sleep(.05)
+            raise AssertionError('webd failed to restart')
+        def action(a):
+            assert req(port, 'POST', '/api/knowledge/queue', {'action':a}, headers=auth)[0] == 200
+        def state():
+            return json.loads(req(port, 'GET', '/api/knowledge/packs', headers=auth)[2])
+        def wait_until(ok):
+            for _ in range(100):
+                if ok(): return
+                time.sleep(.05)
+            raise AssertionError(state()['download'])
+        restart()
+        action('resume')
+        try:
+            for fn in ['one.zim','two.zim']:
+                assert req(port, 'POST', '/api/knowledge/download', {'url':'https://example.org/'+fn,
+                           'target':'zim','filename':fn},headers=auth)[0] == 202
+            part = Path(zim_dir, 'one.zim.part')
+            wait_until(lambda: part.exists() and part.stat().st_size == 5)
+            assert 'one.zim' in Path(qfile).read_text(), 'active transfer missing from durable queue'
+            restart(crash=True)
+            assert state()['download']['filename'] == 'one.zim' and state()['queue_count'] == 1
+            assert part.read_bytes() == b'first'
+            action('pause')
+            restart()
+            assert state()['queue_paused'] and state()['queue_count'] == 2
+            action('resume')
+            wait_until(lambda: part.stat().st_size > 5)
+            restart()
+            assert not state()['queue_paused'] and state()['download']['filename'] == 'one.zim'
+            tool.with_suffix('.finish').touch()
+            wait_until(lambda: Path(zim_dir,'two.zim').exists())
+            assert Path(zim_dir,'one.zim').read_bytes() == b'firstresumed'
+            assert not state()['queue_count']
+            print('  [PASS] Knowledge: durable active, crash, pause, resume, restart, FIFO')
+        finally:
+            tool.with_suffix('.finish').touch()
+
+        # Cold start: no old worker or /run marker. Pick up a partial, then the next row.
+        Path(zim_dir,'cold.zim.part').write_bytes(b'prefix')
+        Path(qfile).write_text('0000000000000001\tcustom\tzim\tcold.zim\t0\thttps://example.org/cold.zim\n')
+        restart()
+        wait_until(lambda: Path(zim_dir,'cold.zim').exists())
+        assert Path(zim_dir,'cold.zim').read_bytes() == b'prefixresumed'
+        wait_until(lambda: state()['download']['state'] == 'done')
+        assert not Path(qfile).read_text()
+        print('  [PASS] Cold start resumes a legacy partial without a /run marker')
 
         # Delete ZIM cleanly
         st, _, raw = req(port, "POST", "/api/knowledge/delete", {"kind": "zim", "id": zid}, headers=auth)

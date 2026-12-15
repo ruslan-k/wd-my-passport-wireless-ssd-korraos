@@ -115,6 +115,19 @@
       debrid_add_title: 'Add Download', debrid_service: 'Debrid Service',
       debrid_dest_dir: 'Download Folder', debrid_magnet_lbl: 'Link (Magnet, File Hoster, Direct URL, NZB)',
       debrid_file_lbl: 'Or Attach File (.torrent / .nzb)', btn_debrid_add: 'Download via Debrid',
+      sf_all: 'All', sf_protocol: 'Protocol', sf_indexer: 'Indexer',
+      sf_category: 'Category', sf_quality: 'Resolution in title', sf_minsize: 'Min size, GiB',
+      sf_maxsize: 'Max size, GiB', sf_seeds: 'Min seeders', sf_sort: 'Sort by',
+      sf_reset: 'Reset filters', sf_movie: 'Movies', sf_tv: 'TV series',
+      sf_audio: 'Audio', sf_book: 'Books', sf_default: 'Default',
+      sf_small: 'Smallest first', sf_large: 'Largest first', sf_most: 'Most seeders',
+      sf_title: 'Title A–Z', sf_name: 'Name or type', sf_connection: 'Connection',
+      sf_direct: 'Direct', sf_noix: 'No matching indexers',
+      debrid_search_title: 'Search Indexers', debrid_search_lbl: 'Query (movies, TV, music, books)', btn_debrid_search: 'Search',
+      debrid_ix_hdr: 'Search indexers', debrid_pick_add: '+ Add', btn_debrid_ix_add: '+ Add indexer', ix_test: 'Test',
+      debrid_ix_name: 'Name', debrid_ix_url: 'API URL', debrid_ix_key: 'API Key',
+      debrid_search_none: 'No results (or no indexers configured: DEBRID_SEARCH_INDEXERS in debrid.conf).',
+      btn_debrid_search_dl: 'Download via Debrid',
       debrid_queue_title: 'Debrid Downloads', debrid_col_svc: 'Service',
       debrid_cfg_title: 'Debrid Providers & Download Paths',
       debrid_cfg_hint: 'API keys are stored with 0600 permissions in /config/korraos/debrid/ and excluded from backups. Partial files stream to .incomplete and move atomically upon completion.',
@@ -274,6 +287,19 @@
       debrid_add_title: 'Добавить загрузку', debrid_service: 'Сервис Debrid',
       debrid_dest_dir: 'Папка сохранения', debrid_magnet_lbl: 'Ссылка (Magnet, файлообменник, прямая ссылка, NZB)',
       debrid_file_lbl: 'Или прикрепите файл (.torrent / .nzb)', btn_debrid_add: 'Скачать через Debrid',
+      sf_all: 'Все', sf_protocol: 'Протокол', sf_indexer: 'Индексер',
+      sf_category: 'Категория', sf_quality: 'Разрешение в названии', sf_minsize: 'Размер от, ГиБ',
+      sf_maxsize: 'Размер до, ГиБ', sf_seeds: 'Мин. сидов', sf_sort: 'Сортировка',
+      sf_reset: 'Сбросить фильтры', sf_movie: 'Фильмы', sf_tv: 'Сериалы',
+      sf_audio: 'Аудио', sf_book: 'Книги', sf_default: 'По умолчанию',
+      sf_small: 'Сначала маленькие', sf_large: 'Сначала большие', sf_most: 'Больше сидов',
+      sf_title: 'По названию', sf_name: 'Название или тип', sf_connection: 'Подключение',
+      sf_direct: 'Напрямую', sf_noix: 'Нет подходящих индексеров',
+      debrid_search_title: 'Поиск по индексаторам', debrid_search_lbl: 'Запрос (фильмы, сериалы, музыка, книги)', btn_debrid_search: 'Искать',
+      debrid_ix_hdr: 'Индексеры поиска', debrid_pick_add: '+ Добавить', btn_debrid_ix_add: '+ Добавить индексер', ix_test: 'Проверить',
+      debrid_ix_name: 'Название', debrid_ix_url: 'Адрес API', debrid_ix_key: 'API-ключ',
+      debrid_search_none: 'Ничего не найдено (или индексаторы не заданы: DEBRID_SEARCH_INDEXERS в debrid.conf).',
+      btn_debrid_search_dl: 'Скачать через Debrid',
       debrid_queue_title: 'Загрузки Debrid', debrid_col_svc: 'Сервис',
       debrid_cfg_title: 'Сервисы Debrid и папки загрузок',
       debrid_cfg_hint: 'API-ключи хранятся с правами 0600 в /config/korraos/debrid/ и не попадают в бэкапы. Незавершённые файлы скачиваются в .incomplete и переносятся после завершения.',
@@ -4217,30 +4243,35 @@
 
   $('debrid-add-dest').addEventListener('input', () => { debridDestTouched = true; });
 
+  const removedProviders = new Set();
+  function updateProviderChoices() {
+    const select = $('debrid-active');
+    const active = select.value;
+    const rows = debridLastProvs.filter(p => $(`debrid-key-${p.id}`));
+    select.replaceChildren(...rows.map(p => new Option(p.name, p.id)));
+    if (rows.some(p => p.id === active)) select.value = active;
+    select.disabled = !rows.length;
+  }
+
   function renderDebridProviders(st, rebuildInputs) {
-    const provs = st.providers || [];
-    debridLastProvs = provs;
-    const activeId = st.active || 'torbox';
+    debridLastProvs = st.providers || [];
+    const saved = debridLastProvs.filter(p => p.has_key);
+    const select = $('debrid-add-prov');
+    const current = select.value;
+    select.replaceChildren(...saved.map(p => new Option(p.name + (p.nzb ? ' · NZB' : ''), p.id)));
+    select.disabled = !saved.length;
+    if (saved.some(p => p.id === current)) select.value = current;
+    else if (saved.some(p => p.id === st.active)) select.value = st.active;
+    if (!rebuildInputs) return;
+    removedProviders.clear();
+    $('debrid-prov-list').replaceChildren();
+    saved.forEach(addDebridProvider);
+    updateProviderChoices();
+    if (saved.some(p => p.id === st.active)) $('debrid-active').value = st.active;
+  }
 
-    const curAddVal = $('debrid-add-prov').value;
-    $('debrid-add-prov').textContent = '';
-    $('debrid-active').textContent = '';
-    provs.forEach((p) => {
-      const label = `${p.name}${p.has_key ? ' ✓' : ''}${p.nzb ? ' [Torrent/Magnet/NZB]' : ' [Torrent/Magnet]'}`;
-      const o1 = document.createElement('option');
-      o1.value = p.id; o1.textContent = label;
-      $('debrid-add-prov').appendChild(o1);
-      const o2 = document.createElement('option');
-      o2.value = p.id; o2.textContent = label;
-      $('debrid-active').appendChild(o2);
-    });
-    $('debrid-add-prov').value = curAddVal && provs.some((p) => p.id === curAddVal) ? curAddVal : activeId;
-    $('debrid-active').value = activeId;
-
-    if (!rebuildInputs && $('debrid-prov-list').children.length === provs.length) return;
-    const wrap = $('debrid-prov-list');
-    wrap.textContent = '';
-    provs.forEach((p) => {
+  function addDebridProvider(p) {
+      removedProviders.delete(p.id);
       const row = document.createElement('div');
       row.className = 'debrid-prov-row';
 
@@ -4269,7 +4300,8 @@
       const inp = document.createElement('input');
       inp.type = 'password';
       inp.id = `debrid-key-${p.id}`;
-      inp.autocomplete = 'off';
+      inp.autocomplete = 'new-password';
+      inp.required = !p.has_key;
       inp.placeholder = p.has_key
         ? tr('API Key (saved — leave blank to keep)', 'API-ключ (сохранён — оставьте пустым)')
         : tr(`Enter ${p.name} API Key / Token`, `Введите API-ключ / токен ${p.name}`);
@@ -4279,6 +4311,10 @@
       btnTest.className = 'btn sm';
       btnTest.textContent = tr('Test', 'Проверить');
       btnTest.onclick = async () => {
+        if (!p.has_key || inp.value) {
+          vmsg.textContent = tr('Save the new key first.', 'Сначала сохраните новый ключ.');
+          return;
+        }
         vmsg.className = 'muted';
         vmsg.textContent = tr('Checking...', 'Проверка...');
         const r = await api('/api/debrid/verify', { method: 'POST', body: JSON.stringify({ provider: p.id }) });
@@ -4291,10 +4327,13 @@
         }
       };
 
-      ctrl.append(inp, btnTest);
+      ctrl.append(inp, btnTest, removeButton(p.name, () => {
+        if (p.has_key) removedProviders.add(p.id);
+        row.remove();
+        updateProviderChoices();
+      }));
       row.append(head, ctrl);
-      wrap.appendChild(row);
-    });
+      $('debrid-prov-list').appendChild(row);
   }
 
   async function refreshDebridStatus(rebuildInputs) {
@@ -4316,6 +4355,171 @@
     }
 
     renderDebridProviders(st, !!rebuildInputs);
+    if (rebuildInputs) {
+      searchSources = st.search?.indexers || [];
+      updateSearchSources();
+      renderDebridIndexers(st);
+    }
+  }
+
+  // Offline presets contain only public endpoints, never accounts or Prowlarr IDs.
+  const ixCatalog = [
+    ['The Pirate Bay · Apibay', 'apibay', 'https://apibay.org'],
+    ['Nyaa.si', 'nyaa', 'https://nyaa.si'],
+    ['YTS', 'yts', 'https://yts.bz'],
+    ['AnimeTosho', 'torznab', 'https://feed.animetosho.org/api'],
+    ['Anthelion', 'torznab', 'https://anthelion.me/api.php'],
+    ['Torrent Network', 'torznab', 'https://tntracker.org/api/torznab/api'],
+    ['Generic Torznab', 'torznab', ''], ['Generic Newznab', 'newznab', ''],
+    ...[
+      ['abNZB', 'abnzb.com'], ['altHUB', 'api.althub.co.za'], ['AnimeTosho (Usenet)', 'feed.animetosho.org'],
+      ['DOGnzb', 'api.dognzb.cr'], ['DrunkenSlug', 'drunkenslug.com'], ['GingaDADDY', 'www.gingadaddy.com'],
+      ['Miatrix', 'miatrix.com'], ['Newz69', 'newz69.keagaming.com'], ['NinjaCentral', 'ninjacentral.co.za'],
+      ['Nzb.life', 'api.nzb.life'], ['NZBCat', 'nzb.cat'], ['NZBFinder', 'nzbfinder.ws'],
+      ['NZBGeek', 'api.nzbgeek.info'], ['NZBNest', 'nzbnest.com'], ['NZBNDX', 'www.nzbndx.com'],
+      ['NZBNoob', 'nzbnoob.com'], ['NzbPlanet', 'api.nzbplanet.net'], ['NZBStars', 'nzbstars.com'],
+      ['Tabula Rasa', 'www.tabula-rasa.pw/api/v1'], ['Treasure Map', 'treasure-maps.com'],
+      ['UsenetCrawler', 'www.usenet-crawler.com']
+    ].map(([name, host]) => [name, 'newznab', `https://${host}/api`])
+  ].map(([name, type, url]) => ({name, type, url, protocol: type === 'newznab' ? 'usenet' : 'torrent'}));
+  const picker = $('debrid-picker');
+  const editor = $('ix-editor');
+  let debridIndexers = null;
+  function removeButton(name, onRemove) {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'btn sm ix-x'; b.textContent = '×';
+    b.title = tr('Remove ', 'Убрать ') + name;
+    b.setAttribute('aria-label', b.title);
+    b.onclick = () => { if (confirm(b.title + '?')) onRemove(); };
+    return b;
+  }
+  function ixKind(ix) {
+    return ix.type === 'newznab' ? 'Usenet · Newznab' : ix.type === 'torznab' ? 'Torrent · Torznab' : 'Torrent · ' + ix.type.toUpperCase();
+  }
+  function pickDebrid(services) {
+    $('debrid-picker-title').textContent = services ? tr('Add service','Добавить сервис') : tr('Add indexer','Добавить индексер');
+    editor.classList.add('hidden');
+    $('debrid-choices').classList.remove('hidden');
+    const filter = $('debrid-filter'), options = $('debrid-options');
+    filter.value = '';
+    filter.placeholder = tr('Filter by name or type…','Название или тип…');
+    filter.oninput = () => {
+      options.replaceChildren();
+      for (const p of services ? debridLastProvs : ixCatalog) {
+        const info = services ? (p.nzb ? 'Torrent · NZB' : 'Torrent') : ixKind(p);
+        if (!`${p.name} ${info}`.toLowerCase().includes(filter.value.trim().toLowerCase())) continue;
+        const b = document.createElement('button');
+        b.className = 'btn pick'; b.type = 'button'; b.textContent = p.name;
+        b.disabled = services && !!$(`debrid-key-${p.id}`);
+        const tag = document.createElement('small'); tag.textContent = (b.disabled ? '✓ ' : '') + info;
+        b.append(tag);
+        b.onclick = () => {
+          if (!services) { editIndexer(p, true); return; }
+          picker.close(); addDebridProvider(p); updateProviderChoices(); $(`debrid-key-${p.id}`).focus();
+        };
+        options.append(b);
+      }
+      if (!options.children.length) options.textContent = tr('No matches','Ничего не найдено');
+    };
+    filter.oninput(); picker.showModal(); filter.focus();
+  }
+  $('btn-debrid-prov-add').onclick = () => pickDebrid(true);
+  $('btn-debrid-ix-add').onclick = () => pickDebrid(false);
+  $('ix-close').onclick = () => picker.close();
+  picker.onclose = () => { editor.reset(); editor.onsubmit = null; $('ix-test').onclick = null; };
+  function ixLine(ix) { return [ix.id, ix.name, ix.protocol, ix.type, ix.url, ix.key || ''].join('|'); }
+  async function probeIndexer(ix, btn, feedback) {
+    btn.disabled = true;
+    feedback.className = 'ix-result muted'; feedback.textContent = tr('Testing…','Проверка…');
+    try {
+      const r = await api('/api/debrid/indexer/test', {method:'POST', body:JSON.stringify({indexer:ixLine(ix)})});
+      feedback.className = 'ix-result ' + (r.ok ? 'ok-txt' : 'err-txt');
+      feedback.textContent = r.ok ? '✓ OK' : r.error === 'http_error' ? `HTTP ${r.status}` : (r.error || tr('Failed','Ошибка'));
+    } catch (_) {
+      feedback.textContent = tr('No response','Нет ответа');
+    } finally { btn.disabled = false; }
+  }
+  function editIndexer(ix, adding) {
+    const name = $('ix-name'), url = $('ix-url'), key = $('ix-key'), feedback = $('ix-feedback');
+    $('debrid-choices').classList.add('hidden'); editor.classList.remove('hidden');
+    $('debrid-picker-title').textContent = ixKind(ix);
+    name.value = ix.name; url.value = ix.url; key.value = ix.key || '';
+    key.closest('label').classList.toggle('hidden', !['newznab','torznab'].includes(ix.type));
+    key.placeholder = ix.has_key ? tr('Leave blank to keep the key','Пустое поле сохранит ключ') : '';
+    $('ix-apply').textContent = adding ? tr('Add','Добавить') : tr('Apply','Применить');
+    feedback.textContent = '';
+    editor.oninput = () => { feedback.textContent = ''; };
+    const draft = () => {
+      if (!editor.reportValidity()) return null;
+      const row = {...ix, name:name.value.trim(), url:url.value.trim(), key:key.value.trim()};
+      if (!row.name || new TextEncoder().encode(row.name).length > 95 || !/^https?:\/\/[^\s@?#]+$/.test(row.url) ||
+          /[|;=\x00-\x1f]/.test(row.name+row.url+row.key) || /\s/.test(row.key)) {
+        feedback.textContent = tr('Check name, HTTP(S) URL and key.','Проверьте название, HTTP(S) URL и ключ.'); return null;
+      }
+      if (ix.has_key && row.url !== ix.url && !row.key) {
+        feedback.textContent = tr('Enter a key for the new URL.','Для нового адреса введите ключ заново.'); return null;
+      }
+      if (adding) {
+        const slug = row.name.toLowerCase().replace(/[^a-z0-9]+/g,'-').slice(0,32) || row.type;
+        row.id = slug;
+        for (let i=2; debridIndexers.some(x => x.id.toLowerCase() === row.id); i++) row.id = `${slug}-${i}`;
+      }
+      return row;
+    };
+    $('ix-test').onclick = ev => { const row = draft(); if (row) probeIndexer(row, ev.currentTarget, feedback); };
+    editor.onsubmit = ev => {
+      ev.preventDefault();
+      const row = draft(); if (!row) return;
+      if (adding) debridIndexers.unshift(row);
+      else debridIndexers[debridIndexers.indexOf(ix)] = row;
+      picker.close(); renderDebridIndexers();
+      if (adding) $('ix-reset').click();
+      msg('debrid-cfg-msg', tr('Save & Apply to persist changes.', 'Нажмите «Сохранить и применить».'), 'muted');
+    };
+    if (!picker.open) picker.showModal(); name.focus();
+  }
+  // Filter visibility only: saving must always include every configured indexer.
+  function filterIndexers() {
+    const q = $('ix-find').value.trim().toLowerCase();
+    const proto = $('ix-protocol').value, via = $('ix-connection').value;
+    const rows = $('debrid-ix-list').children;
+    let count = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const ix = debridIndexers[i];
+      const match = (!proto || ix.protocol === proto) && (!via || via === (/^prl\d+$/.test(ix.id) ? 'prl' : 'direct')) &&
+        `${ix.name} ${ix.id} ${ixKind(ix)}`.toLowerCase().includes(q);
+      rows[i].classList.toggle('hidden', !match);
+      if (match) count++;
+    }
+    $('ix-count').textContent = count === rows.length ? count : `${count} / ${rows.length}`;
+    $('ix-none').classList.toggle('hidden', !!count || !rows.length);
+    $('debrid-ix-list').scrollTop = 0;
+  }
+  $('ix-filters').oninput = filterIndexers;
+  $('ix-find').onkeydown = ev => { if (ev.key === 'Enter') ev.preventDefault(); };
+  $('ix-reset').onclick = () => {
+    $('ix-find').value = $('ix-protocol').value = $('ix-connection').value = '';
+    filterIndexers();
+  };
+  function renderDebridIndexers(st) {
+    if (st) debridIndexers = st.search?.indexers ?? null;
+    $('btn-debrid-ix-add').disabled = !debridIndexers || debridIndexers.length >= 96;
+    const wrap = $('debrid-ix-list'); wrap.replaceChildren();
+    for (const ix of debridIndexers || []) {
+      const row = document.createElement('div'); row.className = 'ix-row';
+      const edit = document.createElement('button'); edit.type = 'button'; edit.className = 'ix-edit';
+      const name = document.createElement('strong'), desc = document.createElement('small');
+      name.textContent = ix.name;
+      desc.textContent = ixKind(ix) + (/^prl\d+$/.test(ix.id) ? ' · Prowlarr' : '') + (ix.has_key || ix.key ? ' · 🔑' : '');
+      edit.title = tr('Edit ', 'Изменить ') + ix.name; edit.append(name, desc); edit.onclick = () => editIndexer(ix,false);
+      const result = document.createElement('span'); result.className = 'ix-result'; result.setAttribute('role','status');
+      const test = document.createElement('button'); test.className = 'btn sm ix-test'; test.type = 'button';
+      test.textContent = tr('Test','Проверить'); test.onclick = () => probeIndexer(ix,test,result);
+      const rm = removeButton(ix.name, () => { debridIndexers.splice(debridIndexers.indexOf(ix),1); renderDebridIndexers(); });
+      rm.classList.add('ix-remove');
+      row.append(edit, result, test, rm); wrap.append(row);
+    }
+    filterIndexers();
   }
 
   function fmtEta(remBytes, speedBps) {
@@ -4646,6 +4850,10 @@
 
   async function submitDebridAdd(force) {
     const prov = $('debrid-add-prov').value;
+    if (!prov) {
+      $('debrid-add-msg').textContent = tr('Add a service in Settings first.', 'Сначала добавьте сервис в настройках.');
+      return;
+    }
     const dest = $('debrid-add-dest').value.trim().replace(/\/+$/, '') || debridDefaultDir;
     const src = $('debrid-add-src').value.trim();
     const file = $('debrid-add-file').files[0];
@@ -4712,6 +4920,133 @@
     await submitDebridAdd(false);
   };
 
+  // Search the saved sources, never unsaved edits in the settings dialog.
+  let searchSources = [];
+  const searchSource = $('sf-indexer'), searchProtocol = $('sf-protocol');
+  function updateSeedInput() {
+    const ix = searchSources.find(x => x.id === searchSource.value);
+    $('sf-seeds').disabled = (ix?.protocol || searchProtocol.value) === 'usenet';
+  }
+  function updateSearchSources() {
+    const previous = searchSource.value;
+    const options = searchSources.filter(ix => !searchProtocol.value || ix.protocol === searchProtocol.value)
+      .sort((a,b) => a.name.localeCompare(b.name));
+    searchSource.replaceChildren(searchSource.options[0], ...options.map(ix => new Option(ix.name, ix.id)));
+    searchSource.value = options.some(ix => ix.id === previous) ? previous : '';
+    updateSeedInput();
+  }
+  searchProtocol.onchange = updateSearchSources;
+  searchSource.onchange = updateSeedInput;
+  $('sf-reset').onclick = () => {
+    $('sf-fields').querySelectorAll('input, select').forEach(el => { el.value = ''; });
+    updateSearchSources();
+    $('sf-fields').dispatchEvent(new Event('input'));
+  };
+  $('sf-fields').oninput = () => {
+    const min = $('sf-minsize'), max = $('sf-maxsize');
+    max.setCustomValidity(max.value && +min.value > +max.value ?
+      tr('Maximum is below minimum.', 'Верхняя граница меньше нижней.') : '');
+    if ($('debrid-search-results').childElementCount) {
+      $('debrid-search-results').replaceChildren();
+      msg('debrid-search-msg', tr('Filters changed. Search again.', 'Фильтры изменены. Запустите поиск ещё раз.'));
+    }
+  };
+  function searchParams(q) {
+    const params = new URLSearchParams({q});
+    for (const name of ['indexer','protocol','cat','quality','sort','minsize','maxsize','seeds']) {
+      const field = $('sf-' + name);
+      if (!field.value || field.disabled) continue;
+      const value = name.endsWith('size') ? Math.round(+field.value * 1024 ** 3) : name === 'seeds' ? +field.value : field.value;
+      params.set(name === 'seeds' ? 'minseeds' : name, value);
+    }
+    return params.toString();
+  }
+  function debridSearchRow(item) {
+    const link = item.querySelector('link') ? item.querySelector('link').textContent : '';
+    const title = item.querySelector('title') ? item.querySelector('title').textContent : '';
+    const size = item.querySelector('size') ? +item.querySelector('size').textContent : 0;
+    const attrs = Array.from(item.getElementsByTagNameNS('*', 'attr'));
+    const aget = (n) => { const a = attrs.find((x) => x.getAttribute('name') === n); return a ? a.getAttribute('value') : ''; };
+    const seeders = aget('seeders');
+    const idx = aget('indexer');
+    const row = document.createElement('div');
+    row.className = 'debrid-search-item';
+    row.style.cssText = 'display:flex;align-items:center;gap:10px;padding:8px 0;border-bottom:1px solid var(--border,#333)';
+    const meta = [];
+    if (idx) meta.push(idx);
+    const usenet = aget('protocol') === 'usenet';
+    meta.push(usenet ? 'Usenet' : 'Torrent');
+    if (!usenet && seeders && +seeders >= 0) meta.push(`S:${seeders}`);
+    if (size > 0) meta.push(fmtBytes(size));
+    row.innerHTML = `<div style="flex:1;min-width:0"><div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></div><div class="muted" style="font-size:12px"></div></div>`;
+    row.firstChild.firstChild.textContent = title;
+    row.firstChild.firstChild.title = title;
+    row.firstChild.lastChild.textContent = meta.join(' · ');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn sm primary';
+    btn.textContent = tr('Download via Debrid', 'Скачать через Debrid');
+    btn.disabled = !link;
+    btn.onclick = () => {
+      $('debrid-add-src').value = link;
+      submitDebridAdd(false);
+      msg('debrid-search-msg', `${tr('Queued', 'В очереди')}: ${title}`, 'ok-txt');
+    };
+    row.appendChild(btn);
+    return row;
+  }
+  function msg(id, text, cls) {
+    const el = $(id);
+    el.className = cls || 'muted';
+    el.textContent = text;
+  }
+
+
+  $('debrid-search-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const q = $('debrid-search-q').value.trim();
+    if (!q) return;
+    const out = $('debrid-search-results');
+    out.textContent = '';
+    msg('debrid-search-msg', tr('Searching...', 'Поиск...'));
+    const submit = ev.currentTarget.querySelector('[type=submit]');
+    if (submit.disabled) return;
+    const params = searchParams(q);
+    submit.disabled = true;
+    let xml = null;
+    try {
+      const r = await fetch(`/api/debrid/search?${params}`);
+      if (r.status === 401) { showLogin(); return; }
+      xml = await r.text();
+    } catch (_) {
+      msg('debrid-search-msg', tr('Network error', 'Ошибка сети'), 'err-txt');
+      return;
+    } finally { submit.disabled = false; }
+    if (params !== searchParams($('debrid-search-q').value.trim())) {
+      msg('debrid-search-msg', tr('Search changed. Search again.', 'Условия изменены. Запустите поиск ещё раз.'));
+      return;
+    }
+    if (xml[0] !== '<') {
+      let err = 'search_failed';
+      try { err = (JSON.parse(xml).error) || err; } catch (_) {}
+      msg('debrid-search-msg', `${tr('Error', 'Ошибка')}: ${err}`, 'err-txt');
+      return;
+    }
+    const doc = new DOMParser().parseFromString(xml, 'application/xml');
+    const error = doc.querySelector('error, parsererror');
+    if (error) {
+      msg('debrid-search-msg', error.getAttribute('description') || tr('Invalid response', 'Неверный ответ'), 'err-txt');
+      return;
+    }
+    const items = Array.from(doc.querySelectorAll('item'));
+    if (!items.length) {
+      msg('debrid-search-msg', tr('No matches. Try different filters.', 'Нет совпадений. Попробуйте изменить фильтры.'));
+      return;
+    }
+    msg('debrid-search-msg', `${items.length} ${tr('results', 'результатов')}`);
+    items.slice(0, 100).forEach((it) => out.appendChild(debridSearchRow(it)));
+  };
+
   $('debrid-cfg-form').onsubmit = async (ev) => {
     ev.preventDefault();
     const payload = {
@@ -4724,6 +5059,8 @@
       const el = $(`debrid-key-${p.id}`);
       if (el && el.value.trim()) payload[`key_${p.id}`] = el.value.trim();
     });
+    removedProviders.forEach(id => { payload[`clear_${id}`] = 1; });
+    if (debridIndexers !== null) payload.search_indexers = debridIndexers.map(ixLine).join(';');
     const r = await api('/api/debrid/config', { method: 'POST', body: JSON.stringify(payload) });
     const msg = $('debrid-cfg-msg');
     if (r && r.ok) {
@@ -9187,11 +9524,11 @@
         btn.textContent = `${tr('In Queue', 'В очереди')} #${p.queue_pos} ✕`;
         const qItem = knLastQueue.find((x) => x.filename === p.filename && x.target === p.target);
         btn.onclick = () => { if (qItem) knowledgeQueueAction({ action: 'remove', qid: qItem.qid }); };
-      } else {
+      } else if (!p.installed || !busy) {
         btn.className = p.installed ? 'btn ghost sm' : 'btn primary sm';
-        btn.textContent = busy
-          ? tr('+ Add to Queue', '+ В очередь')
-          : (p.installed ? tr('Re-download', 'Перекачать') : (p.partial_bytes > 0 ? tr('Resume Download', 'Докачать') : tr('Download to SSD', 'Скачать на SSD')));
+        btn.textContent = p.installed ? tr('Re-download', 'Перекачать')
+          : busy ? tr('+ Add to Queue', '+ В очередь')
+          : p.partial_bytes > 0 ? tr('Resume Download', 'Докачать') : tr('Download to SSD', 'Скачать на SSD');
         btn.onclick = () => startKnowledgePackDownload(p.id);
       }
       const fn = document.createElement('span');
@@ -9199,7 +9536,8 @@
       fn.style.cssText = 'font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:150px';
       fn.textContent = p.filename;
       fn.title = p.filename;
-      acts.append(btn, fn);
+      if (btn.textContent) acts.append(btn);
+      acts.append(fn);
       card.append(top, meta, acts);
       grid.appendChild(card);
     });

@@ -9,7 +9,7 @@ endif
 
 all: korra-debridd
 
-korra-debridd: korra-debridd.c debrid_http.c debrid_http.h
+korra-debridd: korra-debridd.c debrid_http.c search.inc korra_search.h debrid_http.h
 	$(CC) $(CFLAGS) $(TLS_CFLAGS) -o $@ korra-debridd.c debrid_http.c $(LDFLAGS) $(TLS_LDFLAGS)
 
 clean:

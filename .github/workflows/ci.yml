@@ -42,6 +42,7 @@ jobs:
           python3 tests/test_korra_abs.py
           python3 tests/test_korra_music.py
           python3 tests/test_korra_debridd.py
+          python3 tests/test_korra_search.py
           python3 tests/test_korra_knowledge.py
           make -C src/korra-webd clean
           make -C src/korra-debridd clean
@@ -89,6 +90,7 @@ jobs:
           python3 tests/test_korra_abs.py
           python3 tests/test_korra_music.py
           python3 tests/test_korra_debridd.py
+          python3 tests/test_korra_search.py
           python3 tests/test_korra_knowledge.py
           make -C src/korra-webd clean
           make -C src/korra-debridd clean

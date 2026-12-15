@@ -12,6 +12,7 @@
 
 #define _GNU_SOURCE
 #include "debrid_http.h"
+#include "korra_search.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -42,6 +43,9 @@
 #define MAX_CLOUD_FILES 1024
 #define MAX_LOG_LINES   128
 #define MAX_RETRIES     3
+
+
+#include "search.inc"
 
 typedef enum {
     PROV_TORBOX = 0,
@@ -163,6 +167,7 @@ typedef struct {
 
 static volatile sig_atomic_t g_stop = 0;
 static volatile sig_atomic_t g_reload = 0;
+static search_ctx_t *g_search;
 static pthread_mutex_t       g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t        g_cloud_cv = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t        g_dl_cv = PTHREAD_COND_INITIALIZER;
@@ -180,7 +185,7 @@ static void on_sig(int s) {
     else g_stop = 1;
 }
 
-static void dlog(const char *fmt, ...) {
+void dlog(const char *fmt, ...) {
     char buf[240];
     va_list ap;
     va_start(ap, fmt);
@@ -2841,6 +2846,10 @@ static void handle_cmd(int cfd, char *cmd) {
         }
         pthread_mutex_unlock(&g_mu);
         sb_add(&out, &olen, &ocap, "{\"ok\":true}\n");
+    } else if (strncmp(cmd, "search-auth ", 9) == 0) {
+        /* Called only by korra-webd after authenticating the UI session; key never crosses the privileged API boundary. */
+        bool ok = g_search && search_authorize(g_search, cmd + 9, 0);
+        sb_add(&out, &olen, &ocap, ok ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"search_disabled\"}\n");
     } else if (strcmp(cmd, "logs") == 0) {
         pthread_mutex_lock(&g_mu);
         sb_add(&out, &olen, &ocap, "{\"ok\":true,\"lines\":[");
@@ -2860,6 +2869,7 @@ static void handle_cmd(int cfd, char *cmd) {
         sb_add(&out, &olen, &ocap, "{\"ok\":true}\n");
     } else if (strcmp(cmd, "reload") == 0) {
         cfg_load();
+        if (g_search) search_reload(g_search);
         pthread_mutex_lock(&g_mu);
         pthread_cond_broadcast(&g_cloud_cv);
         pthread_cond_broadcast(&g_dl_cv);
@@ -2985,6 +2995,7 @@ int main(int argc, char **argv) {
 
     /* Lazy GnuTLS CA bundle init inside conn_open() saves ~2-3 MiB RSS when Debrid is unused */
     cfg_load();
+    g_search = search_create(g_cfg.cfg_path);
 
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -3006,6 +3017,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     pthread_attr_destroy(&attr);
+    if (!g_search || search_start(g_search) != 0) dlog("search_start failed: %s", g_search ? strerror(errno) : "alloc");
 
     dlog("Started korra-debridd (active=%s, dir=%s)", g_cfg.active_prov, g_cfg.download_dir);
 
@@ -3013,6 +3025,7 @@ int main(int argc, char **argv) {
         if (g_reload) {
             g_reload = 0;
             cfg_load();
+            if (g_search) search_reload(g_search);
             pthread_mutex_lock(&g_mu);
             pthread_cond_broadcast(&g_cloud_cv);
             pthread_cond_broadcast(&g_dl_cv);
@@ -3046,6 +3059,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < MAX_TASKS; i++) task_free_files(&g_tasks[i]);
     close(g_ctrl_fd);
     unlink(g_cfg.sock_path);
+    search_stop(g_search); search_destroy(g_search); g_search = NULL;
     dhttp_global_cleanup();
     return 0;
 }
