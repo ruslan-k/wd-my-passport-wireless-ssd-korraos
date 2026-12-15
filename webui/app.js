@@ -43,6 +43,7 @@
       kn_pin: 'Pin', kn_saved_pins: 'Saved Pins', kn_lb_title: 'Lastbook Survival Library (SQLite FTS5)', kn_search: 'Search',
       kn_cat_all: 'All Packs', kn_cat_maps: 'World Maps', kn_cat_zim: 'Wikipedia & ZIM', kn_cat_lastbook: 'Lastbook',
       kn_custom_dl_title: 'Custom HTTPS Pack Download (.zim / .pmtiles / .zip)', kn_c_target: 'Category', kn_c_fname: 'Filename',
+      kn_q_resume: 'Resume Queue', kn_q_clear: 'Clear Queue',
       ab_nothing: 'Select an audiobook folder to play', ab_repeat_one: 'Repeat track', ab_btn_back: '← All Audiobooks', ab_btn_play: '▶ Play', ab_btn_resume: '▶ Resume', ab_btn_restart: '↺ From Start', ab_col_track: 'Track / Chapter',
       sys_tab_general: 'Power & Time', sys_tab_memory: 'Memory & ZRAM', sys_tab_services: 'SSH, SMB & WebDAV', sys_tab_security: 'Security & TLS', sys_tab_ota: 'Backup & OTA', sys_tab_logs: 'Logs',
       sys_logs_title: 'System & Kernel Logs', sys_logs_noise: 'Hide DVFS/I2C noise', sys_logs_auto: 'Auto (5s)', sys_logs_dl: 'Download',
@@ -200,6 +201,7 @@
       kn_pin: 'Метка', kn_saved_pins: 'Сохранённые метки', kn_lb_title: 'Библиотека выживания Lastbook (SQLite FTS5)', kn_search: 'Поиск',
       kn_cat_all: 'Все паки', kn_cat_maps: 'Карты мира', kn_cat_zim: 'Википедия и ZIM', kn_cat_lastbook: 'Lastbook',
       kn_custom_dl_title: 'Загрузка своего пака по HTTPS (.zim / .pmtiles / .zip)', kn_c_target: 'Категория', kn_c_fname: 'Имя файла',
+      kn_q_resume: 'Продолжить очередь', kn_q_clear: 'Очистить очередь',
       ab_nothing: 'Выберите папку аудиокниги для воспроизведения', ab_repeat_one: 'Повтор трека', ab_btn_back: '← Все аудиокниги', ab_btn_play: '▶ Слушать', ab_btn_resume: '▶ Продолжить', ab_btn_restart: '↺ Сначала', ab_col_track: 'Трек / Глава',
       sys_tab_general: 'Питание и время', sys_tab_memory: 'Память и ZRAM', sys_tab_services: 'SSH, SMB и WebDAV', sys_tab_security: 'Безопасность и TLS', sys_tab_ota: 'Бэкап и OTA', sys_tab_logs: 'Логи',
       sys_logs_title: 'Системные логи и ядро', sys_logs_noise: 'Скрыть шум DVFS/I2C', sys_logs_auto: 'Авто (5с)', sys_logs_dl: 'Скачать',
@@ -8155,9 +8157,9 @@
     if ($('kn-status-pill')) {
       $('kn-status-pill').textContent = `${d.zim_count || 0} ZIM · ${d.map_count || 0} ${tr('maps', 'карт')}${d.lastbook && d.lastbook.installed ? ' · Lastbook ✓' : ''}`;
     }
-    if (d.download && (d.download.state === 'downloading' || d.download.state === 'extracting')) {
-      renderKnowledgeDlCard(d.download);
-      startKnowledgeDlPoll();
+    if (d.download && (d.download.state === 'downloading' || d.download.state === 'extracting' || (d.queue && d.queue.length))) {
+      renderKnowledgeDlCard(d.download, d.queue || [], !!d.queue_paused, d.history || []);
+      if (d.download.state === 'downloading' || d.download.state === 'extracting') startKnowledgeDlPoll();
     }
   }
 
@@ -8950,50 +8952,142 @@
     knLbLoaded = true;
   }
 
-  // ---- Packs & Resumable Downloader ----
-  function renderKnowledgeDlCard(dl) {
+  // ---- Packs & Resumable Downloader + Queue ----
+  let knLastQueue = [];
+  let knLastQueuePaused = false;
+  let knLastHist = [];
+
+  async function knowledgeQueueAction(payload) {
+    await api('/api/knowledge/queue', { method: 'POST', body: JSON.stringify(payload) });
+    refreshKnowledgePacks(false);
+  }
+
+  function renderKnowledgeDlCard(dl, queue, queuePaused, history) {
     const card = $('kn-dl-card');
-    if (!dl || dl.state === 'idle') {
+    const actBox = $('kn-dl-active');
+    const qWrap = $('kn-queue-wrap');
+    const qList = $('kn-queue-list');
+    const hWrap = $('kn-hist-wrap');
+    const q = Array.isArray(queue) ? queue : [];
+    const hist = Array.isArray(history) ? history : [];
+    knLastQueue = q;
+    knLastQueuePaused = !!queuePaused;
+    knLastHist = hist;
+
+    const hasActive = dl && dl.state !== 'idle';
+    if (!hasActive && !q.length && !hist.length) {
       card.classList.add('hidden');
       stopKnowledgeDlPoll();
       return;
     }
     card.classList.remove('hidden');
-    const pct = dl.expected_bytes > 0 ? Math.min(100, (dl.bytes_done / dl.expected_bytes) * 100) : 0;
-    $('kn-dl-bar').style.width = `${pct.toFixed(1)}%`;
-    if (dl.state === 'downloading') {
-      $('kn-dl-title').textContent = `${tr('Downloading', 'Загрузка')}: ${dl.filename}`;
-      $('kn-dl-speed').textContent = dl.speed_bps > 0 ? `${fmtBytes(dl.speed_bps)}/s` : '…';
-      let eta = '';
-      if (dl.speed_bps > 0 && dl.expected_bytes > dl.bytes_done) {
-        const sec = Math.round((dl.expected_bytes - dl.bytes_done) / dl.speed_bps);
-        const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60);
-        eta = ` · ETA ${h > 0 ? h + 'h ' : ''}${m}m`;
-      }
-      $('kn-dl-meta').textContent = `${fmtBytes(dl.bytes_done)}${dl.expected_bytes ? ' / ' + fmtBytes(dl.expected_bytes) + ' (' + pct.toFixed(1) + '%)' : ''}${eta}`;
-      $('btn-kn-dl-cancel').classList.remove('hidden');
-      startKnowledgeDlPoll();
-    } else if (dl.state === 'extracting') {
-      $('kn-dl-title').textContent = `${tr('Extracting archive', 'Распаковка архива')}: ${dl.filename}`;
-      $('kn-dl-speed').textContent = 'unzip';
-      $('kn-dl-bar').style.width = '100%';
-      $('kn-dl-meta').textContent = tr('Unpacking LastbookData on SSD...', 'Распаковка LastbookData на SSD...');
-      $('btn-kn-dl-cancel').classList.remove('hidden');
-      startKnowledgeDlPoll();
-    } else if (dl.state === 'done') {
-      $('kn-dl-title').textContent = `✓ ${tr('Completed', 'Готово')}: ${dl.filename}`;
-      $('kn-dl-speed').textContent = '100%';
-      $('kn-dl-bar').style.width = '100%';
-      $('kn-dl-meta').textContent = fmtBytes(dl.bytes_done);
-      $('btn-kn-dl-cancel').classList.add('hidden');
-      stopKnowledgeDlPoll();
-      refreshKnowledgeStatus();
+
+    if (!hasActive) {
+      actBox.classList.add('hidden');
     } else {
-      $('kn-dl-title').textContent = `${dl.state === 'cancelled' ? tr('Paused / Cancelled', 'Приостановлено') : tr('Download Error', 'Ошибка загрузки')}: ${dl.filename}`;
-      $('kn-dl-speed').textContent = dl.error || dl.state;
-      $('kn-dl-meta').textContent = `${fmtBytes(dl.bytes_done)} ${tr('saved (.part resumable)', 'сохранено (доступна докачка)')}`;
-      $('btn-kn-dl-cancel').classList.add('hidden');
-      stopKnowledgeDlPoll();
+      actBox.classList.remove('hidden');
+      const pct = dl.expected_bytes > 0 ? Math.min(100, (dl.bytes_done / dl.expected_bytes) * 100) : 0;
+      $('kn-dl-bar').style.width = `${pct.toFixed(1)}%`;
+      const isBusy = dl.state === 'downloading' || dl.state === 'extracting';
+      $('btn-kn-dl-skip').classList.toggle('hidden', !(isBusy && q.length > 0));
+      if (dl.state === 'downloading') {
+        $('kn-dl-title').textContent = `${tr('Downloading', 'Загрузка')}: ${dl.filename}`;
+        $('kn-dl-speed').textContent = dl.speed_bps > 0 ? `${fmtBytes(dl.speed_bps)}/s` : '…';
+        let eta = '';
+        if (dl.speed_bps > 0 && dl.expected_bytes > dl.bytes_done) {
+          const sec = Math.round((dl.expected_bytes - dl.bytes_done) / dl.speed_bps);
+          const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60);
+          eta = ` · ETA ${h > 0 ? h + 'h ' : ''}${m}m`;
+        }
+        $('kn-dl-meta').textContent = `${fmtBytes(dl.bytes_done)}${dl.expected_bytes ? ' / ' + fmtBytes(dl.expected_bytes) + ' (' + pct.toFixed(1) + '%)' : ''}${eta}`;
+        $('btn-kn-dl-cancel').classList.remove('hidden');
+        startKnowledgeDlPoll();
+      } else if (dl.state === 'extracting') {
+        $('kn-dl-title').textContent = `${tr('Extracting archive', 'Распаковка архива')}: ${dl.filename}`;
+        $('kn-dl-speed').textContent = 'unzip';
+        $('kn-dl-bar').style.width = '100%';
+        $('kn-dl-meta').textContent = tr('Unpacking LastbookData on SSD...', 'Распаковка LastbookData на SSD...');
+        $('btn-kn-dl-cancel').classList.remove('hidden');
+        startKnowledgeDlPoll();
+      } else if (dl.state === 'done') {
+        $('kn-dl-title').textContent = `✓ ${tr('Completed', 'Готово')}: ${dl.filename}`;
+        $('kn-dl-speed').textContent = '100%';
+        $('kn-dl-bar').style.width = '100%';
+        $('kn-dl-meta').textContent = fmtBytes(dl.bytes_done);
+        $('btn-kn-dl-cancel').classList.add('hidden');
+        if (!q.length || queuePaused) stopKnowledgeDlPoll();
+        refreshKnowledgeStatus();
+      } else {
+        $('kn-dl-title').textContent = `${dl.state === 'cancelled' ? tr('Paused', 'Приостановлено') : tr('Download Error', 'Ошибка загрузки')}: ${dl.filename}`;
+        $('kn-dl-speed').textContent = dl.state === 'cancelled' ? tr('Paused', 'Пауза') : tr('Error', 'Ошибка');
+        const errTxt = dl.error ? ` — ${dl.error}` : '';
+        $('kn-dl-meta').textContent = `${fmtBytes(dl.bytes_done)} ${tr('saved (.part resumable)', 'сохранено (доступна докачка)')}${errTxt}`;
+        $('btn-kn-dl-cancel').classList.add('hidden');
+        if (!q.length || queuePaused) stopKnowledgeDlPoll();
+      }
+    }
+
+    if (q.length > 0) {
+      qWrap.classList.remove('hidden');
+      const totalQ = q.reduce((acc, x) => acc + (x.expected_bytes || 0), 0);
+      const isBusy = dl && (dl.state === 'downloading' || dl.state === 'extracting');
+      $('kn-queue-title').textContent = `${tr('Download Queue', 'Очередь загрузки')} (${q.length}${totalQ ? ' · ' + fmtBytes(totalQ) : ''})${queuePaused ? ' · ' + tr('Paused', 'Пауза') : ''}`;
+      $('btn-kn-q-resume').classList.toggle('hidden', isBusy || !queuePaused);
+      qList.textContent = '';
+      q.forEach((it, idx) => {
+        const row = document.createElement('div');
+        row.className = 'kn-q-row';
+        const info = document.createElement('div');
+        info.className = 'kn-q-info';
+        const num = document.createElement('span');
+        num.className = 'pill mono';
+        num.textContent = `#${idx + 1}`;
+        const nm = document.createElement('span');
+        nm.className = 'kn-q-name';
+        nm.textContent = it.filename;
+        nm.title = it.filename;
+        const sz = document.createElement('span');
+        sz.className = 'muted mono';
+        sz.textContent = it.expected_bytes ? fmtBytes(it.expected_bytes) : it.target;
+        info.append(num, nm, sz);
+
+        const acts = document.createElement('div');
+        acts.className = 'kn-q-acts';
+        if (idx > 0) {
+          const up = document.createElement('button');
+          up.type = 'button'; up.className = 'btn ghost sm'; up.textContent = '↑'; up.title = tr('Move up', 'Выше');
+          up.onclick = () => knowledgeQueueAction({ action: 'move_up', qid: it.qid });
+          acts.appendChild(up);
+        }
+        if (idx + 1 < q.length) {
+          const dn = document.createElement('button');
+          dn.type = 'button'; dn.className = 'btn ghost sm'; dn.textContent = '↓'; dn.title = tr('Move down', 'Ниже');
+          dn.onclick = () => knowledgeQueueAction({ action: 'move_down', qid: it.qid });
+          acts.appendChild(dn);
+        }
+        const rm = document.createElement('button');
+        rm.type = 'button'; rm.className = 'btn ghost sm'; rm.textContent = '✕'; rm.title = tr('Remove from queue', 'Удалить из очереди');
+        rm.onclick = () => knowledgeQueueAction({ action: 'remove', qid: it.qid });
+        acts.appendChild(rm);
+        row.append(info, acts);
+        qList.appendChild(row);
+      });
+    } else {
+      qWrap.classList.add('hidden');
+    }
+
+    if (hist.length > 0) {
+      hWrap.classList.remove('hidden');
+      hWrap.textContent = '';
+      hist.slice(-5).reverse().forEach((h) => {
+        const sp = document.createElement('span');
+        sp.className = `pill ${h.state === 'done' ? 'kn-badge-ok' : 'kn-badge-part'}`;
+        sp.textContent = `${h.state === 'done' ? '✓' : '!'} ${h.filename}`;
+        if (h.error) sp.title = h.error;
+        hWrap.appendChild(sp);
+      });
+    } else {
+      hWrap.classList.add('hidden');
     }
   }
 
@@ -9003,9 +9097,7 @@
       body: JSON.stringify({ pack_id: packId })
     });
     if (!r.ok) {
-      alert(r.error === 'download_already_running'
-        ? tr('Another pack download is already running.', 'Другая загрузка уже идёт.')
-        : `${tr('Error', 'Ошибка')}: ${r.error || 'failed'}`);
+      alert(`${tr('Error', 'Ошибка')}: ${r.error || 'failed'}`);
       return;
     }
     refreshKnowledgePacks(false);
@@ -9045,7 +9137,11 @@
       meta.className = 'kn-meta';
       const pSz = document.createElement('span'); pSz.className = 'pill mono'; pSz.textContent = fmtBytes(p.size_bytes); meta.appendChild(pSz);
       const pLang = document.createElement('span'); pLang.className = 'pill'; pLang.textContent = (p.lang || 'mul').toUpperCase(); meta.appendChild(pLang);
-      if (p.installed) {
+      if (p.downloading) {
+        const ac = document.createElement('span'); ac.className = 'pill kn-badge-q'; ac.textContent = tr('Downloading…', 'Загрузка…'); meta.appendChild(ac);
+      } else if (p.queue_pos > 0) {
+        const qb = document.createElement('span'); qb.className = 'pill kn-badge-q'; qb.textContent = `${tr('Queued', 'В очереди')} #${p.queue_pos}`; meta.appendChild(qb);
+      } else if (p.installed) {
         const ok = document.createElement('span'); ok.className = 'pill kn-badge-ok'; ok.textContent = tr('Installed ✓', 'Установлен ✓'); meta.appendChild(ok);
       } else if (p.partial_bytes > 0) {
         const pt = document.createElement('span'); pt.className = 'pill kn-badge-part mono';
@@ -9058,12 +9154,22 @@
       acts.style.cssText = 'margin:4px 0 0;justify-content:space-between';
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = p.installed ? 'btn ghost sm' : 'btn primary sm';
-      btn.disabled = busy;
-      btn.textContent = p.installed
-        ? tr('Re-download', 'Перекачать')
-        : (p.partial_bytes > 0 ? tr('Resume Download', 'Докачать') : tr('Download to SSD', 'Скачать на SSD'));
-      btn.onclick = () => startKnowledgePackDownload(p.id);
+      if (p.downloading) {
+        btn.className = 'btn ghost sm';
+        btn.disabled = true;
+        btn.textContent = tr('Downloading…', 'Скачивается…');
+      } else if (p.queue_pos > 0) {
+        btn.className = 'btn ghost sm';
+        btn.textContent = `${tr('In Queue', 'В очереди')} #${p.queue_pos} ✕`;
+        const qItem = knLastQueue.find((x) => x.filename === p.filename && x.target === p.target);
+        btn.onclick = () => { if (qItem) knowledgeQueueAction({ action: 'remove', qid: qItem.qid }); };
+      } else {
+        btn.className = p.installed ? 'btn ghost sm' : 'btn primary sm';
+        btn.textContent = busy
+          ? tr('+ Add to Queue', '+ В очередь')
+          : (p.installed ? tr('Re-download', 'Перекачать') : (p.partial_bytes > 0 ? tr('Resume Download', 'Докачать') : tr('Download to SSD', 'Скачать на SSD')));
+        btn.onclick = () => startKnowledgePackDownload(p.id);
+      }
       const fn = document.createElement('span');
       fn.className = 'muted mono';
       fn.style.cssText = 'font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:150px';
@@ -9075,12 +9181,16 @@
     });
   }
 
+  let knPrevDlFile = '';
   async function refreshKnowledgePacks(pollOnly) {
     const d = await api('/api/knowledge/packs');
     if (!d || !d.ok) return;
     if ($('kn-free-pill')) $('kn-free-pill').textContent = `${tr('Free SSD', 'Свободно')}: ${fmtBytes(d.free_bytes || 0)}`;
-    renderKnowledgeDlCard(d.download);
-    if (!pollOnly || !knPacks.length || (d.download && d.download.state === 'done')) {
+    const curFile = (d.download && d.download.filename) || '';
+    const changed = curFile !== knPrevDlFile || (d.queue || []).length !== knLastQueue.length;
+    knPrevDlFile = curFile;
+    renderKnowledgeDlCard(d.download, d.queue || [], !!d.queue_paused, d.history || []);
+    if (!pollOnly || !knPacks.length || changed || (d.download && (d.download.state === 'done' || d.download.state === 'error'))) {
       knPacks = d.packs || [];
       renderKnowledgePacksGrid(d.download);
     }
@@ -9090,11 +9200,17 @@
     b.onclick = () => { knPackCat = b.dataset.knCat; refreshKnowledgePacks(false); };
   });
   $('btn-kn-packs-ref').onclick = () => refreshKnowledgePacks(false);
+  $('btn-kn-dl-skip').onclick = () => knowledgeQueueAction({ action: 'skip', remove_partial: 0 });
+  $('btn-kn-q-resume').onclick = () => { knowledgeQueueAction({ action: 'resume' }); startKnowledgeDlPoll(); };
+  $('btn-kn-q-clear').onclick = () => {
+    if (confirm(tr('Clear all waiting items from queue?', 'Очистить все ожидающие загрузки из очереди?'))) {
+      knowledgeQueueAction({ action: 'clear_queue' });
+    }
+  };
   $('btn-kn-dl-cancel').onclick = async () => {
-    const drop = confirm(tr('Keep partial file for resume later? Click OK to cancel and keep .part, or Cancel to stay.', 'Остановить загрузку? (Недокачанный .part файл сохранится для докачки позже.)'));
+    const drop = confirm(tr('Pause active download? Partial .part file is kept for resume later.', 'Остановить текущую загрузку? Недокачанный .part файл сохранится для докачки позже.'));
     if (!drop) return;
-    await api('/api/knowledge/download/cancel', { method: 'POST', body: JSON.stringify({ remove_partial: 0 }) });
-    refreshKnowledgePacks(false);
+    await knowledgeQueueAction({ action: 'pause', remove_partial: 0 });
   };
   $('kn-custom-form').onsubmit = async (ev) => {
     ev.preventDefault();

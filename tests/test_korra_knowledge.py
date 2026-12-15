@@ -497,11 +497,47 @@ def main():
                        {"url": "https://example.com/a.sh", "target": "zim", "filename": "evil.sh"}, headers=auth)
         assert st == 400
 
+        # Download Queue management (enqueue_only, dedup, move_up, move_down, remove, clear_queue, 0600 persistence)
+        st, _, raw = req(port, "POST", "/api/knowledge/queue", {"action": "pause"}, headers=auth)
+        assert st == 200
+        st, _, raw = req(port, "POST", "/api/knowledge/download",
+                       {"pack_id": "wiki-ru-maxi", "enqueue_only": 1}, headers=auth)
+        assert st == 202 and json.loads(raw)["queued"] is True and json.loads(raw)["position"] == 1
+        st, _, raw = req(port, "POST", "/api/knowledge/download",
+                       {"pack_id": "mdwiki-en", "enqueue_only": 1}, headers=auth)
+        assert st == 202 and json.loads(raw)["queued"] is True and json.loads(raw)["position"] == 2
+        # Duplicate pack in queue returns existing position without adding twice
+        st, _, raw = req(port, "POST", "/api/knowledge/download",
+                       {"pack_id": "mdwiki-en", "enqueue_only": 1}, headers=auth)
+        assert st == 200 and json.loads(raw)["position"] == 2
+        # Verify queue.tsv saved with mode 0600
+        qfile = os.path.join(cfg_dir, "knowledge", "queue.tsv")
+        assert os.path.exists(qfile) and (os.stat(qfile).st_mode & 0o777) == 0o600
+        # Move #2 up to #1
+        st, _, raw = req(port, "GET", "/api/knowledge/packs", headers=auth)
+        qlist = json.loads(raw)["queue"]
+        assert len(qlist) == 2 and qlist[0]["pack_id"] == "wiki-ru-maxi" and qlist[1]["pack_id"] == "mdwiki-en"
+        qid_md = qlist[1]["qid"]
+        st, _, _ = req(port, "POST", "/api/knowledge/queue", {"action": "move_up", "qid": qid_md}, headers=auth)
+        assert st == 200
+        st, _, raw = req(port, "GET", "/api/knowledge/packs", headers=auth)
+        qlist = json.loads(raw)["queue"]
+        assert qlist[0]["pack_id"] == "mdwiki-en" and qlist[1]["pack_id"] == "wiki-ru-maxi"
+        # Remove #1 then clear queue
+        st, _, _ = req(port, "POST", "/api/knowledge/queue", {"action": "remove", "qid": qid_md}, headers=auth)
+        assert st == 200
+        st, _, raw = req(port, "GET", "/api/knowledge/status", headers=auth)
+        assert json.loads(raw)["queue_count"] == 1
+        st, _, _ = req(port, "POST", "/api/knowledge/queue", {"action": "clear_queue"}, headers=auth)
+        assert st == 200
+        st, _, raw = req(port, "GET", "/api/knowledge/status", headers=auth)
+        assert json.loads(raw)["queue_count"] == 0
+
         # Delete ZIM cleanly
         st, _, raw = req(port, "POST", "/api/knowledge/delete", {"kind": "zim", "id": zid}, headers=auth)
         assert st == 200 and json.loads(raw)["ok"]
         assert not os.path.exists(zim_path)
-        print("  [PASS] Pack Catalog, HTTPS/filename validation & ZIM delete")
+        print("  [PASS] Pack Catalog, Download Queue (reorder/remove/clear/0600), HTTPS validation & ZIM delete")
 
         print("ALL KNOWLEDGE SUBSYSTEM TESTS PASSED!")
         return 0

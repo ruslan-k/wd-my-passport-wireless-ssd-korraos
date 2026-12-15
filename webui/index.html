@@ -1506,15 +1506,29 @@
       <!-- Subtab 4: Offline Packs & Resumable Downloader -->
       <div id="kn-pane-packs" class="subpanel">
         <div id="kn-dl-card" class="card hidden" style="margin-bottom:12px;border-color:var(--accent)">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
-            <strong id="kn-dl-title">Downloading...</strong>
-            <div class="actions" style="margin:0;gap:6px">
-              <span id="kn-dl-speed" class="pill mono">—</span>
-              <button id="btn-kn-dl-cancel" type="button" class="btn sm danger" data-i18n="btn_cancel">Cancel</button>
+          <div id="kn-dl-active">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+              <strong id="kn-dl-title">Downloading...</strong>
+              <div class="actions" style="margin:0;gap:6px">
+                <span id="kn-dl-speed" class="pill mono">—</span>
+                <button id="btn-kn-dl-skip" type="button" class="btn sm ghost hidden" title="Skip to next in queue">⏭</button>
+                <button id="btn-kn-dl-cancel" type="button" class="btn sm danger" data-i18n="btn_cancel">Cancel</button>
+              </div>
             </div>
+            <div class="bar"><div id="kn-dl-bar" class="fill accent" style="width:0%"></div></div>
+            <div id="kn-dl-meta" class="muted mono" style="margin-top:6px;font-size:12px">—</div>
           </div>
-          <div class="bar"><div id="kn-dl-bar" class="fill accent" style="width:0%"></div></div>
-          <div id="kn-dl-meta" class="muted mono" style="margin-top:6px;font-size:12px">—</div>
+          <div id="kn-queue-wrap" class="kn-queue-wrap hidden">
+            <div class="kn-queue-head">
+              <strong id="kn-queue-title">Queue</strong>
+              <div class="actions" style="margin:0;gap:6px">
+                <button id="btn-kn-q-resume" type="button" class="btn sm primary hidden">▶ <span data-i18n="kn_q_resume">Resume Queue</span></button>
+                <button id="btn-kn-q-clear" type="button" class="btn sm ghost" data-i18n="kn_q_clear">Clear Queue</button>
+              </div>
+            </div>
+            <div id="kn-queue-list" class="kn-queue-list"></div>
+          </div>
+          <div id="kn-hist-wrap" class="kn-hist-wrap hidden"></div>
         </div>
 
         <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">
