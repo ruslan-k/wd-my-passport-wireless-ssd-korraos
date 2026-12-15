@@ -335,6 +335,19 @@ static void save_cover_file(const char *cache_dir, const char *cover_id,
     snprintf(cover_ext_out, 8, "%s", ext);
 }
 
+/* Exported text decoders (used by korra_audiometa.c) */
+void korra_music_decode_8bit(const uint8_t *src, size_t len, char *out, size_t osz) {
+    if (!out || osz == 0) return;
+    out[0] = '\0';
+    if (!src || len == 0) return;
+    decode_8bit_smart(src, len, out, osz);
+}
+
+void korra_music_decode_id3_text(const uint8_t *buf, size_t len, char *out, size_t osz) {
+    if (!out || osz == 0) return;
+    decode_id3_text(buf, len, out, osz);
+}
+
 /* ---- MP3 Parser (ID3v2 + ID3v1 + MPEG Frame Header) ---- */
 
 static void parse_mp3_meta(const char *full_path, korra_track_t *t, const char *cache_dir, bool want_cover) {

@@ -54,6 +54,7 @@
 #include "korra_syncthing.h"
 #include "korra_knowledge.h"
 #include "korra_exif.h"
+#include "korra_audiometa.h"
 
 #define MAX_REQ_HDR   16384
 #define IO_BUF_SZ     65536
@@ -4324,7 +4325,7 @@ static size_t web_b64_decode(const char *in, char *out, size_t osz) {
 }
 
 /* Self-contained FIPS 180-4 SHA-256 for keyed Basic Auth verification cache */
-static void sha256_compute(const uint8_t *data, size_t len, uint8_t out[32]) {
+static bool sha256_compute(const uint8_t *data, size_t len, uint8_t out[32]) {
     static const uint32_t K[64] = {
         0x428a2f98U,0x71374491U,0xb5c0fbcfU,0xe9b5dba5U,0x3956c25bU,0x59f111f1U,0x923f82a4U,0xab1c5ed5U,
         0xd807aa98U,0x12835b01U,0x243185beU,0x550c7dc3U,0x72be5d74U,0x80deb1feU,0x9bdc06a7U,0xc19bf174U,
@@ -4342,7 +4343,7 @@ static void sha256_compute(const uint8_t *data, size_t len, uint8_t out[32]) {
     size_t rem = len % 64;
     size_t pad_len = len + 1 + ((rem < 56) ? (55 - rem) : (119 - rem)) + 8;
     uint8_t *msg = calloc(1, pad_len);
-    if (!msg) { memset(out, 0, 32); return; }
+    if (!msg) { memset(out, 0, 32); return false; }
     memcpy(msg, data, len);
     msg[len] = 0x80;
     uint64_t bitlen = (uint64_t)len * 8ULL;
@@ -4378,6 +4379,7 @@ static void sha256_compute(const uint8_t *data, size_t len, uint8_t out[32]) {
         out[i*4+2] = (uint8_t)(H[i] >> 8);
         out[i*4+3] = (uint8_t)(H[i]);
     }
+    return true;
 }
 
 typedef struct {
@@ -4494,7 +4496,9 @@ static bool verify_app_token(const char *user, const char *pw, const char *req_s
     bool matched = false;
     for (int i = 0; i < cnt; i++) {
         if (strcmp(arr[i].id, want_id) == 0) {
-            bool scope_ok = (strcmp(arr[i].scope, "all") == 0 || strcmp(arr[i].scope, req_scope) == 0);
+            /* Existing combined passwords are scoped to WebDAV + OPDS only. */
+            bool scope_ok = !strcmp(arr[i].scope, req_scope) ||
+                (!strcmp(arr[i].scope, "all") && (!strcmp(req_scope, "webdav") || !strcmp(req_scope, "opds")));
             if (scope_ok) {
                 char *h = crypt(pw, arr[i].hash);
                 if (h && ct_streq(h, arr[i].hash)) matched = true;
@@ -4527,7 +4531,7 @@ static void handle_app_passwords_create(int fd, const char *body) {
     char label[64] = "", scope[16] = "opds";
     (void)json_get_str(body, "label", label, sizeof(label));
     (void)json_get_str(body, "scope", scope, sizeof(scope));
-    if (strcmp(scope, "opds") != 0 && strcmp(scope, "webdav") != 0 && strcmp(scope, "all") != 0) {
+    if (strcmp(scope, "opds") != 0 && strcmp(scope, "webdav") != 0 && strcmp(scope, "abs") != 0 && strcmp(scope, "all") != 0) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_scope\"}");
         return;
     }
@@ -4649,9 +4653,9 @@ static bool check_basic_or_cookie_auth(const char *hdrs, uint32_t peer_ip, const
         memcpy(kbuf + 32, sc, slen);
         kbuf[32 + slen] = '|';
         memcpy(kbuf + 32 + slen + 1, auth, alen);
-        sha256_compute(kbuf, 32 + slen + 1 + alen, key_dig);
+        have_dig = sha256_compute(kbuf, 32 + slen + 1 + alen, key_dig);
         secure_zero(kbuf, sizeof(kbuf));
-        have_dig = true;
+        if (!have_dig) return false;
         basic_auth_hash_stat(&h_ino, &h_mtime, &h_sz, &t_ino, &t_mtime, &t_sz);
         for (int i = 0; i < BASIC_AUTH_CACHE_SLOTS; i++) {
             basic_auth_slot_t *s = &g_basic_cache[i];
@@ -6799,7 +6803,7 @@ static void ab_count_book_rec(const char *dir_path, ab_book_item_t *bi, int dept
             snprintf(sub, sizeof(sub), "%.3800s/%.255s", dir_path, de->d_name);
             ab_count_book_rec(sub, bi, depth + 1);
         } else if (S_ISREG(st.st_mode)) {
-            if (ab_audio_fmt(de->d_name)) {
+            if (st.st_size > 0 && ab_audio_fmt(de->d_name)) {
                 bi->tracks++;
                 bi->size += (uint64_t)st.st_size;
                 if ((int64_t)st.st_mtime > bi->mtime) bi->mtime = (int64_t)st.st_mtime;
@@ -6847,7 +6851,7 @@ static void handle_audiobooks_list(int fd, const char *qs) {
                 snprintf(full, sizeof(full), "%.530s/%.255s", ab_root, de->d_name);
                 ab_count_book_rec(full, &bi, 0);
                 if (bi.tracks == 0) continue;
-            } else if (S_ISREG(st.st_mode) && ab_audio_fmt(de->d_name)) {
+            } else if (S_ISREG(st.st_mode) && st.st_size > 0 && ab_audio_fmt(de->d_name)) {
                 bi.is_dir = false;
                 bi.tracks = 1;
                 bi.size = (uint64_t)st.st_size;
@@ -6947,7 +6951,7 @@ static void ab_collect_tracks_rec(const char *full_dir, const char *rel_dir, ab_
             ab_collect_tracks_rec(sub_full, sub_rel, vec, depth + 1);
         } else if (S_ISREG(st.st_mode)) {
             const char *fmt = ab_audio_fmt(de->d_name);
-            if (!fmt) continue;
+            if (!fmt || !st.st_size) continue;
             if (vec->cnt >= vec->cap) {
                 size_t nc = vec->cap ? vec->cap * 2 : 64;
                 if (nc > AB_MAX_TRACKS) nc = AB_MAX_TRACKS;
@@ -7001,7 +7005,7 @@ static void handle_audiobooks_tracks(int fd, const char *qs) {
         has_cover = ab_find_cover_in_dir(full, cov_tmp, sizeof(cov_tmp), 0);
     } else if (S_ISREG(st.st_mode)) {
         const char *fmt = ab_audio_fmt(book);
-        if (!fmt) {
+        if (!fmt || !st.st_size) {
             send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_audio\"}");
             return;
         }
@@ -7436,6 +7440,21 @@ static void handle_audiobooks_state_post(int fd, const char *body) {
     ab_state_send(fd, &st);
 }
 
+static bool ab_clear_resume(const char *book) {
+    ab_state_t st;
+    ab_state_load(&st);
+    bool changed = !strcmp(st.last_book, book);
+    if (changed) st.last_book[0] = 0;
+    for (size_t i = 0; i < st.nbooks; i++) {
+        if (!strcmp(st.books[i].book, book)) {
+            st.books[i] = st.books[--st.nbooks];
+            changed = true;
+            break;
+        }
+    }
+    return !changed || ab_state_save(&st);
+}
+
 static void handle_audiobooks_delete(int fd, const char *body) {
     char book[300] = "";
     if (!json_get_str(body, "book", book, sizeof(book)) || !ab_valid_book_name(book)) {
@@ -7464,23 +7483,7 @@ static void handle_audiobooks_delete(int fd, const char *body) {
         return;
     }
 
-    /* Clean up saved playback state for the deleted audiobook */
-    ab_state_t abst;
-    ab_state_load(&abst);
-    bool changed = false;
-    if (strcmp(abst.last_book, book) == 0) {
-        abst.last_book[0] = '\0';
-        changed = true;
-    }
-    for (size_t i = 0; i < abst.nbooks; i++) {
-        if (strcmp(abst.books[i].book, book) == 0) {
-            for (size_t j = i + 1; j < abst.nbooks; j++) abst.books[j - 1] = abst.books[j];
-            abst.nbooks--;
-            changed = true;
-            break;
-        }
-    }
-    if (changed) (void)ab_state_save(&abst);
+    (void)ab_clear_resume(book);
 
     send_json(fd, 200, "OK", "{\"ok\":true}");
 }
@@ -11301,6 +11304,9 @@ static void handle_knowledge_delete(int fd, const char *body) {
     send_json(fd, 200, "OK", "{\"ok\":true}");
 }
 
+/* ---- Audiobookshelf-compatible API ---- */
+#include "korra_abs.inc"
+
 /* ---- HTTP Connection Handler ---- */
 
 static void handle_client(int cfd, uint32_t peer_ip) {
@@ -11414,6 +11420,34 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         return;
     }
 
+    /* Audiobookshelf API: large JSON bodies (offline session sync, batch progress) read into heap */
+    if (content_len >= 8192 && (!strcmp(target, "/api/session/local-all") ||
+        !strcmp(target, "/api/me/progress/batch/update") || !strcmp(target, "/api/items/batch/get"))) {
+        if (!abs_authenticate(hdrs, qs, NULL)) {
+            send_http(cfd, 401, "Unauthorized", "text/plain", NULL, "Unauthorized", 12);
+            return;
+        }
+        if (content_len > 4 * 1024 * 1024) {
+            send_http(cfd, 413, "Payload Too Large", "text/plain", NULL, "Payload Too Large", 17);
+            return;
+        }
+        size_t need = (size_t)content_len;
+        char *big = malloc(need + 1);
+        if (!big) { send_http(cfd, 500, "Error", "text/plain", NULL, "OOM", 3); return; }
+        size_t copied = body_init_len > need ? need : body_init_len;
+        memcpy(big, body_init, copied);
+        while (copied < need) {
+            ssize_t n = net_read(cfd, big + copied, need - copied);
+            if (n <= 0) break;
+            copied += (size_t)n;
+        }
+        big[copied] = '\0';
+        if (copied < need || !abs_dispatch(cfd, method, target, qs, hdrs, big, peer_ip))
+            send_http(cfd, 400, "Bad Request", "text/plain", NULL, "Bad Request", 11);
+        free(big);
+        return;
+    }
+
     /* Small JSON request body */
     char body[8192] = {0};
     bool body_ok = true;
@@ -11446,6 +11480,10 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         g_client_conn.req_count < CONN_MAX_REQS) {
         g_client_conn.allow_keep_alive = true;
     }
+
+    /* Audiobookshelf-compatible API (own token auth; public discovery routes) */
+    if (!body_ok && abs_is_route(target)) { abs_send_text(cfd, 400, "Bad Request", "Incomplete request"); return; }
+    if (abs_dispatch(cfd, method, target, qs, hdrs, body, peer_ip)) return;
 
     /* Public endpoints */
     if (strcmp(method, "POST") == 0 && strcmp(target, "/api/auth/login") == 0) {
@@ -12096,6 +12134,7 @@ int main(int argc, char **argv) {
         (void)books_is_scanning();
         (void)music_is_scanning();
         knowledge_dl_reap();
+        (void)abs_indexing();
         reap_workers();
         if (g_music_rescan_at > 0) {
             time_t now = time(NULL);

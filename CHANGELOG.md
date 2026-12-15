@@ -2,6 +2,14 @@
 
 All notable changes to KorraOS are documented here.
 
+## [1.4.0] — 2026-12-15 (Audiobookshelf clients)
+
+- Connect compatible players directly to the Audiobooks library. Browse and search, fetch covers, stream with byte-range seeking and download individual audio files. No separate Audiobookshelf server is required.
+- Create a separate **Audiobookshelf** app password for each client. Revoking it invalidates that client’s tokens. Admin, OPDS and WebDAV credentials do not grant access to this API.
+- Share playback positions with the built-in web player. The API also syncs offline progress, completion status and bookmarks between clients.
+- Read embedded chapters and audio metadata, including duration from WebM headers. Skip zero-byte tracks in both views without deleting files.
+- This is a REST API subset for direct playback, not a full Audiobookshelf server. OpenID and transcoding are not supported.
+
 ## [1.2.0] — 2026-12-14 (Adaptive Battery Power Profile, Live Resource Telemetry, Boot Health Checks & Deferred TRIM)
 
 ### Added & Improved

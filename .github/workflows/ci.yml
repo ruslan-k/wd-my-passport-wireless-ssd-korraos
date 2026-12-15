@@ -39,6 +39,7 @@ jobs:
           python3 tests/test_korra_webdav_vault.py
           python3 tests/test_korra_books.py
           python3 tests/test_korra_audiobooks.py
+          python3 tests/test_korra_abs.py
           python3 tests/test_korra_music.py
           python3 tests/test_korra_debridd.py
           python3 tests/test_korra_knowledge.py
@@ -85,6 +86,7 @@ jobs:
           python3 tests/test_korra_webdav_vault.py
           python3 tests/test_korra_books.py
           python3 tests/test_korra_audiobooks.py
+          python3 tests/test_korra_abs.py
           python3 tests/test_korra_music.py
           python3 tests/test_korra_debridd.py
           python3 tests/test_korra_knowledge.py

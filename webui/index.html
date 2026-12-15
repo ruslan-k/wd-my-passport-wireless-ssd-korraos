@@ -884,6 +884,7 @@
           <span id="ab-pill-dir" class="pill mono">/mnt/data/Audiobooks</span>
         </div>
         <div class="actions">
+          <button id="btn-ab-abs" type="button" class="btn sm ghost">Audiobookshelf</button>
           <button id="btn-ab-refresh" type="button" class="btn sm ghost" data-i18n="btn_refresh">Refresh</button>
         </div>
       </div>
@@ -1756,8 +1757,8 @@
             </form>
           </div>
           <div class="card">
-            <div class="card-h" data-i18n="apw_title">App Passwords (WebDAV &amp; OPDS)</div>
-            <p class="muted" data-i18n="apw_hint">Scoped, revocable credentials for e-readers (OPDS) and WebDAV apps — never grant Admin UI access.</p>
+            <div class="card-h" data-i18n="apw_title">App Passwords</div>
+            <p class="muted" data-i18n="apw_hint">Use a separate password for each app. In Audiobookshelf clients, enter this server’s HTTPS address without /api.</p>
             <form id="apw-form" style="margin-top:8px">
               <div class="actions" style="gap:8px;flex-wrap:wrap">
                 <input id="apw-label" type="text" placeholder="KOReader / KeePassium" style="flex:1;min-width:140px">
@@ -1765,6 +1766,7 @@
                   <option value="opds">OPDS (Books RO)</option>
                   <option value="webdav">WebDAV (/dav/)</option>
                   <option value="all">WebDAV + OPDS</option>
+                  <option value="abs">Audiobookshelf</option>
                 </select>
                 <button type="submit" class="btn primary sm" data-i18n="apw_create">Create</button>
               </div>

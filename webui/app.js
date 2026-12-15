@@ -45,6 +45,7 @@
       kn_custom_dl_title: 'Custom HTTPS Pack Download (.zim / .pmtiles / .zip)', kn_c_target: 'Category', kn_c_fname: 'Filename',
       kn_q_resume: 'Resume Queue', kn_q_clear: 'Clear Queue',
       ab_nothing: 'Select an audiobook folder to play', ab_repeat_one: 'Repeat track', ab_btn_back: '← All Audiobooks', ab_btn_play: '▶ Play', ab_btn_resume: '▶ Resume', ab_btn_restart: '↺ From Start', ab_col_track: 'Track / Chapter',
+      apw_title: 'App Passwords', apw_hint: 'Use a separate password for each app. In Audiobookshelf clients, enter this server’s HTTPS address without /api.', apw_create: 'Create',
       sys_tab_general: 'Power & Time', sys_tab_memory: 'Memory & ZRAM', sys_tab_services: 'SSH, SMB & WebDAV', sys_tab_security: 'Security & TLS', sys_tab_ota: 'Backup & OTA', sys_tab_logs: 'Logs',
       sys_logs_title: 'System & Kernel Logs', sys_logs_noise: 'Hide DVFS/I2C noise', sys_logs_auto: 'Auto (5s)', sys_logs_dl: 'Download',
       theme_toggle: 'Theme', card_cpu: 'CPU & Load', card_ram: 'Memory (RAM)',
@@ -203,6 +204,7 @@
       kn_custom_dl_title: 'Загрузка своего пака по HTTPS (.zim / .pmtiles / .zip)', kn_c_target: 'Категория', kn_c_fname: 'Имя файла',
       kn_q_resume: 'Продолжить очередь', kn_q_clear: 'Очистить очередь',
       ab_nothing: 'Выберите папку аудиокниги для воспроизведения', ab_repeat_one: 'Повтор трека', ab_btn_back: '← Все аудиокниги', ab_btn_play: '▶ Слушать', ab_btn_resume: '▶ Продолжить', ab_btn_restart: '↺ Сначала', ab_col_track: 'Трек / Глава',
+      apw_title: 'Пароли приложений', apw_hint: 'Создайте отдельный пароль для каждого приложения. В клиентах Audiobookshelf укажите HTTPS-адрес этого сервера без /api.', apw_create: 'Создать',
       sys_tab_general: 'Питание и время', sys_tab_memory: 'Память и ZRAM', sys_tab_services: 'SSH, SMB и WebDAV', sys_tab_security: 'Безопасность и TLS', sys_tab_ota: 'Бэкап и OTA', sys_tab_logs: 'Логи',
       sys_logs_title: 'Системные логи и ядро', sys_logs_noise: 'Скрыть шум DVFS/I2C', sys_logs_auto: 'Авто (5с)', sys_logs_dl: 'Скачать',
       theme_toggle: 'Тема', card_cpu: 'Процессор и нагрузка', card_ram: 'Оперативная память',
@@ -1607,6 +1609,7 @@
         btn.textContent = tr('Revoke', 'Отозвать');
         btn.onclick = async () => {
           await api('/api/system/app-passwords/revoke', { method: 'POST', body: JSON.stringify({ id: t.id }) });
+          if ($('apw-created').textContent.includes(t.username)) $('apw-created').textContent = '';
           refreshAppPasswords();
         };
         row.appendChild(info);
@@ -8051,6 +8054,13 @@
     if (!abDetailBook) return;
     const b = abBooks.find((x) => x.name === abDetailBook);
     deleteAudiobook(abDetailBook, b ? b.tracks : abDetailTracks.length, b ? b.size : 0);
+  };
+  $('btn-ab-abs').onclick = () => {
+    document.querySelector('#nav [data-tab="system"]').click();
+    document.querySelector('#sys-subtabs [data-sys-tab="security"]').click();
+    $('apw-scope').value = 'abs';
+    $('apw-label').focus();
+    $('apw-form').scrollIntoView({ block: 'center' });
   };
   $('btn-ab-refresh').onclick = () => loadAudiobooks();
   $('ab-search').oninput = () => {

@@ -8,6 +8,8 @@
 
 bool korra_music_detect_fmt(const char *name, char out[8]);
 void korra_music_release_stale(void);
+void korra_music_decode_8bit(const uint8_t *src, size_t len, char *out, size_t osz);
+void korra_music_decode_id3_text(const uint8_t *buf, size_t len, char *out, size_t osz);
 
 typedef struct {
     char     id[17];          /* 16-hex FNV-1a of "<root_idx>:<rel_path>" */
