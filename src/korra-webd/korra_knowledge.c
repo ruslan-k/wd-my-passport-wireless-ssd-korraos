@@ -31,7 +31,8 @@
 
 #define PMTILES_HEADER_SIZE   127U
 #define PMTILES_MAX_META_LEN  (256U * 1024U)
-#define ZIM_HANDLE_CACHE_MAX  4
+#define ZIM_HANDLE_CACHE_MAX  16
+#define MAP_ID_CACHE_MAX      8
 
 static uint64_t fnv1a_64(const char *s) {
     uint64_t h = 14695981039346656037ULL;
@@ -67,19 +68,30 @@ static inline uint64_t rd_le64(const uint8_t *p) {
     return (uint64_t)rd_le32(p) | ((uint64_t)rd_le32(p + 4) << 32);
 }
 
-/* ---- ZIM Handle LRU Cache ---- */
+/* ---- ZIM Handle & Map ID LRU Caches ---- */
 
 typedef struct {
-    bool         valid;
-    char         path[640];
-    ino_t        ino;
-    off_t        size;
-    time_t       mtime;
-    uint64_t     tick;
-    korra_zim_t *handle;
+    bool             valid;
+    char             id[17];
+    char             path[640];
+    ino_t            ino;
+    off_t            size;
+    time_t           mtime;
+    uint64_t         tick;
+    korra_zim_t     *handle;
+    bool             has_info;
+    korra_zim_info_t info;
 } zim_handle_slot_t;
 
+typedef struct {
+    bool     valid;
+    char     id[17];
+    char     path[640];
+    uint64_t tick;
+} map_id_slot_t;
+
 static zim_handle_slot_t g_zim_cache[ZIM_HANDLE_CACHE_MAX];
+static map_id_slot_t     g_map_id_cache[MAP_ID_CACHE_MAX];
 static uint64_t g_zim_tick = 0;
 
 void korra_knowledge_zim_cache_clear(void) {
@@ -89,9 +101,10 @@ void korra_knowledge_zim_cache_clear(void) {
             memset(&g_zim_cache[i], 0, sizeof(g_zim_cache[i]));
         }
     }
+    memset(g_map_id_cache, 0, sizeof(g_map_id_cache));
 }
 
-korra_zim_t *korra_knowledge_zim_acquire(const char *path) {
+static zim_handle_slot_t *zim_acquire_slot(const char *path) {
     if (!path || !path[0]) return NULL;
     struct stat st;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return NULL;
@@ -102,7 +115,7 @@ korra_zim_t *korra_knowledge_zim_acquire(const char *path) {
                 g_zim_cache[i].size == st.st_size &&
                 g_zim_cache[i].mtime == st.st_mtime) {
                 g_zim_cache[i].tick = ++g_zim_tick;
-                return g_zim_cache[i].handle;
+                return &g_zim_cache[i];
             }
             korra_zim_close(g_zim_cache[i].handle);
             memset(&g_zim_cache[i], 0, sizeof(g_zim_cache[i]));
@@ -127,13 +140,19 @@ korra_zim_t *korra_knowledge_zim_acquire(const char *path) {
     }
     memset(&g_zim_cache[slot], 0, sizeof(g_zim_cache[slot]));
     g_zim_cache[slot].valid = true;
+    make_path_id(path, g_zim_cache[slot].id);
     snprintf(g_zim_cache[slot].path, sizeof(g_zim_cache[slot].path), "%.639s", path);
     g_zim_cache[slot].ino = st.st_ino;
     g_zim_cache[slot].size = st.st_size;
     g_zim_cache[slot].mtime = st.st_mtime;
     g_zim_cache[slot].tick = ++g_zim_tick;
     g_zim_cache[slot].handle = z;
-    return z;
+    return &g_zim_cache[slot];
+}
+
+korra_zim_t *korra_knowledge_zim_acquire(const char *path) {
+    zim_handle_slot_t *s = zim_acquire_slot(path);
+    return s ? s->handle : NULL;
 }
 
 /* ---- LastbookData Layout Resolution ---- */
@@ -243,10 +262,13 @@ static void scan_zim_dir(const char *dir_path, const char *source, int depth,
         }
         if (dup) continue;
 
-        korra_zim_t *z = korra_knowledge_zim_acquire(full);
-        if (!z) continue;
-        korra_zim_info_t info;
-        if (!korra_zim_inspect(z, &info)) continue;
+        zim_handle_slot_t *slot = zim_acquire_slot(full);
+        if (!slot || !slot->handle) continue;
+        if (!slot->has_info) {
+            if (!korra_zim_inspect(slot->handle, &slot->info)) continue;
+            slot->has_info = true;
+        }
+        korra_zim_info_t info = slot->info;
 
         if (*cnt >= *cap) {
             size_t ncap = (*cap) ? (*cap) * 2 : 16;
@@ -304,21 +326,72 @@ size_t korra_knowledge_list_zims(const char *knowledge_dir, const char *lastbook
     return cnt;
 }
 
+static bool find_file_id_in_dir(const char *dir_path, const char *ext, int depth,
+                                const char *target_id, char *path_out, size_t psz) {
+    if (!dir_path || !dir_path[0] || depth > 2) return false;
+    DIR *d = opendir(dir_path);
+    if (!d) return false;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char full[640];
+        int n = snprintf(full, sizeof(full), "%.500s/%.128s", dir_path, e->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(full)) continue;
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (depth < 2 && find_file_id_in_dir(full, ext, depth + 1, target_id, path_out, psz)) {
+                closedir(d);
+                return true;
+            }
+            continue;
+        }
+        if (!S_ISREG(st.st_mode) || !has_ext_ci(e->d_name, ext)) continue;
+        char id[17];
+        make_path_id(full, id);
+        if (strcmp(id, target_id) == 0) {
+            snprintf(path_out, psz, "%s", full);
+            closedir(d);
+            return true;
+        }
+    }
+    closedir(d);
+    return false;
+}
+
 bool korra_knowledge_find_zim(const char *knowledge_dir, const char *lastbook_dir,
                               const char *id, char *path_out, size_t psz) {
     if (!id || strlen(id) != 16 || !path_out || psz < 2) return false;
-    korra_zim_entry_t *list = NULL;
-    size_t cnt = korra_knowledge_list_zims(knowledge_dir, lastbook_dir, &list);
-    bool found = false;
-    for (size_t i = 0; i < cnt; i++) {
-        if (strcmp(list[i].id, id) == 0) {
-            snprintf(path_out, psz, "%s", list[i].full_path);
-            found = true;
+
+    /* Fast path: O(1) lookup in open handle cache (0 directory scans, 0 other ZIM opens) */
+    for (int i = 0; i < ZIM_HANDLE_CACHE_MAX; i++) {
+        if (g_zim_cache[i].valid && strcmp(g_zim_cache[i].id, id) == 0) {
+            if (access(g_zim_cache[i].path, R_OK) == 0) {
+                snprintf(path_out, psz, "%s", g_zim_cache[i].path);
+                return true;
+            }
+            korra_zim_close(g_zim_cache[i].handle);
+            memset(&g_zim_cache[i], 0, sizeof(g_zim_cache[i]));
             break;
         }
     }
-    free(list);
-    return found;
+
+    if (knowledge_dir && knowledge_dir[0]) {
+        char zdir[560];
+        snprintf(zdir, sizeof(zdir), "%.500s/ZIM", knowledge_dir);
+        if (find_file_id_in_dir(zdir, ".zim", 0, id, path_out, psz)) return true;
+        if (find_file_id_in_dir(knowledge_dir, ".zim", 2, id, path_out, psz)) return true;
+    }
+    if (lastbook_dir && lastbook_dir[0]) {
+        korra_lb_status_t lbst;
+        resolve_lastbook_layout(lastbook_dir, &lbst);
+        if (lbst.data_dir[0]) {
+            char cdir[560];
+            snprintf(cdir, sizeof(cdir), "%.511s/collections", lbst.data_dir);
+            if (find_file_id_in_dir(cdir, ".zim", 0, id, path_out, psz)) return true;
+        }
+    }
+    return false;
 }
 
 /* ---- PMTiles v3 Header & Metadata Inspector ---- */
@@ -563,20 +636,50 @@ size_t korra_knowledge_list_maps(const char *knowledge_dir, const char *lastbook
     return cnt;
 }
 
+static void map_id_cache_put(const char *id, const char *path) {
+    int slot = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < MAP_ID_CACHE_MAX; i++) {
+        if (!g_map_id_cache[i].valid || strcmp(g_map_id_cache[i].id, id) == 0) { slot = i; break; }
+        if (g_map_id_cache[i].tick < oldest) { oldest = g_map_id_cache[i].tick; slot = i; }
+    }
+    g_map_id_cache[slot].valid = true;
+    snprintf(g_map_id_cache[slot].id, sizeof(g_map_id_cache[slot].id), "%.16s", id);
+    snprintf(g_map_id_cache[slot].path, sizeof(g_map_id_cache[slot].path), "%.639s", path);
+    g_map_id_cache[slot].tick = ++g_zim_tick;
+}
+
 bool korra_knowledge_find_map(const char *knowledge_dir, const char *lastbook_dir,
                               const char *id, char *path_out, size_t psz) {
     if (!id || strlen(id) != 16 || !path_out || psz < 2) return false;
-    korra_pmtiles_info_t *list = NULL;
-    size_t cnt = korra_knowledge_list_maps(knowledge_dir, lastbook_dir, &list);
-    bool found = false;
-    for (size_t i = 0; i < cnt; i++) {
-        if (strcmp(list[i].id, id) == 0) {
-            snprintf(path_out, psz, "%s", list[i].full_path);
-            found = true;
+    for (int i = 0; i < MAP_ID_CACHE_MAX; i++) {
+        if (g_map_id_cache[i].valid && strcmp(g_map_id_cache[i].id, id) == 0) {
+            if (access(g_map_id_cache[i].path, R_OK) == 0) {
+                g_map_id_cache[i].tick = ++g_zim_tick;
+                snprintf(path_out, psz, "%s", g_map_id_cache[i].path);
+                return true;
+            }
+            memset(&g_map_id_cache[i], 0, sizeof(g_map_id_cache[i]));
             break;
         }
     }
-    free(list);
+    bool found = false;
+    if (knowledge_dir && knowledge_dir[0]) {
+        char mdir[560];
+        snprintf(mdir, sizeof(mdir), "%.500s/Maps", knowledge_dir);
+        found = find_file_id_in_dir(mdir, ".pmtiles", 2, id, path_out, psz) ||
+                find_file_id_in_dir(knowledge_dir, ".pmtiles", 2, id, path_out, psz);
+    }
+    if (!found && lastbook_dir && lastbook_dir[0]) {
+        korra_lb_status_t lbst;
+        resolve_lastbook_layout(lastbook_dir, &lbst);
+        if (lbst.data_dir[0]) {
+            char mdir[560];
+            snprintf(mdir, sizeof(mdir), "%.511s/maps", lbst.data_dir);
+            found = find_file_id_in_dir(mdir, ".pmtiles", 2, id, path_out, psz);
+        }
+    }
+    if (found) map_id_cache_put(id, path_out);
     return found;
 }
 

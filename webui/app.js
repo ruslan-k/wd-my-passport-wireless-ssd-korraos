@@ -8188,11 +8188,22 @@
     const z = knZims.find((x) => x.id === zimId);
     const enc = (urlPath || '').split('/').map((seg) => encodeURIComponent(seg)).join('/');
     $('kn-zim-reader').classList.remove('hidden');
-    $('kn-zim-cur-title').textContent = titleHint ? `${titleHint}${z ? ' — ' + z.title : ''}` : (z ? z.title : 'ZIM');
+    const zName = z ? z.title : 'ZIM';
+    $('kn-zim-cur-title').textContent = (titleHint && titleHint !== zName) ? `${titleHint} — ${zName}` : zName;
     $('kn-zim-frame').src = `/zim/${zimId}/${enc}`;
     $('kn-zim-hits').classList.add('hidden');
     $('kn-zim-reader').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
+  $('kn-zim-frame').addEventListener('load', () => {
+    try {
+      const docTitle = ($('kn-zim-frame').contentDocument && $('kn-zim-frame').contentDocument.title || '').trim();
+      if (docTitle) {
+        const z = knZims.find((x) => x.id === knCurZimId);
+        const zName = z ? z.title : '';
+        $('kn-zim-cur-title').textContent = (zName && docTitle !== zName) ? `${docTitle} — ${zName}` : docTitle;
+      }
+    } catch (_) {}
+  });
 
   async function refreshKnowledgeZims() {
     const d = await api('/api/knowledge/zim/list');

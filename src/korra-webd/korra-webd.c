@@ -333,10 +333,17 @@ static ssize_t net_write_all(int fd, const void *buf, size_t len) {
     if (g_client_conn.is_tls && fd == g_client_conn.fd) {
         const uint8_t *p = (const uint8_t *)buf;
         size_t sent = 0;
+        int again = 0;
         while (sent < len) {
             ssize_t r = gnutls_record_send(g_client_conn.tls, p + sent, len - sent);
             if (r == GNUTLS_E_INTERRUPTED) continue;
+            if (r == GNUTLS_E_AGAIN) {
+                if (++again > 100) return -1;
+                usleep(5000);
+                continue;
+            }
             if (r <= 0) return -1;
+            again = 0;
             sent += (size_t)r;
         }
         return (ssize_t)sent;
@@ -375,7 +382,7 @@ static void send_http(int fd, int code, const char *status, const char *ctype,
     const char *csp = has_csp ? ""
         : "Content-Security-Policy: default-src 'self'; script-src 'self'; worker-src 'self' blob:; child-src 'self' blob:; frame-src 'self'; connect-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'\r\n";
     const char *conn_hdr = use_ka
-        ? "Connection: keep-alive\r\nKeep-Alive: timeout=2, max=16\r\n"
+        ? "Connection: keep-alive\r\nKeep-Alive: timeout=2, max=64\r\n"
         : "Connection: close\r\n";
     const char *gz_hdr = did_dyn_gz
         ? ((extra_hdr && strcasestr(extra_hdr, "Vary:") != NULL)
@@ -10126,7 +10133,7 @@ static void handle_knowledge_zim_random(int fd, const char *qs) {
     send_json(fd, 200, "OK", out);
 }
 
-static void handle_knowledge_zim_view(int fd, const char *target) {
+static void handle_knowledge_zim_view(int fd, const char *target, const char *hdrs) {
     /* target is /zim/<16-hex-id>/<path...> */
     const char *p = target + 5;
     const char *slash = strchr(p, '/');
@@ -10203,10 +10210,31 @@ static void handle_knowledge_zim_view(int fd, const char *target) {
         return;
     }
 
-    static const char *zim_hdrs =
+    /* ZIM entries are content-immutable per archive: support ETag/304 so CSS/fonts/images cache instantly */
+    char etag[48];
+    snprintf(etag, sizeof(etag), "\"zim-%s-%llx\"", id, (unsigned long long)dlen);
+    if (hdrs && header_contains_ci(hdrs, "If-None-Match", etag)) {
+        char extra[384];
+        snprintf(extra, sizeof(extra),
+            "ETag: %s\r\n"
+            "X-Frame-Options: SAMEORIGIN\r\n"
+            "Content-Security-Policy: default-src 'self' 'unsafe-inline' data: blob:; script-src 'none'; object-src 'none'; frame-ancestors 'self'\r\n"
+            "Cache-Control: private, max-age=86400\r\n", etag);
+        send_http(fd, 304, "Not Modified", mime, extra, NULL, 0);
+        free(data);
+        return;
+    }
+
+    bool is_static_asset = (strncmp(mime, "image/", 6) == 0 ||
+                            strncmp(mime, "text/css", 8) == 0 ||
+                            strncmp(mime, "font/", 5) == 0);
+    char zim_hdrs[448];
+    snprintf(zim_hdrs, sizeof(zim_hdrs),
+        "ETag: %s\r\n"
         "X-Frame-Options: SAMEORIGIN\r\n"
         "Content-Security-Policy: default-src 'self' 'unsafe-inline' data: blob:; script-src 'none'; object-src 'none'; frame-ancestors 'self'\r\n"
-        "Cache-Control: private, max-age=3600\r\n";
+        "Cache-Control: %s\r\n",
+        etag, is_static_asset ? "private, max-age=86400, immutable" : "private, max-age=3600");
     send_http(fd, 200, "OK", mime, zim_hdrs, data, dlen);
     free(data);
 }
@@ -11315,7 +11343,7 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     if (body_ok && strcmp(proto, "HTTP/1.1") == 0 &&
         !header_contains_ci(hdrs, "Connection", "close") &&
         body_init_len <= (size_t)content_len &&
-        g_client_conn.req_count < 15) {
+        g_client_conn.req_count < 63) {
         g_client_conn.allow_keep_alive = true;
     }
 
@@ -11361,7 +11389,7 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         }
         if (strcmp(method, "GET") == 0) {
             touch_web_activity();
-            handle_knowledge_zim_view(cfd, target);
+            handle_knowledge_zim_view(cfd, target, hdrs);
         } else {
             send_http(cfd, 405, "Method Not Allowed", "text/plain", NULL, "Method Not Allowed\n", 19);
         }
@@ -11729,7 +11757,7 @@ static void handle_client(int cfd, uint32_t peer_ip) {
 static void serve_conn_loop(int cfd, uint32_t peer_ip, int http_sfd, int tls_sfd) {
     int one = 1;
     (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    for (int req = 0; req < 16 && g_running; req++) {
+    for (int req = 0; req < 64 && g_running; req++) {
         g_client_conn.req_count = req;
         handle_client(cfd, peer_ip);
         if (!g_client_conn.keep_alive || g_client_conn.handed_off || !g_running) break;
@@ -11762,7 +11790,7 @@ static int open_listen_socket(int port) {
     addr.sin_family = AF_INET;
     addr.sin_port = htons((uint16_t)port);
     addr.sin_addr.s_addr = htonl(g_no_auth ? INADDR_LOOPBACK : INADDR_ANY);
-    if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(sfd, 16) < 0) {
+    if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(sfd, 64) < 0) {
         close(sfd);
         return -1;
     }
