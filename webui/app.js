@@ -1254,23 +1254,33 @@
     if (fmInSearch || fmTotal <= FM_PAGE_SIZE) return;
     const pages = Math.max(1, Math.ceil(fmTotal / FM_PAGE_SIZE));
     const page = Math.floor(fmOffset / FM_PAGE_SIZE) + 1;
-    if (fmOffset > 0) {
-      const prev = document.createElement('button');
-      prev.type = 'button'; prev.className = 'btn sm ghost'; prev.textContent = '← ' + tr('Prev', 'Назад');
-      prev.onclick = () => { loadFiles(curPath, Math.max(0, fmOffset - FM_PAGE_SIZE)); window.scrollTo(0, 0); };
-      pager.appendChild(prev);
+    const start = Math.max(1, page - 2);
+    const end = Math.min(pages, page === 1 ? 6 : page + 2);
+    const addBtn = (label, target, active, title) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = active ? 'btn sm primary' : 'btn sm';
+      b.style.minWidth = '34px';
+      b.textContent = label;
+      if (title) b.title = title;
+      if (active) b.setAttribute('aria-current', 'page');
+      else b.onclick = () => { loadFiles(curPath, (target - 1) * FM_PAGE_SIZE); window.scrollTo(0, 0); };
+      pager.appendChild(b);
+    };
+    if (page > 1) {
+      addBtn('«', 1, false, tr('First page', 'Первая страница'));
+      addBtn('‹', page - 1, false, tr('Prev', 'Назад'));
+    }
+    for (let p = start; p <= end; p++) addBtn(String(p), p, p === page);
+    if (page < pages) {
+      addBtn('›', page + 1, false, tr('Next', 'Вперёд'));
+      addBtn('»', pages, false, tr('Last page', 'Последняя страница'));
     }
     const info = document.createElement('span');
     info.className = 'muted';
     info.style.fontSize = '12px';
-    info.textContent = `${page} / ${pages} (${fmTotal})`;
+    info.textContent = `(${fmTotal})`;
     pager.appendChild(info);
-    if (fmOffset + fmLastEntries.length < fmTotal) {
-      const nxt = document.createElement('button');
-      nxt.type = 'button'; nxt.className = 'btn sm ghost'; nxt.textContent = tr('Next', 'Вперёд') + ' →';
-      nxt.onclick = () => { loadFiles(curPath, fmOffset + FM_PAGE_SIZE); window.scrollTo(0, 0); };
-      pager.appendChild(nxt);
-    }
   }
 
   async function loadFiles(path, offset) {
