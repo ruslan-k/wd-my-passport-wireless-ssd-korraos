@@ -853,6 +853,72 @@ def main():
         assert b"Pubkey auth succeeded" in dl_r.read()
         print("14f. System & Kernel Logs API (syslog merge, DVFS noise filter, search, dmesg/samba, download): PASS")
 
+        # 14g. Shared-library permission alignment on move/copy/upload/write
+        shared_lib = os.path.join(tmpd, "data", "SharedMusic")
+        private_dir = os.path.join(tmpd, "data", "PrivateBox")
+        src_album = os.path.join(private_dir, "Album0700")
+        src_track = os.path.join(src_album, "track0600.mp3")
+        os.makedirs(shared_lib, exist_ok=True)
+        os.chmod(shared_lib, 0o2770)
+        os.makedirs(src_album, exist_ok=True)
+        with open(src_track, "wb") as fh:
+            fh.write(b"ID3test")
+        os.chmod(src_track, 0o600)
+        os.chmod(src_album, 0o700)
+        os.chmod(private_dir, 0o700)
+
+        # Move 0700 dir + 0600 file into shared library -> aligned to g+rwx / g+rw
+        mv_r = json.loads(op_ok.open(urllib.request.Request(
+            f"{base}/api/files/move",
+            data=json.dumps({"from": "/PrivateBox/Album0700", "to": "/SharedMusic/Album0700"}).encode(),
+            method="POST",
+        )).read())
+        assert mv_r["ok"] is True, mv_r
+        dst_album = os.path.join(shared_lib, "Album0700")
+        dst_track = os.path.join(dst_album, "track0600.mp3")
+        assert (os.stat(dst_album).st_mode & 0o070) == 0o070, oct(os.stat(dst_album).st_mode)
+        assert (os.stat(dst_track).st_mode & 0o060) == 0o060, oct(os.stat(dst_track).st_mode)
+
+        # Copy 0700 dir into shared library -> aligned; moving 0700 into PrivateBox stays 0700
+        src2 = os.path.join(private_dir, "Album2")
+        os.makedirs(src2, exist_ok=True)
+        with open(os.path.join(src2, "t.mp3"), "wb") as fh:
+            fh.write(b"ID3two")
+        os.chmod(os.path.join(src2, "t.mp3"), 0o600)
+        os.chmod(src2, 0o700)
+        cp_r = json.loads(op_ok.open(urllib.request.Request(
+            f"{base}/api/files/copy",
+            data=json.dumps({"from": "/PrivateBox/Album2", "to": "/SharedMusic/Album2"}).encode(),
+            method="POST",
+        )).read())
+        assert cp_r["ok"] is True, cp_r
+        assert (os.stat(os.path.join(shared_lib, "Album2")).st_mode & 0o070) == 0o070
+        assert (os.stat(os.path.join(shared_lib, "Album2", "t.mp3")).st_mode & 0o060) == 0o060
+        mv_priv = json.loads(op_ok.open(urllib.request.Request(
+            f"{base}/api/files/move",
+            data=json.dumps({"from": "/PrivateBox/Album2", "to": "/PrivateBox/Album2Moved"}).encode(),
+            method="POST",
+        )).read())
+        assert mv_priv["ok"] is True, mv_priv
+        assert (os.stat(os.path.join(private_dir, "Album2Moved")).st_mode & 0o070) == 0, "private dir must not gain g+rwx"
+
+        # Upload & write into shared library -> g+rw
+        up_r = json.loads(op_ok.open(urllib.request.Request(
+            f"{base}/api/files/upload?path=/SharedMusic/up.txt",
+            data=b"hello",
+            method="POST",
+        )).read())
+        assert up_r["ok"] is True, up_r
+        assert (os.stat(os.path.join(shared_lib, "up.txt")).st_mode & 0o060) == 0o060
+        wr_r = json.loads(op_ok.open(urllib.request.Request(
+            f"{base}/api/files/write?path=/SharedMusic/wr.txt",
+            data=b"world",
+            method="POST",
+        )).read())
+        assert wr_r["ok"] is True, wr_r
+        assert (os.stat(os.path.join(shared_lib, "wr.txt")).st_mode & 0o060) == 0o060
+        print("14g. Shared-library permission alignment (move/copy/upload/write vs private): PASS")
+
         # 15. Login brute-force rate limiting (5 fails -> 429)
         cj_bf = http.cookiejar.CookieJar()
         op_bf = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj_bf))

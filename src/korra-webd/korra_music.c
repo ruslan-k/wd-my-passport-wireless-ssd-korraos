@@ -112,6 +112,47 @@ static void mkdir_p(const char *path, mode_t mode) {
     mkdir(tmp, mode);
 }
 
+static bool music_dir_shared_gid(const char *root, gid_t *out_gid, bool *out_setgid) {
+    struct stat rst;
+    if (!root || lstat(root, &rst) != 0 || !S_ISDIR(rst.st_mode)) return false;
+    if (!(rst.st_mode & S_IWGRP)) return false;
+    if (!(rst.st_mode & S_ISGID) && rst.st_gid == 0) return false;
+    if (out_gid) *out_gid = rst.st_gid;
+    if (out_setgid) *out_setgid = (rst.st_mode & S_ISGID) != 0;
+    return true;
+}
+
+static void mkdir_p_shared(const char *root, const char *dir) {
+    gid_t gid = 0;
+    bool setgid = false;
+    if (!music_dir_shared_gid(root, &gid, &setgid)) {
+        mkdir_p(dir, 0755);
+        return;
+    }
+    size_t rlen = strlen(root);
+    if (strncmp(dir, root, rlen) != 0 || (dir[rlen] != '/' && dir[rlen] != '\0')) {
+        mkdir_p(dir, 0755);
+        return;
+    }
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s", dir);
+    mode_t old = umask(0007);
+    mode_t dmode = setgid ? 02770 : 0770;
+    for (char *p = tmp + rlen + 1; ; p++) {
+        if (*p == '/' || *p == '\0') {
+            char saved = *p;
+            *p = '\0';
+            if (mkdir(tmp, dmode) == 0) {
+                if (chown(tmp, (uid_t)-1, gid) != 0) { /* best effort */ }
+                if (setgid && chmod(tmp, dmode) != 0) { /* best effort */ }
+            }
+            *p = saved;
+            if (!saved) break;
+        }
+    }
+    umask(old);
+}
+
 static bool str_icontains(const char *hay, const char *needle) {
     if (!needle || !needle[0]) return true;
     if (!hay || !hay[0]) return false;
@@ -1913,7 +1954,7 @@ bool korra_music_rename_track(const char *root0, const char *root1, const char *
     }
     snprintf(dst_dir, sizeof(dst_dir), "%s", dst_full);
     char *sl = strrchr(dst_dir, '/');
-    if (sl && sl > dst_dir) { *sl = '\0'; mkdir_p(dst_dir, 0755); }
+    if (sl && sl > dst_dir) { *sl = '\0'; mkdir_p_shared(dst_root, dst_dir); }
 
     if (rename(src_full, dst_full) != 0) {
         /* Cross-device fallback */
@@ -1930,6 +1971,19 @@ bool korra_music_rename_track(const char *root0, const char *root1, const char *
         close(sfd); close(dfd);
         if (!cok) { unlink(dst_full); snprintf(err_out, esz, "copy_failed"); return false; }
         unlink(src_full);
+    }
+    gid_t sgid = 0;
+    if (music_dir_shared_gid(dst_root, &sgid, NULL)) {
+        int dfd = open(dst_full, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (dfd >= 0) {
+            struct stat fst;
+            if (fstat(dfd, &fst) == 0 && S_ISREG(fst.st_mode)) {
+                if (fst.st_gid != sgid && fchown(dfd, (uid_t)-1, sgid) != 0) { /* best effort */ }
+                mode_t want = (fst.st_mode & 07777) | 0060;
+                if ((fst.st_mode & 07777) != want && fchmod(dfd, want) != 0) { /* best effort */ }
+            }
+            close(dfd);
+        }
     }
 
     snprintf(src_dir, sizeof(src_dir), "%s", src_full);

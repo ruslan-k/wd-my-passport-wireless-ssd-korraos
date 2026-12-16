@@ -1780,6 +1780,78 @@ static bool recv_stream_to_fd(int cfd, int ffd, const uint8_t *initial, size_t i
     return ok && written == content_len;
 }
 
+/* Align created/copied/moved items inside shared group-writable libraries
+ * (e.g. Music/Videos/Books/Downloads owned by group korra) so Syncthing,
+ * Debrid, Soulseek and SMB always retain group rw/rwx access. Uses openat
+ * + O_NOFOLLOW so symlinks are never followed. */
+static bool fm_parent_shared_gid(const char *path, gid_t *out_gid, bool *out_setgid) {
+    char pbuf[PATH_MAX];
+    const char *sl = strrchr(path, '/');
+    if (!sl || sl == path) return false;
+    size_t plen = (size_t)(sl - path);
+    if (plen >= sizeof(pbuf)) return false;
+    memcpy(pbuf, path, plen);
+    pbuf[plen] = '\0';
+    struct stat pst;
+    if (lstat(pbuf, &pst) != 0 || !S_ISDIR(pst.st_mode)) return false;
+    if (!(pst.st_mode & S_IWGRP)) return false;
+    if (!(pst.st_mode & S_ISGID) && pst.st_gid == 0) return false;
+    if (out_gid) *out_gid = pst.st_gid;
+    if (out_setgid) *out_setgid = (pst.st_mode & S_ISGID) != 0;
+    return true;
+}
+
+static void fm_align_shared_tree_fd(int dirfd_in, const char *name, gid_t gid, bool setgid, int depth) {
+    if (depth > 24) return;
+    int fd = openat(dirfd_in, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || S_ISLNK(st.st_mode)) { close(fd); return; }
+    if (st.st_gid != gid) {
+        if (fchown(fd, (uid_t)-1, gid) != 0) { /* best effort */ }
+    }
+    if (S_ISDIR(st.st_mode)) {
+        mode_t want = (st.st_mode & 07777) | 0070;
+        if (setgid) want |= S_ISGID;
+        if ((st.st_mode & 07777) != want) {
+            if (fchmod(fd, want) != 0) { /* best effort */ }
+        }
+        DIR *d = fdopendir(fd);
+        if (!d) { close(fd); return; }
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            fm_align_shared_tree_fd(dirfd(d), de->d_name, gid, setgid, depth + 1);
+        }
+        closedir(d);
+    } else if (S_ISREG(st.st_mode)) {
+        mode_t want = (st.st_mode & 07777) | 0060;
+        if ((st.st_mode & 07777) != want) {
+            if (fchmod(fd, want) != 0) { /* best effort */ }
+        }
+        close(fd);
+    } else {
+        close(fd);
+    }
+}
+
+static void fm_align_shared_path(const char *dst_full) {
+    gid_t gid = 0;
+    bool setgid = false;
+    if (!fm_parent_shared_gid(dst_full, &gid, &setgid)) return;
+    const char *sl = strrchr(dst_full, '/');
+    if (!sl || !sl[1]) return;
+    char pbuf[PATH_MAX];
+    size_t plen = (size_t)(sl - dst_full);
+    if (plen >= sizeof(pbuf)) return;
+    memcpy(pbuf, dst_full, plen);
+    pbuf[plen] = '\0';
+    int pfd = open(pbuf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (pfd < 0) return;
+    fm_align_shared_tree_fd(pfd, sl + 1, gid, setgid, 0);
+    close(pfd);
+}
+
 static void handle_files_upload(int fd, const char *qs, const uint8_t *initial, size_t init_len, int64_t content_len) {
     char rel[PATH_MAX] = "";
     if (!query_param(qs, "path", rel, sizeof(rel)) || content_len < 0) {
@@ -1819,6 +1891,7 @@ static void handle_files_upload(int fd, const char *qs, const uint8_t *initial, 
                 unlink(full);
                 send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"incomplete_upload\"}");
             } else {
+                fm_align_shared_path(full);
                 char resp[128];
                 snprintf(resp, sizeof(resp), "{\"ok\":true,\"bytes\":%lld}", (long long)written);
                 send_json(fd, 200, "OK", resp);
@@ -1851,6 +1924,7 @@ static void handle_files_upload(int fd, const char *qs, const uint8_t *initial, 
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"incomplete_upload\"}");
         return;
     }
+    fm_align_shared_path(full);
     char resp[128];
     snprintf(resp, sizeof(resp), "{\"ok\":true,\"bytes\":%lld}", (long long)written);
     send_json(fd, 200, "OK", resp);
@@ -1953,6 +2027,7 @@ static void handle_files_move(int fd, const char *body) {
         return;
     }
     int rc = rename(src_full, dst_full);
+    if (rc == 0) fm_align_shared_path(dst_full);
     send_json(fd, rc == 0 ? 200 : 409, rc == 0 ? "OK" : "Conflict",
               rc == 0 ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"rename_failed\"}");
 }
@@ -2053,6 +2128,7 @@ static void handle_files_copy(int fd, const char *body) {
         return;
     }
     int rc = copy_tree_jailed(src_full, dst_full, 0);
+    if (rc == 0) fm_align_shared_path(dst_full);
     send_json(fd, rc == 0 ? 200 : 409, rc == 0 ? "OK" : "Conflict",
               rc == 0 ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"copy_failed\"}");
 }
@@ -2347,6 +2423,7 @@ static void handle_files_write(int fd, const char *qs, const uint8_t *initial, s
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"save_failed\"}");
         return;
     }
+    fm_align_shared_path(full);
     char resp[128];
     snprintf(resp, sizeof(resp), "{\"ok\":true,\"bytes\":%lld}", (long long)written);
     send_json(fd, 200, "OK", resp);
@@ -9009,6 +9086,7 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
                     unlink(tmp);
                     send_http(cfd, 500, "Error", "text/plain", NULL, "Write failed\n", 13);
                 } else {
+                    fm_align_shared_path(full);
                     struct stat nst;
                     char extra[160] = "";
                     if (stat(full, &nst) == 0) {
@@ -9046,6 +9124,7 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
             send_http(cfd, 500, "Error", "text/plain", NULL, "Write failed\n", 13);
             return;
         }
+        fm_align_shared_path(full);
         struct stat nst;
         char extra[160] = "";
         if (stat(full, &nst) == 0) {
@@ -9077,6 +9156,7 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
                       "text/plain", NULL, "MKCOL failed\n", 13);
             return;
         }
+        fm_align_shared_path(full);
         send_http(cfd, 201, "Created", "text/plain", NULL, "", 0);
         return;
     }
@@ -9151,6 +9231,7 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
             send_http(cfd, 409, "Conflict", "text/plain", NULL, "Operation failed\n", 17);
             return;
         }
+        fm_align_shared_path(dst_full);
         if (strcmp(method, "MOVE") == 0) dav_lock_clear(rel);
         send_http(cfd, dst_existed ? 204 : 201, dst_existed ? "No Content" : "Created", "text/plain", NULL, "", 0);
         return;
