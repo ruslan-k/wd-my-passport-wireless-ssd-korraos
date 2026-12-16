@@ -6000,7 +6000,7 @@ static void handle_books_cover(int fd, const char *qs) {
     snprintf(cpath, sizeof(cpath), "%s/covers/%s.%s", cache_dir, b.id, b.cover_ext);
     int cfd = open(cpath, O_RDONLY | O_NOFOLLOW);
     struct stat st;
-    if (cfd < 0 || fstat(cfd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 2 * 1024 * 1024) {
+    if (cfd < 0 || fstat(cfd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > KBOOK_MAX_COVER) {
         if (cfd >= 0) close(cfd);
         send_http(fd, 404, "Not Found", "text/plain", NULL, "No Cover\n", 9);
         return;
@@ -12708,7 +12708,7 @@ int main(int argc, char **argv) {
 #endif
     fprintf(stderr, "[korra-webd] Listening on :%d (web=%s data=%s)\n", port, g_web_root, g_data_root);
 
-    /* Initial Books index check (also auto-migrates older KBOOK01 index) + zero-idle inotify auto-watcher */
+    /* Initial Books index check (also rebuilds outdated indexes) + zero-idle inotify auto-watcher */
     {
         web_books_cfg_t bc;
         web_books_cfg_load(&bc);

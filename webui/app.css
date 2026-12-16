@@ -238,6 +238,13 @@ form.grid > .field { min-width: 0; }
 .br-pdf-wrap canvas { box-shadow: 0 8px 30px rgba(0,0,0,0.45); background: #fff; max-width: none; display: block; }
 .br-status-msg { padding: 40px 20px; text-align: center; color: var(--muted); font-size: 14px; display: flex; flex-direction: column; align-items: center; gap: 12px; }
 .br-foot { display: flex; align-items: center; gap: 10px; padding: 7px 12px; background: var(--panel); border-top: 1px solid var(--border); z-index: 5; }
+.br-modal:fullscreen .br-head { position: absolute; inset: 0 0 auto; }
+.br-modal:fullscreen .br-foot { position: absolute; inset: auto 0 0; }
+.br-modal:fullscreen:not(.show-controls) :is(.br-head, .br-foot):not(:focus-within) { opacity: 0; pointer-events: none; }
+.br-modal:fullscreen .br-stage { scrollbar-width: none; }
+.br-modal:fullscreen .br-stage::-webkit-scrollbar { display: none; }
+.br-modal:fullscreen .br-comic { padding: 0; }
+.br-modal:fullscreen .br-comic:not(.fit-width):not(.mode-webtoon) img { max-height: 100vh; }
 .br-slider { flex: 1; accent-color: var(--accent); cursor: pointer; }
 .br-pos-lbl, .br-pct-lbl { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .br-page-inp { width: 52px; background: var(--panel-2); border: 1px solid var(--border); color: var(--text); padding: 2px 5px; border-radius: 6px; font: inherit; font-size: 12px; text-align: center; }
@@ -245,6 +252,8 @@ form.grid > .field { min-width: 0; }
   .br-toc { position: absolute; top: 0; bottom: 0; left: 0; box-shadow: 4px 0 24px rgba(0,0,0,0.5); }
   .br-doc { padding: 18px 14px 56px; }
   .br-title { max-width: 60vw; }
+  .br-head-l { flex-basis: 140px; }
+  .br-head-r .btn.sm { padding-inline: 7px; }
 }
 .music-hero { background: radial-gradient(circle at 12% 18%, rgba(59,130,246,0.18), transparent 46%), radial-gradient(circle at 88% 82%, rgba(16,185,129,0.14), transparent 46%), var(--panel); border: 1px solid var(--border); border-radius: 16px; padding: 16px; display: flex; gap: 16px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
 .music-art { width: 96px; height: 96px; border-radius: 14px; background: linear-gradient(135deg, #1d2942, #101726); border: 1px solid var(--border); overflow: hidden; display: flex; align-items: center; justify-content: center; flex-shrink: 0; color: var(--accent); box-shadow: 0 8px 24px rgba(0,0,0,0.28); }

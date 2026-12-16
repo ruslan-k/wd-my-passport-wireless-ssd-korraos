@@ -230,6 +230,7 @@ def main():
                 "if args[0] == 'p':\n"
                 "    want = args[-1]\n"
                 f"    data = {FAKE_PNG!r} if want.endswith('.png') else {FAKE_JPG!r}\n"
+                "    if want.endswith('.png'): data = data.ljust(8 * 1024 * 1024, b'x')\n"
                 "    sys.stdout.buffer.write(data)\n"
                 "    sys.exit(0)\n"
                 "sys.exit(2)\n"
@@ -568,7 +569,7 @@ def main():
             assert len(rbooks) == 1 and rbooks[0]["has_cover"] is True, rbooks
             rid = rbooks[0]["id"]
             st, rhdrs, rcov = req(port, "GET", f"/api/books/cover?id={rid}", headers={"Cookie": cookie})
-            assert st == 200 and rhdrs["content-type"] == "image/png" and rcov == FAKE_PNG
+            assert st == 200 and rhdrs["content-type"] == "image/png" and rcov == FAKE_PNG.ljust(8 * 1024 * 1024, b"x")
             st, _, body = req(port, "GET", f"/api/books/comic/pages?id={rid}", headers={"Cookie": cookie})
             assert st == 200 and json.loads(body)["pages"] == ["Issue/page1.png", "Issue/page2.jpg", "Issue/page10.jpg"], body
             st, rhdrs, rpage = req(port, "GET", f"/api/books/comic/page?id={rid}&idx=1", headers={"Cookie": cookie})

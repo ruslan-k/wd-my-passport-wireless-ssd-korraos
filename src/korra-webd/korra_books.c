@@ -29,10 +29,10 @@
 #include <unistd.h>
 #include <zlib.h>
 
-#define KBOOK_MAGIC       "KBOOK02"
+/* Rebuild cached misses from the old 2 MiB cover limit once. */
+#define KBOOK_MAGIC       "KBOOK03"
 #define KBOOK_MAX_BOOKS   65536
 #define KBOOK_MAX_XML     (512 * 1024)
-#define KBOOK_MAX_COVER   (2 * 1024 * 1024)
 #define KBOOK_MAX_ZENT    4096
 #define KBOOK_MAX_DOC     (16 * 1024 * 1024)
 #define KBOOK_MAX_ASSET   (16 * 1024 * 1024)
@@ -1234,7 +1234,8 @@ static void parse_cbr(const char *full_path, const char *covers_dir, korra_book_
     }
     char *argv[] = { "unrar", "p", "-inul", "-p-", "--", (char *)full_path, names[0], NULL };
     size_t ilen = 0;
-    uint8_t *idata = run_unrar_capture(argv, KBOOK_MAX_COVER, 15000, &ilen);
+    /* Leave room to observe EOF at the inclusive limit; save_cover_bytes checks the size. */
+    uint8_t *idata = run_unrar_capture(argv, KBOOK_MAX_COVER + 1, 15000, &ilen);
     if (idata) {
         save_cover_bytes(covers_dir, b->id, idata, ilen, b->cover_ext, sizeof(b->cover_ext));
         free(idata);

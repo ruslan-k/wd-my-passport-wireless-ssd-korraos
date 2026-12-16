@@ -4024,7 +4024,11 @@
   function brHandleKey(ev) {
     if (!br.open) return;
     if (ev.target && (ev.target.tagName === 'INPUT' || ev.target.tagName === 'SELECT')) return;
-    if (ev.key === 'Escape') { closeBookReader(); return; }
+    if (ev.key === 'Escape') {
+      if (document.fullscreenElement === $('book-reader-modal')) brToggleFullscreen();
+      else if (!ev.repeat) closeBookReader();
+      return;
+    }
     if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
       if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.defaultPrevented) return;
       ev.preventDefault();
@@ -4085,6 +4089,7 @@
     $('book-reader-modal').classList.remove('hidden', 'theme-sepia', 'theme-light');
     document.body.style.overflow = 'hidden';
     brUpdateReadBtn();
+    brUpdateFullscreen();
     // Move keyboard focus out of the ZIM iframe when opening a document.
     $('br-stage').tabIndex = -1;
     $('br-stage').focus({ preventScroll: true });
@@ -4102,6 +4107,7 @@
     if (!br.open) return;
     if (br.dirty || br.saveTimer) brSaveProgress(true);
     br.open = false;
+    if (document.fullscreenElement === $('book-reader-modal')) brToggleFullscreen();
     window.removeEventListener('keydown', brHandleKey);
     if (br.webtoonObs) { br.webtoonObs.disconnect(); br.webtoonObs = null; }
     if (br.pdfRenderTask) { try { br.pdfRenderTask.cancel(); } catch (_) {} br.pdfRenderTask = null; }
@@ -4115,6 +4121,36 @@
   }
 
   /* Reader UI controls wiring */
+  function brUpdateFullscreen() {
+    const btn = $('br-fs');
+    const active = document.fullscreenElement === $('book-reader-modal');
+    btn.classList.toggle('hidden', !document.fullscreenEnabled);
+    btn.classList.toggle('active-toggle', active);
+    btn.setAttribute('aria-pressed', String(active));
+    btn.title = active ? tr('Exit fullscreen (Esc)', 'Выйти из полноэкранного режима (Esc)') : tr('Fullscreen', 'На весь экран');
+    btn.setAttribute('aria-label', btn.title);
+  }
+  async function brToggleFullscreen() {
+    const reader = $('book-reader-modal');
+    try {
+      if (document.fullscreenElement === reader) await document.exitFullscreen();
+      else await reader.requestFullscreen();
+    } catch (_) {
+      if (br.open) alert(tr('Fullscreen unavailable', 'Полноэкранный режим недоступен'));
+    }
+  }
+  $('book-reader-modal').addEventListener('fullscreenchange', () => {
+    $('book-reader-modal').classList.remove('show-controls');
+    if (document.fullscreenElement === $('book-reader-modal')) $('br-stage').focus({ preventScroll: true });
+    brUpdateFullscreen();
+  });
+  $('br-stage').addEventListener('click', (ev) => {
+    if (document.fullscreenElement !== $('book-reader-modal') || ev.target.closest('a, button') || !window.getSelection().isCollapsed) return;
+    const rect = $('br-stage').getBoundingClientRect();
+    const x = (ev.clientX - rect.left) / rect.width;
+    if (x >= 0.35 && x <= 0.65) $('book-reader-modal').classList.toggle('show-controls');
+  });
+  $('br-fs').onclick = brToggleFullscreen;
   $('br-close').onclick = closeBookReader;
   $('br-toc-btn').onclick = () => $('br-toc-drawer').classList.toggle('hidden');
   $('br-theme-sel').onchange = () => {

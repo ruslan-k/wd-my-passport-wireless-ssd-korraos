@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include <time.h>
 
+#define KBOOK_MAX_COVER (8 * 1024 * 1024)
+
 typedef struct {
     char     id[17];        /* 16-char lowercase hex FNV-1a of rel_path */
     char     rel_path[512];
