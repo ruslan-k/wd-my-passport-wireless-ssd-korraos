@@ -127,15 +127,16 @@ static bool g_tls_ticket_ok = false;
 static session_t g_sessions[MAX_SESSIONS];
 static login_rate_t g_login_rates[MAX_LOGIN_TRACK];
 
-static void on_sig(int s) { (void)s; g_running = 0; }
-
-static void on_sigchld(int s) {
-    (void)s;
+static void on_sig(int s) {
+    int saved_errno = errno;
+    if (s != SIGCHLD) g_running = 0;
+    /* Wake poll even if SIGTERM arrived just before it or on another thread. */
     if (g_sigchld_pipe[1] >= 0) {
         char b = 1;
         ssize_t r = write(g_sigchld_pipe[1], &b, 1);
         (void)r;
     }
+    errno = saved_errno;
 }
 
 static int64_t mono_now_ms(void) {
@@ -172,6 +173,7 @@ static void close_worker_inherited_fds(void) {
     if (g_tls_sfd >= 0) close(g_tls_sfd);
     if (g_sigchld_pipe[0] >= 0) close(g_sigchld_pipe[0]);
     if (g_sigchld_pipe[1] >= 0) close(g_sigchld_pipe[1]);
+    g_sigchld_pipe[0] = g_sigchld_pipe[1] = -1;
 }
 
 static bool gzip_compress_buf_level(const void *in, size_t in_len, int level, uint8_t **out, size_t *out_len);
@@ -12474,7 +12476,7 @@ int main(int argc, char **argv) {
     if (pipe2(g_sigchld_pipe, O_NONBLOCK | O_CLOEXEC) == 0) {
         struct sigaction sc;
         memset(&sc, 0, sizeof(sc));
-        sc.sa_handler = on_sigchld;
+        sc.sa_handler = on_sig;
         sigemptyset(&sc.sa_mask);
         sc.sa_flags = SA_NOCLDSTOP | SA_RESTART;
         sigaction(SIGCHLD, &sc, NULL);
@@ -12620,6 +12622,7 @@ int main(int argc, char **argv) {
             }
         }
         int rc = poll(pfds, (nfds_t)nfds, poll_ms);
+        if (!g_running) break;
         if (rc < 0) {
             if (errno == EINTR) continue;
             break;

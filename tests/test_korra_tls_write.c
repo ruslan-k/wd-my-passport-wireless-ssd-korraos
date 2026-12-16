@@ -21,4 +21,12 @@ int main(void) {
     assert(calls == 1 && !g_client_conn.keep_alive);
     close(fd[0]);
     close(fd[1]);
+
+    /* SIGTERM can land between the loop condition and an unbounded poll. */
+    assert(pipe2(g_sigchld_pipe, O_NONBLOCK | O_CLOEXEC) == 0);
+    struct pollfd p = { .fd = g_sigchld_pipe[0], .events = POLLIN };
+    on_sig(SIGTERM);
+    assert(!g_running && poll(&p, 1, 0) == 1 && (p.revents & POLLIN));
+    close(g_sigchld_pipe[0]);
+    close(g_sigchld_pipe[1]);
 }
