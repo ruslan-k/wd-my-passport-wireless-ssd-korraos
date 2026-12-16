@@ -1493,13 +1493,67 @@ static void handle_overview(int fd) {
 
 /* ---- File Manager API (64-bit offsets, paginated, jailed) ---- */
 
+typedef struct {
+    char *name;
+    int is_dir;
+    int64_t size;
+    int64_t mtime;
+} fm_list_entry_t;
+
+static int g_fm_sort_key = 0; /* 0=name, 1=size, 2=mtime */
+static int g_fm_sort_mul = 1; /* 1=asc, -1=desc */
+
+static int fm_strnatcasecmp(const char *a, const char *b) {
+    while (*a && *b) {
+        if (isdigit((unsigned char)*a) && isdigit((unsigned char)*b)) {
+            const char *za = a, *zb = b;
+            while (*a == '0') a++;
+            while (*b == '0') b++;
+            const char *da = a, *db = b;
+            while (isdigit((unsigned char)*a)) a++;
+            while (isdigit((unsigned char)*b)) b++;
+            size_t la = (size_t)(a - da), lb = (size_t)(b - db);
+            if (la != lb) return la < lb ? -1 : 1;
+            int c = memcmp(da, db, la);
+            if (c != 0) return c;
+            if ((a - za) != (b - zb)) return (a - za) < (b - zb) ? -1 : 1;
+            continue;
+        }
+        int ca = tolower((unsigned char)*a++);
+        int cb = tolower((unsigned char)*b++);
+        if (ca != cb) return ca - cb;
+    }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
+static int fm_list_cmp(const void *pa, const void *pb) {
+    const fm_list_entry_t *a = (const fm_list_entry_t *)pa;
+    const fm_list_entry_t *b = (const fm_list_entry_t *)pb;
+    if (a->is_dir != b->is_dir) return a->is_dir ? -1 : 1;
+    int c = 0;
+    if (g_fm_sort_key == 1) {
+        c = (a->size < b->size) ? -1 : (a->size > b->size ? 1 : 0);
+    } else if (g_fm_sort_key == 2) {
+        c = (a->mtime < b->mtime) ? -1 : (a->mtime > b->mtime ? 1 : 0);
+    } else {
+        c = fm_strnatcasecmp(a->name, b->name);
+    }
+    if (c != 0) return c * g_fm_sort_mul;
+    return fm_strnatcasecmp(a->name, b->name);
+}
+
 static void handle_files_list(int fd, const char *qs) {
     char rel[PATH_MAX] = "/", off_s[16] = "0", lim_s[16] = "100";
+    char sort_s[16] = "name", dir_s[16] = "asc", hid_s[8] = "1";
     (void)query_param(qs, "path", rel, sizeof(rel));
     (void)query_param(qs, "offset", off_s, sizeof(off_s));
     (void)query_param(qs, "limit", lim_s, sizeof(lim_s));
+    (void)query_param(qs, "sort", sort_s, sizeof(sort_s));
+    (void)query_param(qs, "dir", dir_s, sizeof(dir_s));
+    (void)query_param(qs, "hidden", hid_s, sizeof(hid_s));
     long offset = atol(off_s); if (offset < 0) offset = 0;
     long limit = atol(lim_s); if (limit <= 0 || limit > 500) limit = 100;
+    bool show_hidden = (hid_s[0] != '0');
 
     char full[PATH_MAX];
     if (!resolve_jailed_path(g_data_root, rel, full, sizeof(full), false)) {
@@ -1513,26 +1567,62 @@ static void handle_files_list(int fd, const char *qs) {
         return;
     }
 
-    size_t cap = 65536;
-    char *buf = malloc(cap);
-    if (!buf) { closedir(d); send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
-    char esc_path[PATH_MAX];
-    json_escape(rel, esc_path, sizeof(esc_path));
-    size_t len = (size_t)snprintf(buf, cap, "{\"ok\":true,\"path\":\"%s\",\"offset\":%ld,\"limit\":%ld,\"entries\":[", esc_path, offset, limit);
+    /* Cap full-dir sort at 65536 entries to bound transient RAM on 512 MiB hardware. */
+    enum { FM_LIST_MAX = 65536 };
+    size_t count = 0, icap = 256;
+    fm_list_entry_t *items = malloc(icap * sizeof(*items));
+    if (!items) { closedir(d); send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
 
     int dir_fd = dirfd(d);
     struct dirent *de;
-    long idx = 0, emitted = 0;
     while ((de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-        if (idx++ < offset) continue;
-        if (emitted >= limit) continue;
+        if (!show_hidden && de->d_name[0] == '.') continue;
+        if (count >= FM_LIST_MAX) break;
 
         struct stat st;
         if (fstatat(dir_fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
 
+        if (count == icap) {
+            size_t ncap = icap * 2;
+            if (ncap > FM_LIST_MAX) ncap = FM_LIST_MAX;
+            fm_list_entry_t *ni = realloc(items, ncap * sizeof(*items));
+            if (!ni) break;
+            items = ni;
+            icap = ncap;
+        }
+        char *nm = strdup(de->d_name);
+        if (!nm) break;
+        items[count].name = nm;
+        items[count].is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
+        items[count].size = (int64_t)st.st_size;
+        items[count].mtime = (int64_t)st.st_mtime;
+        count++;
+    }
+    closedir(d);
+
+    g_fm_sort_key = (strcmp(sort_s, "size") == 0) ? 1 : (strcmp(sort_s, "mtime") == 0 ? 2 : 0);
+    g_fm_sort_mul = (strcmp(dir_s, "desc") == 0) ? -1 : 1;
+    if (count > 1) qsort(items, count, sizeof(*items), fm_list_cmp);
+
+    size_t cap = 65536;
+    char *buf = malloc(cap);
+    if (!buf) {
+        for (size_t i = 0; i < count; i++) free(items[i].name);
+        free(items);
+        send_json(fd, 500, "Error", "{\"ok\":false}");
+        return;
+    }
+    char esc_path[PATH_MAX];
+    json_escape(rel, esc_path, sizeof(esc_path));
+    size_t len = (size_t)snprintf(buf, cap, "{\"ok\":true,\"path\":\"%s\",\"offset\":%ld,\"limit\":%ld,\"entries\":[", esc_path, offset, limit);
+
+    size_t off = (size_t)offset;
+    if (off > count) off = count;
+    size_t emitted = 0;
+    for (size_t i = off; i < count && emitted < (size_t)limit; i++) {
         char ename[NAME_MAX * 2];
-        json_escape(de->d_name, ename, sizeof(ename));
+        json_escape(items[i].name, ename, sizeof(ename));
         if (len + 512 >= cap) {
             cap *= 2;
             char *nb = realloc(buf, cap);
@@ -1543,13 +1633,15 @@ static void handle_files_list(int fd, const char *qs) {
             "%s{\"name\":\"%s\",\"type\":\"%s\",\"size\":%lld,\"mtime\":%lld}",
             emitted ? "," : "",
             ename,
-            S_ISDIR(st.st_mode) ? "dir" : "file",
-            (long long)st.st_size,
-            (long long)st.st_mtime);
+            items[i].is_dir ? "dir" : "file",
+            (long long)items[i].size,
+            (long long)items[i].mtime);
         emitted++;
     }
-    closedir(d);
-    len += (size_t)snprintf(buf + len, cap - len, "],\"total\":%ld}", idx);
+    for (size_t i = 0; i < count; i++) free(items[i].name);
+    free(items);
+
+    len += (size_t)snprintf(buf + len, cap - len, "],\"total\":%zu}", count);
     send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, buf, len);
     free(buf);
 }

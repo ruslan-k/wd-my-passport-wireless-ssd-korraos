@@ -605,6 +605,9 @@
   let fmLastClickedIdx = -1;
   let fmLastEntries = [];
   let fmRendered = [];
+  const FM_PAGE_SIZE = 200;
+  let fmOffset = 0;
+  let fmTotal = 0;
   let fmInSearch = false;
   let fmScrollMap = {};
   let fmPreviewList = [];
@@ -1063,16 +1066,21 @@
       sp.textContent = sp.dataset.sortArr === fmSortKey ? (fmSortDir === 'asc' ? '▲' : '▼') : '';
     });
 
-    const entries = fmLastEntries.filter((e) => showHiddenFiles || !e.name.startsWith('.'));
-    const dirMul = fmSortDir === 'asc' ? 1 : -1;
-    entries.sort((a, b) => {
-      if (a.type !== b.type) return a.type === 'dir' ? -1 : 1;
-      if (fmSortKey === 'size') return ((a.size || 0) - (b.size || 0)) * dirMul;
-      if (fmSortKey === 'mtime') return ((a.mtime || 0) - (b.mtime || 0)) * dirMul;
-      return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }) * dirMul;
-    });
+    const entries = fmInSearch
+      ? fmLastEntries.filter((e) => showHiddenFiles || !e.name.startsWith('.'))
+      : fmLastEntries.slice();
+    if (fmInSearch) {
+      const dirMul = fmSortDir === 'asc' ? 1 : -1;
+      entries.sort((a, b) => {
+        if (a.type !== b.type) return a.type === 'dir' ? -1 : 1;
+        if (fmSortKey === 'size') return ((a.size || 0) - (b.size || 0)) * dirMul;
+        if (fmSortKey === 'mtime') return ((a.mtime || 0) - (b.mtime || 0)) * dirMul;
+        return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }) * dirMul;
+      });
+    }
     fmRendered = entries;
     updateFmCtxBar();
+    renderFmPager();
 
     const clipCutSet = new Set((fmClip && fmClip.op === 'cut') ? fmClip.items.map((x) => x.path) : []);
 
@@ -1239,15 +1247,53 @@
     renderFilesTable();
   }
 
-  async function loadFiles(path) {
+  function renderFmPager() {
+    const pager = $('fm-pager');
+    if (!pager) return;
+    pager.textContent = '';
+    if (fmInSearch || fmTotal <= FM_PAGE_SIZE) return;
+    const pages = Math.max(1, Math.ceil(fmTotal / FM_PAGE_SIZE));
+    const page = Math.floor(fmOffset / FM_PAGE_SIZE) + 1;
+    if (fmOffset > 0) {
+      const prev = document.createElement('button');
+      prev.type = 'button'; prev.className = 'btn sm ghost'; prev.textContent = '← ' + tr('Prev', 'Назад');
+      prev.onclick = () => { loadFiles(curPath, Math.max(0, fmOffset - FM_PAGE_SIZE)); window.scrollTo(0, 0); };
+      pager.appendChild(prev);
+    }
+    const info = document.createElement('span');
+    info.className = 'muted';
+    info.style.fontSize = '12px';
+    info.textContent = `${page} / ${pages} (${fmTotal})`;
+    pager.appendChild(info);
+    if (fmOffset + fmLastEntries.length < fmTotal) {
+      const nxt = document.createElement('button');
+      nxt.type = 'button'; nxt.className = 'btn sm ghost'; nxt.textContent = tr('Next', 'Вперёд') + ' →';
+      nxt.onclick = () => { loadFiles(curPath, fmOffset + FM_PAGE_SIZE); window.scrollTo(0, 0); };
+      pager.appendChild(nxt);
+    }
+  }
+
+  async function loadFiles(path, offset) {
     if (curPath) fmScrollMap[curPath] = window.scrollY;
-    curPath = path || '/';
+    const nextPath = path || '/';
+    const samePath = nextPath === curPath;
+    curPath = nextPath;
+    fmOffset = typeof offset === 'number' ? Math.max(0, offset) : (samePath ? fmOffset : 0);
     fmSelected.clear();
     fmLastClickedIdx = -1;
-    const d = await api(`/api/files/list?path=${encodeURIComponent(curPath)}&offset=0&limit=500`);
-    fmLastEntries = (d.entries || []).map((e) => ({ ...e, path: curPath === '/' ? `/${e.name}` : `${curPath}/${e.name}` }));
+    const fetchPage = () => api(`/api/files/list?path=${encodeURIComponent(curPath)}&offset=${fmOffset}&limit=${FM_PAGE_SIZE}&sort=${encodeURIComponent(fmSortKey)}&dir=${encodeURIComponent(fmSortDir)}&hidden=${showHiddenFiles ? 1 : 0}`);
+    let d = await fetchPage();
+    if (!d || !d.ok) return;
+    fmTotal = d.total || 0;
+    if (fmOffset > 0 && fmOffset >= fmTotal) {
+      fmOffset = Math.max(0, Math.floor((Math.max(1, fmTotal) - 1) / FM_PAGE_SIZE) * FM_PAGE_SIZE);
+      d = await fetchPage();
+      if (!d || !d.ok) return;
+      fmTotal = d.total || 0;
+    }
+    fmLastEntries = ((d && d.entries) || []).map((e) => ({ ...e, path: curPath === '/' ? `/${e.name}` : `${curPath}/${e.name}` }));
     renderFilesTable();
-    const savedY = fmScrollMap[curPath] || 0;
+    const savedY = (samePath || typeof offset === 'number') ? 0 : (fmScrollMap[curPath] || 0);
     if (savedY > 0) requestAnimationFrame(() => window.scrollTo(0, savedY));
   }
 
@@ -6104,7 +6150,7 @@
   $('fm-hidden').onchange = () => {
     showHiddenFiles = $('fm-hidden').checked;
     localStorage.setItem('korra_show_hidden', showHiddenFiles ? '1' : '0');
-    if (fmInSearch) runFmSearch(); else loadFiles(curPath);
+    if (fmInSearch) runFmSearch(); else loadFiles(curPath, 0);
   };
   $('fm-refresh').onclick = () => { if (fmInSearch) runFmSearch(); else loadFiles(curPath); };
   $('fm-paste').onclick = () => pasteFmInto(curPath);
@@ -6132,7 +6178,7 @@
       else { fmSortKey = k; fmSortDir = 'asc'; }
       localStorage.setItem('korra_fm_sort', fmSortKey);
       localStorage.setItem('korra_fm_sdir', fmSortDir);
-      renderFilesTable();
+      if (fmInSearch) renderFilesTable(); else loadFiles(curPath, 0);
     };
   });
   $('fm-sel-all').onchange = () => {
@@ -7583,7 +7629,7 @@
     const hit = pathAcCache.get(key);
     if (hit && Date.now() - hit.ts < 10000) return hit.dirs;
     try {
-      const r = await api(`/api/files/list?path=${encodeURIComponent(key)}&limit=500`);
+      const r = await api(`/api/files/list?path=${encodeURIComponent(key)}&limit=500&sort=name&dir=asc&hidden=0`);
       const dirs = (r && r.ok && Array.isArray(r.entries))
         ? r.entries.filter((e) => e.type === 'dir').map((e) => e.name).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }))
         : [];

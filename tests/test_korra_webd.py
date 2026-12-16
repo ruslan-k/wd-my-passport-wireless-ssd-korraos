@@ -266,6 +266,30 @@ def main():
         lst = json.loads(op.open(f"{base}/api/files/list?path=/tdir").read())
         assert len(lst["entries"]) == 1 and lst["entries"][0]["name"] == "a.bin"
 
+        # 6a. Server-side sort, pagination, and hidden filter across >limit entries
+        sdir = os.path.join(tmpd, "data", "sdir")
+        os.makedirs(os.path.join(sdir, "z_dir"), exist_ok=True)
+        os.makedirs(os.path.join(sdir, "a_dir"), exist_ok=True)
+        for nm, sz, ts in [("item10.txt", 10, 1700000100), ("item2.txt", 500, 1700000300),
+                           ("beta.txt", 50, 1700000200), (".secret", 9999, 1700000999)]:
+            p = os.path.join(sdir, nm)
+            open(p, "wb").write(b"x" * sz)
+            os.utime(p, (ts, ts))
+        os.utime(os.path.join(sdir, "a_dir"), (1700000050, 1700000050))
+        os.utime(os.path.join(sdir, "z_dir"), (1700000500, 1700000500))
+        # mtime desc, hidden=0, paged limit=2: newest dir first, then older dir, then newest file
+        p0 = json.loads(op.open(f"{base}/api/files/list?path=/sdir&offset=0&limit=2&sort=mtime&dir=desc&hidden=0").read())
+        p1 = json.loads(op.open(f"{base}/api/files/list?path=/sdir&offset=2&limit=2&sort=mtime&dir=desc&hidden=0").read())
+        assert p0["total"] == 5 and [e["name"] for e in p0["entries"]] == ["z_dir", "a_dir"], p0
+        assert [e["name"] for e in p1["entries"]] == ["item2.txt", "beta.txt"], p1
+        # name asc natural order + hidden=1 includes .secret
+        pn = json.loads(op.open(f"{base}/api/files/list?path=/sdir&offset=0&limit=10&sort=name&dir=asc&hidden=1").read())
+        assert pn["total"] == 6 and [e["name"] for e in pn["entries"]] == ["a_dir", "z_dir", ".secret", "beta.txt", "item2.txt", "item10.txt"], pn
+        # size desc, hidden=0
+        ps = json.loads(op.open(f"{base}/api/files/list?path=/sdir&offset=2&limit=3&sort=size&dir=desc&hidden=0").read())
+        assert [e["name"] for e in ps["entries"]] == ["item2.txt", "beta.txt", "item10.txt"], ps
+        shutil.rmtree(sdir)
+
         op.open(urllib.request.Request(
             f"{base}/api/files/move",
             data=b'{"from":"/tdir/a.bin","to":"/tdir/b.bin"}',
