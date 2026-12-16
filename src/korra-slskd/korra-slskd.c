@@ -1127,7 +1127,7 @@ static pending_conn_t *pending_request(const char *username, char conn_type, int
 }
 
 static void flush_queued_transfers_for_peer(peer_conn_t *p) {
-    if (p->role != ROLE_P || !p->username[0]) return;
+    if (p->connecting || p->role != ROLE_P || !p->username[0]) return;
     for (int i = 0; i < MAX_TRANSFERS; i++) {
         transfer_t *x = &g_xfers[i];
         if (!x->used || strcmp(x->username, p->username) != 0) continue;
@@ -1271,9 +1271,12 @@ static void pump_download_queue(time_t now) {
             time_t interval = (x->place == 0) ? 5 : 30;
             if (now - x->last_piq_at >= interval) {
                 peer_conn_t *p = peer_find_p(x->username);
-                if (p) {
+                /* A lost control socket used to leave queue_sent set forever. */
+                x->last_piq_at = now;
+                if ((!p && !x->place) || now - x->updated_at > 120) {
+                    schedule_download_retry(x, p ? "queue_timeout" : "peer_disconnected");
+                } else if (p) {
                     peer_send_place_in_queue_req(p, x->vpath);
-                    x->last_piq_at = now;
                 }
             }
         }
@@ -1661,7 +1664,7 @@ static void handle_peer_p_msg(peer_conn_t *p, uint32_t code, const uint8_t *payl
         uint32_t place = slsk_rbuf_get_u32(&r);
         if (!r.err) {
             transfer_t *x = xfer_find_match(p->username, vpath, 0);
-            if (x) { x->place = place; x->updated_at = time(NULL); }
+            if (x && x->state == XFER_QUEUED && x->queue_sent) { x->place = place; x->updated_at = time(NULL); }
         }
     } else if (code == SLSK_PEER_TRANSFER_REQ) {
         uint32_t dir = slsk_rbuf_get_u32(&r);
@@ -1701,8 +1704,15 @@ static void handle_peer_p_msg(peer_conn_t *p, uint32_t code, const uint8_t *payl
         } else if (dir == 1) {
             /* Peer wants to upload a file we queued for download! */
             transfer_t *x = xfer_find_match(p->username, vpath, 0);
-            if (!x) {
+            if (!x || x->state != XFER_QUEUED) {
                 peer_send_transfer_resp(p, token, false, "Cancelled");
+                return;
+            }
+            if (fsz && x->size && x->size != fsz) {
+                peer_send_transfer_resp(p, token, false, "File size changed");
+                x->state = XFER_FAILED;
+                x->next_retry_at = 0;
+                strcpy(x->error, "size_changed");
                 return;
             }
             if (fsz > 0) x->size = fsz;
@@ -1739,8 +1749,11 @@ static void handle_peer_p_msg(peer_conn_t *p, uint32_t code, const uint8_t *payl
         if (!r.err) {
             transfer_t *x = xfer_find_match(p->username, vpath, 0);
             if (x) {
-                if (code == SLSK_PEER_UPLOAD_FAILED) {
-                    schedule_download_retry(x, "upload_failed");
+                if (x->next_retry_at || x->state == XFER_ACTIVE) return; /* F socket owns active transfers. */
+                if (code == SLSK_PEER_UPLOAD_FAILED || !strcasecmp(reason, "Queue full") ||
+                    !strcasecmp(reason, "Busy") || !strcasecmp(reason, "Too many files") ||
+                    !strcasecmp(reason, "Too many megabytes")) {
+                    schedule_download_retry(x, reason);
                 } else {
                     x->state = XFER_DENIED;
                     x->next_retry_at = 0;
@@ -1848,7 +1861,7 @@ static bool peer_process_read(peer_conn_t *p) {
             memmove(p->rbuf, p->rbuf + 4, p->rlen - 4);
             p->rlen -= 4;
             transfer_t *x = xfer_find_by_token(tok, 0);
-            if (!x) return false;
+            if (!x || x->state != XFER_CONNECTING || strcmp(x->username, p->username)) return false;
             p->f_got_token = true;
             p->token = tok;
             p->transfer_id = x->id;
@@ -3661,6 +3674,7 @@ int main(int argc, char **argv) {
                         continue;
                     }
                     p->connecting = false;
+                    flush_queued_transfers_for_peer(p);
                 }
                 if (re & POLLOUT) {
                     /* Zero-copy sendfile() directly from stream_fd to peer TCP socket (no stack/heap copy) */

@@ -813,6 +813,15 @@ bool korra_zim_inspect(korra_zim_t *z, korra_zim_info_t *info) {
     return true;
 }
 
+int korra_zim_open_pdf(const korra_zim_t *z, const char *path, uint64_t *offset, uint64_t *size) {
+    zim_dirent_t de;
+    if (!zim_find_by_ns_url(z, 'C', path, NULL, &de) || de.mime_type >= z->mime_count ||
+        strcasecmp(z->mimes[de.mime_type], "application/pdf") != 0 ||
+        !zim_locate_uncompressed_blob(z, de.cluster_num, de.blob_num, offset, size))
+        return -1;
+    return fcntl(z->fd, F_DUPFD_CLOEXEC, 0);
+}
+
 int korra_zim_get_content(korra_zim_t *z, const char *req_path,
                           bool follow_redirects,
                           uint8_t **data_out, size_t *len_out,

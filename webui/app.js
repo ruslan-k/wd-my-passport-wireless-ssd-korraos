@@ -3974,6 +3974,12 @@
     if (!br.open) return;
     if (ev.target && (ev.target.tagName === 'INPUT' || ev.target.tagName === 'SELECT')) return;
     if (ev.key === 'Escape') { closeBookReader(); return; }
+    if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
+      if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.defaultPrevented) return;
+      ev.preventDefault();
+      $('br-stage').scrollBy(0, ev.key === 'ArrowDown' ? 48 : -48);
+      return;
+    }
     if (ev.key === 'ArrowRight' || ev.key === ' ') {
       if (br.fmt === 'cbz' || br.fmt === 'cbr') {
         ev.preventDefault();
@@ -4028,6 +4034,9 @@
     $('book-reader-modal').classList.remove('hidden', 'theme-sepia', 'theme-light');
     document.body.style.overflow = 'hidden';
     brUpdateReadBtn();
+    // Move keyboard focus out of the ZIM iframe when opening a document.
+    $('br-stage').tabIndex = -1;
+    $('br-stage').focus({ preventScroll: true });
     window.addEventListener('keydown', brHandleKey);
 
     if (br.fmt === 'epub') await brLoadEpub(book);
@@ -4356,6 +4365,7 @@
 
     renderDebridProviders(st, !!rebuildInputs);
     if (rebuildInputs) {
+      jacredCache = st.jacred;
       searchSources = st.search?.indexers || [];
       updateSearchSources();
       renderDebridIndexers(st);
@@ -4363,7 +4373,16 @@
   }
 
   // Offline presets contain only public endpoints, never accounts or Prowlarr IDs.
+  let jacredCache;
+  function jacredCount(ix) {
+    const sources = jacredCache?.sources;
+    return sources ? (sources[ix.url.split('/').pop()] ?? 0) : null;
+  }
   const ixCatalog = [
+    ...['RuTracker', 'Kinozal', 'RuTor', 'NNMClub', 'MegaPeer', 'Toloka', 'TorrentBy', 'AniBelka', 'Korsars',
+        'UltraDox', 'Mazepa', 'LostFilm', 'Selezen', 'AnimeLayer', 'BaibaKo', 'AniLiberty', 'AniDUB', 'RuDub',
+        'AniStar', 'AniFilm', 'LeProduction', 'ViruseProject', 'BitRu', 'Knaben', 'SubsPlease'].map(name =>
+      [`JacRed · ${name}`, 'jacred', `https://docs.jacred.stream/trackers/${name.toLowerCase()}`]),
     ['The Pirate Bay · Apibay', 'apibay', 'https://apibay.org'],
     ['Nyaa.si', 'nyaa', 'https://nyaa.si'],
     ['RuTor', 'rutor', 'https://rutor.is'],
@@ -4396,6 +4415,7 @@
     return b;
   }
   function ixKind(ix) {
+    if (ix.type === 'jacred') return tr('Torrent · Local JacRed', 'Торренты · Локальный JacRed');
     if (ix.type === 'rutracker') return tr('Torrent · Local FTS5 cache','Торренты · Локальный кэш FTS5');
     return ix.type === 'newznab' ? 'Usenet · Newznab' : ix.type === 'torznab' ? 'Torrent · Torznab' : 'Torrent · ' + ix.type.toUpperCase();
   }
@@ -4437,7 +4457,7 @@
     try {
       const r = await api('/api/debrid/indexer/test', {method:'POST', body:JSON.stringify({indexer:ixLine(ix)})});
       feedback.className = 'ix-result ' + (r.ok ? 'ok-txt' : 'err-txt');
-      feedback.textContent = r.ok ? '✓ OK' : r.error === 'cache_not_ready' ? tr('Cache not ready','Кэш не готов') : r.error === 'http_error' ? `HTTP ${r.status}` : (r.error || tr('Failed','Ошибка'));
+      feedback.textContent = r.ok ? '✓ OK' : r.error === 'empty_snapshot' ? tr('No records in snapshot','В снимке нет записей') : r.error === 'cache_not_ready' ? tr('Cache not ready','Кэш не готов') : r.error === 'http_error' ? `HTTP ${r.status}` : (r.error || tr('Failed','Ошибка'));
     } catch (_) {
       feedback.textContent = tr('No response','Нет ответа');
     } finally { btn.disabled = false; }
@@ -4447,12 +4467,12 @@
     $('debrid-choices').classList.add('hidden'); editor.classList.remove('hidden');
     $('debrid-picker-title').textContent = ixKind(ix);
     name.value = ix.name; url.value = ix.url; key.value = ix.key || '';
-    url.readOnly = ix.type === 'rutracker';
+    url.readOnly = ix.type === 'rutracker' || ix.type === 'jacred';
     key.closest('label').classList.toggle('hidden', !['newznab','torznab'].includes(ix.type));
     key.placeholder = ix.has_key ? tr('Leave blank to keep the key','Пустое поле сохранит ключ') : '';
     $('ix-apply').textContent = adding ? tr('Add','Добавить') : tr('Apply','Применить');
     feedback.className = 'ix-result muted';
-    feedback.textContent = url.readOnly ? tr('Yandex Disk · checked daily after saving. Test checks the local cache.', 'Яндекс Диск · проверка раз в сутки после сохранения. Тест проверяет локальный кэш.') : '';
+    feedback.textContent = ix.type === 'jacred' ? tr('Local FileDB · jacred.su checked daily. Test checks this tracker in the snapshot.', 'Локальная FileDB · проверка jacred.su раз в сутки. Тест ищет трекер в снимке.') : url.readOnly ? tr('Yandex Disk · checked daily after saving. Test checks the local cache.', 'Яндекс Диск · проверка раз в сутки после сохранения. Тест проверяет локальный кэш.') : '';
     editor.oninput = () => { feedback.textContent = ''; };
     const draft = () => {
       if (!editor.reportValidity()) return null;
@@ -4507,7 +4527,7 @@
     filterIndexers();
   };
   function renderDebridIndexers(st) {
-    if (st) debridIndexers = st.search?.indexers ?? null;
+    if (st) { debridIndexers = st.search?.indexers ?? null; jacredCache = st.jacred; }
     $('btn-debrid-ix-add').disabled = !debridIndexers || debridIndexers.length >= 96;
     const wrap = $('debrid-ix-list'); wrap.replaceChildren();
     for (const ix of debridIndexers || []) {
@@ -4516,9 +4536,13 @@
       const name = document.createElement('strong'), desc = document.createElement('small');
       name.textContent = ix.name;
       desc.textContent = ixKind(ix) + (/^prl\d+$/.test(ix.id) ? ' · Prowlarr' : '') + (ix.has_key || ix.key ? ' · 🔑' : '');
-      if (ix.type === 'rutracker') {
-        const cache = st?.rutracker;
-        if (cache?.rows) desc.textContent += ` · ${cache.version} · ${cache.rows.toLocaleString()}`;
+      if (ix.type === 'rutracker' || ix.type === 'jacred') {
+        const cache = ix.type === 'jacred' ? jacredCache : st?.rutracker;
+        const rows = ix.type === 'jacred' ? jacredCount(ix) : cache?.rows;
+        if (cache?.rows) {
+          desc.textContent += ` · ${cache.version}`;
+          if (rows != null) desc.textContent += ` · ${rows ? rows.toLocaleString() : tr('Not in snapshot','Нет в снимке')}`;
+        }
         if (cache?.state === 'updating') desc.textContent += tr(' · Updating…',' · Обновление…');
         if (cache?.state === 'retry') desc.textContent += tr(' · Update failed, retry in 1 h',' · Сбой обновления, повтор через час');
       }
@@ -4630,7 +4654,8 @@
         indet = true;
         label = tr('Submitting to Debrid...', 'Отправка в Debrid...');
       } else if (t.state === 'queued') {
-        label = `${tr('Queued', 'В очереди')}${t.queue_pos > 0 ? ` (#${t.queue_pos})` : ''}`;
+        label = t.retries ? `${tr('Auto-retry', 'Автоповтор')} ${t.retries}/3 · ${t.error}`
+          : `${tr('Queued', 'В очереди')}${t.queue_pos > 0 ? ` (#${t.queue_pos})` : ''}`;
       } else if (t.state === 'failed') {
         label = `${tr('Failed', 'Ошибка')}: ${t.error || 'error'}`;
       } else if (t.state === 'cancelled') {
@@ -4944,7 +4969,10 @@
     const previous = searchSource.value;
     const options = searchSources.filter(ix => !searchProtocol.value || ix.protocol === searchProtocol.value)
       .sort((a,b) => a.name.localeCompare(b.name));
-    searchSource.replaceChildren(searchSource.options[0], ...options.map(ix => new Option(ix.name, ix.id)));
+    searchSource.replaceChildren(searchSource.options[0], ...options.map(ix => {
+      const empty = ix.type === 'jacred' && jacredCache?.rows && jacredCount(ix) === 0;
+      return new Option(ix.name + (empty ? tr(' (not in snapshot)', ' (нет в снимке)') : ''), ix.id);
+    }));
     searchSource.value = options.some(ix => ix.id === previous) ? previous : '';
     updateSeedInput();
   }
@@ -8486,6 +8514,7 @@
     ['Zurich', 'Цюрих', 8.5417, 47.3769, 11], ['Stockholm', 'Стокгольм', 18.0686, 59.3293, 11],
     ['Helsinki', 'Хельсинки', 24.9384, 60.1699, 11], ['Oslo', 'Осло', 10.7522, 59.9139, 11],
     ['Reykjavik', 'Рейкьявик', -21.9426, 64.1466, 11], ['New York', 'Нью-Йорк', -74.0060, 40.7128, 10],
+    ['Washington, D.C.', 'Вашингтон', -77.0364, 38.8951, 11],
     ['Los Angeles', 'Лос-Анджелес', -118.2437, 34.0522, 10], ['San Francisco', 'Сан-Франциско', -122.4194, 37.7749, 11],
     ['Chicago', 'Чикаго', -87.6298, 41.8781, 10], ['Miami', 'Майами', -80.1918, 25.7617, 11],
     ['Toronto', 'Торонто', -79.3832, 43.6532, 10], ['Vancouver', 'Ванкувер', -123.1207, 49.2827, 11],
@@ -8568,11 +8597,59 @@
     $('kn-zim-hits').classList.add('hidden');
     $('kn-zim-reader').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
+  // Nautilus stores its catalogue as data in database.js. Never execute archive scripts.
+  async function loadZimPdfList(doc, z) {
+    const list = doc.getElementById('doc-list');
+    const loader = doc.getElementById('loader');
+    const input = doc.getElementById('search_text');
+    if (!list || !loader || !input || !input.form) return;
+    const root = `/zim/${z.id}/`;
+    try {
+      const res = await fetch(root + 'database.js', { redirect: 'error' });
+      if (!res.ok) throw new Error('catalogue');
+      const rows = (await res.text()).trim().split(/\r?\n/);
+      if (rows.shift() !== 'var DATABASE = [' || rows.pop() !== '];' || !rows.length) throw new Error('format');
+      const entries = rows.map((line) => {
+        const [, title, desc, author, file] = line.match(/^\{'_id': '\d+', 'ti': '([^']*)', 'dsc': '([^']*)', 'aut': '([^']*)', 'fp': \['([^'\/\\]+\.pdf)'\]\},?$/i);
+        const url = root + 'files/' + encodeURIComponent(file);
+        const li = doc.createElement('li');
+        const btn = doc.createElement('button');
+        btn.type = 'button';
+        btn.className = 'list-group-item list-group-item-action';
+        btn.innerHTML = `<strong class="text-primary">${escHtml(title)}</strong><br>${escHtml(desc)}<br><small>${escHtml(author)} · PDF</small>`;
+        btn.onclick = () => openBookReader({ id: url, title, author, fmt: 'pdf', customUrl: url, readonly: true });
+        li.appendChild(btn);
+        return li;
+      });
+      list.className = 'list-unstyled mt-3';
+      list.replaceChildren(...entries);
+      loader.remove();
+      const search = () => {
+        const q = input.value.trim().toLowerCase();
+        for (const li of entries) li.hidden = !li.textContent.toLowerCase().includes(q);
+        doc.querySelector('.no-result').style.display = entries.every(li => li.hidden) ? 'block' : 'none';
+      };
+      input.oninput = search;
+      input.form.querySelector('button').onclick = (ev) => { ev.preventDefault(); search(); };
+      input.onkeydown = (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); search(); } };
+      const about = doc.querySelector('.about-btn');
+      if (about) about.onclick = (ev) => { ev.preventDefault(); alert(z.description); };
+      search();
+    } catch (_) {
+      loader.className = 'alert alert-warning';
+      loader.textContent = tr('Could not read the PDF catalogue.', 'Не удалось прочитать каталог PDF.');
+    }
+  }
+
   $('kn-zim-frame').addEventListener('load', () => {
     try {
-      const docTitle = ($('kn-zim-frame').contentDocument && $('kn-zim-frame').contentDocument.title || '').trim();
+      const doc = $('kn-zim-frame').contentDocument;
+      const docTitle = (doc?.title || '').trim();
       if (docTitle) {
         const z = knZims.find((x) => x.id === knCurZimId);
+        if (z?.filename.startsWith('zimgit-post-disaster_') && doc.location.pathname === `/zim/${z.id}/home`) {
+          loadZimPdfList(doc, z);
+        }
         const zName = z ? z.title : '';
         $('kn-zim-cur-title').textContent = (zName && docTitle !== zName) ? `${docTitle} — ${zName}` : docTitle;
       }
@@ -8781,7 +8858,7 @@
           document.head.appendChild(lnk);
         }
         await loadScriptOnce('/maplibre-gl-csp.js');
-        if (window.maplibregl) window.maplibregl.workerUrl = '/maplibre-gl-csp-worker.js';
+        if (window.maplibregl) window.maplibregl.setWorkerUrl('/maplibre-gl-csp-worker.js');
         await loadScriptOnce('/pmtiles.min.js');
         if (!knPmtilesProto && window.pmtiles && window.maplibregl) {
           knPmtilesProto = new window.pmtiles.Protocol();
@@ -8863,7 +8940,9 @@
         { id: 'boundaries', type: 'line', source: 'protomaps', 'source-layer': 'boundaries', paint: { 'line-color': c.border, 'line-width': ['interpolate', ['linear'], ['zoom'], 2, 0.8, 8, 1.5], 'line-dasharray': [3, 2] } },
         { id: 'roads-lbl', type: 'symbol', source: 'protomaps', 'source-layer': 'roads', minzoom: 13, layout: { 'symbol-placement': 'line', 'text-field': labelExpr, 'text-font': ['Noto Sans Regular'], 'text-size': 11, 'text-max-angle': 30 }, paint: { 'text-color': c.txtSub, 'text-halo-color': c.halo, 'text-halo-width': 1.5 } },
         { id: 'pois-lbl', type: 'symbol', source: 'protomaps', 'source-layer': 'pois', minzoom: 14, layout: { 'text-field': labelExpr, 'text-font': ['Noto Sans Regular'], 'text-size': 10.5, 'text-offset': [0, 0.8] }, paint: { 'text-color': c.txtSub, 'text-halo-color': c.halo, 'text-halo-width': 1.4 } },
-        { id: 'places-lbl', type: 'symbol', source: 'protomaps', 'source-layer': 'places', layout: { 'text-field': labelExpr, 'text-font': ['Noto Sans Regular'], 'text-size': ['match', ['get', 'kind'], 'country', 14, 'region', 12.5, 'locality', ['interpolate', ['linear'], ['zoom'], 4, 10, 10, 14], 11], 'text-max-width': 8 }, paint: { 'text-color': c.txt, 'text-halo-color': c.halo, 'text-halo-width': 1.8 } }
+        { id: 'places-lbl', type: 'symbol', source: 'protomaps', 'source-layer': 'places', layout: { 'text-field': labelExpr, 'text-font': ['Noto Sans Regular'], 'text-size': ['interpolate', ['linear'], ['zoom'],
+          4, ['match', ['get', 'kind'], 'country', 14, 'region', 12.5, 'locality', 10, 11],
+          10, ['match', ['get', 'kind'], 'country', 14, 'region', 12.5, 'locality', 14, 11]], 'text-max-width': 8 }, paint: { 'text-color': c.txt, 'text-halo-color': c.halo, 'text-halo-width': 1.8 } }
       ]
     };
   }

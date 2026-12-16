@@ -98,6 +98,7 @@ class MockSlskPeer:
         self.sock.listen(8)
         self.stop_ev = threading.Event()
         self.daemon_listen_port = 0
+        self.retry_attempts = 0
         self.received_search_hits = []
         self.downloaded_from_daemon = bytearray()
         self.thread = threading.Thread(target=self._serve, daemon=True)
@@ -146,6 +147,17 @@ class MockSlskPeer:
                         elif vpath.endswith("01 Wildlife Analysis.flac"):
                             tok = 7778
                             c.sendall(pack_peer(40, struct.pack("<II", 1, tok) + pack_str(vpath) + struct.pack("<Q", 12345)))
+                        elif vpath.endswith("Retry.flac"):
+                            self.retry_attempts += 1
+                            if self.retry_attempts == 1:
+                                return  # P socket lost before a transfer offer or queue position
+                            c.sendall(pack_peer(40, struct.pack("<II", 1, 7777) + pack_str(vpath) + struct.pack("<Q", len(self.file_data))))
+                        elif vpath.endswith("Changed.flac"):
+                            c.sendall(pack_peer(40, struct.pack("<II", 1, 7779) + pack_str(vpath) + struct.pack("<Q", len(self.file_data)+1)))
+                        elif vpath.endswith("Busy.flac"):
+                            c.sendall(pack_peer(50, pack_str(vpath) + pack_str("Queue full")))
+                        elif vpath.endswith("Private.flac"):
+                            c.sendall(pack_peer(50, pack_str(vpath) + pack_str("File not shared")))
                         elif vpath.endswith("Flaky Track.mp3"):
                             # Simulate UploadFailed (Peer Code 46)
                             c.sendall(pack_peer(46, pack_str(vpath)))
@@ -610,6 +622,29 @@ def run_tests():
             assert ipc_cmd(sock_path, f"cancel {fl['id']}")["ok"]
             assert ipc_cmd(sock_path, "clear dl_failed")["ok"]
             print("5d3. UploadFailed (46) logged + kept in Downloads + auto-retry scheduled: PASS")
+
+            for name, expected in [('Private', 'denied'), ('Busy', 'queued'), ('Retry', 'queued'), ('Changed', 'failed')]:
+                item = ipc_cmd(sock_path, f"download remote_peer\t{len(remote_blob)}\t@@remote\\Album\\{name}.flac")
+                for _ in range(130):
+                    row = next(x for x in ipc_cmd(sock_path, 'transfers')['downloads'] if x['id']==item['id'])
+                    if row['error']:
+                        break
+                    time.sleep(.1)
+                assert row['state']==expected and row['retries']==int(expected=='queued'), row
+                if name=='Retry':
+                    retry_id = item['id']
+                if name=='Busy':
+                    assert ipc_cmd(sock_path, f"cancel {item['id']}")['ok']
+            for _ in range(260):
+                row = next(x for x in ipc_cmd(sock_path,'transfers')['downloads'] if x['id']==retry_id)
+                if row['state']=='completed':
+                    break
+                time.sleep(.1)
+            assert row['state']=='completed' and row['retries']==1 and peer.retry_attempts==2, row
+            with open(os.path.join(dl_dir,'Album','Retry.flac'),'rb') as f:
+                assert hashlib.sha256(f.read()).hexdigest()==remote_sha
+            assert ipc_cmd(sock_path,'clear dl_failed')['ok']
+            print('5d4. Denial vs busy, lost P socket, auto-reconnect + SHA-256: PASS')
 
             # 5e. Daemon ring-buffer logs & clear
             lg = ipc_cmd(sock_path, "logs")

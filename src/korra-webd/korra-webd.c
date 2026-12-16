@@ -299,13 +299,14 @@ static void stream_fd_to_client(int cfd, int ffd, int64_t offset, int64_t send_l
             }
         }
     } else {
-        if (offset > 0 && lseek(ffd, (off_t)offset, SEEK_SET) != (off_t)offset) return;
+        /* Concurrent ZIM requests may share the archive file position. */
         const size_t tls_buf_sz = 131072;
         uint8_t *io = malloc(tls_buf_sz);
         if (io) {
             while (rem > 0) {
                 size_t want = (rem > (int64_t)tls_buf_sz) ? tls_buf_sz : (size_t)rem;
-                ssize_t n = read(ffd, io, want);
+                ssize_t n = pread(ffd, io, want, (off_t)pos);
+                if (n < 0 && errno == EINTR) continue;
                 if (n <= 0) break;
                 if (net_write_all(cfd, io, (size_t)n) < 0) break;
                 rem -= n;
@@ -342,17 +343,15 @@ static ssize_t net_write_all(int fd, const void *buf, size_t len) {
     if (g_client_conn.is_tls && fd == g_client_conn.fd) {
         const uint8_t *p = (const uint8_t *)buf;
         size_t sent = 0;
-        int again = 0;
         while (sent < len) {
             ssize_t r = gnutls_record_send(g_client_conn.tls, p + sent, len - sent);
-            if (r == GNUTLS_E_INTERRUPTED) continue;
-            if (r == GNUTLS_E_AGAIN) {
-                if (++again > 100) return -1;
-                usleep(5000);
-                continue;
+            if (r == GNUTLS_E_INTERRUPTED && g_running) continue;
+            /* Blocking socket: E_AGAIN already spent SO_SNDTIMEO. Don't block again on TLS close. */
+            if (r <= 0) {
+                g_client_conn.keep_alive = false;
+                (void)shutdown(fd, SHUT_RDWR);
+                return -1;
             }
-            if (r <= 0) return -1;
-            again = 0;
             sent += (size_t)r;
         }
         return (ssize_t)sent;
@@ -415,8 +414,9 @@ static void send_http(int fd, int code, const char *status, const char *ctype,
         "%s"
         "%s\r\n",
         code, status, ctype, cl_hdr, xfo, csp, hsts, cc, conn_hdr, gz_hdr, extra_hdr ? extra_hdr : "");
-    if (n > 0 && (size_t)n < sizeof(hdr)) (void)net_write_all(fd, hdr, (size_t)n);
-    if (body && blen > 0) (void)net_write_all(fd, body, blen);
+    if (n > 0 && (size_t)n < sizeof(hdr) && net_write_all(fd, hdr, (size_t)n) == n) {
+        if (body && blen > 0) (void)net_write_all(fd, body, blen);
+    }
     if (dyn_gz) free(dyn_gz);
 }
 
@@ -3897,10 +3897,16 @@ static bool web_debrid_ix_split(char *rec, char *id, size_t idsz, char *nm, size
     snprintf(proto, psz, "%.15s", f[2]); snprintf(typ, tsz, "%.15s", f[3]);
     snprintf(url, usz, "%.511s", f[4]); snprintf(key, ksz, "%.255s", f[5] ? f[5] : "");
     bool url_ok = !strncmp(url, "http://", 7) || !strncmp(url, "https://", 8);
+    if (!strcmp(typ, "jacred")) {
+        const char prefix[] = "https://docs.jacred.stream/trackers/";
+        if (*key || strncmp(url, prefix, sizeof(prefix)-1)) return false;
+        const char *slug = url + sizeof(prefix)-1;
+        if (!*slug || strlen(slug)>32 || slug[strspn(slug,"abcdefghijklmnopqrstuvwxyz0123456789")]) return false;
+    }
     if (!web_debrid_ix_id_ok(id) || !web_debrid_ix_field_ok(nm, false) ||
         (strcmp(proto, "torrent") && strcmp(proto, "usenet")) ||
         (strcmp(typ, "torznab") && strcmp(typ, "newznab") && strcmp(typ, "apibay") &&
-         strcmp(typ, "yts") && strcmp(typ, "nyaa") && strcmp(typ, "rutor") && strcmp(typ, "rutracker")) ||
+         strcmp(typ, "yts") && strcmp(typ, "nyaa") && strcmp(typ, "rutor") && strcmp(typ, "rutracker") && strcmp(typ, "jacred")) ||
         (!strcmp(typ, "rutracker") && (strcmp(url, "https://disk.yandex.ru/d/EPd4aUMWzv2aSQ") || *key)) ||
         (!strcmp(proto, "usenet") != !strcmp(typ, "newznab")) ||
         !url_ok || !strcspn(strstr(url, "://") + 3, "/:?#") || strpbrk(url, "@?#\\\"") ||
@@ -10544,6 +10550,9 @@ static bool extract_zim_meta_refresh(const uint8_t *data, size_t dlen, const cha
     return path_out[0] != '\0';
 }
 
+static void send_knowledge_file(int fd, const char *hdrs, int ffd, const char *mime,
+                                int64_t base, int64_t total);
+
 static void handle_knowledge_zim_view(int fd, const char *target, const char *hdrs) {
     /* target is /zim/<16-hex-id>/<path...> */
     const char *p = target + 5;
@@ -10595,6 +10604,15 @@ static void handle_knowledge_zim_view(int fd, const char *target, const char *hd
     if (!z) {
         send_http(fd, 500, "Error", "text/plain", NULL, "Failed to open ZIM\n", 19);
         return;
+    }
+
+    if (strcmp(safe_preview_mime(decoded), "application/pdf") == 0) {
+        uint64_t offset, size;
+        int pdf = korra_zim_open_pdf(z, decoded, &offset, &size);
+        if (pdf >= 0) {
+            send_knowledge_file(fd, hdrs, pdf, "application/pdf", offset, size);
+            return;
+        }
     }
 
     uint8_t *data = NULL;
@@ -11108,7 +11126,11 @@ static void handle_knowledge_lastbook_file(int fd, const char *qs, const char *h
         return;
     }
 
-    int64_t total = (int64_t)sb.st_size;
+    send_knowledge_file(fd, hdrs, ffd, safe_preview_mime(full), 0, sb.st_size);
+}
+
+static void send_knowledge_file(int fd, const char *hdrs, int ffd, const char *mime,
+                                int64_t base, int64_t total) {
     int64_t start = 0, end = total > 0 ? total - 1 : 0;
     bool partial = false;
     const char *rng = strcasestr(hdrs, "\r\nRange:");
@@ -11138,7 +11160,6 @@ static void handle_knowledge_lastbook_file(int fd, const char *qs, const char *h
     }
     if (end >= total && total > 0) end = total - 1;
     int64_t send_len = (total == 0) ? 0 : (end - start + 1);
-    const char *mime = safe_preview_mime(full);
 
     char hdr[768];
     int hn = partial
@@ -11171,7 +11192,7 @@ static void handle_knowledge_lastbook_file(int fd, const char *qs, const char *h
             struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
             if (hn > 0 && (size_t)hn < sizeof(hdr) && net_write_all(fd, hdr, (size_t)hn) == hn) {
-                stream_fd_to_client(fd, ffd, start, send_len);
+                stream_fd_to_client(fd, ffd, base + start, send_len);
             }
             close(ffd);
 #ifdef KORRA_TLS
@@ -11194,7 +11215,7 @@ static void handle_knowledge_lastbook_file(int fd, const char *qs, const char *h
     }
 
     if (hn > 0 && (size_t)hn < sizeof(hdr) && net_write_all(fd, hdr, (size_t)hn) == hn) {
-        stream_fd_to_client(fd, ffd, start, send_len);
+        stream_fd_to_client(fd, ffd, base + start, send_len);
     }
     close(ffd);
 }
@@ -11718,6 +11739,7 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     /* Restore standard I/O timeout for body/response handling */
     tv.tv_sec = 15; tv.tv_usec = 0;
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    tv.tv_sec = 3; /* Inline responses share the event loop; stream workers set their own timeout. */
     setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     size_t hdr_len = (size_t)(hdr_end - buf) + 4;

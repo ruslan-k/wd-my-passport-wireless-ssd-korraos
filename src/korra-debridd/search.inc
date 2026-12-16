@@ -8,6 +8,7 @@ void dlog(const char *fmt, ...);
 #include <sys/wait.h>
 #include <sqlite3.h>
 #define RU_DIR "/mnt/data/.korraos/debrid/rutracker"
+#define JAC_DIR "/mnt/data/.korraos/debrid/jacred"
 #define RU_CONFIG "/config/korraos/debrid/debrid.conf"
 
 
@@ -15,7 +16,7 @@ struct g_br_ctx {
     pthread_mutex_t mu;
     search_indexer_t idx[SI_MAX];
     int nidx;
-    char socket_path[108], cache_db[560];
+    char socket_path[108], cache_db[560], jac_db[560];
     char key[96], key_path[540], cfg_path[512];
     int fd;
     pthread_t thr;
@@ -418,8 +419,17 @@ static bool sr_before(const sr_result_t *a, const sr_result_t *b, const char *so
 /* FTS5 is queried locally. Open per search so atomic cache replacement never
  * disrupts an existing reader. Quote tokens: user text is not an FTS program. */
 static bool sr_local(g_br_ctx_t *s, const search_indexer_t *ix, const char *q,
-                     sr_result_t *all, int *count, int limit, const sr_filters_t *filters) {
-    char match[1600]; size_t used = 0;
+                     sr_result_t *all, int *count, int limit, const sr_filters_t *filters, const char *cat) {
+    bool jac = !strcmp(ix->type,"jacred");
+    char match[1600], tracker[36] = "";
+    size_t used = 0;
+    if (jac) {
+        const char *slug=strrchr(ix->url,'/');
+        if (!slug || !*++slug || strlen(slug)>32 || slug[strspn(slug,"abcdefghijklmnopqrstuvwxyz0123456789")]) return false;
+        snprintf(tracker,sizeof(tracker),"jr%.32s",slug);
+        used=(size_t)snprintf(match,sizeof(match),"%s",tracker);
+    }
+    size_t prefix=used;
     const unsigned char *p = (const unsigned char *)q;
     while (*p) {
         if (*p < 128 && !isalnum(*p)) { p++; continue; }
@@ -430,18 +440,30 @@ static bool sr_local(g_br_ctx_t *s, const search_indexer_t *ix, const char *q,
         if (used) match[used++]=' ';
         match[used++]='"'; memcpy(match+used,start,n); used+=n; match[used++]='"';
     }
-    if (!used) return true;
+    if (used==prefix && (!jac || *q)) return true;
     match[used]=0;
     sqlite3 *db = NULL; sqlite3_stmt *stmt = NULL; int rc = SQLITE_ERROR;
-    if (sqlite3_open_v2(s->cache_db,&db,SQLITE_OPEN_READONLY|SQLITE_OPEN_NOFOLLOW,NULL)) goto out;
+    if (sqlite3_open_v2(jac ? s->jac_db : s->cache_db,&db,SQLITE_OPEN_READONLY|SQLITE_OPEN_NOFOLLOW,NULL)) goto out;
     sqlite3_db_config(db,SQLITE_DBCONFIG_TRUSTED_SCHEMA,0,NULL);
-    if (sqlite3_prepare_v2(db,"SELECT title,hash,bytes FROM topics WHERE topics MATCH ? LIMIT 500",-1,&stmt,NULL) ||
-        sqlite3_bind_text(stmt,1,match,-1,SQLITE_STATIC)) goto out;
+    /* Torznab parent 5000 includes anime (5070), but not vice versa. */
+    const char *sql=jac ? "SELECT title,hash,bytes,sid,peers,cat FROM topics WHERE topics MATCH ? AND tracker=? "
+                          "AND (?3='' OR instr(','||?3||',', ','||cat||',') "
+                          "OR (cat=5070 AND instr(','||?3||',', ',5000,'))) LIMIT 500" :
+                          "SELECT title,hash,bytes FROM topics WHERE topics MATCH ? LIMIT 500";
+    if (sqlite3_prepare_v2(db,sql,-1,&stmt,NULL) || sqlite3_bind_text(stmt,1,match,-1,SQLITE_STATIC) ||
+        (jac && (sqlite3_bind_text(stmt,2,tracker,-1,SQLITE_STATIC) ||
+                 sqlite3_bind_text(stmt,3,cat ? cat : "",-1,SQLITE_STATIC)))) goto out;
     while (*count < limit && (rc=sqlite3_step(stmt)) == SQLITE_ROW) {
         const char *title = (const char *)sqlite3_column_text(stmt,0);
         const char *hash = (const char *)sqlite3_column_text(stmt,1);
         if (!title || !*title || !hash || !sr_hex(hash)) continue;
         sr_result_t hit = {.seeds=-1,.peers=-1,.size=sqlite3_column_int64(stmt,2)};
+        if (jac) {
+            hit.seeds=sqlite3_column_int64(stmt,3);
+            hit.peers=sqlite3_column_int64(stmt,4);
+            int group=sqlite3_column_int(stmt,5);
+            if (group) snprintf(hit.category,sizeof(hit.category),"%d",group);
+        }
         size_t len = strlen(title);
         if (len >= sizeof(hit.title)) {
             len = sizeof(hit.title)-1;
@@ -460,56 +482,69 @@ out:
 }
 
 /* The main loop owns the child and reaps it. No cron or separate service. */
-static pid_t ru_pid;
-static time_t ru_due;
-static const char *ru_state = "disabled";
-static int ru_tick(g_br_ctx_t *s, bool stopping) {
+static pid_t cache_pid;
+struct index_cache { const char *type, *dir, *state; time_t due; };
+static struct index_cache ru={"rutracker",RU_DIR,"disabled",0}, jac={"jacred",JAC_DIR,"disabled",0};
+static struct index_cache *running;
+static int cache_tick(struct index_cache *job, g_br_ctx_t *s, bool stopping) {
     bool enabled = false;
     if (s && !stopping && !strcmp(s->cfg_path,RU_CONFIG)) {
-        for (int i=0;i<s->nidx;i++) if (!strcmp(s->idx[i].type,"rutracker")) enabled=true;
+        for (int i=0;i<s->nidx;i++) if (!strcmp(s->idx[i].type,job->type)) enabled=true;
     }
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC,&ts);
     if (!enabled) {
-        if (ru_pid > 0) {
-            kill(ru_pid,SIGTERM);
-            while (waitpid(ru_pid,NULL,0)<0 && errno==EINTR) {}
-            ru_pid=0;
+        if (running==job) {
+            kill(cache_pid,SIGTERM);
+            while (waitpid(cache_pid,NULL,0)<0 && errno==EINTR) {}
+            running=NULL;
         }
-        ru_state="disabled"; ru_due=0;
+        job->state="disabled"; job->due=0;
         return -1;
     }
-    if (ru_pid > 0) {
+    if (running==job) {
         int status=0;
-        pid_t r=waitpid(ru_pid,&status,WNOHANG);
+        pid_t r=waitpid(cache_pid,&status,WNOHANG);
         if (!r || (r<0 && errno==EINTR)) return 3000;
         bool ok=r>0 && WIFEXITED(status) && !WEXITSTATUS(status);
-        ru_state=ok ? "ready" : "retry";
-        ru_due=ts.tv_sec+(ok ? 86400 : 3600);
-        ru_pid=0;
+        job->state=ok ? "ready" : "retry";
+        job->due=ts.tv_sec+(ok ? 86400 : 3600);
+        running=NULL;
     }
-    if (ts.tv_sec >= ru_due) {
-        ru_pid=fork();
-        if (!ru_pid) {
+    if (ts.tv_sec >= job->due) {
+        if (running) return 3000;
+        cache_pid=fork();
+        if (!cache_pid) {
             for (int fd=3;fd<1024;fd++) close(fd);
-            execl("/usr/sbin/korra-rucache","korra-rucache",RU_DIR,(char *)NULL);
+            execl("/usr/sbin/korra-rucache","korra-rucache",job->dir,job==&jac ? "--jacred" : NULL,(char *)NULL);
             _exit(127);
         }
-        if (ru_pid>0) { ru_state="updating"; return 3000; }
-        ru_pid=0; ru_due=ts.tv_sec+3600; ru_state="retry";
+        if (cache_pid>0) { running=job; job->state="updating"; return 3000; }
+        cache_pid=0; job->due=ts.tv_sec+3600; job->state="retry";
     }
-    return (int)(ru_due-ts.tv_sec)*1000;
+    return (int)(job->due-ts.tv_sec)*1000;
 }
 
-static void ru_status(char *out, size_t cap) {
+static int caches_tick(g_br_ctx_t *s, bool stopping) {
+    int j=cache_tick(&jac,s,stopping), r=cache_tick(&ru,s,stopping);
+    return j<0 || (r>=0 && r<j) ? r : j;
+}
+
+static void cache_status(const struct index_cache *job, char *out, size_t cap) {
     sqlite3 *db=NULL; sqlite3_stmt *st=NULL;
     int rows=0, date=0;
-    if (strcmp(ru_state,"disabled") && !sqlite3_open_v2(RU_DIR "/search.db",&db,SQLITE_OPEN_READONLY|SQLITE_OPEN_NOFOLLOW,NULL) &&
-        !sqlite3_prepare_v2(db,"SELECT rows, CAST(substr(name,5,8) AS INTEGER) FROM version",-1,&st,NULL) && sqlite3_step(st)==SQLITE_ROW) {
+    const char *counts=job==&jac ? "null" : "{}";
+    const char *sql=job==&jac ? "SELECT rows,substr(name,5,8),(SELECT json_group_object(slug,n) FROM counts) FROM version" :
+                               "SELECT rows,substr(name,5,8) FROM version";
+    const char *path=job==&jac ? JAC_DIR "/search.db" : RU_DIR "/search.db";
+    if (strcmp(job->state,"disabled") && !sqlite3_open_v2(path,&db,SQLITE_OPEN_READONLY|SQLITE_OPEN_NOFOLLOW,NULL) &&
+        !sqlite3_prepare_v2(db,sql,-1,&st,NULL) && sqlite3_step(st)==SQLITE_ROW) {
         rows=sqlite3_column_int(st,0); date=sqlite3_column_int(st,1);
+        if (job==&jac && sqlite3_column_bytes(st,2)>0 && sqlite3_column_bytes(st,2)<(int)cap-100)
+            counts=(const char *)sqlite3_column_text(st,2);
     }
+    snprintf(out,cap,"\"%s\":{\"state\":\"%s\",\"version\":%d,\"rows\":%d,\"sources\":%s}",job->type,job->state,date,rows,counts);
     sqlite3_finalize(st); sqlite3_close(db);
-    snprintf(out,cap,"\"rutracker\":{\"state\":\"%s\",\"version\":%d,\"rows\":%d}",ru_state,date,rows);
 }
 
 static void sr_query(g_br_ctx_t *s, int fd, const char *t, const char *q, const char *cat, const char *imdb, const char *season, const char *ep, const char *off, const char *lim, const char *indexer, const sr_filters_t *f, const search_indexer_t *probe) {
@@ -547,11 +582,12 @@ static void sr_query(g_br_ctx_t *s, int fd, const char *t, const char *q, const 
             double el = (double)(ts1.tv_sec - ts0.tv_sec) + (double)(ts1.tv_nsec - ts0.tv_nsec) / 1e9;
             if (el > 75.0) { dlog("Search: deadline after %.0fs, skipping %d remaining indexers", el, nidx - i); break; }
         }
-        if (!strcmp(ix->type,"rutracker")) {
+        bool jac = !strcmp(ix->type,"jacred");
+        if (jac || !strcmp(ix->type,"rutracker")) {
             int stop = nall + perlim + (nidx==1 ? start : 0);
-            bool ok = sr_local(s,ix,probe ? "ubuntu" : q,all,&nall,stop<500 ? stop : 500,f);
+            bool ok = sr_local(s,ix,probe ? (jac ? "" : "ubuntu") : q,all,&nall,stop<500 ? stop : 500,f,cat);
             if (probe) {
-                const char *msg = ok && nall ? "{\"ok\":true,\"status\":200}" : "{\"ok\":false,\"error\":\"cache_not_ready\"}";
+                const char *msg = ok && !nall && jac ? "{\"ok\":false,\"error\":\"empty_snapshot\"}" : ok && nall ? "{\"ok\":true,\"status\":200}" : "{\"ok\":false,\"error\":\"cache_not_ready\"}";
                 sr_reply(fd,200,"OK","application/json",msg,strlen(msg)); free(all); return;
             }
             if (!ok && nidx==1) { free(all); sr_err(fd,503,"Unavailable",100,"cache_not_ready"); return; }
@@ -802,8 +838,11 @@ g_br_ctx_t *search_create(const char *cfg_path) {
     snprintf(s->cfg_path, sizeof(s->cfg_path), "%.500s", cfg_path ? cfg_path : "");
     snprintf(s->key_path, sizeof(s->key_path), "%.500s.search.key", s->cfg_path);
     strcpy(s->cache_db, RU_DIR "/search.db");
+    strcpy(s->jac_db, JAC_DIR "/search.db");
     if (strcmp(s->cfg_path, RU_CONFIG)) {
         const char *slash = strrchr(s->cfg_path, '/');
+        snprintf(s->jac_db,sizeof(s->jac_db),"%.*sjacred/search.db",
+                 slash ? (int)(slash-s->cfg_path+1) : 0, s->cfg_path);
         snprintf(s->cache_db,sizeof(s->cache_db),"%.*srutracker/search.db",
                  slash ? (int)(slash-s->cfg_path+1) : 0, s->cfg_path);
     }

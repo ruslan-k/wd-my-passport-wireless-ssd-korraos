@@ -33,6 +33,7 @@ jobs:
         run: |
           make -C src/korra-debridd all
           make -C src/korra-webd all
+          cc -O1 -ffunction-sections -Wl,--gc-sections tests/test_korra_tls_write.c -o "$RUNNER_TEMP/check-write" && "$RUNNER_TEMP/check-write"
           python3 tests/test_korra_webd.py
           python3 tests/test_korra_syncthing.py
           python3 tests/test_korra_maintenance.py
@@ -43,6 +44,7 @@ jobs:
           python3 tests/test_korra_music.py
           python3 tests/test_korra_debridd.py
           python3 tests/test_korra_search.py
+          cc ${SAN_FLAGS:--O2} -D_FILE_OFFSET_BITS=64 tests/test_korra_jacred.c -larchive -lz -lsqlite3 -lcurl -lgnutls -o "$RUNNER_TEMP/check-jacred" && "$RUNNER_TEMP/check-jacred"
           python3 tests/test_korra_knowledge.py
           make -C src/korra-webd clean
           make -C src/korra-debridd clean
@@ -91,6 +93,7 @@ jobs:
           python3 tests/test_korra_music.py
           python3 tests/test_korra_debridd.py
           python3 tests/test_korra_search.py
+          cc ${SAN_FLAGS:--O2} -D_FILE_OFFSET_BITS=64 tests/test_korra_jacred.c -larchive -lz -lsqlite3 -lcurl -lgnutls -o "$RUNNER_TEMP/check-jacred" && "$RUNNER_TEMP/check-jacred"
           python3 tests/test_korra_knowledge.py
           make -C src/korra-webd clean
           make -C src/korra-debridd clean

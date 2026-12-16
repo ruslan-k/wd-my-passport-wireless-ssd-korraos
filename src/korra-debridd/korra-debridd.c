@@ -128,6 +128,7 @@ typedef struct {
     time_t       created_at;
     time_t       updated_at;
     time_t       next_poll_at;
+    unsigned     retries;
     cloud_file_t *ready_files;
     size_t       ready_nfiles;
 } debrid_task_t;
@@ -1020,7 +1021,20 @@ static bool verify_provider_account(prov_id_t prov, char *info_out, size_t isz, 
 
 /* ---- Provider Submit, Poll & Link Resolution ---- */
 
-static bool submit_task_to_cloud(debrid_task_t *t, const char *key, char *err, size_t esz) {
+static void discard_upload(const debrid_task_t *t) {
+    if (t->source[0] != '/' || (strcmp(t->kind,"torrent") && strcmp(t->kind,"nzb"))) return;
+    const char *base = strrchr(t->source, '/') + 1;
+    if (!strncmp(base, ".upload-", 8) || !strncmp(base, ".korra-debrid-upload-", 21)) unlink(t->source);
+}
+
+static int submit_backoff(const debrid_task_t *t, const dhttp_resp_t *r) {
+    /* Never replay a POST after a response (including redirects) or uncertain delivery. */
+    if (r->status || t->retries >= 3 ||
+        (strcmp(r->error, "dns_failed") && strcmp(r->error, "connect_failed"))) return 0;
+    return 2 << (2 * t->retries);
+}
+
+static bool submit_task_to_cloud(debrid_task_t *t, const char *key, char *err, size_t esz, int *delay) {
     const char *base = prov_base_url(t->prov);
     char url[640], hdr[384] = "";
     bool is_nzb = (strcmp(t->kind, "nzb") == 0);
@@ -1066,6 +1080,7 @@ static bool submit_task_to_cloud(debrid_task_t *t, const char *key, char *err, s
         }
         dhttp_resp_t fr;
         if (!dhttp_request("GET", fetch_url, NULL, NULL, NULL, 0, 8 * 1024 * 1024, &fr)) {
+            *delay = submit_backoff(t, &fr);
             snprintf(err, esz, "nzb_fetch_failed: %s", fr.error[0] ? fr.error : "request_failed");
             dhttp_resp_free(&fr);
             return false;
@@ -1258,7 +1273,8 @@ static bool submit_task_to_cloud(debrid_task_t *t, const char *key, char *err, s
     }
 
     free(fdata);
-    if (is_file && t->source[0] == '/') unlink(t->source);
+    if (!req_ok) *delay = submit_backoff(t, &r);
+    if (!*delay && is_file) discard_upload(t);
 
     if (!req_ok) {
         snprintf(err, esz, "%s", r.error[0] ? r.error : "submit_failed");
@@ -2167,9 +2183,11 @@ static void *cloud_worker(void *arg) {
         for (int pass = 0; pass < 2 && work_idx < 0; pass++) {
             for (int i = 0; i < MAX_TASKS; i++) {
                 if (!g_tasks[i].used) continue;
-                if (g_tasks[i].state == DT_CLOUD && g_tasks[i].next_poll_at > now) {
+                if ((g_tasks[i].state == DT_CLOUD || g_tasks[i].state == DT_QUEUED) &&
+                    g_tasks[i].next_poll_at > now) {
                     if (soonest_poll == 0 || g_tasks[i].next_poll_at < soonest_poll)
                         soonest_poll = g_tasks[i].next_poll_at;
+                    continue;
                 }
                 bool match = (pass == 0)
                     ? (g_tasks[i].state == DT_QUEUED)
@@ -2185,7 +2203,10 @@ static void *cloud_worker(void *arg) {
             snap.ready_files = NULL;
             snap.ready_nfiles = 0;
             snprintf(key, sizeof(key), "%s", g_cfg.keys[snap.prov]);
-            if (g_tasks[work_idx].state == DT_QUEUED) g_tasks[work_idx].state = DT_SUBMITTING;
+            if (g_tasks[work_idx].state == DT_QUEUED) {
+                g_tasks[work_idx].state = DT_SUBMITTING;
+                g_tasks[work_idx].error[0] = '\0';
+            }
             pthread_mutex_unlock(&g_mu);
         } else {
             if (!g_stop) {
@@ -2215,7 +2236,8 @@ static void *cloud_worker(void *arg) {
         if (snap.state == DT_QUEUED) {
             char err[160] = "";
             dlog("Submitting task #%d (%s/%s) to %s...", snap.id, snap.kind, snap.name, g_provs[snap.prov].name);
-            if (submit_task_to_cloud(&snap, key, err, sizeof(err))) {
+            int delay = 0;
+            if (submit_task_to_cloud(&snap, key, err, sizeof(err), &delay)) {
                 char csig[160];
                 make_cloud_sig(snap.prov, snap.kind, snap.cloud_id, csig, sizeof(csig));
                 int dup_active_id = 0;
@@ -2258,7 +2280,10 @@ static void *cloud_worker(void *arg) {
                 }
 
                 pthread_mutex_lock(&g_mu);
-                if (g_tasks[work_idx].used && !g_tasks[work_idx].cancel_req) {
+                if (g_tasks[work_idx].cancel_req) {
+                    g_tasks[work_idx].state = DT_CANCELLED;
+                    strcpy(g_tasks[work_idx].error, "cancelled");
+                } else if (g_tasks[work_idx].used) {
                     snprintf(g_tasks[work_idx].cloud_id, sizeof(g_tasks[work_idx].cloud_id), "%s", snap.cloud_id);
                     g_tasks[work_idx].state = DT_CLOUD;
                     snprintf(g_tasks[work_idx].cloud_state, sizeof(g_tasks[work_idx].cloud_state), "queued");
@@ -2269,11 +2294,21 @@ static void *cloud_worker(void *arg) {
                 dlog("Task #%d submitted to %s (cloud_id=%s)", snap.id, g_provs[snap.prov].name, snap.cloud_id);
             } else {
                 pthread_mutex_lock(&g_mu);
-                g_tasks[work_idx].state = DT_FAILED;
-                snprintf(g_tasks[work_idx].error, sizeof(g_tasks[work_idx].error), "%s", err);
-                g_tasks[work_idx].updated_at = time(NULL);
+                debrid_task_t *t = &g_tasks[work_idx];
+                t->updated_at = time(NULL);
+                snprintf(t->error, sizeof(t->error), "%s", t->cancel_req ? "cancelled" : err);
+                if (t->cancel_req) {
+                    t->state = DT_CANCELLED;
+                    if (delay) discard_upload(t);
+                    delay = 0;
+                } else if (delay) {
+                    t->state = DT_QUEUED;
+                    t->next_poll_at = t->updated_at + delay;
+                    t->retries++;
+                } else t->state = DT_FAILED;
                 pthread_mutex_unlock(&g_mu);
-                dlog("Task #%d submit failed (%s): %s", snap.id, g_provs[snap.prov].name, err);
+                if (delay) dlog("Task #%d: %s, retry %u/3 in %ds", snap.id, err, snap.retries+1, delay);
+                else dlog("Task #%d submit failed (%s): %s", snap.id, g_provs[snap.prov].name, err);
             }
         } else if (snap.state == DT_CLOUD) {
             if (!poll_buf) poll_buf = calloc(MAX_CLOUD_FILES, sizeof(cloud_file_t));
@@ -2427,8 +2462,9 @@ static void handle_cmd(int cfd, char *cmd) {
 
     if (strcmp(cmd, "status") == 0) {
         pthread_mutex_lock(&g_mu);
-        char edl[600], einc[620], buf[2048], ru[144];
-        ru_status(ru,sizeof(ru));
+        char edl[600], einc[620], buf[4096], ru_info[144], jac_info[1536];
+        cache_status(&ru,ru_info,sizeof(ru_info));
+        cache_status(&jac,jac_info,sizeof(jac_info));
         json_esc(g_cfg.download_dir, edl, sizeof(edl));
         json_esc(g_cfg.incomplete_dir, einc, sizeof(einc));
         int active_cnt = 0;
@@ -2438,10 +2474,10 @@ static void handle_cmd(int cfd, char *cmd) {
         }
         snprintf(buf, sizeof(buf),
             "{\"ok\":true,\"active\":\"%s\",\"download_dir\":\"%s\",\"incomplete_dir\":\"%s\","
-            "\"pause_on_battery\":%s,\"active_tasks\":%d,\"rss_kb\":%llu,%s,\"providers\":[",
+            "\"pause_on_battery\":%s,\"active_tasks\":%d,\"rss_kb\":%llu,%s,%s,\"providers\":[",
             g_cfg.active_prov, edl, einc,
             g_cfg.pause_on_battery ? "true" : "false", active_cnt,
-            (unsigned long long)read_rss_kb(), ru);
+            (unsigned long long)read_rss_kb(), ru_info, jac_info);
         sb_add(&out, &olen, &ocap, buf);
         for (int i = 0; i < PROV_COUNT; i++) {
             snprintf(buf, sizeof(buf),
@@ -2491,10 +2527,10 @@ static void handle_cmd(int cfd, char *cmd) {
             snprintf(row, sizeof(row),
                 "%s{\"id\":%d,\"priority\":%d,\"provider\":\"%s\",\"provider_name\":\"%s\",\"kind\":\"%s\","
                 "\"name\":\"%s\",\"dest_dir\":\"%s\",\"current_file\":\"%s\",\"cloud_id\":\"%s\",\"cloud_state\":\"%s\","
-                "\"cloud_pct\":%d,\"queue_pos\":%d,\"size\":%llu,\"done\":%llu,\"speed\":%u,"
+                "\"cloud_pct\":%d,\"queue_pos\":%d,\"retries\":%u,\"size\":%llu,\"done\":%llu,\"speed\":%u,"
                 "\"files_done\":%d,\"files_total\":%d,\"already_on_ssd\":%s,\"state\":\"%s\",\"error\":\"%s\"}",
                 first ? "" : ",", t->id, t->priority, g_provs[t->prov].id, g_provs[t->prov].name, t->kind,
-                en, ed, ef, t->cloud_id, ec, t->cloud_pct, qpos,
+                en, ed, ef, t->cloud_id, ec, t->cloud_pct, qpos, t->retries,
                 (unsigned long long)t->total_bytes, (unsigned long long)t->done_bytes, t->speed_bps,
                 t->files_done, t->files_total, t->skipped_all ? "true" : "false", task_state_str(t->state), ee);
             first = false;
@@ -2671,6 +2707,7 @@ static void handle_cmd(int cfd, char *cmd) {
                     g_tasks[i].used = false;
                 } else {
                     g_tasks[i].cancel_req = true;
+                    if (g_tasks[i].state == DT_QUEUED) discard_upload(&g_tasks[i]);
                     if (g_tasks[i].state == DT_QUEUED || g_tasks[i].state == DT_CLOUD || g_tasks[i].state == DT_READY) {
                         task_free_files(&g_tasks[i]);
                         g_tasks[i].state = DT_CANCELLED;
@@ -2876,6 +2913,7 @@ static void handle_cmd(int cfd, char *cmd) {
                 if (!dup_active) {
                     if (strcmp(g_tasks[i].error, "already_downloaded") == 0) g_tasks[i].force = true;
                     g_tasks[i].cancel_req = false;
+                    g_tasks[i].retries = 0;
                     g_tasks[i].error[0] = '\0';
                     g_tasks[i].state = g_tasks[i].cloud_id[0] ? DT_CLOUD : DT_QUEUED;
                     g_tasks[i].next_poll_at = time(NULL);
@@ -3086,7 +3124,7 @@ int main(int argc, char **argv) {
             dlog("Reloaded config (active=%s, dir=%s)", g_cfg.active_prov, g_cfg.download_dir);
         }
         struct pollfd pf = { .fd = g_ctrl_fd, .events = POLLIN };
-        int rc = poll(&pf, 1, ru_tick(g_search,false));
+        int rc = poll(&pf, 1, caches_tick(g_search,false));
         if (rc > 0 && (pf.revents & POLLIN)) {
             int cfd = accept(g_ctrl_fd, NULL, NULL);
             if (cfd >= 0) {
@@ -3107,7 +3145,7 @@ int main(int argc, char **argv) {
     pthread_cond_broadcast(&g_cloud_cv);
     pthread_cond_broadcast(&g_dl_cv);
     pthread_mutex_unlock(&g_mu);
-    ru_tick(g_search,true);
+    caches_tick(g_search,true);
     pthread_join(ctid, NULL);
     pthread_join(dtid, NULL);
     for (int i = 0; i < MAX_TASKS; i++) task_free_files(&g_tasks[i]);

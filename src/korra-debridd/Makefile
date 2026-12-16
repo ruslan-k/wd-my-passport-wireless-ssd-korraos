@@ -10,7 +10,7 @@ endif
 all: korra-debridd korra-rucache
 
 korra-rucache: korra-rucache.c
-	$(CC) $(CFLAGS) $(TLS_CFLAGS) -o $@ $< $(LDFLAGS) $(TLS_LDFLAGS) -larchive -lcurl -lsqlite3
+	$(CC) $(CFLAGS) $(TLS_CFLAGS) -o $@ $< $(LDFLAGS) $(TLS_LDFLAGS) -larchive -lcurl -lsqlite3 -lz
 
 korra-debridd: korra-debridd.c debrid_http.c search.inc korra_search.h debrid_http.h
 	$(CC) $(CFLAGS) $(TLS_CFLAGS) -o $@ korra-debridd.c debrid_http.c $(LDFLAGS) $(TLS_LDFLAGS) -lsqlite3

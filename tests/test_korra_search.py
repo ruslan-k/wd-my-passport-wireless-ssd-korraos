@@ -57,7 +57,7 @@ def main():
         conf = root / "debrid.conf"
         port = str(conf) + ".sock"
         conf.write_text("\n".join([
-            f"DEBRID_SEARCH_INDEXERS=tz|TorrentZ|torrent|torznab|{base}/tz|tzkey123;nz|NZBZ|usenet|newznab|{base}/nz/api.php|nzkey123;rss|RawFeed|torrent|torznab|{base}/rss;ap|Apibay|torrent|apibay|{base};ru|RuTor|torrent|rutor|{base}/;rt|RuTracker|torrent|rutracker|https://disk.yandex.ru/d/EPd4aUMWzv2aSQ|",
+            f"DEBRID_SEARCH_INDEXERS=tz|TorrentZ|torrent|torznab|{base}/tz|tzkey123;nz|NZBZ|usenet|newznab|{base}/nz/api.php|nzkey123;rss|RawFeed|torrent|torznab|{base}/rss;ap|Apibay|torrent|apibay|{base};ru|RuTor|torrent|rutor|{base}/;rt|RuTracker|torrent|rutracker|https://disk.yandex.ru/d/EPd4aUMWzv2aSQ|;jr|JacRed Kinozal|torrent|jacred|https://docs.jacred.stream/trackers/kinozal|",
             f"DEBRID_DOWNLOAD_DIR={root}", f"DEBRID_INCOMPLETE_DIR={root}/.incomplete",
             "DEBRID_SEARCH_KEY=fixture-owner-search-key",
         ]) + "\n"); conf.chmod(0o600)
@@ -81,7 +81,7 @@ def main():
             st, b = req(port, "/api/v1/caps?apikey=wrong"); assert (st) == 401 and b"<error" in b, (st, b)
             st, b = req(port, "/api/v1/caps?apikey=" + key); assert st == 200, b
             caps = ET.fromstring(b)
-            assert caps.tag == "caps" and len(caps.findall("indexer")) == 6
+            assert caps.tag == "caps" and len(caps.findall("indexer")) == 7
             names = {x.get("id"): (x.get("name"), x.get("protocol")) for x in caps.findall("indexer")}
             assert names["tz"] == ("TorrentZ", "torrent") and names["nz"] == ("NZBZ", "usenet"), names
             ru = '/api/v1/search?apikey=' + key + '&indexer=ru&q='
@@ -113,6 +113,28 @@ def main():
                 st, b = req(port, offline + urllib.parse.quote(text))
                 assert st == 200 and not ET.fromstring(b).findall('./channel/item')
             assert not SEEN
+            jac = root / 'jacred'
+            jac.mkdir()
+            with sqlite3.connect(jac / 'search.db') as db:
+                db.execute('CREATE VIRTUAL TABLE topics USING fts5(title,hash UNINDEXED,bytes UNINDEXED,tracker,sid UNINDEXED,peers UNINDEXED,cat UNINDEXED,detail=none,columnsize=0)')
+                for source in ('jrkinozal', 'jrrutracker'):
+                    db.execute('INSERT INTO topics VALUES(?,?,?,?,?,?,?)', ('Тест ' + source, HASH, 1234, source, 42, 49, '2000'))
+            query = '/api/v1/search?apikey=' + key + '&indexer=jr&q=' + urllib.parse.quote('тест')
+            st, b = req(port, query + '&minseeds=42&cat=2000')
+            assert st == 200 and not SEEN and len(ET.fromstring(b).findall('./channel/item')) == 1
+            hit = ET.fromstring(b).find('./channel/item')
+            assert hit.findtext('title') == 'Тест jrkinozal' and hit.findtext('link').endswith(HASH)
+            assert {a.get('name'):a.get('value') for a in hit.findall('{*}attr')}['peers'] == '49'
+            for flt in ('&minseeds=43', '&cat=5000'):
+                st, b = req(port, query + flt)
+                assert st == 200 and not ET.fromstring(b).findall('./channel/item') and not SEEN
+            with sqlite3.connect(jac / 'search.db') as db:
+                db.executemany('INSERT INTO topics VALUES(?,?,?,?,?,?,?)',
+                    [('Series', HASH, 12, 'jrkinozal', 3, 4, 5000)] * 500 +
+                    [('Series Anime', 'a' * 40, 15, 'jrkinozal', 3, 4, 5070)])
+            for cat in ('5070', '2000,5070'):
+                st,b = req(port, query.split('&q=')[0] + '&q=Series&cat=' + cat)
+                assert st==200 and [i.text for i in ET.fromstring(b).findall('./channel/item/title')]==['Series Anime']
             # A valid empty response must not generate a downloadable placeholder.
             for query, count in [('fungicides', 0), ('real', 1)]:
                 st, b = req(port, '/api/v1/search?apikey=' + key + '&indexer=ap&q=' + query)

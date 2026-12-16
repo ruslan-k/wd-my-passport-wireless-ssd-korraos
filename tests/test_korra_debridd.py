@@ -373,6 +373,9 @@ def main():
         Path(inc_default).mkdir(parents=True, exist_ok=True)
         part_file = Path(inc_default) / "d1_0_Demo.Movie.2026.mkv.part"
         part_file.write_bytes(PAYLOAD_MAGNET[:32768])
+        # First submit must survive a real connection refusal, without a second POST.
+        mock_srv.shutdown()
+        mock_srv.server_close()
         custom_movies = str(data_dir / "Movies")
         st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
             "provider": "torbox",
@@ -381,7 +384,34 @@ def main():
         }).encode())
         assert st == 200, raw
         t1_id = json.loads(raw)["id"]
+        for _ in range(30):
+            row = json.loads(http_req(web_port, "GET", "/api/debrid/tasks")[1])["tasks"][0]
+            if row["error"]:
+                break
+            time.sleep(0.05)
+        assert row["state"] == "queued" and row["error"] == "connect_failed", row
+        assert row["retries"] == 1 and not row["cloud_id"] and not state.magnet_submits
+        # A queued retry must neither block another task nor resurrect it after cancellation.
+        st, tmp_result = http_req(web_port, "POST", "/api/debrid/upload?provider=torbox&name=cancel.torrent",
+                                  body=b"d8:announce15:http://test.lan4:infod4:name6:Cancelee",
+                                  headers={"Content-Type":"application/octet-stream"})
+        assert st==200, tmp_result
+        cancelled = json.loads(tmp_result)["id"]
+        for _ in range(25):
+            rows=json.loads(http_req(web_port, "GET", "/api/debrid/tasks")[1])["tasks"]
+            if any(x["id"]==cancelled and x["retries"]==1 for x in rows):
+                break
+            time.sleep(.04)
+        assert any(x["id"]==cancelled and x["state"]=="queued" and x["retries"]==1 for x in rows), rows
+        assert list(Path(inc_default).glob('.upload-*'))
+        assert http_req(web_port, "POST", "/api/debrid/cancel", json.dumps({"id":cancelled}).encode())[0]==200
+        assert not list(Path(inc_default).glob('.upload-*'))
+        mock_srv = ThreadingHTTPServer(("127.0.0.1", mock_port), make_mock_handler(state, mock_port))
+        threading.Thread(target=mock_srv.serve_forever, daemon=True).start()
         t1 = wait_task_done(web_port, t1_id)
+        assert state.magnet_submits == 1 and not t1["error"], t1
+        assert wait_task_done(web_port,cancelled)["state"]=="cancelled"
+        assert http_req(web_port, "POST", "/api/debrid/cancel", json.dumps({"id":cancelled}).encode())[0]==200
         assert t1["state"] == "completed", t1
         assert state.range_requests >= 1, "Expected HTTP Range resume request!"
         out_movie = Path(custom_movies) / "Demo.Movie.2026.mkv"
@@ -801,6 +831,11 @@ def main():
         assert probe(ix_keep)['ok'] and TORZNAB_KEYS[-1] == 'secret-indexer-key-1'
         assert probe(ix_line.replace('key-1','key-2'))['ok'] and TORZNAB_KEYS[-1] == 'secret-indexer-key-2'
         assert not probe(ix_keep.replace('/torznab','/user/me'))['ok']
+        jr = 'jr|JacRed Kinozal|torrent|jacred|https://docs.jacred.stream/trackers/kinozal|'
+        assert probe(jr)['error'] == 'cache_not_ready'
+        for invalid in (jr + 'key', jr.replace('docs.jacred.stream','example.org'), jr.replace('kinozal','../test')):
+            code, _ = http_req(web_port, 'POST', '/api/debrid/config', json.dumps({'search_indexers':invalid}).encode())
+            assert code == 400
         assert conf_file.read_bytes() == original
         assert 'port' not in json.loads(raw2)['search']
         print('[PASS] T14: single-feed probe, draft, saved key, failure, no side effects')

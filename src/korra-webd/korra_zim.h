@@ -43,6 +43,9 @@ bool korra_zim_inspect(korra_zim_t *z, korra_zim_info_t *info);
 bool korra_zim_get_icon(korra_zim_t *z, uint8_t **data_out, size_t *len_out,
                         char *mime_out, size_t msz);
 
+/* Uncompressed PDF slice; caller closes the returned fd and uses positional reads. */
+int korra_zim_open_pdf(const korra_zim_t *z, const char *path, uint64_t *offset, uint64_t *size);
+
 /* Fetch entry by canonical URL path (e.g. "A/Main_Page", "Main_Page", "I/img.png").
    - Returns  1: content found; *data_out (caller frees), *len_out, mime_out populated.
    - Returns  2: redirect found (when follow_redirects==false); redirect_out holds target canonical path.

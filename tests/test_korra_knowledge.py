@@ -67,7 +67,7 @@ def build_synthetic_zim_v6(path: str):
       - Cluster 2: LZMA2/XZ-compressed with English survival article
       - Redirect entry (C/Home -> C/Main_Page)
     """
-    mimes = ["text/html;raw=true", "text/css", "text/plain", "image/png", "application/octet-stream"]
+    mimes = ["text/html;raw=true", "text/css", "text/plain", "image/png", "application/octet-stream", "application/pdf"]
     mime_blob = b"\x00".join(m.encode("utf-8") for m in mimes) + b"\x00\x00"
 
     png_1x1 = (
@@ -89,6 +89,7 @@ def build_synthetic_zim_v6(path: str):
         ("C", "Home", "Home", "redir", 0xFFFF, 0, ("C", "Main_Page")),
         ("C", "Main_Page", "Main Page", "blob", 0, 0, main_html),
         ("C", "Water_Purification", "Water Purification", "blob", 2, 0, water_html),
+        ("C", "files/Test.pdf", "Test", "blob", 5, 0, b"%PDF-1.4\n%%EOF"),
         ("C", "style.css", "style.css", "blob", 1, 1, css_data),
         ("C", "Москва", "Москва", "blob", 0, 1, moscow_html),
         ("M", "Date", "Date", "blob", 2, 0, b"2026-12-14"),
@@ -394,6 +395,14 @@ def main():
         # MediaWiki/mwoffliner HTML meta-refresh redirect stub -> HTTP 302 preserving #anchor
         st, rh, _ = req(port, "GET", f"/zim/{zid}/Alias", headers=auth)
         assert st == 302 and rh["location"] == f"/zim/{zid}/Water_Purification#boil", f"bad meta redir: {st} {rh}"
+
+        # Ranges are relative to the PDF, never to the containing ZIM or adjacent blobs.
+        pdf = f"/zim/{zid}/files/Test.pdf"
+        st, rh, raw = req(port, "GET", pdf, headers={**auth, "Range": "bytes=5-99"})
+        assert st == 206 and raw == b"1.4\n%%EOF", (st, raw[:30])
+        assert rh["content-range"] == "bytes 5-13/14" and rh["content-type"] == "application/pdf"
+        st, _, _ = req(port, "GET", pdf, headers={**auth, "Range": "bytes=14-"})
+        assert st == 416
 
         # Zstd-compressed Cyrillic article + sandboxed CSP + SAMEORIGIN
         st, rh, raw = req(port, "GET", f"/zim/{zid}/{urllib.parse.quote('Москва')}", headers=auth)
