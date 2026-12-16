@@ -252,6 +252,11 @@ done:
     return rc;
 }
 
+static const char *check_index(void) {
+    return jacred ? "SELECT name,digest,rows FROM version WHERE EXISTS(SELECT 1 FROM topics WHERE topics MATCH (SELECT 'jr'||slug FROM counts WHERE n>0 LIMIT 1))" :
+                    "SELECT name,digest,rows FROM version WHERE EXISTS(SELECT 1 FROM topics WHERE topics MATCH 'ubuntu')";
+}
+
 static int build(const struct version *v, int old_rows) {
     sqlite3 *db = NULL; sqlite3_stmt *ins = NULL, *meta = NULL;
     int rc = -1;
@@ -267,7 +272,7 @@ static int build(const struct version *v, int old_rows) {
         sqlite3_bind_text(meta,1,v->name,-1,SQLITE_STATIC) || sqlite3_bind_text(meta,2,v->digest,-1,SQLITE_STATIC) ||
         sqlite3_bind_int(meta,3,rows) || sqlite3_step(meta) != SQLITE_DONE || sqlite3_exec(db,"COMMIT",NULL,NULL,NULL)) goto done;
     sqlite3_finalize(meta); meta = NULL;
-    if (sqlite3_prepare_v2(db,jacred ? "SELECT 1 FROM topics WHERE topics MATCH 'jrrutracker' LIMIT 1" : "SELECT 1 FROM topics WHERE topics MATCH 'ubuntu' LIMIT 1",-1,&meta,NULL) ||
+    if (sqlite3_prepare_v2(db,check_index(),-1,&meta,NULL) ||
         sqlite3_step(meta) != SQLITE_ROW) goto done;
     rc = 0;
 done:
@@ -305,8 +310,7 @@ int main(int argc, char **argv) {
     if (curl_global_init(CURL_GLOBAL_DEFAULT) || (jacred ? jac_latest(&v) : latest(&v))) { fprintf(stderr,"Indexer: listing unavailable\n"); return 1; }
     sqlite3 *db = NULL; sqlite3_stmt *q = NULL; int current = 0, old_rows = 0;
     if (!sqlite3_open_v2("search.db",&db,SQLITE_OPEN_READONLY|SQLITE_OPEN_NOFOLLOW,NULL) &&
-        !sqlite3_prepare_v2(db,"SELECT name,digest,rows FROM version WHERE EXISTS(SELECT 1 FROM topics WHERE topics MATCH ?)",-1,&q,NULL) &&
-        !sqlite3_bind_text(q,1,jacred?"jrrutracker":"ubuntu",-1,SQLITE_STATIC) &&
+        !sqlite3_prepare_v2(db,check_index(),-1,&q,NULL) &&
         sqlite3_step(q) == SQLITE_ROW && sqlite3_column_text(q,0) && sqlite3_column_text(q,1)) {
         int cmp = strcmp((const char *)sqlite3_column_text(q,0),v.name);
         current = cmp > 0 || (!cmp && !strcmp((const char *)sqlite3_column_text(q,1),v.digest));

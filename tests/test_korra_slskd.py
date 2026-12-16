@@ -441,7 +441,7 @@ def run_tests():
                 f"SLSK_PAUSE_ON_BATTERY=1\n"
             )
 
-        proc = subprocess.Popen([BIN, "--config", cfg_path, "--sock", sock_path, "--hwd-state", hwd_state])
+        proc = subprocess.Popen([BIN, "--config", cfg_path, "--sock", sock_path, "--hwd-state", hwd_state], umask=0o002)
         try:
             # 1. Wait for login + initial index scan
             st = None
@@ -584,6 +584,8 @@ def run_tests():
                     break
                 time.sleep(0.1)
             assert os.path.exists(f1) and os.path.getsize(f1) == 12345, ipc_cmd(sock_path, "transfers")
+            assert os.stat(os.path.dirname(f1)).st_mode & 0o070 == 0o070
+            assert os.stat(f1).st_mode & 0o060 == 0o060
             print("5d. Browse User Shares + Skip already-downloaded + Multi-track same-album Download Folder: PASS")
 
             # 5d2. Regression: 'clear dl' removes ONLY completed downloads, preserving cancelled/queued

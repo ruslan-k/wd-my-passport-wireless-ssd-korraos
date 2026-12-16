@@ -1775,7 +1775,26 @@ static void handle_files_mkdir(int fd, const char *body) {
         send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
         return;
     }
-    if (mkdir(full, 0755) != 0) {
+    char *leaf = strrchr(full, '/');
+    if (!leaf || !leaf[1]) { send_json(fd, 400, "Bad Request", "{\"ok\":false}"); return; }
+    *leaf++ = 0;
+    int dir = open(full, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat parent;
+    bool shared = dir >= 0 && !fstat(dir, &parent) && (parent.st_mode & S_IWGRP) &&
+                  ((parent.st_mode & S_ISGID) || parent.st_gid != 0);
+    /* Single-threaded webd: grant group access at creation, never chmod a replaceable path. */
+    mode_t mask = shared ? umask(0007) : 0;
+    int rc = mkdirat(dir, leaf, shared ? 0770 : 0755);
+    if (shared) umask(mask);
+    if (rc == 0 && shared && !(parent.st_mode & S_ISGID)) {
+        int cfd = openat(dir, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (cfd >= 0) {
+            (void)fchown(cfd, (uid_t)-1, parent.st_gid);
+            close(cfd);
+        }
+    }
+    if (dir >= 0) close(dir);
+    if (rc != 0) {
         send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"mkdir_failed\"}");
         return;
     }
@@ -3899,9 +3918,10 @@ static bool web_debrid_ix_split(char *rec, char *id, size_t idsz, char *nm, size
     snprintf(proto, psz, "%.15s", f[2]); snprintf(typ, tsz, "%.15s", f[3]);
     snprintf(url, usz, "%.511s", f[4]); snprintf(key, ksz, "%.255s", f[5] ? f[5] : "");
     bool url_ok = !strncmp(url, "http://", 7) || !strncmp(url, "https://", 8);
-    if (!strcmp(typ, "jacred")) {
+    if (!strcmp(typ, "jacred") && *key) return false;
+    if (!strcmp(typ, "jacred") && strcmp(url, "https://jacred.su/database/latest.tar.zst")) {
         const char prefix[] = "https://docs.jacred.stream/trackers/";
-        if (*key || strncmp(url, prefix, sizeof(prefix)-1)) return false;
+        if (strncmp(url, prefix, sizeof(prefix)-1)) return false;
         const char *slug = url + sizeof(prefix)-1;
         if (!*slug || strlen(slug)>32 || slug[strspn(slug,"abcdefghijklmnopqrstuvwxyz0123456789")]) return false;
     }
@@ -9995,12 +10015,15 @@ static void knowledge_read_err_file(const char *path, char *out, size_t osz) {
     int efd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (efd < 0) return;
     char raw[512];
-    ssize_t n = read(efd, raw, sizeof(raw) - 1);
+    /* curl --retry may report earlier failures before the terminal error. */
+    off_t end = lseek(efd, 0, SEEK_END);
+    ssize_t n = pread(efd, raw, sizeof(raw)-1, end >= (off_t)sizeof(raw) ? end-(off_t)sizeof(raw)+1 : 0);
     close(efd);
     if (n <= 0) return;
-    raw[n] = '\0';
-    /* Grab first meaningful line */
-    char *s = raw;
+    while (n && (raw[n-1] == '\n' || raw[n-1] == '\r')) n--;
+    raw[n] = 0;
+    char *s = strrchr(raw, '\n');
+    s = s ? s+1 : raw;
     while (*s == '\r' || *s == '\n' || *s == ' ') s++;
     size_t j = 0;
     while (s[j] && s[j] != '\r' && s[j] != '\n' && j + 1 < osz) {
@@ -11314,7 +11337,7 @@ static bool knowledge_dl_start_item(const knowledge_qitem_t *it) {
         }
 
         pid_t supervisor = getpid();
-        unsigned delay = 5;
+        unsigned delay = 5, range_retries = 0;
         /* Networking may come up well after the data volume on a cold boot.
          * Restart curl with a fresh offset, not a stale -C offset after a broken stream. */
 retry_transfer:
@@ -11358,7 +11381,9 @@ retry_transfer:
         int cst = 0;
         if (cpid < 0 || waitpid(cpid, &cst, 0) != cpid || !WIFEXITED(cst)) _exit(1);
         int rc = WEXITSTATUS(cst);
-        if (rc == 5 || rc == 6 || rc == 7 || rc == 18 || rc == 28 || rc == 52 || rc == 55 || rc == 56) {
+        /* A CDN can transiently ignore Range (200). Never discard the partial. */
+        if (rc == 5 || rc == 6 || rc == 7 || rc == 18 || rc == 28 || rc == 52 || rc == 55 || rc == 56 ||
+            (rc == 33 && range_retries++ < 3)) {
             sleep(delay);
             delay = delay < 30 ? delay * 2 : 60;
             goto retry_transfer;

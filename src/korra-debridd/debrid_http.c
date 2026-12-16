@@ -230,12 +230,22 @@ static bool conn_open(const parsed_url_t *u, int timeout_sec, conn_t *c, char *e
     hints.ai_flags = AI_ADDRCONFIG;
     char pstr[16];
     snprintf(pstr, sizeof(pstr), "%u", u->port);
-    if (getaddrinfo(u->host, pstr, &hints, &res) != 0 || !res) {
+    int fd = -1;
+    bool tried_v4 = false;
+    /* A broken dual-stack reply can leave only AAAA on link-local-only Wi-Fi. */
+resolve:
+    res = NULL;
+    int gai = getaddrinfo(u->host, pstr, &hints, &res);
+    if (gai || !res) {
+        if (hints.ai_family == AF_UNSPEC && (gai == EAI_AGAIN || gai == EAI_FAIL)) {
+            hints.ai_family = AF_INET;
+            goto resolve;
+        }
         snprintf(err, esz, "dns_failed");
         return false;
     }
-    int fd = -1;
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        if (ai->ai_family == AF_INET) tried_v4 = true;
         fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
         if (fd < 0) continue;
         struct timeval tv = { .tv_sec = timeout_sec, .tv_usec = 0 };
@@ -247,6 +257,10 @@ static bool conn_open(const parsed_url_t *u, int timeout_sec, conn_t *c, char *e
         fd = -1;
     }
     freeaddrinfo(res);
+    if (fd < 0 && !tried_v4 && hints.ai_family == AF_UNSPEC && !strchr(u->host, ':')) {
+        hints.ai_family = AF_INET;
+        goto resolve;
+    }
     if (fd < 0) {
         snprintf(err, esz, "connect_failed");
         return false;

@@ -9,6 +9,7 @@ void dlog(const char *fmt, ...);
 #include <sqlite3.h>
 #define RU_DIR "/mnt/data/.korraos/debrid/rutracker"
 #define JAC_DIR "/mnt/data/.korraos/debrid/jacred"
+#define JR_SOURCES "SELECT slug,n FROM counts WHERE n>0 AND length(slug) BETWEEN 1 AND 32 AND slug NOT GLOB '*[^a-z0-9]*' ORDER BY slug LIMIT 96"
 #define RU_CONFIG "/config/korraos/debrid/debrid.conf"
 
 
@@ -534,7 +535,7 @@ static void cache_status(const struct index_cache *job, char *out, size_t cap) {
     sqlite3 *db=NULL; sqlite3_stmt *st=NULL;
     int rows=0, date=0;
     const char *counts=job==&jac ? "null" : "{}";
-    const char *sql=job==&jac ? "SELECT rows,substr(name,5,8),(SELECT json_group_object(slug,n) FROM counts) FROM version" :
+    const char *sql=job==&jac ? "SELECT rows,substr(name,5,8),(SELECT json_group_object(slug,n) FROM (" JR_SOURCES ")) FROM version" :
                                "SELECT rows,substr(name,5,8) FROM version";
     const char *path=job==&jac ? JAC_DIR "/search.db" : RU_DIR "/search.db";
     if (strcmp(job->state,"disabled") && !sqlite3_open_v2(path,&db,SQLITE_OPEN_READONLY|SQLITE_OPEN_NOFOLLOW,NULL) &&
@@ -543,8 +544,60 @@ static void cache_status(const struct index_cache *job, char *out, size_t cap) {
         if (job==&jac && sqlite3_column_bytes(st,2)>0 && sqlite3_column_bytes(st,2)<(int)cap-100)
             counts=(const char *)sqlite3_column_text(st,2);
     }
-    snprintf(out,cap,"\"%s\":{\"state\":\"%s\",\"version\":%d,\"rows\":%d,\"sources\":%s}",job->type,job->state,date,rows,counts);
+    snprintf(out,cap,"\"%s\":{%s\"state\":\"%s\",\"version\":%d,\"rows\":%d,\"sources\":%s}",job->type,
+             job==&jac ? "\"dynamic\":true," : "",job->state,date,rows,counts);
     sqlite3_finalize(st); sqlite3_close(db);
+}
+
+/* Reopen counts per request so an atomic snapshot replacement needs no config reload. */
+static int sr_sources(g_br_ctx_t *s, search_indexer_t *out, const search_indexer_t *probe, const char *indexer) {
+    int n=0;
+    search_indexer_t alias={0};
+    bool alias_present=false;
+    bool enabled=false;
+    if (probe) {
+        if (strcmp(probe->type,"jacred") || strcmp(probe->url,"https://jacred.su/database/latest.tar.zst")) {
+            out[0]=*probe;
+            return 1;
+        }
+    } else {
+        pthread_mutex_lock(&s->mu);
+        for (int i=0;i<s->nidx;i++) {
+            if (strcmp(s->idx[i].type,"jacred")) out[n++]=s->idx[i];
+            else {
+                enabled=true;
+                if (indexer && !strcasecmp(indexer,s->idx[i].id)) alias=s->idx[i];
+            }
+        }
+        pthread_mutex_unlock(&s->mu);
+        if (!enabled) return n;
+    }
+    sqlite3 *db=NULL; sqlite3_stmt *q=NULL;
+    if (!sqlite3_open_v2(s->jac_db,&db,SQLITE_OPEN_READONLY|SQLITE_OPEN_NOFOLLOW,NULL) &&
+        !sqlite3_prepare_v2(db,JR_SOURCES,-1,&q,NULL)) {
+        int end=n+SI_MAX;
+        while (n<end && sqlite3_step(q)==SQLITE_ROW) {
+            const char *slug=(const char *)sqlite3_column_text(q,0);
+            if (!slug || strlen(slug)!=(size_t)sqlite3_column_bytes(q,0)) continue;
+            search_indexer_t ix={.protocol="torrent",.type="jacred"};
+            snprintf(ix.id,sizeof(ix.id),"%s%.32s",strcmp(slug,"rutracker") ? "jr_" : "",slug);
+            snprintf(ix.url,sizeof(ix.url),"https://docs.jacred.stream/trackers/%.32s",slug);
+            if (!strcmp(alias.url,ix.url)) alias_present=true;
+            int j=0;
+            while (j<n && strcasecmp(out[j].id,ix.id)) j++;
+            if (j<n) continue;
+            snprintf(ix.name,sizeof(ix.name),"JacRed · %.32s",slug);
+            out[n++]=ix;
+        }
+    }
+    sqlite3_finalize(q); sqlite3_close(db);
+    /* Old per-tracker IDs are aliases only when no advertised ID matches. */
+    if (alias_present) {
+        for (int i=0;i<n;i++) if (!strcasecmp(out[i].id,alias.id)) return n;
+        out[0]=alias;
+        return 1;
+    }
+    return n;
 }
 
 static void sr_query(g_br_ctx_t *s, int fd, const char *t, const char *q, const char *cat, const char *imdb, const char *season, const char *ep, const char *off, const char *lim, const char *indexer, const sr_filters_t *f, const search_indexer_t *probe) {
@@ -552,9 +605,13 @@ static void sr_query(g_br_ctx_t *s, int fd, const char *t, const char *q, const 
     int start = off && *off ? atoi(off) : 0; if (start < 0) start = 0;
     sr_result_t *all = calloc(512, sizeof(*all)); if (!all) { sr_err(fd, 500, "Error", 201, "out_of_memory"); return; }
     int nall = 0;
-    search_indexer_t idx[SI_MAX]; int nidx;
-    pthread_mutex_lock(&s->mu); memcpy(idx, s->idx, sizeof(idx)); nidx = s->nidx; pthread_mutex_unlock(&s->mu);
-    if (probe) { idx[0] = *probe; nidx = 1; maxlim = 1; }
+    search_indexer_t idx[2*SI_MAX];
+    int nidx=sr_sources(s,idx,probe,indexer);
+    if (probe && !nidx) {
+        const char msg[]="{\"ok\":false,\"error\":\"cache_not_ready\"}";
+        sr_reply(fd,200,"OK","application/json",msg,sizeof(msg)-1); free(all); return;
+    }
+    if (probe) maxlim = 1;
     else {
         int selected = 0;
         for (int i = 0; i < nidx; i++) {
@@ -705,10 +762,11 @@ static void sr_caps(g_br_ctx_t *s, int fd, const char *v, const char *key, const
     (void)v; (void)key;
     char b[65536]; size_t w = 0;
     w += (size_t)snprintf(b + w, sizeof(b) - w, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<caps><server title=\"KorraOS Search\" version=\"1.0\"/><limits max=\"100\" default=\"50\"/><searching><search available=\"yes\" supportedParams=\"q,cat,limit,offset\"/><tv-search available=\"yes\" supportedParams=\"q,cat,season,ep,imdbid\"/><movie-search available=\"yes\" supportedParams=\"q,cat,imdbid\"/><music-search available=\"yes\" supportedParams=\"q,cat\"/><book-search available=\"yes\" supportedParams=\"q,cat\"/></searching><categories><category id=\"2000\" name=\"Movies\"><subcat id=\"2040\" name=\"HD\"/><subcat id=\"2045\" name=\"UHD\"/><subcat id=\"2044\" name=\"SD\"/></category><category id=\"5000\" name=\"TV\"><subcat id=\"5040\" name=\"HD\"/><subcat id=\"5045\" name=\"UHD\"/><subcat id=\"5030\" name=\"SD\"/></category><category id=\"3000\" name=\"Audio\"><subcat id=\"3010\" name=\"MP3\"/><subcat id=\"3040\" name=\"Lossless\"/></category><category id=\"7000\" name=\"Books\"><subcat id=\"7020\" name=\"EBook\"/><subcat id=\"7030\" name=\"Comics\"/></category><category id=\"4000\" name=\"PC\"/><category id=\"6000\" name=\"Console\"/></categories>");
-    search_indexer_t idx[SI_MAX]; int n = 0;
-    pthread_mutex_lock(&s->mu); memcpy(idx, s->idx, sizeof(idx)); n = s->nidx; pthread_mutex_unlock(&s->mu);
+    search_indexer_t idx[2*SI_MAX];
+    int n=sr_sources(s,idx,NULL,indexer);
     for (int i = 0; i < n; i++) {
         if (indexer && *indexer && strcasecmp(indexer, idx[i].id) != 0) continue;
+        if (sizeof(b)-w < 720) { sr_err(fd,500,"Error",201,"caps_too_large"); return; }
         char ei[180], en[300], ep[80]; sr_esc(idx[i].id, ei, sizeof(ei)); sr_esc(idx[i].name, en, sizeof(en)); sr_esc(idx[i].protocol, ep, sizeof(ep));
         w += (size_t)snprintf(b + w, sizeof(b) - w, "<indexer id=\"%s\" name=\"%s\" protocol=\"%s\" type=\"%s\"/>", ei, en, ep, idx[i].type);
     }

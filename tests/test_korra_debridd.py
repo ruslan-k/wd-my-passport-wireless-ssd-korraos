@@ -369,6 +369,12 @@ def main():
         assert vj["ok"] is True and "tester@korra.local" in vj["info"], vj
         print(f"[PASS] T2: TorBox verify OK ({vj['info']})")
 
+        blocked = data_dir / 'not-a-folder'
+        blocked.write_bytes(b'keep')
+        _, raw = http_req(web_port, 'POST', '/api/debrid/add', json.dumps({
+            'provider':'torbox', 'dest_dir':str(blocked), 'source':'magnet:?xt=urn:btih:'+'e'*40}).encode())
+        assert json.loads(raw).get('error') == 'dest_not_writable' and not state.magnet_submits
+        assert blocked.read_bytes() == b'keep'
         # T3: Magnet add with custom destination folder + .incomplete HTTP Range resume
         Path(inc_default).mkdir(parents=True, exist_ok=True)
         part_file = Path(inc_default) / "d1_0_Demo.Movie.2026.mkv.part"
@@ -833,6 +839,7 @@ def main():
         assert not probe(ix_keep.replace('/torznab','/user/me'))['ok']
         jr = 'jr|JacRed Kinozal|torrent|jacred|https://docs.jacred.stream/trackers/kinozal|'
         assert probe(jr)['error'] == 'cache_not_ready'
+        assert probe('jacred|JacRed|torrent|jacred|https://jacred.su/database/latest.tar.zst|')['error'] == 'cache_not_ready'
         for invalid in (jr + 'key', jr.replace('docs.jacred.stream','example.org'), jr.replace('kinozal','../test')):
             code, _ = http_req(web_port, 'POST', '/api/debrid/config', json.dumps({'search_indexers':invalid}).encode())
             assert code == 400

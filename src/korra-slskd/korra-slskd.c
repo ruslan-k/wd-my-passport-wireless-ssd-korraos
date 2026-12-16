@@ -840,7 +840,7 @@ static bool move_completed_file(const char *src, const char *dst) {
     if (errno != EXDEV) return false;
     int in_fd = open(src, O_RDONLY | O_NOFOLLOW);
     if (in_fd < 0) return false;
-    int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0664);
     if (out_fd < 0) { close(in_fd); return false; }
     uint8_t buf[32768];
     bool ok = true;
@@ -915,7 +915,7 @@ static void peer_close(peer_conn_t *p) {
                 char ddir[768];
                 snprintf(ddir, sizeof(ddir), "%s", x->local_path);
                 char *sl = strrchr(ddir, '/');
-                if (sl && sl > ddir) { *sl = '\0'; mkdir_p(ddir, 0755); }
+                if (sl && sl > ddir) { *sl = '\0'; mkdir_p(ddir, 0775); }
                 if (move_completed_file(x->part_path, x->local_path)) {
                     cleanup_empty_inc_parent(x->part_path);
                     x->state = XFER_COMPLETED;
@@ -1182,15 +1182,15 @@ static void build_download_paths(const char *vpath, char *out_local, size_t lsz,
     if (!file_seg[0]) snprintf(file_seg, sizeof(file_seg), "download_%u.bin", alloc_token());
 
     if (create_dirs) {
-        mkdir_p(g_cfg.download_dir, 0755);
-        mkdir_p(g_cfg.incomplete_dir, 0755);
+        mkdir_p(g_cfg.download_dir, 0775);
+        mkdir_p(g_cfg.incomplete_dir, 0775);
     }
     char ltmp[768], ptmp[780];
     if (dir_seg[0] && strcmp(dir_seg, "..") != 0 && strcmp(dir_seg, ".") != 0 && strncmp(dir_seg, "@@", 2) != 0) {
         if (create_dirs) {
             char isub[680];
             snprintf(isub, sizeof(isub), "%.530s/%.120s", g_cfg.incomplete_dir, dir_seg);
-            mkdir_p(isub, 0755);
+            mkdir_p(isub, 0775);
         }
         snprintf(ltmp, sizeof(ltmp), "%.400s/%.120s/%.180s", g_cfg.download_dir, dir_seg, file_seg);
         snprintf(ptmp, sizeof(ptmp), "%.420s/%.120s/%.180s.part", g_cfg.incomplete_dir, dir_seg, file_seg);
@@ -1871,7 +1871,7 @@ static bool peer_process_read(peer_conn_t *p) {
             char pdir[800];
             snprintf(pdir, sizeof(pdir), "%s", x->part_path);
             char *psl = strrchr(pdir, '/');
-            if (psl && psl > pdir) { *psl = '\0'; mkdir_p(pdir, 0755); }
+            if (psl && psl > pdir) { *psl = '\0'; mkdir_p(pdir, 0775); }
 
             /* Resume check on .part file */
             struct stat st;
@@ -1880,7 +1880,7 @@ static bool peer_process_read(peer_conn_t *p) {
                 (uint64_t)st.st_size > 0 && (x->size == 0 || (uint64_t)st.st_size < x->size)) {
                 off = (uint64_t)st.st_size;
             }
-            int fd = open(x->part_path, O_WRONLY | O_CREAT | O_NOFOLLOW | (off > 0 ? O_APPEND : O_TRUNC), 0644);
+            int fd = open(x->part_path, O_WRONLY | O_CREAT | O_NOFOLLOW | (off > 0 ? O_APPEND : O_TRUNC), 0664);
             if (fd < 0) {
                 x->state = XFER_FAILED;
                 snprintf(x->error, sizeof(x->error), "open_part_failed");
@@ -3282,8 +3282,10 @@ static int open_ctrl_socket(const char *path) {
     memset(&sa, 0, sizeof(sa));
     sa.sun_family = AF_UNIX;
     snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", path);
-    umask(0077);
-    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(fd, 8) != 0) {
+    mode_t old_mask = umask(0077);
+    int rc = (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0 && listen(fd, 8) == 0) ? 0 : -1;
+    umask(old_mask);
+    if (rc != 0) {
         close(fd);
         return -1;
     }

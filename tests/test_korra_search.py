@@ -57,7 +57,7 @@ def main():
         conf = root / "debrid.conf"
         port = str(conf) + ".sock"
         conf.write_text("\n".join([
-            f"DEBRID_SEARCH_INDEXERS=tz|TorrentZ|torrent|torznab|{base}/tz|tzkey123;nz|NZBZ|usenet|newznab|{base}/nz/api.php|nzkey123;rss|RawFeed|torrent|torznab|{base}/rss;ap|Apibay|torrent|apibay|{base};ru|RuTor|torrent|rutor|{base}/;rt|RuTracker|torrent|rutracker|https://disk.yandex.ru/d/EPd4aUMWzv2aSQ|;jr|JacRed Kinozal|torrent|jacred|https://docs.jacred.stream/trackers/kinozal|",
+            f"DEBRID_SEARCH_INDEXERS=tz|TorrentZ|torrent|torznab|{base}/tz|tzkey123;nz|NZBZ|usenet|newznab|{base}/nz/api.php|nzkey123;rss|RawFeed|torrent|torznab|{base}/rss;ap|Apibay|torrent|apibay|{base};ru|RuTor|torrent|rutor|{base}/;rt|RuTracker|torrent|rutracker|https://disk.yandex.ru/d/EPd4aUMWzv2aSQ|;jacred|JacRed|torrent|jacred|https://jacred.su/database/latest.tar.zst|;jr|JacRed Kinozal|torrent|jacred|https://docs.jacred.stream/trackers/kinozal|;jr_kinozal|Old ID|torrent|jacred|https://docs.jacred.stream/trackers/rutracker|",
             f"DEBRID_DOWNLOAD_DIR={root}", f"DEBRID_INCOMPLETE_DIR={root}/.incomplete",
             "DEBRID_SEARCH_KEY=fixture-owner-search-key",
         ]) + "\n"); conf.chmod(0o600)
@@ -81,7 +81,7 @@ def main():
             st, b = req(port, "/api/v1/caps?apikey=wrong"); assert (st) == 401 and b"<error" in b, (st, b)
             st, b = req(port, "/api/v1/caps?apikey=" + key); assert st == 200, b
             caps = ET.fromstring(b)
-            assert caps.tag == "caps" and len(caps.findall("indexer")) == 7
+            assert caps.tag == "caps" and len(caps.findall("indexer")) == 6
             names = {x.get("id"): (x.get("name"), x.get("protocol")) for x in caps.findall("indexer")}
             assert names["tz"] == ("TorrentZ", "torrent") and names["nz"] == ("NZBZ", "usenet"), names
             ru = '/api/v1/search?apikey=' + key + '&indexer=ru&q='
@@ -119,7 +119,25 @@ def main():
                 db.execute('CREATE VIRTUAL TABLE topics USING fts5(title,hash UNINDEXED,bytes UNINDEXED,tracker,sid UNINDEXED,peers UNINDEXED,cat UNINDEXED,detail=none,columnsize=0)')
                 for source in ('jrkinozal', 'jrrutracker'):
                     db.execute('INSERT INTO topics VALUES(?,?,?,?,?,?,?)', ('Тест ' + source, HASH, 1234, source, 42, 49, '2000'))
-            query = '/api/v1/search?apikey=' + key + '&indexer=jr&q=' + urllib.parse.quote('тест')
+                db.execute('CREATE TABLE counts AS SELECT substr(tracker,3) slug,count(*) n FROM topics GROUP BY tracker')
+                db.execute("INSERT INTO counts VALUES ('absent',0),('../invalid',5)")
+            def jac_ids():
+                st, b = req(port, '/api/v1/caps?apikey=' + key)
+                assert st == 200
+                return {i.get('id') for i in ET.fromstring(b).findall('indexer') if i.get('type') == 'jacred'}
+            assert jac_ids() == {'jr_kinozal','rutracker'}
+            # A legacy alias for a different tracker cannot hijack the advertised ID.
+            st, b = req(port, '/api/v1/search?apikey=' + key + '&indexer=jr_kinozal&q=' + urllib.parse.quote('тест'))
+            assert st == 200 and ET.fromstring(b).findtext('./channel/item/title') == 'Тест jrkinozal'
+            with sqlite3.connect(jac / 'search.db') as db:
+                db.execute("UPDATE counts SET slug='newsite7' WHERE slug='rutracker'")
+                db.execute("UPDATE topics SET tracker='jrnewsite7' WHERE tracker='jrrutracker'")
+            assert jac_ids() == {'jr_kinozal','jr_newsite7'}
+            query = '/api/v1/search?apikey=' + key + '&indexer=jr_kinozal&q=' + urllib.parse.quote('тест')
+            st, b = req(port, query.replace('jr_kinozal','jr'))
+            assert st == 200 and ET.fromstring(b).findtext('./channel/item/title') == 'Тест jrkinozal' and not SEEN
+            st, b = req(port, query.replace('jr_kinozal','jr_newsite7'))
+            assert st == 200 and ET.fromstring(b).findtext('./channel/item/title') == 'Тест jrrutracker' and not SEEN
             st, b = req(port, query + '&minseeds=42&cat=2000')
             assert st == 200 and not SEEN and len(ET.fromstring(b).findall('./channel/item')) == 1
             hit = ET.fromstring(b).find('./channel/item')

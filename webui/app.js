@@ -4364,25 +4364,40 @@
     }
 
     renderDebridProviders(st, !!rebuildInputs);
+    jacredCache = st.jacred;
+    const saved = st.search?.indexers || [];
+    legacyJacred = saved.filter(ix => ix.type === 'jacred' && (!jacredCache?.dynamic ||
+      (ix.url.startsWith('https://docs.jacred.stream/trackers/') && ix.id !== jacredId(ix.url.split('/').pop()))));
+    const regular = saved.filter(ix => ix.type !== 'jacred');
+    const group = saved.find(ix => ix.type === 'jacred');
+    searchSources = regular.slice();
+    if (group) {
+      const ids = new Set(regular.map(ix => ix.id.toLowerCase()));
+      for (const [slug, count] of Object.entries(jacredCache?.sources || {})) {
+        if (!/^[a-z0-9]{1,32}$/.test(slug) || !(count > 0)) continue;
+        const id = jacredId(slug);
+        if (ids.has(id)) continue;
+        const legacy = legacyJacred.find(ix => ix.url.endsWith('/'+slug));
+        if (!jacredCache.dynamic && !legacy) continue;
+        searchSources.push(jacredCache.dynamic ? {id, name:`JacRed · ${slug}`, type:'jacred', protocol:'torrent'} : legacy);
+      }
+    }
+    updateSearchSources();
     if (rebuildInputs) {
-      jacredCache = st.jacred;
-      searchSources = st.search?.indexers || [];
-      updateSearchSources();
+      debridIndexers = st.search?.indexers ? regular : null;
+      if (group) {
+        const preset = ixCatalog.find(ix => ix.type === 'jacred');
+        debridIndexers.unshift(group.url === preset.url ? group : {...preset, id:group.id});
+      }
       renderDebridIndexers(st);
     }
   }
 
   // Offline presets contain only public endpoints, never accounts or Prowlarr IDs.
-  let jacredCache;
-  function jacredCount(ix) {
-    const sources = jacredCache?.sources;
-    return sources ? (sources[ix.url.split('/').pop()] ?? 0) : null;
-  }
+  let jacredCache, legacyJacred = [];
+  function jacredId(slug) { return slug === 'rutracker' ? slug : `jr_${slug}`; }
   const ixCatalog = [
-    ...['RuTracker', 'Kinozal', 'RuTor', 'NNMClub', 'MegaPeer', 'Toloka', 'TorrentBy', 'AniBelka', 'Korsars',
-        'UltraDox', 'Mazepa', 'LostFilm', 'Selezen', 'AnimeLayer', 'BaibaKo', 'AniLiberty', 'AniDUB', 'RuDub',
-        'AniStar', 'AniFilm', 'LeProduction', 'ViruseProject', 'BitRu', 'Knaben', 'SubsPlease'].map(name =>
-      [`JacRed · ${name}`, 'jacred', `https://docs.jacred.stream/trackers/${name.toLowerCase()}`]),
+    ['JacRed', 'jacred', 'https://jacred.su/database/latest.tar.zst'],
     ['The Pirate Bay · Apibay', 'apibay', 'https://apibay.org'],
     ['Nyaa.si', 'nyaa', 'https://nyaa.si'],
     ['RuTor', 'rutor', 'https://rutor.is'],
@@ -4433,7 +4448,7 @@
         if (!`${p.name} ${info}`.toLowerCase().includes(filter.value.trim().toLowerCase())) continue;
         const b = document.createElement('button');
         b.className = 'btn pick'; b.type = 'button'; b.textContent = p.name;
-        b.disabled = services && !!$(`debrid-key-${p.id}`);
+        b.disabled = services ? !!$(`debrid-key-${p.id}`) : p.type === 'jacred' && debridIndexers.some(ix => ix.type === 'jacred');
         const tag = document.createElement('small'); tag.textContent = (b.disabled ? '✓ ' : '') + info;
         b.append(tag);
         b.onclick = () => {
@@ -4455,6 +4470,7 @@
     btn.disabled = true;
     feedback.className = 'ix-result muted'; feedback.textContent = tr('Testing…','Проверка…');
     try {
+      if (ix.type === 'jacred' && !jacredCache?.dynamic) ix = searchSources.find(row => row.type === 'jacred') || ix;
       const r = await api('/api/debrid/indexer/test', {method:'POST', body:JSON.stringify({indexer:ixLine(ix)})});
       feedback.className = 'ix-result ' + (r.ok ? 'ok-txt' : 'err-txt');
       feedback.textContent = r.ok ? '✓ OK' : r.error === 'empty_snapshot' ? tr('No records in snapshot','В снимке нет записей') : r.error === 'cache_not_ready' ? tr('Cache not ready','Кэш не готов') : r.error === 'http_error' ? `HTTP ${r.status}` : (r.error || tr('Failed','Ошибка'));
@@ -4472,7 +4488,7 @@
     key.placeholder = ix.has_key ? tr('Leave blank to keep the key','Пустое поле сохранит ключ') : '';
     $('ix-apply').textContent = adding ? tr('Add','Добавить') : tr('Apply','Применить');
     feedback.className = 'ix-result muted';
-    feedback.textContent = ix.type === 'jacred' ? tr('Local FileDB · jacred.su checked daily. Test checks this tracker in the snapshot.', 'Локальная FileDB · проверка jacred.su раз в сутки. Тест ищет трекер в снимке.') : url.readOnly ? tr('Yandex Disk · checked daily after saving. Test checks the local cache.', 'Яндекс Диск · проверка раз в сутки после сохранения. Тест проверяет локальный кэш.') : '';
+    feedback.textContent = ix.type === 'jacred' ? tr('Daily update · Trackers are detected from the snapshot.', 'Обновление раз в сутки. Трекеры определяются по снимку.') : url.readOnly ? tr('Yandex Disk · checked daily after saving. Test checks the local cache.', 'Яндекс Диск · проверка раз в сутки после сохранения. Тест проверяет локальный кэш.') : '';
     editor.oninput = () => { feedback.textContent = ''; };
     const draft = () => {
       if (!editor.reportValidity()) return null;
@@ -4527,7 +4543,6 @@
     filterIndexers();
   };
   function renderDebridIndexers(st) {
-    if (st) { debridIndexers = st.search?.indexers ?? null; jacredCache = st.jacred; }
     $('btn-debrid-ix-add').disabled = !debridIndexers || debridIndexers.length >= 96;
     const wrap = $('debrid-ix-list'); wrap.replaceChildren();
     for (const ix of debridIndexers || []) {
@@ -4538,10 +4553,10 @@
       desc.textContent = ixKind(ix) + (/^prl\d+$/.test(ix.id) ? ' · Prowlarr' : '') + (ix.has_key || ix.key ? ' · 🔑' : '');
       if (ix.type === 'rutracker' || ix.type === 'jacred') {
         const cache = ix.type === 'jacred' ? jacredCache : st?.rutracker;
-        const rows = ix.type === 'jacred' ? jacredCount(ix) : cache?.rows;
         if (cache?.rows) {
           desc.textContent += ` · ${cache.version}`;
-          if (rows != null) desc.textContent += ` · ${rows ? rows.toLocaleString() : tr('Not in snapshot','Нет в снимке')}`;
+          desc.textContent += ` · ${cache.rows.toLocaleString()}`;
+          if (ix.type === 'jacred') desc.textContent += ` · ${Object.values(cache.sources || {}).filter(n => n > 0).length} ${tr('trackers','трекеров')}`;
         }
         if (cache?.state === 'updating') desc.textContent += tr(' · Updating…',' · Обновление…');
         if (cache?.state === 'retry') desc.textContent += tr(' · Update failed, retry in 1 h',' · Сбой обновления, повтор через час');
@@ -4657,7 +4672,7 @@
         label = t.retries ? `${tr('Auto-retry', 'Автоповтор')} ${t.retries}/3 · ${t.error}`
           : `${tr('Queued', 'В очереди')}${t.queue_pos > 0 ? ` (#${t.queue_pos})` : ''}`;
       } else if (t.state === 'failed') {
-        label = `${tr('Failed', 'Ошибка')}: ${t.error || 'error'}`;
+        label = `${tr('Failed', 'Ошибка')}: ${debridError(t.error || 'error')}`;
       } else if (t.state === 'cancelled') {
         if (t.error === 'duplicate_in_queue') label = tr('Duplicate — already in queue', 'Дубликат — уже в очереди');
         else if (t.error === 'already_downloaded') label = tr('Skipped — already downloaded', 'Пропущено — уже скачано');
@@ -4796,7 +4811,7 @@
       const code = (r && r.error) || 'move_failed';
       errEl.textContent = code === 'target_exists'
         ? tr('A file with the same name already exists in the target directory.', 'Файл с таким именем уже существует в целевой папке.')
-        : `${tr('Error', 'Ошибка')}: ${code}`;
+        : `${tr('Error', 'Ошибка')}: ${debridError(code)}`;
     }
   };
 
@@ -4854,6 +4869,10 @@
     return map[st] || st || '';
   }
 
+  function debridError(code) {
+    return code === 'dest_not_writable' ? tr('Cannot write to this folder. Choose another destination.', 'Нет записи в эту папку. Выберите другую папку.') : code;
+  }
+
   function showDebridAddError(msg, r, onForce) {
     msg.textContent = '';
     msg.className = 'err-txt';
@@ -4881,7 +4900,7 @@
       }
       return;
     }
-    msg.textContent = `${tr('Error', 'Ошибка')}: ${(r && r.error) || 'failed'}`;
+    msg.textContent = `${tr('Error', 'Ошибка')}: ${debridError(r?.error || 'failed')}`;
   }
 
   async function submitDebridAdd(force, result) {
@@ -4969,10 +4988,7 @@
     const previous = searchSource.value;
     const options = searchSources.filter(ix => !searchProtocol.value || ix.protocol === searchProtocol.value)
       .sort((a,b) => a.name.localeCompare(b.name));
-    searchSource.replaceChildren(searchSource.options[0], ...options.map(ix => {
-      const empty = ix.type === 'jacred' && jacredCache?.rows && jacredCount(ix) === 0;
-      return new Option(ix.name + (empty ? tr(' (not in snapshot)', ' (нет в снимке)') : ''), ix.id);
-    }));
+    searchSource.replaceChildren(searchSource.options[0], ...options.map(ix => new Option(ix.name, ix.id)));
     searchSource.value = options.some(ix => ix.id === previous) ? previous : '';
     updateSeedInput();
   }
@@ -5115,7 +5131,11 @@
       if (el && el.value.trim()) payload[`key_${p.id}`] = el.value.trim();
     });
     removedProviders.forEach(id => { payload[`clear_${id}`] = 1; });
-    if (debridIndexers !== null) payload.search_indexers = debridIndexers.map(ixLine).join(';');
+    if (debridIndexers !== null) {
+      // Retain custom tracker IDs for existing clients, and all entries on older daemons.
+      const rows = debridIndexers.flatMap(ix => ix.type === 'jacred' && legacyJacred.length ? legacyJacred : [ix]);
+      payload.search_indexers = rows.map(ixLine).join(';');
+    }
     const r = await api('/api/debrid/config', { method: 'POST', body: JSON.stringify(payload) });
     const msg = $('debrid-cfg-msg');
     if (r && r.ok) {

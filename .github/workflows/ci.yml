@@ -33,6 +33,7 @@ jobs:
         run: |
           make -C src/korra-debridd all
           make -C src/korra-webd all
+          cc -O1 -Wall -Werror tests/test_korra_debrid_dns.c -o "$RUNNER_TEMP/check-dns" && "$RUNNER_TEMP/check-dns"
           cc -O1 -ffunction-sections -Wl,--gc-sections tests/test_korra_tls_write.c -o "$RUNNER_TEMP/check-write" && "$RUNNER_TEMP/check-write"
           python3 tests/test_korra_webd.py
           python3 tests/test_korra_syncthing.py

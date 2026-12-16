@@ -74,7 +74,7 @@ def main():
         "--data-root", os.path.join(tmpd, "data"),
         "--cfg-dir", os.path.join(tmpd, "cfg"),
         "--hwd-state", hwd_file,
-    ], env=env)
+    ], env=env, umask=0o077)
     try:
         time.sleep(0.4)
         cj = http.cookiejar.CookieJar()
@@ -239,6 +239,21 @@ def main():
                 assert e.code == 403, (bad, e.code)
         print("5. Path traversal blocked 403: PASS")
 
+        shared = os.path.join(tmpd, 'data', 'Shared')
+        os.makedirs(shared, exist_ok=True)
+        os.chmod(shared, 0o2775)
+        op.open(urllib.request.Request(f"{base}/api/files/mkdir", data=b'{"path":"/Shared/Films"}', method="POST"))
+        assert os.stat(os.path.join(shared, 'Films')).st_mode & 0o2070 == 0o2070
+        music = os.path.join(tmpd, 'data', 'Music')
+        os.makedirs(music, exist_ok=True)
+        if os.geteuid() == 0:
+            os.chown(music, -1, 65534)
+        os.chmod(music, 0o0770)
+        op.open(urllib.request.Request(f"{base}/api/files/mkdir", data=b'{"path":"/Music/Albums"}', method="POST"))
+        mst = os.stat(os.path.join(music, 'Albums'))
+        assert mst.st_mode & 0o070 == 0o070 and mst.st_gid == os.stat(music).st_gid
+        op.open(urllib.request.Request(f"{base}/api/files/mkdir", data=b'{"path":"/Private"}', method="POST"))
+        assert os.stat(os.path.join(tmpd, 'data', 'Private')).st_mode & 0o077 == 0
         # 6. File Manager CRUD + 1 MiB streaming upload/download SHA-256
         op.open(urllib.request.Request(f"{base}/api/files/mkdir", data=b'{"path":"/tdir"}', method="POST"))
         blob = os.urandom(1024 * 1024)

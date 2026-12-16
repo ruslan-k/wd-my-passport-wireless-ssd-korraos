@@ -249,6 +249,21 @@ static void sanitize_filename(const char *in, char *out, size_t osz) {
     if (!out[0]) snprintf(out, osz, "download.bin");
 }
 
+/* Check as the unprivileged worker, not as the root web server. */
+static bool dest_writable(const char *dir) {
+    char path[512];
+    if (!dir || dir[0] != '/' || strlen(dir) >= sizeof(path)) return false;
+    strcpy(path, dir);
+    struct stat st;
+    while (stat(path, &st)) {
+        if (errno != ENOENT) return false;
+        char *slash = strrchr(path, '/');
+        if (!slash || slash == path) return false;
+        *slash = 0;
+    }
+    return S_ISDIR(st.st_mode) && !access(path, W_OK | X_OK);
+}
+
 static bool move_file_atomic(const char *src, const char *dst) {
     if (rename(src, dst) == 0) return true;
     if (errno != EXDEV) return false;
@@ -2078,8 +2093,9 @@ static void download_cloud_files(int task_idx, const char *key, cloud_file_t *fi
         if (slash && slash > parent_dir) { *slash = '\0'; mkdir_p(parent_dir, 0755); }
         if (!move_file_atomic(part_path, final_path)) {
             all_ok = false;
-            snprintf(last_err, sizeof(last_err), "rename_failed");
-            dlog("Atomic move failed: %s -> %s", part_path, final_path);
+            int err = errno;
+            snprintf(last_err, sizeof(last_err), "%s", err == EACCES || err == EPERM || err == EROFS ? "dest_not_writable" : "rename_failed");
+            dlog("Atomic move failed (%s): %s -> %s", strerror(err), part_path, final_path);
             break;
         }
         if (!first_saved[0]) snprintf(first_saved, sizeof(first_saved), "%s", final_path);
@@ -2462,7 +2478,7 @@ static void handle_cmd(int cfd, char *cmd) {
 
     if (strcmp(cmd, "status") == 0) {
         pthread_mutex_lock(&g_mu);
-        char edl[600], einc[620], buf[4096], ru_info[144], jac_info[1536];
+        char edl[600], einc[620], buf[8192], ru_info[144], jac_info[5120];
         cache_status(&ru,ru_info,sizeof(ru_info));
         cache_status(&jac,jac_info,sizeof(jac_info));
         json_esc(g_cfg.download_dir, edl, sizeof(edl));
@@ -2560,6 +2576,8 @@ static void handle_cmd(int cfd, char *cmd) {
                 sb_add(&out, &olen, &ocap, "{\"ok\":false,\"error\":\"invalid_provider_or_source\"}\n");
             } else if (strcmp(kind, "nzb") == 0 && !g_provs[pi].nzb) {
                 sb_add(&out, &olen, &ocap, "{\"ok\":false,\"error\":\"nzb_not_supported_by_provider\"}\n");
+            } else if (!dest_writable(*dest ? dest : g_cfg.download_dir)) {
+                sb_add(&out, &olen, &ocap, "{\"ok\":false,\"error\":\"dest_not_writable\"}\n");
             } else {
                 const char *eff_kind = kind[0] ? kind : "magnet";
                 char dkey[80] = "";
@@ -2787,6 +2805,8 @@ static void handle_cmd(int cfd, char *cmd) {
 
         if (id <= 0 || new_dest[0] != '/' || strstr(new_dest, "..") != NULL) {
             sb_add(&out, &olen, &ocap, "{\"ok\":false,\"error\":\"invalid_dest_dir\"}\n");
+        } else if (!dest_writable(new_dest)) {
+            sb_add(&out, &olen, &ocap, "{\"ok\":false,\"error\":\"dest_not_writable\"}\n");
         } else {
             bool found = false, need_move = false, same = false;
             char saved[1040] = "", dkey[80] = "", ebtih[48] = "", tname[256] = "", cid[128] = "", kind[16] = "";
