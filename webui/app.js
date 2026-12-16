@@ -7634,10 +7634,18 @@
     const hit = pathAcCache.get(key);
     if (hit && Date.now() - hit.ts < 10000) return hit.dirs;
     try {
-      const r = await api(`/api/files/list?path=${encodeURIComponent(key)}&limit=500&sort=name&dir=asc&hidden=0`);
-      const dirs = (r && r.ok && Array.isArray(r.entries))
-        ? r.entries.filter((e) => e.type === 'dir').map((e) => e.name).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }))
-        : [];
+      const dirs = [];
+      for (let offset = 0; offset < 10000; offset += 500) {
+        const r = await api(`/api/files/list?path=${encodeURIComponent(key)}&offset=${offset}&limit=500&sort=name&dir=asc&hidden=0`);
+        if (!r || !r.ok || !Array.isArray(r.entries) || !r.entries.length) break;
+        let hitFile = false;
+        for (const e of r.entries) {
+          if (e.type === 'dir') dirs.push(e.name);
+          else { hitFile = true; break; }
+        }
+        if (hitFile || offset + r.entries.length >= (r.total || 0)) break;
+      }
+      dirs.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
       pathAcCache.set(key, { ts: Date.now(), dirs });
       return dirs;
     } catch (_) {
