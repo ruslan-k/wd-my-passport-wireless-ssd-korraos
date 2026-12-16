@@ -1276,11 +1276,6 @@
       addBtn('›', page + 1, false, tr('Next', 'Вперёд'));
       addBtn('»', pages, false, tr('Last page', 'Последняя страница'));
     }
-    const info = document.createElement('span');
-    info.className = 'muted';
-    info.style.fontSize = '12px';
-    info.textContent = `(${fmTotal})`;
-    pager.appendChild(info);
   }
 
   async function loadFiles(path, offset) {
