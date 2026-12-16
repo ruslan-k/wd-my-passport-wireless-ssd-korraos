@@ -1182,7 +1182,7 @@ static bool comic_list_rar(const char *full_path, char ***names_out, size_t *cnt
     *names_out = NULL;
     *cnt_out = 0;
     if (!file_is_rar_magic(full_path)) return false;
-    char *argv[] = { "unrar", "lb", "-p-", "-idq", "--", (char *)full_path, NULL };
+    char *argv[] = { "unrar", "lb", "-p-", "--", (char *)full_path, NULL };
     size_t olen = 0;
     uint8_t *out = run_unrar_capture(argv, 512 * 1024, 15000, &olen);
     if (!out) return false;
@@ -1232,7 +1232,7 @@ static void parse_cbr(const char *full_path, const char *covers_dir, korra_book_
         free_str_list(names, cnt);
         return;
     }
-    char *argv[] = { "unrar", "p", "-inul", "-idq", "-p-", "--", (char *)full_path, names[0], NULL };
+    char *argv[] = { "unrar", "p", "-inul", "-p-", "--", (char *)full_path, names[0], NULL };
     size_t ilen = 0;
     uint8_t *idata = run_unrar_capture(argv, KBOOK_MAX_COVER, 15000, &ilen);
     if (idata) {
@@ -2841,7 +2841,7 @@ bool korra_books_comic_page(const char *full_path, bool is_cbr, size_t page_idx,
     uint8_t *data = NULL;
     size_t dlen = 0;
     if (use_rar) {
-        char *argv[] = { "unrar", "p", "-inul", "-idq", "-p-", "--", (char *)full_path, names[page_idx], NULL };
+        char *argv[] = { "unrar", "p", "-inul", "-p-", "--", (char *)full_path, names[page_idx], NULL };
         data = run_unrar_capture(argv, KBOOK_MAX_ASSET, 15000, &dlen);
     } else {
         zip_ctx_t z;

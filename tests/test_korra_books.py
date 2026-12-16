@@ -211,9 +211,36 @@ def main():
         port = s.getsockname()[1]
         s.close()
 
+        # Stub unrar on PATH that mirrors UNRAR 6.24: -idq silences `lb` output.
+        bin_dir = os.path.join(tmpd, "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        unrar_stub = os.path.join(bin_dir, "unrar")
+        with open(unrar_stub, "w", encoding="utf-8") as uf:
+            uf.write(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "if not args:\n"
+                "    sys.exit(1)\n"
+                "if args[0] == 'lb':\n"
+                "    if '-idq' in args:\n"
+                "        sys.exit(0)\n"
+                "    sys.stdout.write('Issue/page2.jpg\\nIssue/page10.jpg\\nIssue/page1.png\\n')\n"
+                "    sys.exit(0)\n"
+                "if args[0] == 'p':\n"
+                "    want = args[-1]\n"
+                f"    data = {FAKE_PNG!r} if want.endswith('.png') else {FAKE_JPG!r}\n"
+                "    sys.stdout.buffer.write(data)\n"
+                "    sys.exit(0)\n"
+                "sys.exit(2)\n"
+            )
+        os.chmod(unrar_stub, 0o755)
+        webd_env = os.environ.copy()
+        webd_env["PATH"] = bin_dir + os.pathsep + webd_env.get("PATH", "")
+
         proc = subprocess.Popen(
             [WEBD, "--port", str(port), "--tls-port", "0", "--web-root", WEBUI, "--data-root", data_root, "--cfg-dir", cfg_dir],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=webd_env,
         )
         try:
             # Wait for server + initial auto-scan
@@ -523,7 +550,32 @@ def main():
             assert phdrs.get("accept-ranges") == "bytes" and phdrs.get("content-range", "").startswith("bytes 0-7/"), phdrs
             print("12. MOBI PalmDOC LZ77, embedded image, DRM 422 & PDF inline Range 206: PASS")
 
-            print("ALL 12 KORRA-BOOKS / READER / FOLDERS / PROGRESS / OPDS / KOREADER TESTS PASSED!")
+            # 13. Real RAR-magic CBR via unrar (must NOT pass -idq which silences UNRAR 6.x `lb`)
+            rar_cbr = os.path.join(books_dir, "SoloFolder", "ComicRar.cbr")
+            with open(rar_cbr, "wb") as rf:
+                rf.write(b"Rar!\x1a\x07\x00\xcf\x90\x73\x00\x00\x0d\x00\x00\x00")
+            st, _, _ = req(port, "POST", "/api/books/rescan", {}, headers={"Cookie": cookie})
+            assert st == 200
+            for _ in range(50):
+                st, _, body = req(port, "GET", "/api/books/status", headers={"Cookie": cookie})
+                bst = json.loads(body)
+                if not bst["scanning"] and bst["total_books"] == 12:
+                    break
+                time.sleep(0.1)
+            assert bst["total_books"] == 12, bst
+            st, _, body = req(port, "GET", "/api/books/list?q=ComicRar", headers={"Cookie": cookie})
+            rbooks = json.loads(body)["books"]
+            assert len(rbooks) == 1 and rbooks[0]["has_cover"] is True, rbooks
+            rid = rbooks[0]["id"]
+            st, rhdrs, rcov = req(port, "GET", f"/api/books/cover?id={rid}", headers={"Cookie": cookie})
+            assert st == 200 and rhdrs["content-type"] == "image/png" and rcov == FAKE_PNG
+            st, _, body = req(port, "GET", f"/api/books/comic/pages?id={rid}", headers={"Cookie": cookie})
+            assert st == 200 and json.loads(body)["pages"] == ["Issue/page1.png", "Issue/page2.jpg", "Issue/page10.jpg"], body
+            st, rhdrs, rpage = req(port, "GET", f"/api/books/comic/page?id={rid}&idx=1", headers={"Cookie": cookie})
+            assert st == 200 and rhdrs["content-type"] == "image/jpeg" and rpage == FAKE_JPG
+            print("13. RAR-magic CBR via unrar (cover, natural-sorted pages, page extraction): PASS")
+
+            print("ALL 13 KORRA-BOOKS / READER / FOLDERS / PROGRESS / OPDS / KOREADER TESTS PASSED!")
         finally:
             proc.terminate()
             proc.wait(timeout=5)
