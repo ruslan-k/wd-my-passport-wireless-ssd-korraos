@@ -1789,7 +1789,7 @@ static void handle_files_mkdir(int fd, const char *body) {
     if (rc == 0 && shared && !(parent.st_mode & S_ISGID)) {
         int cfd = openat(dir, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (cfd >= 0) {
-            (void)fchown(cfd, (uid_t)-1, parent.st_gid);
+            if (fchown(cfd, (uid_t)-1, parent.st_gid) != 0) { /* best effort */ }
             close(cfd);
         }
     }
