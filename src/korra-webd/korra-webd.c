@@ -557,6 +557,8 @@ static bool json_get_int(const char *json, const char *key, long *out) {
     return true;
 }
 
+#define VAULT_STORE ".korra-vaults"
+
 /* Safe canonical path resolution inside a root directory (prevents ../ and symlink escape) */
 static bool resolve_jailed_path(const char *root, const char *rel, char *out, size_t osz, bool allow_missing_leaf) {
     char root_real[PATH_MAX];
@@ -586,6 +588,7 @@ static bool resolve_jailed_path(const char *root, const char *rel, char *out, si
     if (realpath(combined, resolved)) {
         if (strncmp(resolved, root_real, rlen) != 0) return false;
         if (resolved[rlen] != '\0' && resolved[rlen] != '/') return false;
+        if (strstr(resolved + rlen, "/" VAULT_STORE)) return false;
         struct stat lst;
         if (lstat(combined, &lst) == 0 && S_ISLNK(lst.st_mode)) return false;
         if (strlen(resolved) >= osz) return false;
@@ -609,6 +612,7 @@ static bool resolve_jailed_path(const char *root, const char *rel, char *out, si
     if (!realpath(parent, resolved)) return false;
     if (strncmp(resolved, root_real, rlen) != 0) return false;
     if (resolved[rlen] != '\0' && resolved[rlen] != '/') return false;
+    if (strstr(resolved + rlen, "/" VAULT_STORE) || !strcmp(leaf, VAULT_STORE)) return false;
     size_t res_len = strlen(resolved), leaf_len = strlen(leaf);
     if (res_len + 1 + leaf_len >= osz) return false;
     memcpy(out, resolved, res_len);
@@ -1577,6 +1581,7 @@ static void handle_files_list(int fd, const char *qs) {
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (!strcmp(de->d_name, VAULT_STORE)) continue;
         if (!show_hidden && de->d_name[0] == '.') continue;
         if (count >= FM_LIST_MAX) break;
 
@@ -1852,6 +1857,24 @@ static void fm_align_shared_path(const char *dst_full) {
     close(pfd);
 }
 
+static bool vault_path(const char *path) {
+    const char *dot = strrchr(path, '.');
+    return dot && !strcasecmp(dot, ".kdbx");
+}
+
+static int vault_replace(const char *tmp, const char *full, const struct stat *expected);
+static void vault_watch(const char *full);
+static void vault_track(const char *full);
+
+static int vault_temp(const char *full, char tmp[PATH_MAX]) {
+    size_t prefix = strrchr(full, '/') - full + 1;
+    const char suffix[] = ".korra-dav-tmp-XXXXXX";
+    if (prefix + sizeof(suffix) > PATH_MAX) return -1;
+    memcpy(tmp, full, prefix);
+    memcpy(tmp + prefix, suffix, sizeof(suffix));
+    return mkstemp(tmp);
+}
+
 static void handle_files_upload(int fd, const char *qs, const uint8_t *initial, size_t init_len, int64_t content_len) {
     char rel[PATH_MAX] = "";
     if (!query_param(qs, "path", rel, sizeof(rel)) || content_len < 0) {
@@ -1863,7 +1886,11 @@ static void handle_files_upload(int fd, const char *qs, const uint8_t *initial, 
         send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
         return;
     }
-    int ffd = open(full, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    char tmp[PATH_MAX];
+    bool vault = vault_path(full);
+    if (vault) vault_watch(full);
+    const char *partial = vault ? tmp : full;
+    int ffd = vault ? vault_temp(full, tmp) : open(full, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
     if (ffd < 0) {
         send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"create_failed\"}");
         return;
@@ -1873,7 +1900,7 @@ static void handle_files_upload(int fd, const char *qs, const uint8_t *initial, 
         reap_workers();
         if (g_active_workers >= MAX_STREAM_WORKERS) {
             close(ffd);
-            unlink(full);
+            unlink(partial);
             send_http(fd, 503, "Service Unavailable", "application/json; charset=utf-8",
                       "Retry-After: 5\r\n", "{\"ok\":false,\"error\":\"server_busy\"}", 35);
             return;
@@ -1886,9 +1913,10 @@ static void handle_files_upload(int fd, const char *qs, const uint8_t *initial, 
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
             int64_t written = 0;
             bool ok = recv_stream_to_fd(fd, ffd, initial, init_len, content_len, &written);
-            close(ffd);
-            if (!ok) {
-                unlink(full);
+            if (ok && vault) ok = fsync(ffd) == 0;
+            if (close(ffd) && vault) ok = false;
+            if (!ok || (vault && vault_replace(tmp, full, NULL))) {
+                unlink(partial);
                 send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"incomplete_upload\"}");
             } else {
                 fm_align_shared_path(full);
@@ -1911,16 +1939,17 @@ static void handle_files_upload(int fd, const char *qs, const uint8_t *initial, 
             return;
         }
         close(ffd);
-        unlink(full);
+        unlink(partial);
         send_http(fd, 503, "Service Unavailable", "application/json; charset=utf-8",
                   "Retry-After: 5\r\n", "{\"ok\":false,\"error\":\"server_busy\"}", 35);
         return;
     }
     int64_t written = 0;
     bool ok = recv_stream_to_fd(fd, ffd, initial, init_len, content_len, &written);
-    close(ffd);
-    if (!ok) {
-        unlink(full);
+    if (ok && vault) ok = fsync(ffd) == 0;
+    if (close(ffd) && vault) ok = false;
+    if (!ok || (vault && vault_replace(tmp, full, NULL))) {
+        unlink(partial);
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"incomplete_upload\"}");
         return;
     }
@@ -2026,6 +2055,7 @@ static void handle_files_move(int fd, const char *body) {
         send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"target_exists\"}");
         return;
     }
+    vault_watch(dst_full);
     int rc = rename(src_full, dst_full);
     if (rc == 0) fm_align_shared_path(dst_full);
     send_json(fd, rc == 0 ? 200 : 409, rc == 0 ? "OK" : "Conflict",
@@ -2127,6 +2157,7 @@ static void handle_files_copy(int fd, const char *body) {
         send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"target_exists\"}");
         return;
     }
+    vault_watch(dst_full);
     int rc = copy_tree_jailed(src_full, dst_full, 0);
     if (rc == 0) fm_align_shared_path(dst_full);
     send_json(fd, rc == 0 ? 200 : 409, rc == 0 ? "OK" : "Conflict",
@@ -2390,6 +2421,10 @@ static void handle_files_write(int fd, const char *qs, const uint8_t *initial, s
         send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
         return;
     }
+    if (vault_path(full)) {
+        handle_files_upload(fd, qs, initial, init_len, content_len);
+        return;
+    }
     char tmp[PATH_MAX];
     int tn = snprintf(tmp, sizeof(tmp), "%s.korratmp.%ld", full, (long)getpid());
     if (tn <= 0 || (size_t)tn >= sizeof(tmp)) {
@@ -2491,6 +2526,7 @@ static void search_walk(search_ctx_t *sc, const char *abs_dir, const char *rel_d
     unsigned ticks = 0;
     while ((de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (!strcmp(de->d_name, VAULT_STORE)) continue;
         if (!sc->show_hidden && de->d_name[0] == '.') continue;
         if (sc->count >= sc->limit || ((++ticks & 63U) == 0 && mono_ms_now() > sc->deadline_ms)) {
             sc->truncated = true; break;
@@ -8529,7 +8565,7 @@ static bool dav_is_forbidden_rel(const char *rel) {
     if (strncmp(p, ".korra-syncthing", 16) == 0 && (p[16] == '\0' || p[16] == '/'))
         return true;
     if (strstr(p, "/.korra-syncthing") != NULL) return true;
-    if (strstr(p, ".korra-dav-tmp-") != NULL) return true;
+    if (strstr(p, VAULT_STORE) || strstr(p, ".korra-dav-tmp-")) return true;
     return false;
 }
 
@@ -8553,8 +8589,7 @@ static void vault_scan_dir(vault_scan_t *vs, const char *abs_dir, const char *re
         if ((++ticks & 63U) == 0 && time(NULL) > vs->deadline) break;
         if (de->d_type == DT_LNK) continue;
         /* Fast path: avoid lstat() on millions of non-.kdbx regular files on 8 TB SSD */
-        const char *dot = strrchr(de->d_name, '.');
-        bool is_kdbx = (dot && strcasecmp(dot, ".kdbx") == 0);
+        bool is_kdbx = vault_path(de->d_name);
         if (de->d_type == DT_REG && !is_kdbx) continue;
 
         char abs_ch[PATH_MAX], rel_ch[PATH_MAX];
@@ -8572,13 +8607,15 @@ static void vault_scan_dir(vault_scan_t *vs, const char *abs_dir, const char *re
         if (S_ISDIR(st.st_mode)) {
             vault_scan_dir(vs, abs_ch, rel_ch, depth + 1);
         } else if (S_ISREG(st.st_mode) && is_kdbx) {
+            vault_track(abs_ch);
+            if (!vs->buf) { vs->count++; continue; }
             char ep[PATH_MAX * 2], en[NAME_MAX * 2], etag[96];
             json_escape(rel_ch, ep, sizeof(ep));
             json_escape(de->d_name, en, sizeof(en));
             dav_make_etag(&st, etag, sizeof(etag));
             char eet[128];
             json_escape(etag, eet, sizeof(eet));
-            if (vs->len + 1024 >= vs->cap) {
+            if (vs->len + sizeof(ep) + sizeof(en) + 256 >= vs->cap) {
                 size_t ncap = vs->cap * 2;
                 char *nb = realloc(vs->buf, ncap);
                 if (!nb) break;
@@ -8724,6 +8761,8 @@ static bool dav_check_lock_conflict(const char *rel, const char *hdrs) {
     return !dav_hdr_matches_token(hdrs, lk->token);
 }
 
+#include "korra_vault.inc"
+
 static void handle_webdav(int cfd, const char *method, const char *target, const char *hdrs,
                           const uint8_t *body_init, size_t body_init_len, int64_t content_len,
                           uint32_t peer_ip) {
@@ -8859,7 +8898,7 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
                 int cnt = 0;
                 while ((de = readdir(d)) != NULL && cnt < 2000) {
                     if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-                    if (strcmp(de->d_name, ".korra-syncthing") == 0) continue;
+                    if (!strcmp(de->d_name, VAULT_STORE) || !strcmp(de->d_name, ".korra-syncthing")) continue;
                     if (strncmp(de->d_name, ".korra-dav-tmp-", 15) == 0) continue;
                     char ep[PATH_MAX], erel[PATH_MAX];
                     int an = snprintf(ep, sizeof(ep), "%s/%s", full, de->d_name);
@@ -9022,7 +9061,7 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
             send_http(cfd, 403, "Forbidden", "text/plain", NULL, "Forbidden\n", 10);
             return;
         }
-        struct stat existing;
+        struct stat existing = {0};
         bool existed = (lstat(full, &existing) == 0);
         if (existed && S_ISDIR(existing.st_mode)) {
             send_http(cfd, 405, "Method Not Allowed", "text/plain", NULL, "Is a directory\n", 15);
@@ -9047,23 +9086,15 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
             return;
         }
 
+        vault_watch(full);
         /* Atomic temp file in target directory so dropped transfers never corrupt .kdbx vaults */
-        char dir[PATH_MAX], tmp[PATH_MAX];
-        snprintf(dir, sizeof(dir), "%s", full);
-        char *sl = strrchr(dir, '/');
-        if (!sl) { send_http(cfd, 500, "Error", "text/plain", NULL, "Bad dir\n", 8); return; }
-        *sl = '\0';
-        int tn = snprintf(tmp, sizeof(tmp), "%s/.korra-dav-tmp-XXXXXX", dir);
-        if (tn <= 0 || (size_t)tn >= sizeof(tmp)) {
-            send_http(cfd, 500, "Error", "text/plain", NULL, "Path too long\n", 14);
-            return;
-        }
-        int tfd = mkstemp(tmp);
+        char tmp[PATH_MAX];
+        int tfd = vault_temp(full, tmp);
         if (tfd < 0) {
             send_http(cfd, 409, "Conflict", "text/plain", NULL, "Parent missing\n", 15);
             return;
         }
-        fchmod(tfd, 0644);
+        if (!vault_path(full)) fchmod(tfd, 0644);
         if (content_len > 262144 && (int64_t)body_init_len < content_len) {
             reap_workers();
             if (g_active_workers >= MAX_STREAM_WORKERS) {
@@ -9080,9 +9111,9 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
                 setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
                 int64_t written = 0;
                 bool ok = recv_stream_to_fd(cfd, tfd, body_init, body_init_len, content_len, &written);
-                if (ok) (void)fsync(tfd);
-                close(tfd);
-                if (!ok || rename(tmp, full) != 0) {
+                if (ok) ok = fsync(tfd) == 0;
+                if (close(tfd)) ok = false;
+                if (!ok || vault_replace(tmp, full, &existing) != 0) {
                     unlink(tmp);
                     send_http(cfd, 500, "Error", "text/plain", NULL, "Write failed\n", 13);
                 } else {
@@ -9117,9 +9148,9 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
         }
         int64_t written = 0;
         bool ok = recv_stream_to_fd(cfd, tfd, body_init, body_init_len, content_len, &written);
-        if (ok) (void)fsync(tfd);
-        close(tfd);
-        if (!ok || rename(tmp, full) != 0) {
+        if (ok) ok = fsync(tfd) == 0;
+        if (close(tfd)) ok = false;
+        if (!ok || vault_replace(tmp, full, &existing) != 0) {
             unlink(tmp);
             send_http(cfd, 500, "Error", "text/plain", NULL, "Write failed\n", 13);
             return;
@@ -9221,12 +9252,15 @@ static void handle_webdav(int cfd, const char *method, const char *target, const
             send_http(cfd, 412, "Precondition Failed", "text/plain", NULL, "Target exists\n", 14);
             return;
         }
-        if (dst_existed && (strcmp(method, "COPY") == 0 || S_ISDIR(dst_st.st_mode))) {
-            (void)remove_tree_jailed(dst_full, 0);
+        vault_watch(dst_full);
+        bool move = !strcmp(method, "MOVE");
+        int rc;
+        if (vault_path(dst_full) && dst_existed && S_ISREG(dst_st.st_mode)) {
+            rc = move ? vault_replace(src_full, dst_full, &dst_st) : vault_copy(src_full, dst_full, &dst_st);
+        } else {
+            if (dst_existed && (!move || S_ISDIR(dst_st.st_mode))) (void)remove_tree_jailed(dst_full, 0);
+            rc = move ? rename(src_full, dst_full) : copy_tree_jailed(src_full, dst_full, 0);
         }
-        int rc = (strcmp(method, "MOVE") == 0)
-            ? rename(src_full, dst_full)
-            : copy_tree_jailed(src_full, dst_full, 0);
         if (rc != 0) {
             send_http(cfd, 409, "Conflict", "text/plain", NULL, "Operation failed\n", 17);
             return;
@@ -12197,6 +12231,10 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_webdav_set(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/vault/list") == 0) {
         handle_vault_list(cfd);
+    } else if (!strcmp(method, "GET") && !strcmp(target, "/api/vault/versions")) {
+        handle_vault_history(cfd, qs, NULL);
+    } else if (!strcmp(method, "POST") && !strcmp(target, "/api/vault/restore") && body_ok) {
+        handle_vault_history(cfd, NULL, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/slsk/status") == 0) {
         handle_slsk_status(cfd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/slsk/config") == 0) {
@@ -12708,6 +12746,13 @@ int main(int argc, char **argv) {
 #endif
     fprintf(stderr, "[korra-webd] Listening on :%d (web=%s data=%s)\n", port, g_web_root, g_data_root);
 
+    vault_in_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    char vault_root[PATH_MAX];
+    if (realpath(g_data_root, vault_root)) {
+        vault_scan_t vs = { .deadline = time(NULL) + 2 };
+        vault_scan_dir(&vs, vault_root, "/", 0);
+    }
+
     /* Initial Books index check (also rebuilds outdated indexes) + zero-idle inotify auto-watcher */
     {
         web_books_cfg_t bc;
@@ -12761,7 +12806,7 @@ int main(int argc, char **argv) {
                 books_trigger_scan();
             }
         }
-        struct pollfd pfds[5 + CONN_POOL_MAX];
+        struct pollfd pfds[6 + CONN_POOL_MAX];
         int nfds = 0;
         pfds[nfds].fd = http_sfd;
         pfds[nfds].events = POLLIN;
@@ -12792,6 +12837,9 @@ int main(int argc, char **argv) {
             pfds[nfds].events = POLLIN;
             nfds++;
         }
+
+        int vault_idx = nfds;
+        pfds[nfds++] = (struct pollfd){ .fd = vault_in_fd, .events = POLLIN };
 
         /* A reattached supervisor sends SIGCHLD to init, not this process. */
         int poll_ms = (chld_idx < 0 || (g_kn_adopted && g_kn_dl.pid > 0)) ? 1000 : -1;
@@ -12825,6 +12873,7 @@ int main(int argc, char **argv) {
             if (errno == EINTR) continue;
             break;
         }
+        if (pfds[vault_idx].revents & POLLIN) vault_drain();
         /* Expire stale pooled sockets and pick one ready connection (round-robin) */
         if (pool_cnt > 0) {
             int64_t now_ms = mono_now_ms();

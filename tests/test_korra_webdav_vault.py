@@ -5,6 +5,7 @@ import http.client
 import http.cookiejar
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import tempfile
@@ -175,6 +176,107 @@ def main():
         vl = json.loads(op.open(f"{base}/api/vault/list").read())
         assert vl["ok"] is True and len(vl["vaults"]) == 1
         assert vl["vaults"][0]["path"] == "/Sync/Passwords/demo.kdbx"
+        path = vl["vaults"][0]["path"]
+        def history():
+            return json.load(op.open(base + "/api/vault/versions?path=" + path))["versions"]
+
+        def restore(version, current, expected=200):
+            body = json.dumps(dict(path=path, id=version, current=current)).encode()
+            try:
+                assert json.load(op.open(base + "/api/vault/restore", body))["ok"] and expected == 200
+            except urllib.error.HTTPError as e:
+                assert e.code == expected, e.code
+
+        # Stale If-Match and identical PUT do not create revisions. Restore is a new revision.
+        versions = history()
+        assert [v["size"] for v in versions] == [len(payload2), len(payload1)]
+        current, old = (v["id"] for v in versions)
+        restore(old, current)
+        assert dav_req("GET", "/dav" + path)[2] == payload1
+        restored = history()
+        assert len(restored) == 3 and restored[1:] == versions
+        restore(current, current, 409)
+        restore(current, restored[0]["id"])
+        assert dav_req("GET", "/dav" + path)[2] == payload2
+        print("7a. Vault revisions, restore, stale restore and undo: PASS")
+        # Only an explicitly enabled folder exports encrypted copies to Syncthing.
+        mirror = Path(data_dir, "Sync/Passwords/.korra-vaults")
+        assert not mirror.exists()
+        mirror.mkdir()
+        mirror.chmod(0o750)
+        versions = history()
+        copies = mirror / "demo.kdbx"
+        assert copies.is_dir(), "missing Syncthing history folder"
+        assert {x.name for x in copies.iterdir()} == {v["id"] + ".kdbx" for v in versions}
+        first = copies / (versions[0]["id"] + ".kdbx")
+        assert first.read_bytes() == payload2 and first.stat().st_mode & 0o777 == 0o640
+        assert dav_req("GET", "/dav/Sync/Passwords/.korra-vaults/demo.kdbx/" + first.name)[0] == 403
+        assert len(json.load(op.open(base + "/api/vault/list"))["vaults"]) == 1
+        copies.rename(mirror / "backup")
+        copies.symlink_to(cfg_dir)
+        before = set(os.listdir(cfg_dir))
+        assert history() == versions and set(os.listdir(cfg_dir)) == before
+        copies.unlink()
+        (mirror / "backup").rename(copies)
+        first.unlink()
+        assert history() == versions and first.read_bytes() == payload2
+        print("7a. Opt-in Syncthing copies backfilled; private history independent: PASS")
+
+        def post_file(kind, data):
+            assert json.load(op.open(base + "/api/files/" + kind + "?path=" + path, data))["ok"]
+
+        count = len(history())
+        post_file("upload", b"u" * 300000)
+        post_file("write", b"text")
+        assert dav_req("PUT", "/dav/swap.tmp", body=b"new")[0] == 201
+        assert dav_req("MOVE", "/dav/swap.tmp", {"Destination": "/dav" + path})[0] == 204
+        assert dav_req("PUT", "/dav/swap.tmp", body=b"copy")[0] == 201
+        assert dav_req("COPY", "/dav/swap.tmp", {"Destination": "/dav" + path})[0] == 204
+        versions = history()
+        assert len(versions) == count + 4 and [v["size"] for v in versions[:4]] == [4, 3, 4, 300000]
+        assert dav_req("PROPFIND", "/dav/.korra-vaults")[0] == 403
+        assert dav_req("GET", "/api/vault/versions?path=" + path, auth=False)[0] == 401
+        st, lock, _ = dav_req("LOCK", "/dav" + path)
+        assert st == 200
+        restore(versions[1]["id"], versions[0]["id"], 423)
+        assert dav_req("UNLOCK", "/dav" + path, {"Lock-Token": lock["lock-token"]})[0] == 204
+        for i in range(33):
+            assert dav_req("PUT", "/dav" + path, body=bytes([i]))[0] == 204
+        versions = history()
+        assert len(versions) == 31
+        assert {x.name for x in copies.iterdir()} == {v["id"] + ".kdbx" for v in versions}
+        restore(versions[-1]["id"], versions[0]["id"])
+        assert dav_req("GET", "/dav" + path)[2] == bytes([2])
+        print("7a. Files, WebDAV workers, MOVE/COPY, isolation, locks and 30-version retention: PASS")
+        # External clients can write in place or atomically rename a completed temp file.
+        live = data_dir + path
+        with open(live, "wb") as f:
+            f.write(b"outside-one")
+        time.sleep(0.3)
+        with open(live + ".tmp", "wb") as f:
+            f.write(b"outside-two-longer")
+        os.replace(live + ".tmp", live)
+        versions = history()
+        assert [v["size"] for v in versions[:2]] == [18, 11]
+        restore(versions[1]["id"], versions[0]["id"])
+        assert dav_req("GET", "/dav" + path)[2] == b"outside-one"
+        print("7a. External write and atomic rename: PASS")
+        # Damage a saved copy, not the live file. Never publish corrupted bytes.
+        store = Path(data_dir, ".korra-vaults")
+        previous = history()[1]["id"]
+        saved, = store.glob("*/" + previous)
+        assert saved.stat().st_mode & 0o777 == 0o600
+        saved.write_bytes(b"corrupt")
+        restore(previous, history()[0]["id"], 409)
+        assert dav_req("GET", "/dav" + path)[2] == b"outside-one"
+        # A broken history store must block an overwrite, not silently lose the old version.
+        store.rename(store.with_suffix(".offline"))
+        store.symlink_to(cfg_dir)
+        assert dav_req("PUT", "/dav" + path, body=b"must not replace")[0] == 500
+        assert dav_req("GET", "/dav" + path)[2] == b"outside-one"
+        store.unlink()
+        store.with_suffix(".offline").rename(store)
+        print("7a. Corrupt revision and unavailable history fail safely: PASS")
         # Disable WebDAV -> 503
         op.open(urllib.request.Request(f"{base}/api/system/webdav", data=b'{"enabled":0}', method="POST")).read()
         st, _, _ = dav_req("OPTIONS", "/dav/")

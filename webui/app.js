@@ -7235,7 +7235,7 @@
     $('vault-pill-state').textContent = tr('Locked', 'Заблокировано');
     $('vault-pill-state').style.color = 'var(--muted)';
     $('vault-pill-count').textContent = '0 ' + tr('entries', 'записей');
-    if (msg) $('vault-msg').textContent = msg;
+    if (msg) { $('vault-msg').textContent = msg; refreshVaultList(); }
   }
 
   function updateVaultHeader() {
@@ -7250,6 +7250,51 @@
     $('vault-btn-save').classList.toggle('hidden', !st.open);
     $('vault-btn-lock').classList.toggle('hidden', !st.open);
     $('vault-pill-timer').classList.toggle('hidden', !st.open);
+  }
+
+  async function showVaultVersions(v, panel, meta) {
+    panel.textContent = tr('Loading…', 'Загрузка…');
+    try {
+      const { versions } = await api('/api/vault/versions?path=' + encodeURIComponent(v.path));
+      const current = versions[0];
+      meta.textContent = `${v.path} · ${fmtBytes(current.size)}`;
+      panel.textContent = tr('Previous versions: ', 'Предыдущие версии: ') + `${versions.length - 1} / 30`;
+      versions.forEach((ver, i) => {
+        const row = document.createElement('div'); row.className = 'sync-item';
+        const title = document.createElement('span');
+        const stamp = new Date(ver.time * 1000).toLocaleString();
+        title.textContent = `#${parseInt(ver.id.slice(0, 16), 16)} · ${stamp} · ${fmtBytes(ver.size)}`;
+        row.append(title);
+        if (!i) row.append(tr('Current', 'Текущая'));
+        else {
+          const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'btn sm';
+          btn.textContent = tr('Restore', 'Восстановить');
+          btn.onclick = async () => {
+            if (vaultState.open || !confirm(tr(
+              `Restore ${v.path} from ${stamp}? The current version will stay in history.`,
+              `Восстановить ${v.path} от ${stamp}? Текущая версия останется в истории.`))) return;
+            btn.disabled = true;
+            try {
+              const r = await api('/api/vault/restore', { method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ path: v.path, id: ver.id, current: current.id }) });
+              if (r.error === 'locked') {
+                $('vault-msg').textContent = tr('Locked by a WebDAV client.', 'База заблокирована клиентом WebDAV.');
+                return;
+              }
+              if (!r.ok) throw new Error();
+              $('vault-path').value = v.path;
+              $('vault-msg').textContent = tr('Version restored. Unlock the vault to open it.', 'Версия восстановлена. Разблокируйте базу, чтобы открыть её.');
+              await showVaultVersions(v, panel, meta);
+            } catch (_) {
+              $('vault-msg').textContent = tr('Could not confirm restore. Refresh versions.', 'Не удалось подтвердить восстановление. Обновите список версий.');
+            } finally { btn.disabled = false; }
+          };
+          row.append(btn);
+        }
+        panel.append(row);
+      });
+    } catch (_) { panel.textContent = tr('Version history unavailable.', 'История версий недоступна.'); }
   }
 
   async function refreshVaultList() {
@@ -7269,8 +7314,17 @@
         const b = document.createElement('button'); b.type = 'button'; b.className = 'btn sm primary';
         b.textContent = tr('Select', 'Выбрать');
         b.onclick = () => { $('vault-path').value = v.path; $('vault-pass').focus(); };
-        row.append(main, b);
-        wrap.appendChild(row);
+        const versions = document.createElement('button'); versions.type = 'button'; versions.className = 'btn sm';
+        versions.textContent = tr('Versions', 'Версии');
+        const panel = document.createElement('div'); panel.hidden = true;
+        versions.setAttribute('aria-expanded', 'false');
+        versions.onclick = () => {
+          panel.hidden = !panel.hidden;
+          versions.setAttribute('aria-expanded', String(!panel.hidden));
+          if (!panel.hidden) showVaultVersions(v, panel, main.querySelector('.sync-item-meta'));
+        };
+        row.append(main, versions, b);
+        wrap.append(row, panel);
       });
       if (!$('vault-path').value && r.vaults[0]) $('vault-path').value = r.vaults[0].path;
     } catch (_) {}

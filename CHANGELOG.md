@@ -4,6 +4,7 @@ All notable changes to KorraOS are documented here.
 
 ## [1.5.0] — 2026-12-15 (Native indexer search, Debrid settings overhaul, durable Knowledge queue)
 
+- **Passwords → Versions:** keep up to 30 previous encrypted KeePass files per path. Restore a snapshot without losing the version it replaces. Changes from WebDAV, Files and external writes to discovered vaults are tracked. Optionally export encrypted `.kdbx` copies to Syncthing without using peer files as the private restore source.
 - **Search indexers directly from Debrid → Downloads.** A native Torznab/Newznab/Apibay search built into `korra-debridd` (no extra daemon or port) fans out to all configured indexers with per-source limits, a shared deadline, deduplication and seed ordering. Results offer one-click *Download via Debrid*.
 - **Add and manage indexers like Prowlarr, without Prowlarr.** A searchable catalog (direct YTS, Nyaa, AnimeTosho, generic Torznab/Newznab and 20+ usenet presets) with editable fields and a **Test** button that probes the exact feed before saving. Direct sources need no external service; existing Prowlarr proxy entries keep working.
 - **RuTor and RuTracker:** search RuTor directly or add RuTracker for offline search. Its SQLite FTS5 cache checks Yandex Disk daily for a new CSV export, verifies the archive SHA-256 and keeps the last working index during updates. Allow 3 GiB free on the data drive for an import. The export does not include live seeder counts.
