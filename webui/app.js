@@ -1656,7 +1656,7 @@
     $('fw-sta-https').checked = d.sta_allow_https !== false;
     $('fw-sta-ssh').checked = d.sta_allow_ssh !== false;
     $('fw-sta-smb').checked = d.sta_allow_smb !== false;
-    renderKv('fw-detail', [
+    fillKv($('fw-detail'), [
       [tr('Firewall Status', 'Статус фаервола'), d.active ? `${tr('Active', 'Активен')} (${d.policy})` : (d.available ? tr('Disabled', 'Отключён') : tr('Unavailable', 'Недоступен')), d.active ? 'ok-txt' : ''],
       [tr('INPUT Rules', 'Правил INPUT'), String(d.rules || 0), ''],
     ]);
