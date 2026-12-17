@@ -565,11 +565,12 @@ def main():
             assert "PAGE_STREAMING" in roles and "FILE_DOWNLOAD" in roles
             assert req(port, "GET", "/opds/all", headers=reader)[0] == 200
             assert req(port, "GET", "/dav/", headers=reader)[0] != 200
-            assert api("/api/v1/libraries")[0]["id"] == "books"
+            libs = api("/api/v1/libraries")
+            assert libs[0]["id"] == "books" and libs[0]["scanPdf"] is True and libs[0]["scanEpub"] is False
             series = "/api/v1/series/" + comic
             book = "/api/v1/books/" + comic
             tracker = "/api/v2/series/" + comic + "/read-progress/tachiyomi"
-            assert api("/api/v1/series?page=0&size=1")["totalElements"] == 2
+            assert api("/api/v1/series?page=0&size=1")["totalElements"] == 5
             assert api("/api/v1/books?unpaged=true")["size"] == 500
             assert api("/api/v1/series/list?size=10", "POST", {"fullTextSearch":"Comic1"})["content"][0]["id"] == comic
             assert [b["id"] for b in api("/api/v1/books/list", "POST", {"condition":{"allOf":[{"seriesId":{"operator":"is","value":comic}}]}})["content"]] == [comic]
@@ -580,9 +581,32 @@ def main():
             assert [(p["width"], p["height"]) for p in pages] == [(800,1200), (900,1600), (900,1600)]
             assert req(port, "GET", book + "/pages/1", headers=key)[2] == FAKE_PNG
             assert req(port, "GET", book + "/pages/3", headers=reader)[2] == FAKE_JPG
+            assert req(port, "GET", book + "/pages/0?zero_based=true", headers=key)[2] == FAKE_PNG
+            assert req(port, "GET", book + "/pages/2?zero_based=true", headers=reader)[2] == FAKE_JPG
+            assert req(port, "GET", book + "/pages/0/thumbnail?zero_based=true", headers=reader)[2] == FAKE_PNG
             api(book + "/pages/0", expected=404)
+            api(book + "/pages/0?zero_based=false", expected=404)
+            api(book + "/pages/3?zero_based=true", expected=404)
             api(book + "/pages/3/bad", expected=404)
             api("/api/v1/books/" + b1_id, expected=404)
+            # PDF support in Komga (download + progress sync; no /pages image stream; EPUB stays 404)
+            pdf_book = "/api/v1/books/" + b3_id
+            pdf_meta = api(pdf_book)
+            assert pdf_meta["media"]["mediaType"] == "application/pdf" and pdf_meta["media"]["mediaProfile"] == "PDF"
+            assert req(port, "GET", pdf_book + "/file", headers=reader)[2] == open(os.path.join(books_dir, "SciFi", "Standalone.pdf"), "rb").read()
+            api(pdf_book + "/pages", expected=404)
+            api(pdf_book + "/pages/0?zero_based=true", expected=404)
+            api(pdf_book + "/read-progress", "DELETE", expected=204)
+            assert api(pdf_book)["readProgress"] is None
+            for bad_pdf in ({"page": 0}, {"page": 1.5}, {"completed": False}):
+                api(pdf_book + "/read-progress", "PATCH", bad_pdf, 400)
+            api(pdf_book + "/read-progress", "PATCH", {"page": 7, "completed": False}, 204, key)
+            assert api(pdf_book)["readProgress"]["page"] == 7 and not api(pdf_book)["readProgress"]["completed"]
+            assert b3_id in [b["id"] for b in api("/api/v1/books/ondeck")["content"]]
+            api(pdf_book + "/read-progress", "PATCH", {"page": 12, "completed": True}, 204, key)
+            assert api(pdf_book)["readProgress"]["page"] == 12 and api(pdf_book)["readProgress"]["completed"]
+            api(pdf_book + "/read-progress", "DELETE", expected=204)
+            assert api(pdf_book)["readProgress"] is None
             assert api(book)["readProgress"] is None
             progress = book + "/read-progress"
             for data in ({"page":0},{"page":4},{"page":1.1},{"completed":False}):

@@ -1,6 +1,6 @@
-/* Komga reader subset. One archive is one series with one book; IDs survive rescans. */
-#define KG_LIBRARY "{\"id\":\"books\",\"name\":\"KorraOS Comics\",\"root\":\"/Books\",\"unavailable\":false," \
-    "\"scanInterval\":\"DISABLED\",\"scanOnStartup\":true,\"scanCbx\":true,\"scanPdf\":false,\"scanEpub\":false," \
+/* Komga reader subset. One comic/PDF is one series with one book; IDs survive rescans. */
+#define KG_LIBRARY "{\"id\":\"books\",\"name\":\"KorraOS Comics & PDF\",\"root\":\"/Books\",\"unavailable\":false," \
+    "\"scanInterval\":\"DISABLED\",\"scanOnStartup\":true,\"scanCbx\":true,\"scanPdf\":true,\"scanEpub\":false," \
     "\"scanDirectoryExclusions\":[],\"scanForceModifiedTime\":false,\"seriesCover\":\"FIRST\",\"oneshotsDirectory\":null," \
     "\"hashFiles\":false,\"hashPages\":false,\"hashKoreader\":true,\"analyzeDimensions\":true,\"repairExtensions\":false," \
     "\"convertToCbz\":false,\"emptyTrashAfterScan\":false,\"importComicInfoBook\":false,\"importComicInfoSeries\":false," \
@@ -8,15 +8,34 @@
     "\"importEpubBook\":false,\"importEpubSeries\":false,\"importMylarSeries\":false,\"importLocalArtwork\":false,\"importBarcodeIsbn\":false}"
 #define KG_SORT "{\"empty\":false,\"sorted\":true,\"unsorted\":false}"
 
+static bool kg_is_pdf(const korra_book_t *b) { return !strcasecmp(b->fmt, "pdf"); }
+static bool kg_has_book(const korra_book_t *b) { return b->pages > 0 || kg_is_pdf(b); }
+
+static bool kg_save(const korra_book_t *b, int page, bool finished) {
+    if (!finished && page <= 0) return books_prog_remove(b->id);
+    const book_prog_t *prev = books_prog_find(b->id);
+    int total = b->pages ? (int)b->pages : (prev && prev->total > 0 ? prev->total : 0);
+    if (finished && total > 0) page = total;
+    else if (page < 1) page = 1;
+    double pct = finished ? 1.0 : (total > 0 ? (double)page / total : 0.01);
+    if (pct > 1.0) pct = 1.0;
+    book_prog_t rec = { .page = page, .total = total, .pct = pct,
+                        .finished = finished || (total > 0 && page >= total),
+                        .updated_at = (long)time(NULL) };
+    memcpy(rec.id, b->id, sizeof(rec.id));
+    return books_prog_store(rec);
+}
+
 static const char *kg_progress(const korra_book_t *b, char *out, size_t size) {
     const book_prog_t *p = books_prog_find(b->id);
     if (!p || (!p->finished && p->page < 1)) return "null";
     char dt[32];
     iso8601_utc(p->updated_at, dt, sizeof(dt));
+    int pg = p->page > 0 ? p->page : 1;
+    if (b->pages && (p->finished || pg > (int)b->pages)) pg = (int)b->pages;
     snprintf(out, size, "{\"page\":%d,\"completed\":%s,\"readDate\":\"%s\",\"created\":\"%s\",\"lastModified\":\"%s\","
              "\"deviceId\":\"korraos\",\"deviceName\":\"KorraOS\"}",
-             p->finished || p->page > (int)b->pages ? (int)b->pages : p->page,
-             p->finished ? "true" : "false", dt, dt, dt);
+             pg, p->finished ? "true" : "false", dt, dt, dt);
     return out;
 }
 
@@ -45,10 +64,11 @@ static bool kg_item(char **buf, size_t *len, size_t *cap, const korra_book_t *b,
         "\"number\":\"1\",\"numberLock\":false,\"numberSort\":1,\"numberSortLock\":false,\"authors\":[],\"authorsLock\":false,"
         "\"isbn\":\"\",\"isbnLock\":false,\"releaseDate\":null,\"releaseDateLock\":false},"
         "\"seriesId\":\"%s\",\"seriesTitle\":\"%s\",\"number\":1,\"sizeBytes\":%llu,\"size\":\"%llu B\",\"fileHash\":\"\","
-        "\"media\":{\"status\":\"READY\",\"mediaType\":\"%s\",\"pagesCount\":%u,\"mediaProfile\":\"DIVINA\",\"comment\":\"\","
+        "\"media\":{\"status\":\"READY\",\"mediaType\":\"%s\",\"pagesCount\":%u,\"mediaProfile\":\"%s\",\"comment\":\"\","
         "\"epubDivinaCompatible\":false,\"epubIsKepub\":false},\"readProgress\":%s}",
         b->id, title, (unsigned long long)b->size, (unsigned long long)b->size,
-        !strcmp(b->fmt, "cbr") ? "application/x-rar-compressed" : "application/zip", b->pages, kg_progress(b, progress, sizeof(progress)));
+        kg_is_pdf(b) ? "application/pdf" : !strcasecmp(b->fmt, "cbr") ? "application/x-rar-compressed" : "application/zip",
+        b->pages, kg_is_pdf(b) ? "PDF" : "DIVINA", kg_progress(b, progress, sizeof(progress)));
 }
 
 static void kg_result(int fd, const korra_book_t *items, bool series, size_t n, size_t total, size_t page, size_t size) {
@@ -124,7 +144,7 @@ static void handle_komga(int fd, const char *method, const char *path, const cha
             if (sid && json_get_str(sid, "operator", op, sizeof(op)) && !strcmp(op, "is") &&
                 json_get_str(sid, "value", wanted, sizeof(wanted))) {
                 korra_book_t one;
-                bool ok = korra_books_get_by_id(cache, wanted, &one) && one.pages;
+                bool ok = korra_books_get_by_id(cache, wanted, &one) && kg_has_book(&one);
                 kg_result(fd, ok ? &one : NULL, false, ok ? 1 : 0, ok ? 1 : 0, 0, 20);
                 return;
             }
@@ -137,7 +157,7 @@ static void handle_komga(int fd, const char *method, const char *path, const cha
         korra_book_t *items = calloc(size, sizeof(*items));
         if (!items) goto error;
         size_t total = 0;
-        size_t n = korra_books_query(cache, q, "comic", NULL, recent, deck ? "IN_PROGRESS" : status,
+        size_t n = korra_books_query(cache, q, "komga", NULL, recent, deck ? "IN_PROGRESS" : status,
                                      books_prog_cb, page*size, size, items, &total);
         kg_result(fd, items, series, n, total, page, size);
         free(items);
@@ -149,7 +169,7 @@ static void handle_komga(int fd, const char *method, const char *path, const cha
     memcpy(id, tail, 16); id[16] = 0;
     tail += 16;
     korra_book_t book;
-    if (!korra_books_get_by_id(cache, id, &book) || !book.pages) goto missing;
+    if (!korra_books_get_by_id(cache, id, &book) || !kg_has_book(&book)) goto missing;
     snprintf(query, sizeof(query), "id=%s", id);
     if (get && !*tail) { kg_result(fd, &book, series, 1, 1, 0, 0); return; }
     if (get && !strcmp(tail,"/thumbnail")) { handle_books_cover(fd, query); return; }
@@ -159,6 +179,7 @@ static void handle_komga(int fd, const char *method, const char *path, const cha
     }
     if (get && !series && !strcmp(tail,"/file")) { handle_books_download(fd, query, hdrs); return; }
     if (get && !series && !strcmp(tail,"/pages")) {
+        if (!book.pages) goto missing;
         /* Header reads and unrar must not stall the device's HTTP loop. */
         reap_workers();
         pid_t pid = g_active_workers >= MAX_STREAM_WORKERS ? -1 : fork();
@@ -174,13 +195,17 @@ static void handle_komga(int fd, const char *method, const char *path, const cha
         _exit(0);
     }
     if (get && !series && !strncmp(tail,"/pages/",7)) {
-        char *end;
+        if (!book.pages) goto missing;
+        char *end, zb[16] = "";
+        bool zero = query_param(qs, "zero_based", zb, sizeof(zb)) && (!strcasecmp(zb, "true") || !strcmp(zb, "1"));
         long page = strtol(tail+7, &end, 10);
-        if (!isdigit((unsigned char)tail[7]) || page < 1 || page > (long)book.pages || (*end && strcmp(end,"/thumbnail"))) goto missing;
-        snprintf(query, sizeof(query), "id=%s&idx=%ld", id, page-1);
+        long idx = zero ? page : page - 1;
+        if (!isdigit((unsigned char)tail[7]) || idx < 0 || idx >= (long)book.pages || (*end && strcmp(end,"/thumbnail"))) goto missing;
+        snprintf(query, sizeof(query), "id=%s&idx=%ld", id, idx);
         handle_books_comic_page(fd, query); return;
     }
-    int page;
+    int page = 0;
+    bool finished = false;
     if (series && !strcmp(tail,"/read-progress/tachiyomi")) {
         if (get) {
             const book_prog_t *p = books_prog_find(id);
@@ -194,19 +219,28 @@ static void handle_komga(int fd, const char *method, const char *path, const cha
         double chapter;
         if ((!book_json_get_double(body,"lastBookNumberSortRead",&chapter) && !book_json_get_double(body,"lastBookRead",&chapter)) ||
             (chapter != 0 && chapter != 1)) goto bad;
-        page = chapter ? (int)book.pages : 0;
+        finished = chapter != 0;
+        page = finished ? (book.pages ? (int)book.pages : 1) : 0;
     } else if (!strcmp(tail,"/read-progress")) {
-        if (!strcmp(method,"DELETE")) page = 0;
-        else if (series && post) page = (int)book.pages;
+        if (!strcmp(method,"DELETE")) { page = 0; finished = false; }
+        else if (series && post) { finished = true; page = book.pages ? (int)book.pages : 1; }
         else if (!series && !strcmp(method,"PATCH")) {
             bool done = false;
-            double pos;
-            if (book_json_get_bool(body,"completed",&done) && done) page = (int)book.pages;
-            else if (book_json_get_double(body,"page",&pos) && pos >= 1 && pos <= book.pages && (int)pos == pos) page = (int)pos;
-            else goto bad;
+            double pos = 0;
+            bool has_done = book_json_get_bool(body, "completed", &done);
+            bool has_pos = book_json_get_double(body, "page", &pos);
+            double max_page = book.pages ? (double)book.pages : 100000.0;
+            if (has_pos && (pos < 1 || pos > max_page || (int)pos != pos)) goto bad;
+            if (has_done && done) {
+                finished = true;
+                page = has_pos ? (int)pos : (book.pages ? (int)book.pages : 1);
+            } else if (has_pos) {
+                page = (int)pos;
+                finished = book.pages > 0 && page == (int)book.pages;
+            } else goto bad;
         } else goto missing;
     } else goto missing;
-    if (!comic_save(&book, page)) goto error;
+    if (!kg_save(&book, page, finished)) goto error;
     send_http(fd, 204, "No Content", "application/json", NULL, "", 0);
     return;
 bad:

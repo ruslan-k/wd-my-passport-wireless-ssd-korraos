@@ -2146,7 +2146,9 @@ size_t korra_books_query(const char *cache_dir, const char *q, const char *fmt,
 
     for (uint32_t i = 0; i < li.hdr.count; i++) {
         const idx_rec_t *r = &li.recs[i];
-        if (fmt && fmt[0] && (!strcmp(fmt, "comic") ? !r->pages : strcasecmp(r->fmt, fmt) != 0)) continue;
+        if (fmt && fmt[0] && (!strcmp(fmt, "komga") ? (!r->pages && strcasecmp(r->fmt, "pdf") != 0)
+                              : !strcmp(fmt, "comic") ? !r->pages
+                              : strcasecmp(r->fmt, fmt) != 0)) continue;
         if (progress && read_status && *read_status) {
             bool done = false;
             double pct = progress(r->id, &done, NULL);
