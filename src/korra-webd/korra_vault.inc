@@ -1,20 +1,29 @@
-/* Private, byte-for-byte KDBX snapshots. Never decrypt or hard-link a live database. */
+/* Byte-for-byte KDBX snapshots stored beside each vault in <folder>/.korra-vaults/<vault>/<id>.kdbx. */
 #include <sys/file.h>
 #ifdef KORRA_TLS
 #include <gnutls/crypto.h>
 #endif
 
 #define VAULT_KEEP 31 /* current + 30 previous */
-#define VAULT_ID 81  /* 16 hex sequence digits + SHA-256 + NUL */
+#define VAULT_ID 81   /* 16 hex sequence digits + SHA-256 + NUL */
+#define VAULT_FILE (VAULT_ID + 5) /* <id>.kdbx */
+#define VAULT_TMP_PENDING ".syncthing.korra-pending.tmp"
+#define VAULT_TMP_RESTORE ".syncthing.korra-restore.tmp"
 
 typedef struct {
     int dir, count;
+    bool shared;
+    gid_t gid;
     char ids[VAULT_KEEP + 1][VAULT_ID];
     struct stat live;
 } vault_history_t;
 
 static void vault_hex(const uint8_t digest[32], char *out) {
     for (int i = 0; i < 32; i++) sprintf(out + 2*i, "%02x", digest[i]);
+}
+
+static void vault_file_name(const char *id, char out[VAULT_FILE]) {
+    snprintf(out, VAULT_FILE, "%.80s.kdbx", id);
 }
 
 static bool vault_stream(int src, int dst, char hash[65]) {
@@ -48,34 +57,46 @@ static bool vault_stream(int src, int dst, char hash[65]) {
     return true;
 }
 
-static int vault_private_dir(int parent, const char *name) {
+static int vault_sub_dir(int parent, const char *name, bool shared, gid_t gid) {
     if (mkdirat(parent, name, 0700) == 0) {
         if (fsync(parent)) return -1;
     } else if (errno != EEXIST) return -1;
     int fd = openat(parent, name, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return -1;
     struct stat st;
-    if (fstat(fd, &st) || st.st_uid != geteuid() || (st.st_mode & 0077)) {
+    if (fstat(fd, &st) || st.st_uid != geteuid() || (st.st_mode & 0027)) {
+        close(fd); return -1;
+    }
+    if (shared && ((st.st_gid != gid && fchown(fd, (uid_t)-1, gid)) ||
+                   ((st.st_mode & 0777) != 0750 && fchmod(fd, 0750)))) {
         close(fd); return -1;
     }
     return fd;
 }
 
-static int vault_dir(const char *full) {
-    uint8_t digest[32];
-    char key[65], root[PATH_MAX];
-    if (!realpath(g_data_root, root)) return -1;
-    size_t len = strlen(root);
-    if (strncmp(root, full, len) || full[len] != '/' ||
-        !sha256_compute((const uint8_t *)full + len, strlen(full + len), digest)) return -1;
-    vault_hex(digest, key);
-    int fd = open(root, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0) return -1;
-    int base = vault_private_dir(fd, VAULT_STORE);
-    close(fd);
+static int vault_dir(const char *full, bool *shared_out, gid_t *gid_out) {
+    char root[PATH_MAX], parent_path[PATH_MAX];
+    const char *slash = strrchr(full, '/');
+    if (!slash || !slash[1] || !realpath(g_data_root, root)) return -1;
+    size_t rlen = strlen(root), plen = (size_t)(slash - full);
+    if (plen < rlen || plen >= sizeof(parent_path) || strncmp(root, full, rlen) ||
+        (full[rlen] != '/' && full[rlen] != '\0')) return -1;
+    memcpy(parent_path, full, plen);
+    parent_path[plen] = 0;
+    int pfd = open(parent_path, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (pfd < 0) return -1;
+    struct stat pst;
+    if (fstat(pfd, &pst)) { close(pfd); return -1; }
+    bool shared = geteuid() == 0 && pst.st_gid != 0 && (pst.st_mode & S_IWGRP);
+    int base = vault_sub_dir(pfd, VAULT_STORE, shared, pst.st_gid);
+    close(pfd);
     if (base < 0) return -1;
-    int dir = vault_private_dir(base, key);
+    int dir = vault_sub_dir(base, slash + 1, shared, pst.st_gid);
     close(base);
+    if (dir >= 0) {
+        *shared_out = shared;
+        *gid_out = pst.st_gid;
+    }
     return dir;
 }
 
@@ -98,16 +119,22 @@ static bool vault_snapshot(const char *full, vault_history_t *h) {
     errno = 0;
     while ((e = readdir(d))) {
         if (e->d_name[0] == '.') continue;
-        if (h->count > VAULT_KEEP || strlen(e->d_name) != VAULT_ID-1 ||
-            strspn(e->d_name, "0123456789abcdef") != VAULT_ID-1) break;
-        memcpy(h->ids[h->count++], e->d_name, VAULT_ID);
+        if (h->count > VAULT_KEEP || strlen(e->d_name) != VAULT_FILE - 1 ||
+            strspn(e->d_name, "0123456789abcdef") != VAULT_ID - 1 ||
+            strcmp(e->d_name + VAULT_ID - 1, ".kdbx")) break;
+        memcpy(h->ids[h->count], e->d_name, VAULT_ID - 1);
+        h->ids[h->count++][VAULT_ID - 1] = 0;
     }
     bool ok = !e && !errno;
     closedir(d);
     if (!ok) return false;
     qsort(h->ids, h->count, VAULT_ID, vault_id_cmp);
+    char fname[VAULT_FILE];
     /* Recover if power failed between publishing the new version and pruning. */
-    if (h->count > VAULT_KEEP && unlinkat(dir, h->ids[--h->count], 0)) return false;
+    if (h->count > VAULT_KEEP) {
+        vault_file_name(h->ids[--h->count], fname);
+        if (unlinkat(dir, fname, 0)) return false;
+    }
     int src = open(full, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (src < 0) return errno == ENOENT;
     char hash[65], check[65], id[VAULT_ID];
@@ -116,94 +143,34 @@ static bool vault_snapshot(const char *full, vault_history_t *h) {
         memcpy(id, h->ids[0], 16); id[16] = 0;
         unsigned long long seq = strtoull(id, NULL, 16) + 1;
         snprintf(id, sizeof(id), "%016llx%s", seq, hash);
-        unlinkat(dir, ".pending", 0);
-        int tmp = openat(dir, ".pending", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        vault_file_name(id, fname);
+        unlinkat(dir, VAULT_TMP_PENDING, 0);
+        int tmp = openat(dir, VAULT_TMP_PENDING, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         ok = tmp >= 0 && vault_stream(src, tmp, check) && !strcmp(hash, check) &&
+             (!h->shared || (!fchown(tmp, (uid_t)-1, h->gid) && !fchmod(tmp, 0640))) &&
              vault_unchanged(full, &h->live) && !fsync(tmp);
         if (tmp >= 0 && close(tmp)) ok = false;
-        if (ok) ok = !renameat(dir, ".pending", dir, id) && !fsync(dir);
-        if (!ok) unlinkat(dir, ".pending", 0);
+        if (ok) ok = !renameat(dir, VAULT_TMP_PENDING, dir, fname) && !fsync(dir);
+        if (!ok) unlinkat(dir, VAULT_TMP_PENDING, 0);
         else {
             memmove(h->ids + 1, h->ids, h->count * VAULT_ID);
             memcpy(h->ids[0], id, VAULT_ID);
-            if (++h->count > VAULT_KEEP) ok = !unlinkat(dir, h->ids[--h->count], 0);
+            if (++h->count > VAULT_KEEP) {
+                vault_file_name(h->ids[--h->count], fname);
+                ok = !unlinkat(dir, fname, 0);
+            }
         }
     }
     close(src);
     return ok;
 }
 
-/* An admin-owned 0750 folder beside the vault opts into export. Never restore from peers. */
-static bool vault_export_copy(const vault_history_t *h, int dir, gid_t gid, const char *id) {
-    char name[VAULT_ID + 5], hash[65];
-    snprintf(name, sizeof(name), "%s.kdbx", id);
-    struct stat saved, copy;
-    if (fstatat(h->dir, id, &saved, AT_SYMLINK_NOFOLLOW) || !S_ISREG(saved.st_mode)) return false;
-    if (!fstatat(dir, name, &copy, AT_SYMLINK_NOFOLLOW) && S_ISREG(copy.st_mode) &&
-        copy.st_uid == geteuid() && copy.st_gid == gid && (copy.st_mode & 0777) == 0640 &&
-        copy.st_size == saved.st_size && copy.st_mtime == saved.st_mtime) return true;
-    int src = openat(h->dir, id, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (src < 0) return false;
-    /* Stage outside Syncthing so peers never see a partial file. */
-    unlinkat(h->dir, ".export", 0);
-    int dst = openat(h->dir, ".export", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-    struct timespec times[2] = { saved.st_mtim, saved.st_mtim };
-    bool ok = dst >= 0 && vault_stream(src, dst, hash) && !strcmp(hash, id + 16) &&
-              !fchown(dst, (uid_t)-1, gid) && !fchmod(dst, 0640) && !futimens(dst, times) && !fsync(dst);
-    close(src);
-    if (dst < 0) return false;
-    if (close(dst) || !ok || renameat(h->dir, ".export", dir, name)) {
-        unlinkat(h->dir, ".export", 0); return false;
-    }
-    return true;
-}
-
-static bool vault_export(const char *full, const vault_history_t *h) {
-    const char *leaf = strrchr(full, '/') + 1;
-    char path[PATH_MAX];
-    size_t n = leaf - full;
-    if (!h->count || n + sizeof(VAULT_STORE) > sizeof(path)) return true;
-    memcpy(path, full, n);
-    memcpy(path + n, VAULT_STORE, sizeof(VAULT_STORE));
-    int base = open(path, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (base < 0) return errno == ENOENT;
-    struct stat st;
-    if (fstat(base, &st) || st.st_uid != geteuid() || (st.st_mode & 0777) != 0750) {
-        close(base); return true;
-    }
-    if (mkdirat(base, leaf, 0700) && errno != EEXIST) { close(base); return false; }
-    int fd = openat(base, leaf, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    close(base);
-    if (fd < 0) return false;
-    struct stat sub;
-    if (fstat(fd, &sub) || sub.st_uid != geteuid() || (sub.st_mode & 0027) ||
-        (sub.st_gid != st.st_gid && fchown(fd, (uid_t)-1, st.st_gid)) ||
-        ((sub.st_mode & 0777) != 0750 && fchmod(fd, 0750))) { close(fd); return false; }
-    DIR *d = fdopendir(fd);
-    if (!d) { close(fd); return false; }
-    bool ok = true;
-    for (int i = 0; i < h->count; i++) {
-        if (!vault_export_copy(h, fd, st.st_gid, h->ids[i])) { ok = false; break; }
-    }
-    struct dirent *e;
-    while (ok && (e = readdir(d))) {
-        const char *name = e->d_name;
-        if (strspn(name, "0123456789abcdef") == VAULT_ID-1 && !strcmp(name + VAULT_ID-1, ".kdbx") &&
-            strncmp(name, h->ids[h->count-1], 16) < 0) ok = !unlinkat(fd, name, 0);
-    }
-    closedir(d);
-    return ok;
-}
-
 /* Serialize the final compare + rename with forked upload workers. */
 static bool vault_begin(const char *full, vault_history_t *h) {
     memset(h, 0, sizeof(*h));
-    h->dir = vault_dir(full);
+    h->dir = vault_dir(full, &h->shared, &h->gid);
     if (h->dir < 0) return false;
-    if (!flock(h->dir, LOCK_EX) && vault_snapshot(full, h)) {
-        if (!vault_export(full, h)) fprintf(stderr, "[korra-webd] vault export failed; private history retained\n");
-        return true;
-    }
+    if (!flock(h->dir, LOCK_EX) && vault_snapshot(full, h)) return true;
     close(h->dir);
     return false;
 }
@@ -235,17 +202,19 @@ static bool vault_restore(const char *full, vault_history_t *h, const char *id) 
     int i = 1;
     while (i < h->count && strcmp(id, h->ids[i])) i++;
     if (i >= h->count) return false;
-    int src = openat(h->dir, id, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    char fname[VAULT_FILE], hash[65];
+    vault_file_name(id, fname);
+    int src = openat(h->dir, fname, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (src < 0) return false;
-    char hash[65];
-    unlinkat(h->dir, ".restore", 0);
-    int dst = openat(h->dir, ".restore", O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+    unlinkat(h->dir, VAULT_TMP_RESTORE, 0);
+    int dst = openat(h->dir, VAULT_TMP_RESTORE, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
     bool ok = dst >= 0 && vault_stream(src, dst, hash) && !strcmp(hash, id + 16) &&
               !fchown(dst, h->live.st_uid, h->live.st_gid) && !fchmod(dst, h->live.st_mode & 0777) && !fsync(dst);
     close(src);
     if (dst < 0) return false;
-    if (close(dst) || !ok || !vault_unchanged(full, &h->live) || renameat(h->dir, ".restore", AT_FDCWD, full)) {
-        unlinkat(h->dir, ".restore", 0); return false;
+    if (close(dst) || !ok || !vault_unchanged(full, &h->live) ||
+        renameat(h->dir, VAULT_TMP_RESTORE, AT_FDCWD, full)) {
+        unlinkat(h->dir, VAULT_TMP_RESTORE, 0); return false;
     }
     return true;
 }
@@ -330,7 +299,9 @@ static void handle_vault_history(int fd, const char *qs, const char *body) {
         len = snprintf(buf, sizeof(buf), "{\"ok\":true,\"versions\":[");
         for (int i = 0; i < h.count; i++) {
             struct stat st;
-            if (fstatat(h.dir, h.ids[i], &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode)) {
+            char fname[VAULT_FILE];
+            vault_file_name(h.ids[i], fname);
+            if (fstatat(h.dir, fname, &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode)) {
                 close(h.dir); send_json(fd, 500, "Error", "{\"ok\":false}"); return;
             }
             len += snprintf(buf + len, sizeof(buf) - len,

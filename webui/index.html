@@ -1100,7 +1100,7 @@
         <div id="books-endpoints" class="kv" style="margin-bottom:10px"></div>
         <form id="books-cfg-form">
           <label class="field"><span data-i18n="books_dir_lbl">Books Folder</span><input id="books-dir" type="text" value="/mnt/data/Books"></label>
-          <label class="row"><input id="books-opds-en" type="checkbox" checked> <span data-i18n="books_opds_lbl">Enable OPDS 1.2 Catalog (/opds) — Basic Auth (admin)</span></label>
+          <label class="row"><input id="books-opds-en" type="checkbox" checked> <span data-i18n="books_opds_lbl">Enable OPDS-PSE (/opds) and Komga API</span></label>
           <label class="row"><input id="books-ks-en" type="checkbox" checked> <span data-i18n="books_ks_lbl">Enable KOReader Progress Sync Server (/koreader)</span></label>
           <div class="actions" style="margin-top:8px">
             <button type="submit" class="btn primary sm" data-i18n="btn_slsk_save">Save &amp; Apply</button>
@@ -1870,6 +1870,7 @@
                 <input id="apw-label" type="text" placeholder="KOReader / KeePassium" style="flex:1;min-width:140px">
                 <select id="apw-scope" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
                   <option value="opds">OPDS (Books RO)</option>
+                  <option value="komga">Komga + OPDS-PSE + KOReader Sync</option>
                   <option value="webdav">WebDAV (/dav/)</option>
                   <option value="all">WebDAV + OPDS</option>
                   <option value="abs">Audiobookshelf</option>

@@ -199,28 +199,18 @@ def main():
         restore(current, restored[0]["id"])
         assert dav_req("GET", "/dav" + path)[2] == payload2
         print("7a. Vault revisions, restore, stale restore and undo: PASS")
-        # Only an explicitly enabled folder exports encrypted copies to Syncthing.
-        mirror = Path(data_dir, "Sync/Passwords/.korra-vaults")
-        assert not mirror.exists()
-        mirror.mkdir()
-        mirror.chmod(0o750)
+        # History is stored directly inside <vault_dir>/.korra-vaults/<vault>/<id>.kdbx, never at <data_root>/.korra-vaults.
+        store = Path(data_dir, "Sync/Passwords/.korra-vaults")
+        assert not Path(data_dir, ".korra-vaults").exists()
         versions = history()
-        copies = mirror / "demo.kdbx"
-        assert copies.is_dir(), "missing Syncthing history folder"
+        copies = store / "demo.kdbx"
+        assert copies.is_dir(), "missing sibling history folder"
         assert {x.name for x in copies.iterdir()} == {v["id"] + ".kdbx" for v in versions}
         first = copies / (versions[0]["id"] + ".kdbx")
-        assert first.read_bytes() == payload2 and first.stat().st_mode & 0o777 == 0o640
+        assert first.read_bytes() == payload2 and first.stat().st_mode & 0o777 == 0o600
         assert dav_req("GET", "/dav/Sync/Passwords/.korra-vaults/demo.kdbx/" + first.name)[0] == 403
         assert len(json.load(op.open(base + "/api/vault/list"))["vaults"]) == 1
-        copies.rename(mirror / "backup")
-        copies.symlink_to(cfg_dir)
-        before = set(os.listdir(cfg_dir))
-        assert history() == versions and set(os.listdir(cfg_dir)) == before
-        copies.unlink()
-        (mirror / "backup").rename(copies)
-        first.unlink()
-        assert history() == versions and first.read_bytes() == payload2
-        print("7a. Opt-in Syncthing copies backfilled; private history independent: PASS")
+        print("7a. Sibling .korra-vaults history stored beside vault (no root store): PASS")
 
         def post_file(kind, data):
             assert json.load(op.open(base + "/api/files/" + kind + "?path=" + path, data))["ok"]
@@ -262,9 +252,8 @@ def main():
         assert dav_req("GET", "/dav" + path)[2] == b"outside-one"
         print("7a. External write and atomic rename: PASS")
         # Damage a saved copy, not the live file. Never publish corrupted bytes.
-        store = Path(data_dir, ".korra-vaults")
         previous = history()[1]["id"]
-        saved, = store.glob("*/" + previous)
+        saved = copies / (previous + ".kdbx")
         assert saved.stat().st_mode & 0o777 == 0o600
         saved.write_bytes(b"corrupt")
         restore(previous, history()[0]["id"], 409)
@@ -276,6 +265,7 @@ def main():
         assert dav_req("GET", "/dav" + path)[2] == b"outside-one"
         store.unlink()
         store.with_suffix(".offline").rename(store)
+        assert not Path(data_dir, ".korra-vaults").exists()
         print("7a. Corrupt revision and unavailable history fail safely: PASS")
         # Disable WebDAV -> 503
         op.open(urllib.request.Request(f"{base}/api/system/webdav", data=b'{"enabled":0}', method="POST")).read()

@@ -19,7 +19,11 @@ typedef struct {
     char     cover_ext[8];  /* "", "jpg", "png", "webp" */
     uint64_t size;
     int64_t  mtime;
+    uint32_t pages;
+    char koreader_hash[33];
 } korra_book_t;
+
+bool korra_books_by_digest(const char *cache_dir, const char *digest, korra_book_t *out);
 
 typedef struct {
     uint32_t total_books;
@@ -61,6 +65,7 @@ bool korra_books_get_stats(const char *cache_dir, korra_books_stats_t *st);
    and sets *total_matched. */
 size_t korra_books_query(const char *cache_dir, const char *q, const char *fmt,
                          const char *author, bool sort_recent,
+                         const char *read_status, korra_book_progress_fn progress,
                          size_t offset, size_t limit,
                          korra_book_t *out, size_t *total_matched);
 
@@ -106,6 +111,9 @@ bool korra_books_fb2_content(const char *full_path, char **xml_out, size_t *len_
 /* CBZ / CBR: Naturally-sorted list of comic image entry names. Caller frees names[i] and names. */
 bool korra_books_comic_list(const char *full_path, bool is_cbr,
                             char ***names_out, size_t *cnt_out);
+
+typedef struct { unsigned w, h; } korra_page_size_t;
+void korra_books_page_sizes(const char *path, char **names, size_t count, korra_page_size_t *sizes);
 
 /* CBZ / CBR: Extract image page at 0-based page_idx. Caller frees *data_out. */
 bool korra_books_comic_page(const char *full_path, bool is_cbr, size_t page_idx,

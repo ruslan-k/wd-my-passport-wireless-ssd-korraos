@@ -25,9 +25,9 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEBD = os.path.join(REPO, "src", "korra-webd", "korra-webd")
 WEBUI = os.path.join(REPO, "webui")
 
-# Valid minimal 1x1 PNG & JPEG headers (>= 64 bytes so cover validator accepts them)
-FAKE_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + b"\x00" * 80
-FAKE_JPG = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00" + b"\xAB" * 80 + b"\xFF\xD9"
+# Image headers include known dimensions for Komga readers (including CDisplayEx).
+FAKE_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + struct.pack(">II", 800, 1200) + b"\x00" * 72
+FAKE_JPG = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00" + b"\xff\xc0\x00\x11\x08" + struct.pack(">HH", 1600, 900) + b"\xAB" * 80 + b"\xFF\xD9"
 
 
 def make_epub(path: str, title: str, author: str, series: str):
@@ -413,6 +413,8 @@ def main():
             make_pdf(os.path.join(books_dir, "SciFi", "Standalone.pdf"), "SciFi Standalone", "Author P")
             make_cbz(os.path.join(books_dir, "SoloFolder", "Comic1.cbz"))
             make_cbz(os.path.join(books_dir, "SoloFolder", "ComicZip.cbr"))
+            with zipfile.ZipFile(os.path.join(books_dir, "SoloFolder", "ComicZip.cbr"), "a") as z:
+                z.writestr("ComicInfo.xml", b"<ComicInfo/>")
             make_pdf(os.path.join(books_dir, "OneBookFolder", "Single.pdf"), "Single Folder Book", "Solo Author")
             make_mobi(os.path.join(books_dir, "MobiNovel.mobi"), "Kindle Test", "Mobi Author",
                       b'<html><body><h1>Hi</h1><p>Hello World!</p><img recindex="00001"/></body></html>')
@@ -529,6 +531,95 @@ def main():
                 assert pgs == ["page1.png", "page2.jpg", "page10.jpg"], (cfmt, pgs)
                 st, chdrs, cdata = req(port, "GET", f"/api/books/comic/page?id={cid}&idx=0", headers={"Cookie": cookie})
                 assert st == 200 and chdrs["content-type"] == "image/png" and cdata == FAKE_PNG
+            auth = {"Authorization": basic}
+            def stream_link():
+                status, _, data = req(port, "GET", "/opds/format?ext=cbz", headers=auth)
+                assert status == 200
+                feed = ET.fromstring(data)
+                return feed.find(".//{*}link[@rel='http://vaemendis.net/opds-pse/stream']")
+
+            stream = stream_link()
+            ns = "{http://vaemendis.net/opds-pse/ns}"
+            assert stream is not None and stream.get(ns + "count") == "3", "missing OPDS-PSE"
+            url = stream.get("href").replace("{pageNumber}", "0")
+            assert req(port, "GET", url)[0] == 401
+            assert req(port, "GET", url, headers=auth)[2] == FAKE_PNG
+            assert req(port, "GET", stream.get("href").replace("{pageNumber}", "3"), headers=auth)[0] == 404
+            assert stream_link().get(ns + "lastRead") is None, "prefetch must not write progress"
+            comic = solo_by_fmt["cbz"]["id"]
+            user_url = "/api/v2/users/me"
+            assert req(port, "GET", user_url)[0] == 401
+            def token(scope):
+                status, _, result = req(port, "POST", "/api/system/app-passwords", {"scope": scope, "label": "reader"}, {"Cookie": cookie})
+                assert status == 200, status
+                token = json.loads(result)
+                secret = token["username"] + ":" + token["password"]
+                return token, {"Authorization": "Basic " + base64.b64encode(secret.encode()).decode()}
+            tok, reader = token("komga")
+            key = {"X-API-Key": tok["username"] + ":" + tok["password"]}
+            def api(path, method="GET", data=None, expected=200, creds=reader):
+                status, _, result = req(port, method, path, data, creds)
+                assert status == expected, (path, status)
+                return json.loads(result) if status == 200 else None
+            roles = api(user_url, creds=key)["roles"]
+            assert "PAGE_STREAMING" in roles and "FILE_DOWNLOAD" in roles
+            assert req(port, "GET", "/opds/all", headers=reader)[0] == 200
+            assert req(port, "GET", "/dav/", headers=reader)[0] != 200
+            assert api("/api/v1/libraries")[0]["id"] == "books"
+            series = "/api/v1/series/" + comic
+            book = "/api/v1/books/" + comic
+            tracker = "/api/v2/series/" + comic + "/read-progress/tachiyomi"
+            assert api("/api/v1/series?page=0&size=1")["totalElements"] == 2
+            assert api("/api/v1/books?unpaged=true")["size"] == 500
+            assert api("/api/v1/series/list?size=10", "POST", {"fullTextSearch":"Comic1"})["content"][0]["id"] == comic
+            assert [b["id"] for b in api("/api/v1/books/list", "POST", {"condition":{"allOf":[{"seriesId":{"operator":"is","value":comic}}]}})["content"]] == [comic]
+            assert api(series + "/books?unpaged=true")["content"][0]["media"]["pagesCount"] == 3
+            assert api(book)["readProgress"] is None
+            pages = api(book + "/pages")
+            assert [p["fileName"] for p in pages] == pgs
+            assert [(p["width"], p["height"]) for p in pages] == [(800,1200), (900,1600), (900,1600)]
+            assert req(port, "GET", book + "/pages/1", headers=key)[2] == FAKE_PNG
+            assert req(port, "GET", book + "/pages/3", headers=reader)[2] == FAKE_JPG
+            api(book + "/pages/0", expected=404)
+            api(book + "/pages/3/bad", expected=404)
+            api("/api/v1/books/" + b1_id, expected=404)
+            assert api(book)["readProgress"] is None
+            progress = book + "/read-progress"
+            for data in ({"page":0},{"page":4},{"page":1.1},{"completed":False}):
+                api(progress, "PATCH", data, 400)
+            api(progress, "PATCH", {"page":2}, 204, key)
+            assert api(book)["readProgress"]["page"] == 2
+            assert api(series)["booksInProgressCount"] == 1
+            assert [b["id"] for b in api("/api/v1/books/ondeck")["content"]] == [comic]
+            assert [b["id"] for b in api("/api/v1/books/list", "POST", {"condition":{"readStatus":{"operator":"is","value":"IN_PROGRESS"}}})["content"]] == [comic]
+            assert req(port, "GET", series + "/thumbnail", headers=reader)[2] == FAKE_PNG
+            assert req(port, "GET", book + "/file", headers=reader)[2] == open(os.path.join(books_dir,"SoloFolder","Comic1.cbz"),"rb").read()
+            assert req(port, "PATCH", progress, {"page":1}, {**reader,"Origin":"https://evil.example"})[0] == 403
+            assert api("/api/books/progress?id="+comic, creds={"Cookie":cookie})["progress"]["page"] == 2
+            assert stream_link().get(ns + "lastRead") == "2"
+            # KOReader uses the partial file hash, not a path or full-file hash.
+            with open(os.path.join(books_dir, "SoloFolder", "Comic1.cbz"), "rb") as f:
+                digest = hashlib.md5()
+                for pos in [0] + [1024 << (i*2) for i in range(11)]:
+                    f.seek(pos)
+                    digest.update(f.read(1024))
+            doc = digest.hexdigest()
+            ko = {"x-auth-user":tok["username"], "x-auth-key":hashlib.md5(tok["password"].encode()).hexdigest()}
+            sync = "/koreader/syncs/progress"
+            assert api(sync+"/"+doc, creds=ko)["progress"] == "2"
+            api(sync, "PUT", {"document":doc,"progress":"1","percentage":0.3333,"device":"Kobo","device_id":"test"}, creds=ko)
+            assert api(book)["readProgress"]["page"] == 1
+            assert api(sync+"/"+doc, creds=ks_hdr) == {}
+            api(tracker, "PUT", {"lastBookNumberSortRead":1.0}, 204)
+            assert api(tracker)["lastReadContinuousNumberSort"] == 1
+            assert api(book)["readProgress"]["completed"]
+            api(progress, "DELETE", expected=204)
+            assert api(book)["readProgress"] is None and stream_link().get(ns+"lastRead") is None
+            _, ro = token("opds")
+            api(progress, "PATCH", {"page":2}, 401, ro)
+            assert req(port, "POST", "/api/books/progress", {"id":comic,"page":2,"total":3,"pct":0.6667}, {"Cookie":cookie})[0] == 200
+            assert api(book)["readProgress"]["page"] == 2
+            print("11a. PSE, Komga catalogue/stream, API key + Basic, tracker, WebUI and KOReader sync: PASS")
             print("11. CBZ & CBR comic natural-sorted page listing & image extraction: PASS")
 
             # 12. MOBI PalmDOC LZ77 decompression, embedded image, DRM rejection & PDF inline Range streaming
@@ -574,6 +665,15 @@ def main():
             assert st == 200 and json.loads(body)["pages"] == ["Issue/page1.png", "Issue/page2.jpg", "Issue/page10.jpg"], body
             st, rhdrs, rpage = req(port, "GET", f"/api/books/comic/page?id={rid}&idx=1", headers={"Cookie": cookie})
             assert st == 200 and rhdrs["content-type"] == "image/jpeg" and rpage == FAKE_JPG
+            assert api("/api/v1/books/" + rid + "/pages")[1]["width"] == 900
+            assert api(sync+"/"+doc, creds=ko)["progress"] == "2", "incremental scan lost document ID"
+            api("/api/system/app-passwords/revoke", "POST", {"id":tok["id"]}, creds={"Cookie":cookie})
+            for creds in (key, reader):
+                api(user_url, expected=401, creds=creds)
+            api(sync+"/"+doc, expected=401, creds=ko)
+            api("/api/books/config", "POST", {"opds_enabled":0}, creds={"Cookie":cookie})
+            api(user_url, expected=404, creds=auth)
+            api(url, expected=404, creds=auth)
             print("13. RAR-magic CBR via unrar (cover, natural-sorted pages, page extraction): PASS")
 
             print("ALL 13 KORRA-BOOKS / READER / FOLDERS / PROGRESS / OPDS / KOREADER TESTS PASSED!")

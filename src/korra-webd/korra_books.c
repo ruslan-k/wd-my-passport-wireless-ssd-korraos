@@ -29,8 +29,11 @@
 #include <unistd.h>
 #include <zlib.h>
 
-/* Rebuild cached misses from the old 2 MiB cover limit once. */
-#define KBOOK_MAGIC       "KBOOK03"
+#ifdef KORRA_TLS
+#include <gnutls/crypto.h>
+#endif
+/* Rebuild once to cache comic counts and KOReader document IDs outside the HTTP loop. */
+#define KBOOK_MAGIC       "KBOOK04"
 #define KBOOK_MAX_BOOKS   65536
 #define KBOOK_MAX_XML     (512 * 1024)
 #define KBOOK_MAX_ZENT    4096
@@ -50,7 +53,8 @@ typedef struct __attribute__((packed)) {
     char     fmt[12];
     char     cover_ext[8];
     char     lang[16];
-    uint8_t  pad[3];
+    char koreader_hash[33];
+    uint32_t pages;
     uint64_t size;
     int64_t  mtime;
     uint32_t rel_off;
@@ -1030,6 +1034,7 @@ static void parse_cbz(const char *full_path, const char *covers_dir, korra_book_
     for (size_t i = 0; i < z.cnt; i++) {
         const char *nm = z.ents[i].name;
         if (is_comic_img_name(nm)) {
+            b->pages++;
             if (!best || natural_cmp_ci(nm, best->name) < 0) best = &z.ents[i];
         }
     }
@@ -1232,6 +1237,7 @@ static void parse_cbr(const char *full_path, const char *covers_dir, korra_book_
         free_str_list(names, cnt);
         return;
     }
+    b->pages = (uint32_t)cnt;
     char *argv[] = { "unrar", "p", "-inul", "-p-", "--", (char *)full_path, names[0], NULL };
     size_t ilen = 0;
     /* Leave room to observe EOF at the inclusive limit; save_cover_bytes checks the size. */
@@ -1626,6 +1632,26 @@ static void fill_fallback_meta(const char *rel_path, korra_book_t *b) {
     if (!b->author[0]) snprintf(b->author, sizeof(b->author), "Unknown");
 }
 
+#ifdef KORRA_TLS
+/* KOReader partialMD5: a document identifier, never used to authenticate content. */
+static void comic_digest(const char *path, char out[33]) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return;
+    unsigned char sample[12 * 1024], md[16];
+    size_t used = 0;
+    for (int i = -1; i <= 10; i++) {
+        off_t offset = i < 0 ? 0 : ((off_t)1024 << (2 * i));
+        ssize_t n = pread(fd, sample + used, 1024, offset);
+        if (n < 0) { close(fd); return; }
+        if (!n) break;
+        used += (size_t)n;
+    }
+    close(fd);
+    if (used && gnutls_hash_fast(GNUTLS_DIG_MD5, sample, used, md) == 0)
+        for (int i = 0; i < 16; i++) snprintf(out + i * 2, 3, "%02x", md[i]);
+}
+#endif
+
 /* ---- Recursive Directory Scanner & Binary Index Writer ---- */
 
 typedef struct {
@@ -1730,6 +1756,8 @@ static void scan_books_rec(scan_ctx_t *sc, const char *root, const char *rel_dir
                 snprintf(b->title, sizeof(b->title), "%.255s", book_old_str(sc->old, prev->title_off));
                 snprintf(b->author, sizeof(b->author), "%.159s", book_old_str(sc->old, prev->author_off));
                 snprintf(b->series, sizeof(b->series), "%.159s", book_old_str(sc->old, prev->series_off));
+                b->pages = prev->pages;
+                memcpy(b->koreader_hash, prev->koreader_hash, sizeof(b->koreader_hash));
                 if (b->cover_ext[0]) {
                     char cp[640];
                     snprintf(cp, sizeof(cp), "%s/%s.%s", sc->covers_dir, b->id, b->cover_ext);
@@ -1754,6 +1782,9 @@ static void scan_books_rec(scan_ctx_t *sc, const char *root, const char *rel_dir
             else if (strcmp(fmt, "mobi") == 0)    parse_mobi(full, sc->covers_dir, b);
             else if (strcmp(fmt, "pdf") == 0)     parse_pdf(full, b);
 
+#ifdef KORRA_TLS
+            if (b->pages) comic_digest(full, b->koreader_hash);
+#endif
             fill_fallback_meta(rel, b);
             sc->total_bytes += b->size;
             sc->cnt++;
@@ -1855,6 +1886,8 @@ bool korra_books_scan_build(const char *books_dir, const char *cache_dir) {
         memcpy(r->fmt, b->fmt, sizeof(r->fmt));
         memcpy(r->cover_ext, b->cover_ext, sizeof(r->cover_ext));
         memcpy(r->lang, b->lang, sizeof(r->lang));
+        r->pages = b->pages;
+        memcpy(r->koreader_hash, b->koreader_hash, sizeof(r->koreader_hash));
         r->size = b->size;
         r->mtime = b->mtime;
 
@@ -2031,12 +2064,28 @@ static void rec_to_book(const loaded_idx_t *li, const idx_rec_t *r, korra_book_t
     snprintf(b->fmt, sizeof(b->fmt), "%.11s", r->fmt);
     snprintf(b->cover_ext, sizeof(b->cover_ext), "%.7s", r->cover_ext);
     snprintf(b->lang, sizeof(b->lang), "%.15s", r->lang);
+    b->pages = r->pages <= KBOOK_MAX_ZENT ? r->pages : 0;
+    snprintf(b->koreader_hash, sizeof(b->koreader_hash), "%.32s", r->koreader_hash);
     b->size = r->size;
     b->mtime = r->mtime;
     snprintf(b->rel_path, sizeof(b->rel_path), "%.511s", sp_str(li, r->rel_off));
     snprintf(b->title, sizeof(b->title), "%.255s", sp_str(li, r->title_off));
     snprintf(b->author, sizeof(b->author), "%.159s", sp_str(li, r->author_off));
     snprintf(b->series, sizeof(b->series), "%.159s", sp_str(li, r->series_off));
+}
+
+bool korra_books_by_digest(const char *cache_dir, const char *digest, korra_book_t *out) {
+    loaded_idx_t li;
+    if (strlen(digest) != 32 || !load_index(cache_dir, &li)) return false;
+    const idx_rec_t *hit = NULL;
+    for (uint32_t i = 0; i < li.hdr.count; i++) {
+        if (memcmp(li.recs[i].koreader_hash, digest, 32)) continue;
+        if (hit) return false; /* Identical samples: do not change an arbitrary copy. */
+        hit = &li.recs[i];
+    }
+    if (!hit) return false;
+    rec_to_book(&li, hit, out);
+    return out->pages > 0;
 }
 
 static int cmp_str_ci(const void *a, const void *b) {
@@ -2085,6 +2134,7 @@ bool korra_books_get_stats(const char *cache_dir, korra_books_stats_t *st) {
 
 size_t korra_books_query(const char *cache_dir, const char *q, const char *fmt,
                          const char *author, bool sort_recent,
+                         const char *read_status, korra_book_progress_fn progress,
                          size_t offset, size_t limit,
                          korra_book_t *out, size_t *total_matched) {
     if (total_matched) *total_matched = 0;
@@ -2096,7 +2146,13 @@ size_t korra_books_query(const char *cache_dir, const char *q, const char *fmt,
 
     for (uint32_t i = 0; i < li.hdr.count; i++) {
         const idx_rec_t *r = &li.recs[i];
-        if (fmt && fmt[0] && strcasecmp(r->fmt, fmt) != 0) continue;
+        if (fmt && fmt[0] && (!strcmp(fmt, "comic") ? !r->pages : strcasecmp(r->fmt, fmt) != 0)) continue;
+        if (progress && read_status && *read_status) {
+            bool done = false;
+            double pct = progress(r->id, &done, NULL);
+            const char *state = done ? "READ" : pct > 0 ? "IN_PROGRESS" : "UNREAD";
+            if (strcmp(read_status, state)) continue;
+        }
         const char *at = sp_str(&li, r->author_off);
         if (author && author[0] && strcasecmp(at, author) != 0) continue;
         const char *tt = sp_str(&li, r->title_off);
@@ -2820,6 +2876,61 @@ bool korra_books_comic_list(const char *full_path, bool is_cbr,
         return comic_list_zip(full_path, names_out, cnt_out);
     }
     return comic_list_rar(full_path, names_out, cnt_out);
+}
+
+static void page_size(const uint8_t *p, size_t n, korra_page_size_t *s) {
+    const char *ext = detect_img_ext_any(p, n);
+    if (!ext) return;
+    if (!strcmp(ext,"png") && n >= 24) {
+        s->w = rd32be(p+16); s->h = rd32be(p+20);
+    } else if (!strcmp(ext,"gif") && n >= 10) {
+        s->w = rd16(p+6); s->h = rd16(p+8);
+    } else if (!strcmp(ext,"webp") && n >= 30) {
+        if (!memcmp(p+12,"VP8X",4)) {
+            s->w = 1 + (rd32(p+24) & 0xffffff); s->h = 1 + (rd32(p+26) >> 8);
+        } else if (!memcmp(p+12,"VP8L",4)) {
+            s->w = 1 + (rd32(p+21) & 0x3fff); s->h = 1 + ((rd32(p+21) >> 14) & 0x3fff);
+        } else if (!memcmp(p+12,"VP8 ",4)) {
+            s->w = rd16(p+26) & 0x3fff; s->h = rd16(p+28) & 0x3fff;
+        }
+    } else if (!strcmp(ext,"jpg")) {
+        for (size_t i = 2; i+4 <= n && p[i] == 0xff;) {
+            if (p[i+1] == 0xff) { i++; continue; }
+            unsigned tag = p[i+1], len = rd16be(p+i+2);
+            if (len < 2 || tag == 0xda || tag == 0xd9) break;
+            if (tag >= 0xc0 && tag <= 0xcf && tag != 0xc4 && tag != 0xc8 && tag != 0xcc && len >= 7 && i+9 <= n) {
+                s->h = rd16be(p+i+5); s->w = rd16be(p+i+7); break;
+            }
+            i += len+2;
+        }
+    }
+}
+
+/* CDisplayEx requires actual page dimensions. Only inflate the ZIP header prefix. */
+void korra_books_page_sizes(const char *path, char **names, size_t count, korra_page_size_t *sizes) {
+    zip_ctx_t z;
+    bool rar = file_is_rar_magic(path);
+    if (!rar && !zip_open_file(path, &z)) return;
+    int64_t deadline = kb_mono_ms() + 15000;
+    for (size_t i = 0; i < count; i++) {
+        int64_t left = deadline - kb_mono_ms();
+        if (left <= 0) break;
+        size_t n = 0;
+        uint8_t *data;
+        if (rar) {
+            char *args[] = { "unrar", "p", "-inul", "-p-", "--", (char *)path, names[i], NULL };
+            data = run_unrar_capture(args, KBOOK_MAX_ASSET, (int)left, &n);
+        } else {
+            const zip_ent_t *e = zip_find(&z, names[i]);
+            if (!e || e->uncomp_size > KBOOK_MAX_ASSET) continue;
+            zip_ent_t prefix = *e;
+            if (prefix.comp_size > 65536) prefix.comp_size = 65536;
+            if (prefix.uncomp_size > 65536) prefix.uncomp_size = 65536;
+            data = zip_extract(&z, &prefix, 65536, &n);
+        }
+        if (data) { page_size(data, n, &sizes[i]); free(data); }
+    }
+    if (!rar) zip_close(&z);
 }
 
 bool korra_books_comic_page(const char *full_path, bool is_cbr, size_t page_idx,

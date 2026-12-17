@@ -156,7 +156,7 @@
       music_dir_lbl: 'Primary Music Folder', music_slsk_lbl: 'Soulseek Downloads Folder',
       music_discogs_lbl: 'Discogs Personal Access Token (optional, 0600, excluded from backups)',
       books_cfg_title: 'OPDS 1.2 Catalog & KOReader Sync', books_dir_lbl: 'Books Folder',
-      books_opds_lbl: 'Enable OPDS 1.2 Catalog (/opds) — Basic Auth (admin)',
+      books_opds_lbl: 'Enable OPDS-PSE (/opds) and Komga API',
       books_ks_lbl: 'Enable KOReader Progress Sync Server (/koreader)',
       ota_title: 'Backup & Firmware Update (OTA)',
       ota_hint: 'Download /config/korraos backup or stage a verified rootfs.tar.gz for transactional Slot-B update.',
@@ -328,7 +328,7 @@
       music_dir_lbl: 'Основная папка музыки', music_slsk_lbl: 'Папка загрузок Soulseek',
       music_discogs_lbl: 'Персональный токен Discogs (опционально, права 0600, не попадает в бэкап)',
       books_cfg_title: 'Каталог OPDS 1.2 и синхронизация KOReader', books_dir_lbl: 'Папка с книгами',
-      books_opds_lbl: 'Включить каталог OPDS 1.2 (/opds) — логин admin',
+      books_opds_lbl: 'Включить OPDS-PSE (/opds) и Komga API',
       books_ks_lbl: 'Включить сервер синхронизации KOReader (/koreader)',
       ota_title: 'Бэкап и обновление прошивки (OTA)',
       ota_hint: 'Скачайте бэкап /config/korraos или загрузите rootfs.tar.gz для транзакционного обновления слота B.',
@@ -2787,8 +2787,9 @@
       $('books-ks-en').checked = !!d.kosync_enabled;
       const base = location.origin;
       fillKv($('books-endpoints'), [
-        [tr('OPDS 1.2 URL (KOReader, Moon+, PocketBook)', 'URL каталога OPDS 1.2 (KOReader, Moon+, PocketBook)'), `${base}/opds`, d.opds_enabled ? 'ok-txt' : ''],
-        [tr('OPDS Login', 'Логин OPDS'), `admin + ${tr('KorraOS Web UI password', 'пароль от Web UI KorraOS')}`, ''],
+        ['OPDS 1.2 + OPDS-PSE', `${base}/opds`, d.opds_enabled ? 'ok-txt' : ''],
+        [tr('Komga server', 'Сервер Komga'), base, d.opds_enabled ? 'ok-txt' : ''],
+        [tr('Shared comic progress', 'Общий прогресс комиксов'), tr('System → Security → App passwords → Komga. API key: username:password.', 'Система → Безопасность → Пароли приложений → Komga. Ключ API — логин:пароль.'), ''],
         [tr('KOReader Sync Server URL', 'Сервер синхронизации KOReader'), `${base}/koreader`, d.kosync_enabled ? 'ok-txt' : ''],
       ]);
       if (d.scanning) {
@@ -6145,6 +6146,7 @@
       const box = $('apw-created');
       if (res && res.ok && box) {
         box.textContent = `${tr('Save now (shown once):', 'Сохраните сейчас (показывается 1 раз):')} ${res.username} : ${res.password} (${res.scope})`;
+        if (res.scope === 'komga') box.textContent += ` · API key: ${res.username}:${res.password}`;
         box.classList.remove('hidden');
         $('apw-label').value = '';
         refreshAppPasswords();
