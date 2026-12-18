@@ -1607,6 +1607,23 @@
           <video id="kn-lb-video" controls style="width:100%;max-height:65vh;border-radius:8px;background:#000"></video>
         </div>
 
+        <div id="kn-lb-reader" class="card kn-reader hidden" style="margin-bottom:12px;padding:0;overflow:hidden">
+          <div class="kn-reader-bar">
+            <div class="actions" style="margin:0;gap:6px;min-width:0">
+              <button id="kn-lb-back" type="button" class="btn ghost sm" title="Back">←</button>
+              <button id="kn-lb-fwd" type="button" class="btn ghost sm" title="Forward">→</button>
+              <span id="kn-lb-cur-title" class="kn-reader-title">—</span>
+            </div>
+            <div class="actions" style="margin:0;gap:6px">
+              <a id="kn-lb-dl" href="#" download class="btn ghost sm" title="Download">↓</a>
+              <button id="kn-lb-fs" type="button" class="btn ghost sm" title="Fullscreen">⛶</button>
+              <button id="kn-lb-close" type="button" class="btn sm" title="Close">✕</button>
+            </div>
+          </div>
+          <iframe id="kn-lb-frame" class="kn-zim-frame" sandbox="allow-same-origin" title="Lastbook Document"></iframe>
+          <pre id="kn-lb-pre" class="hidden" style="margin:0;padding:16px 20px;max-height:72vh;overflow:auto;white-space:pre-wrap;word-break:break-word;font-size:13.5px;line-height:1.6"></pre>
+        </div>
+
         <div id="kn-lb-topic-detail" class="card hidden" style="margin-bottom:12px"></div>
         <div id="kn-lb-topics" class="kn-grid"></div>
       </div>

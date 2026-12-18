@@ -3010,7 +3010,14 @@
 
     const openAct = () => {
       if (canRead) openBookReader(b);
-      else window.open(`/api/books/download?id=${b.id}`, '_blank');
+      else {
+        const a = document.createElement('a');
+        a.href = `/api/books/download?id=${b.id}`;
+        a.download = '';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
     };
 
     const cov = document.createElement('div');
@@ -9711,26 +9718,77 @@
   };
 
   // ---- Lastbook Survival Library ----
-  function openLastbookFile(relPath, title, collection, page) {
+  function encodeRelPath(relPath) {
+    return String(relPath || '').split('/').map((s) => encodeURIComponent(s)).join('/');
+  }
+
+  function closeLastbookReader() {
+    $('kn-lb-reader').classList.add('hidden');
+    $('kn-lb-frame').src = 'about:blank';
+    $('kn-lb-pre').textContent = '';
+    $('kn-lb-pre').classList.add('hidden');
+  }
+
+  async function openLastbookFile(relPath, title, collection, page) {
     const ext = (relPath.split('.').pop() || '').toLowerCase();
-    const url = `/api/knowledge/lastbook/file?path=${encodeURIComponent(relPath)}`;
+    const apiUrl = `/api/knowledge/lastbook/file?path=${encodeURIComponent(relPath)}`;
+    const viewUrl = `/lastbook/${encodeRelPath(relPath)}`;
+    const dispTitle = title || relPath.split('/').pop();
     if (ext === 'pdf') {
       openBookReader({
         id: 'lastbook-pdf',
-        title: title || relPath.split('/').pop(),
+        title: dispTitle,
         author: collection || 'Lastbook',
         fmt: 'pdf',
-        customUrl: url,
+        customUrl: apiUrl,
         readonly: true,
         progress: { page: Math.max(1, Number(page) || 1) }
       });
     } else if (['mp4', 'webm', 'mkv', 'm4v', 'mov'].includes(ext)) {
-      $('kn-lb-video-title').textContent = title || relPath.split('/').pop();
-      $('kn-lb-video').src = url;
+      closeLastbookReader();
+      $('kn-lb-video-title').textContent = dispTitle;
+      $('kn-lb-video').src = apiUrl;
       $('kn-lb-video-wrap').classList.remove('hidden');
+      $('kn-lb-video-wrap').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       $('kn-lb-video').play().catch(() => {});
+    } else if (['html', 'htm', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg'].includes(ext)) {
+      $('kn-lb-video').pause();
+      $('kn-lb-video-wrap').classList.add('hidden');
+      $('kn-lb-cur-title').textContent = dispTitle;
+      $('kn-lb-dl').href = apiUrl;
+      $('kn-lb-pre').classList.add('hidden');
+      $('kn-lb-frame').classList.remove('hidden');
+      $('kn-lb-back').classList.remove('hidden');
+      $('kn-lb-fwd').classList.remove('hidden');
+      $('kn-lb-frame').src = viewUrl;
+      $('kn-lb-reader').classList.remove('hidden');
+      $('kn-lb-reader').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    } else if (['txt', 'md', 'vtt', 'srt', 'csv', 'log'].includes(ext)) {
+      $('kn-lb-video').pause();
+      $('kn-lb-video-wrap').classList.add('hidden');
+      $('kn-lb-cur-title').textContent = dispTitle;
+      $('kn-lb-dl').href = apiUrl;
+      $('kn-lb-frame').src = 'about:blank';
+      $('kn-lb-frame').classList.add('hidden');
+      $('kn-lb-back').classList.add('hidden');
+      $('kn-lb-fwd').classList.add('hidden');
+      $('kn-lb-pre').textContent = tr('Loading…', 'Загрузка…');
+      $('kn-lb-pre').classList.remove('hidden');
+      $('kn-lb-reader').classList.remove('hidden');
+      $('kn-lb-reader').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      try {
+        const r = await fetch(apiUrl, { credentials: 'same-origin' });
+        $('kn-lb-pre').textContent = r.ok ? await r.text() : `${tr('Failed to load', 'Не удалось загрузить')} (${r.status})`;
+      } catch (e) {
+        $('kn-lb-pre').textContent = String(e && e.message ? e.message : e);
+      }
     } else {
-      window.open(url, '_blank', 'noopener');
+      const a = document.createElement('a');
+      a.href = apiUrl;
+      a.download = relPath.split('/').pop() || 'document';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
     }
   }
 
@@ -9739,6 +9797,23 @@
     $('kn-lb-video').removeAttribute('src');
     $('kn-lb-video-wrap').classList.add('hidden');
   };
+  $('kn-lb-close').onclick = closeLastbookReader;
+  $('kn-lb-back').onclick = () => { try { $('kn-lb-frame').contentWindow.history.back(); } catch (_) {} };
+  $('kn-lb-fwd').onclick = () => { try { $('kn-lb-frame').contentWindow.history.forward(); } catch (_) {} };
+  $('kn-lb-fs').onclick = () => {
+    const el = $('kn-lb-reader');
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else if (el.requestFullscreen) el.requestFullscreen().catch(() => {});
+  };
+  $('kn-lb-frame').addEventListener('load', () => {
+    try {
+      const t = $('kn-lb-frame').contentDocument && $('kn-lb-frame').contentDocument.title;
+      if (t && t.trim() && $('kn-lb-frame').src && !$('kn-lb-frame').src.endsWith('about:blank')) {
+        /* Only update title on internal navigation if page has a specific title */
+        if (t.trim().length > 14) $('kn-lb-cur-title').textContent = t.trim();
+      }
+    } catch (_) {}
+  });
 
   function appendHighlightedSnippet(parent, text) {
     const parts = String(text || '').split(/(\[[^\]]+\])/g);

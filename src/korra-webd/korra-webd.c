@@ -12203,9 +12203,114 @@ static void handle_knowledge_lastbook_search(int fd, const char *qs) {
     free(buf);
 }
 
-static void handle_knowledge_lastbook_file(int fd, const char *qs, const char *hdrs) {
-    char rel[PATH_MAX] = "";
-    if (!query_param(qs, "path", rel, sizeof(rel)) || !rel[0]) {
+static void serve_lastbook_html(int fd, int ffd, int64_t fsize) {
+    /* Rewrite Lastbook root-relative links (/pages/, /documents/, /courses/, /assets/, /reader.css)
+       so internal navigation & stylesheets work seamlessly inside the KorraOS iframe under /lastbook/. */
+    static const char *const k_csp =
+        "X-Frame-Options: SAMEORIGIN\r\n"
+        "Content-Security-Policy: sandbox allow-same-origin; default-src 'none'; "
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; "
+        "media-src 'self'; frame-ancestors 'self'\r\n"
+        "Cache-Control: private, max-age=300\r\n";
+
+    if (fsize <= 0 || fsize > 4LL * 1024LL * 1024LL) {
+        char hdr[768];
+        int hn = snprintf(hdr, sizeof(hdr),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+            "Content-Length: %lld\r\nX-Content-Type-Options: nosniff\r\n%s"
+            "Connection: close\r\n\r\n", (long long)fsize, k_csp);
+        g_client_conn.keep_alive = false;
+        if (hn > 0 && (size_t)hn < sizeof(hdr) && net_write_all(fd, hdr, (size_t)hn) == hn) {
+            stream_fd_to_client(fd, ffd, 0, fsize);
+        }
+        close(ffd);
+        return;
+    }
+
+    char *raw = malloc((size_t)fsize + 1);
+    if (!raw) {
+        close(ffd);
+        send_http(fd, 500, "Error", "text/plain", NULL, "OOM\n", 4);
+        return;
+    }
+    size_t got = 0;
+    while (got < (size_t)fsize) {
+        ssize_t n = read(ffd, raw + got, (size_t)fsize - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    close(ffd);
+    raw[got] = '\0';
+
+    static const char *const k_roots[] = {
+        "pages/", "documents/", "courses/", "assets/", "videos/", "transcripts/", "reader.css", NULL
+    };
+    size_t ocap = got + 4096, olen = 0;
+    char *out = malloc(ocap);
+    if (!out) {
+        send_http(fd, 200, "OK", "text/html; charset=utf-8", k_csp, raw, got);
+        free(raw);
+        return;
+    }
+
+    size_t i = 0;
+    while (i < got) {
+        bool rewrote = false;
+        if ((raw[i] == 'h' || raw[i] == 'H') && i + 7 < got &&
+            strncasecmp(raw + i, "href=", 5) == 0 && (raw[i + 5] == '"' || raw[i + 5] == '\'') && raw[i + 6] == '/') {
+            for (int k = 0; k_roots[k]; k++) {
+                size_t rl = strlen(k_roots[k]);
+                if (i + 7 + rl <= got && strncasecmp(raw + i + 7, k_roots[k], rl) == 0) {
+                    if (olen + 16 >= ocap) {
+                        size_t nc = ocap * 2;
+                        char *nb = realloc(out, nc);
+                        if (!nb) break;
+                        out = nb; ocap = nc;
+                    }
+                    memcpy(out + olen, raw + i, 6); olen += 6;
+                    memcpy(out + olen, "/lastbook/", 10); olen += 10;
+                    i += 7;
+                    rewrote = true;
+                    break;
+                }
+            }
+        } else if ((raw[i] == 's' || raw[i] == 'S') && i + 6 < got &&
+                   strncasecmp(raw + i, "src=", 4) == 0 && (raw[i + 4] == '"' || raw[i + 4] == '\'') && raw[i + 5] == '/') {
+            for (int k = 0; k_roots[k]; k++) {
+                size_t rl = strlen(k_roots[k]);
+                if (i + 6 + rl <= got && strncasecmp(raw + i + 6, k_roots[k], rl) == 0) {
+                    if (olen + 16 >= ocap) {
+                        size_t nc = ocap * 2;
+                        char *nb = realloc(out, nc);
+                        if (!nb) break;
+                        out = nb; ocap = nc;
+                    }
+                    memcpy(out + olen, raw + i, 5); olen += 5;
+                    memcpy(out + olen, "/lastbook/", 10); olen += 10;
+                    i += 6;
+                    rewrote = true;
+                    break;
+                }
+            }
+        }
+        if (!rewrote) {
+            if (olen + 2 >= ocap) {
+                size_t nc = ocap * 2;
+                char *nb = realloc(out, nc);
+                if (!nb) break;
+                out = nb; ocap = nc;
+            }
+            out[olen++] = raw[i++];
+        }
+    }
+    free(raw);
+    send_http(fd, 200, "OK", "text/html; charset=utf-8", k_csp, out, olen);
+    free(out);
+}
+
+static void serve_lastbook_asset(int fd, const char *rel, const char *hdrs) {
+    if (!rel || !rel[0]) {
         send_http(fd, 400, "Bad Request", "text/plain", NULL, "Missing path\n", 13);
         return;
     }
@@ -12237,23 +12342,38 @@ static void handle_knowledge_lastbook_file(int fd, const char *qs, const char *h
 
     const char *dot = strrchr(full, '.');
     if (dot && (strcasecmp(dot, ".html") == 0 || strcasecmp(dot, ".htm") == 0)) {
-        char hdr[768];
-        int hn = snprintf(hdr, sizeof(hdr),
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-            "Content-Length: %lld\r\nX-Content-Type-Options: nosniff\r\n"
-            "X-Frame-Options: SAMEORIGIN\r\n"
-            "Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:\r\n"
-            "Cache-Control: private, max-age=300\r\nConnection: close\r\n\r\n",
-            (long long)sb.st_size);
-        g_client_conn.keep_alive = false;
-        if (hn > 0 && (size_t)hn < sizeof(hdr) && net_write_all(fd, hdr, (size_t)hn) == hn) {
-            stream_fd_to_client(fd, ffd, 0, sb.st_size);
-        }
-        close(ffd);
+        serve_lastbook_html(fd, ffd, sb.st_size);
         return;
     }
+    const char *mime = safe_preview_mime(full);
+    if (dot) {
+        if (strcasecmp(dot, ".css") == 0) mime = "text/css; charset=utf-8";
+        else if (strcasecmp(dot, ".svg") == 0) mime = "image/svg+xml";
+        else if (strcasecmp(dot, ".woff2") == 0) mime = "font/woff2";
+        else if (strcasecmp(dot, ".woff") == 0) mime = "font/woff";
+        else if (strcasecmp(dot, ".ttf") == 0) mime = "font/ttf";
+    }
+    send_knowledge_file(fd, hdrs, ffd, mime, 0, sb.st_size);
+}
 
-    send_knowledge_file(fd, hdrs, ffd, safe_preview_mime(full), 0, sb.st_size);
+static void handle_knowledge_lastbook_file(int fd, const char *qs, const char *hdrs) {
+    char rel[PATH_MAX] = "";
+    if (!query_param(qs, "path", rel, sizeof(rel)) || !rel[0]) {
+        send_http(fd, 400, "Bad Request", "text/plain", NULL, "Missing path\n", 13);
+        return;
+    }
+    serve_lastbook_asset(fd, rel, hdrs);
+}
+
+static void handle_lastbook_view(int fd, const char *target, const char *hdrs) {
+    const char *raw_rel = target + 10; /* after "/lastbook/" */
+    while (*raw_rel == '/') raw_rel++;
+    char rel[PATH_MAX] = "";
+    if (!raw_rel[0] || !url_decode_path(raw_rel, rel, sizeof(rel)) || !rel[0] || strstr(rel, "..") != NULL) {
+        send_http(fd, 400, "Bad Request", "text/plain", NULL, "Invalid path\n", 13);
+        return;
+    }
+    serve_lastbook_asset(fd, rel, hdrs);
 }
 
 static void send_knowledge_file(int fd, const char *hdrs, int ffd, const char *mime,
@@ -13092,6 +13212,20 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     if (strncmp(target, "/koreader/", 10) == 0) {
         if (!body_ok) { send_json(cfd, 400, "Bad Request", "{}"); return; }
         handle_koreader_sync(cfd, method, target, hdrs, body, peer_ip);
+        return;
+    }
+
+    /* Sandboxed Lastbook HTML & asset viewer (/lastbook/<rel_path>) */
+    if (strncmp(target, "/lastbook/", 10) == 0) {
+        if (!is_authenticated(hdrs)) {
+            send_http(cfd, 401, "Unauthorized", "text/plain", NULL, "Auth required\n", 14);
+            return;
+        }
+        if (strcmp(method, "GET") == 0) {
+            handle_lastbook_view(cfd, target, hdrs);
+        } else {
+            send_http(cfd, 405, "Method Not Allowed", "text/plain", NULL, "Method Not Allowed\n", 19);
+        }
         return;
     }
 

@@ -769,16 +769,21 @@ shutil.copyfile(src, p)
         Path(lb_dir, 'Lastbook-Bad.zip').unlink()
         print('  [PASS] Native ZIP64 (STORE + DEFLATE) Lastbook extraction & CRC error reporting (no unzip needed)')
 
-        # Catalog.json fallback (real Lastbook-All.zip format without topics/*.json) + /api/knowledge/lastbook/items + HTML sandbox
+        # Catalog.json fallback (real Lastbook-All.zip format without topics/*.json) + /api/knowledge/lastbook/items + /lastbook/ HTML rewrite & title dedup
         shutil.rmtree(os.path.join(lb_dir, 'LastbookData', 'library-data', 'topics'), ignore_errors=True)
         cat_html = Path(lb_dir, 'LastbookData', 'library-data', 'pages', 'medical', 'triage.html')
         cat_html.parent.mkdir(parents=True, exist_ok=True)
-        cat_html.write_text('<!doctype html><html><body><h1>Field Triage</h1></body></html>', encoding='utf-8')
+        cat_html.write_text('<!doctype html><html><head><link rel="stylesheet" href="../../reader.css"></head><body><a href="/pages/medical/triage.html">Field Triage</a></body></html>', encoding='utf-8')
+        Path(lb_dir, 'LastbookData', 'library-data', 'reader.css').write_text('body{color:#222}', encoding='utf-8')
         cat_entries = [
             {"id": "doc-1", "title": "Field Triage Guide", "kind": "html", "publisher": "WHO",
              "collection": "Medical Field", "category": "medical", "path": "pages/medical/triage.html", "bytes": 62},
-            {"id": "doc-2", "title": "Solar Wiring Manual", "kind": "pdf", "publisher": "NREL",
+            {"id": "doc-2", "title": "Solar Wiring \u2014 Manual", "kind": "pdf", "publisher": "NREL",
              "collection": "Power Systems", "category": "water-sanitation", "path": "docs/fire_notes.txt", "bytes": 4000, "pages": 12},
+            {"id": "can-1", "title": "Canning", "kind": "html", "category": "food-preservation",
+             "path": "pages/medical/triage.html", "source_url": "https://nchfp.uga.edu/how/can/maintaining-color-and-flavor/"},
+            {"id": "can-2", "title": "Canning", "kind": "html", "category": "food-preservation",
+             "path": "pages/medical/triage.html", "source_url": "https://nchfp.uga.edu/how/can/pressure-canning-basics/"},
             {"id": "meta-1", "title": "Meta Ignore", "kind": "metadata", "category": "medical", "path": "meta.json", "bytes": 10},
         ]
         Path(lb_dir, 'LastbookData', 'library-data', 'catalog.json').write_text(json.dumps(cat_entries), encoding='utf-8')
@@ -786,23 +791,38 @@ shutil.copyfile(src, p)
         st, _, raw = req(port, 'GET', '/api/knowledge/lastbook/status', headers=auth)
         assert st == 200
         lbst = json.loads(raw)
-        assert lbst['ok'] and lbst['has_catalog'] is True and lbst['topic_count'] == 2 and lbst['catalog_items'] == 2, lbst
+        assert lbst['ok'] and lbst['has_catalog'] is True and lbst['topic_count'] == 3 and lbst['catalog_items'] == 4, lbst
 
         st, _, raw = req(port, 'GET', '/api/knowledge/lastbook/topics', headers=auth)
         assert st == 200
         ctops = json.loads(raw)['topics']
-        assert len(ctops) == 2 and all(t['source'] == 'catalog' for t in ctops), ctops
+        assert len(ctops) == 3 and all(t['source'] == 'catalog' for t in ctops), ctops
         assert any(t['category'] == 'water-sanitation' and t['title'] == 'Water Sanitation' for t in ctops), ctops
+
+        # Duplicate "Canning" titles must be disambiguated via source_url slug!
+        st, _, raw = req(port, 'GET', '/api/knowledge/lastbook/items?category=food-preservation', headers=auth)
+        assert st == 200
+        can_titles = [x['title'] for x in json.loads(raw)['items']]
+        assert any('Maintaining Color And Flavor' in t for t in can_titles), can_titles
+        assert any('Pressure Canning Basics' in t for t in can_titles), can_titles
+
+        # \u2014 must be decoded to UTF-8 em-dash — (not literal 'u2014')
+        st, _, raw = req(port, 'GET', '/api/knowledge/lastbook/items?category=water-sanitation', headers=auth)
+        assert '—' in json.loads(raw)['items'][0]['title'], raw
 
         st, _, raw = req(port, 'GET', '/api/knowledge/lastbook/items?category=medical&kind=html&q=Triage', headers=auth)
         assert st == 200
         citems = json.loads(raw)
         assert citems['ok'] and citems['total'] == 1 and citems['items'][0]['title'] == 'Field Triage Guide', citems
 
-        st, rh, hraw = req(port, 'GET', '/api/knowledge/lastbook/file?path=pages/medical/triage.html', headers=auth)
+        # /lastbook/<path> must require auth, rewrite /pages/ links to /lastbook/pages/, and serve reader.css
+        assert req(port, 'GET', '/lastbook/pages/medical/triage.html')[0] == 401
+        st, rh, hraw = req(port, 'GET', '/lastbook/pages/medical/triage.html', headers=auth)
         assert st == 200 and 'text/html' in rh.get('content-type', '') and 'sandbox' in rh.get('content-security-policy', ''), (st, rh)
-        assert b'Field Triage' in hraw
-        print('  [PASS] Lastbook catalog.json SQLite index, /items pagination & sandboxed HTML view')
+        assert b'href="/lastbook/pages/medical/triage.html"' in hraw, hraw
+        st, rh, craw = req(port, 'GET', '/lastbook/reader.css', headers=auth)
+        assert st == 200 and 'text/css' in rh.get('content-type', '') and b'body{color:#222}' in craw, (st, rh)
+        print('  [PASS] Lastbook catalog.json Unicode/dedup, /items pagination & /lastbook/ inline viewer route')
 
         # Delete ZIM cleanly
         st, _, raw = req(port, "POST", "/api/knowledge/delete", {"kind": "zim", "id": zid}, headers=auth)

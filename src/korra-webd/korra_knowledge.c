@@ -425,6 +425,13 @@ bool korra_pmtiles_parse_header_buf(const uint8_t *buf, size_t len,
     return true;
 }
 
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
 static bool extract_json_string_field(const char *json, const char *key,
                                       char *out, size_t osz) {
     if (!json || !key || !out || osz < 2) return false;
@@ -444,10 +451,45 @@ static bool extract_json_string_field(const char *json, const char *key,
     while (*p && *p != '"' && j + 1 < osz) {
         if (*p == '\\' && p[1]) {
             p++;
-            if (*p == 'n') out[j++] = ' ';
-            else if (*p == 't') out[j++] = ' ';
-            else out[j++] = *p;
-            p++;
+            if (*p == 'n' || *p == 'r' || *p == 't') {
+                out[j++] = ' ';
+                p++;
+            } else if (*p == 'u' && p[1] && p[2] && p[3] && p[4]) {
+                int h0 = hex_val(p[1]), h1 = hex_val(p[2]), h2 = hex_val(p[3]), h3 = hex_val(p[4]);
+                if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
+                    uint32_t cp = ((uint32_t)h0 << 12) | ((uint32_t)h1 << 8) | ((uint32_t)h2 << 4) | (uint32_t)h3;
+                    p += 5;
+                    if (cp >= 0xD800 && cp <= 0xDBFF && p[0] == '\\' && p[1] == 'u' && p[2] && p[3] && p[4] && p[5]) {
+                        int l0 = hex_val(p[2]), l1 = hex_val(p[3]), l2 = hex_val(p[4]), l3 = hex_val(p[5]);
+                        if (l0 >= 0 && l1 >= 0 && l2 >= 0 && l3 >= 0) {
+                            uint32_t lo = ((uint32_t)l0 << 12) | ((uint32_t)l1 << 8) | ((uint32_t)l2 << 4) | (uint32_t)l3;
+                            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                                cp = 0x10000U + (((cp - 0xD800U) << 10) | (lo - 0xDC00U));
+                                p += 6;
+                            }
+                        }
+                    }
+                    if (cp < 0x80) {
+                        out[j++] = (cp >= 0x20) ? (char)cp : ' ';
+                    } else if (cp < 0x800 && j + 2 < osz) {
+                        out[j++] = (char)(0xC0U | (cp >> 6));
+                        out[j++] = (char)(0x80U | (cp & 0x3FU));
+                    } else if (cp < 0x10000 && j + 3 < osz) {
+                        out[j++] = (char)(0xE0U | (cp >> 12));
+                        out[j++] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+                        out[j++] = (char)(0x80U | (cp & 0x3FU));
+                    } else if (cp <= 0x10FFFF && j + 4 < osz) {
+                        out[j++] = (char)(0xF0U | (cp >> 18));
+                        out[j++] = (char)(0x80U | ((cp >> 12) & 0x3FU));
+                        out[j++] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+                        out[j++] = (char)(0x80U | (cp & 0x3FU));
+                    }
+                } else {
+                    out[j++] = *p++;
+                }
+            } else {
+                out[j++] = *p++;
+            }
         } else {
             out[j++] = *p++;
         }
@@ -876,13 +918,97 @@ static void lb_format_cat_title(const char *slug, char *out, size_t osz) {
     out[j] = '\0';
 }
 
+static bool lb_url_slug_title(const char *url, char *out, size_t osz) {
+    if (!url || !url[0] || !out || osz < 4) return false;
+    out[0] = '\0';
+    const char *p = strstr(url, "://");
+    if (!p) return false;
+    p = strchr(p + 3, '/');
+    if (!p) return false;
+
+    const char *end = p;
+    while (*end && *end != '?' && *end != '#') end++;
+    while (end > p && end[-1] == '/') end--;
+    if (end <= p) return false;
+
+    const char *seg = end;
+    while (seg > p && seg[-1] != '/') seg--;
+    size_t slen = (size_t)(end - seg);
+    if (slen < 2 || slen > 160) return false;
+
+    char raw[180];
+    if (slen >= sizeof(raw)) slen = sizeof(raw) - 1;
+    memcpy(raw, seg, slen);
+    raw[slen] = '\0';
+
+    /* Strip trailing .html/.htm/.pdf/.php; skip generic archive/download URLs */
+    if (has_ext_ci(raw, ".zip") || has_ext_ci(raw, ".tar") || has_ext_ci(raw, ".gz") ||
+        strcasecmp(raw, "download") == 0 || strcasecmp(raw, "index.html") == 0 ||
+        strcasecmp(raw, "index.htm") == 0 || strcasecmp(raw, "watch") == 0) {
+        return false;
+    }
+    char *dot = strrchr(raw, '.');
+    if (dot && (strcasecmp(dot, ".html") == 0 || strcasecmp(dot, ".htm") == 0 ||
+                strcasecmp(dot, ".pdf") == 0 || strcasecmp(dot, ".php") == 0)) {
+        *dot = '\0';
+    }
+    if (!raw[0]) return false;
+
+    /* URL-decode %XX and Title-Case words */
+    size_t j = 0;
+    bool word_start = true;
+    for (size_t i = 0; raw[i] && j + 1 < osz; i++) {
+        unsigned char c = (unsigned char)raw[i];
+        if (c == '%' && raw[i + 1] && raw[i + 2]) {
+            int h0 = hex_val(raw[i + 1]), h1 = hex_val(raw[i + 2]);
+            if (h0 >= 0 && h1 >= 0) {
+                c = (unsigned char)((h0 << 4) | h1);
+                i += 2;
+            }
+        }
+        if (c == '-' || c == '_' || c == '+') {
+            if (j > 0 && out[j - 1] != ' ') out[j++] = ' ';
+            word_start = true;
+        } else if (c >= 0x20) {
+            out[j++] = (word_start && c < 0x80) ? (char)toupper(c) : (char)c;
+            word_start = (c == ' ');
+        }
+    }
+    while (j > 0 && out[j - 1] == ' ') j--;
+    out[j] = '\0';
+    return j >= 2;
+}
+
+static bool lb_path_suffix_label(const char *path, int64_t pages, char *out, size_t osz) {
+    if (!path || !path[0] || !out || osz < 4) return false;
+    const char *bn = strrchr(path, '/');
+    bn = bn ? bn + 1 : path;
+    /* Strip leading 32-hex MD5 + '_' prefix used in MIT OCW static_resources */
+    size_t blen = strlen(bn);
+    if (blen > 34 && bn[32] == '_') {
+        bool all_hex = true;
+        for (size_t i = 0; i < 32; i++) {
+            if (hex_val(bn[i]) < 0) { all_hex = false; break; }
+        }
+        if (all_hex) bn += 33;
+    }
+    char stem[120];
+    snprintf(stem, sizeof(stem), "%.119s", bn);
+    char *dot = strrchr(stem, '.');
+    if (dot && dot > stem) *dot = '\0';
+    if (!stem[0]) return false;
+    if (pages > 0) snprintf(out, osz, "%s · %" PRId64 "p", stem, pages);
+    else snprintf(out, osz, "%s", stem);
+    return true;
+}
+
 static bool lb_catalog_ensure_db(const char *cat_path, const char *cache_db) {
     struct stat sb;
     if (!cat_path || !cat_path[0] || !cache_db || !cache_db[0]) return false;
     if (stat(cat_path, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size <= 2) return false;
 
     char sig[768];
-    snprintf(sig, sizeof(sig), "%s|%lld|%lld", cat_path, (long long)sb.st_mtime, (long long)sb.st_size);
+    snprintf(sig, sizeof(sig), "v2|%s|%lld|%lld", cat_path, (long long)sb.st_mtime, (long long)sb.st_size);
 
     /* Fast check: if cache_db already exists with matching signature, skip rebuild */
     sqlite3 *db = NULL;
@@ -919,7 +1045,8 @@ static bool lb_catalog_ensure_db(const char *cat_path, const char *cache_db) {
     static const char *schema =
         "PRAGMA journal_mode=OFF;"
         "PRAGMA synchronous=OFF;"
-        "PRAGMA temp_store=MEMORY;"
+        "PRAGMA cache_size=-1000;"
+        "PRAGMA temp_store=FILE;"
         "CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);"
         "CREATE TABLE items ("
         "  id         TEXT NOT NULL DEFAULT '',"
@@ -929,6 +1056,7 @@ static bool lb_catalog_ensure_db(const char *cat_path, const char *cache_db) {
         "  collection TEXT NOT NULL DEFAULT '',"
         "  category   TEXT NOT NULL DEFAULT '',"
         "  path       TEXT NOT NULL,"
+        "  src_url    TEXT NOT NULL DEFAULT '',"
         "  bytes      INTEGER NOT NULL DEFAULT 0,"
         "  pages      INTEGER NOT NULL DEFAULT 0,"
         "  duration   INTEGER NOT NULL DEFAULT 0"
@@ -951,8 +1079,8 @@ static bool lb_catalog_ensure_db(const char *cat_path, const char *cache_db) {
     sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL);
     sqlite3_stmt *ins = NULL;
     if (sqlite3_prepare_v2(db,
-            "INSERT INTO items(id,title,kind,publisher,collection,category,path,bytes,pages,duration) "
-            "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10);", -1, &ins, NULL) != SQLITE_OK) {
+            "INSERT INTO items(id,title,kind,publisher,collection,category,path,src_url,bytes,pages,duration) "
+            "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11);", -1, &ins, NULL) != SQLITE_OK) {
         fclose(f); free(iobuf); sqlite3_close(db); unlink(tmp_db);
         return false;
     }
@@ -1004,7 +1132,7 @@ static bool lb_catalog_ensure_db(const char *cat_path, const char *cache_db) {
                 if (depth == 0 && !overflow) {
                     obj[olen] = '\0';
                     char id[128] = "", title[256] = "", kind[32] = "";
-                    char pub[160] = "", col[160] = "", cat[128] = "", path[512] = "";
+                    char pub[160] = "", col[160] = "", cat[128] = "", path[512] = "", surl[512] = "";
                     (void)extract_json_string_field(obj, "id", id, sizeof(id));
                     (void)extract_json_string_field(obj, "title", title, sizeof(title));
                     (void)extract_json_string_field(obj, "kind", kind, sizeof(kind));
@@ -1012,11 +1140,18 @@ static bool lb_catalog_ensure_db(const char *cat_path, const char *cache_db) {
                     (void)extract_json_string_field(obj, "collection", col, sizeof(col));
                     (void)extract_json_string_field(obj, "category", cat, sizeof(cat));
                     (void)extract_json_string_field(obj, "path", path, sizeof(path));
+                    (void)extract_json_string_field(obj, "source_url", surl, sizeof(surl));
                     if (path[0] && strcasecmp(kind, "metadata") != 0 && strcasecmp(kind, "zim") != 0) {
                         if (!cat[0]) snprintf(cat, sizeof(cat), "%.127s", col[0] ? col : "general");
+                        /* Clean leading "| " titles (e.g. "| National Center for Home Food Preservation") */
+                        char *tp = title;
+                        while (*tp == ' ' || *tp == '|' || *tp == '-') tp++;
+                        if (tp != title) memmove(title, tp, strlen(tp) + 1);
                         if (!title[0]) {
-                            const char *bn = strrchr(path, '/');
-                            snprintf(title, sizeof(title), "%.255s", bn ? bn + 1 : path);
+                            if (!lb_url_slug_title(surl, title, sizeof(title))) {
+                                const char *bn = strrchr(path, '/');
+                                snprintf(title, sizeof(title), "%.255s", bn ? bn + 1 : path);
+                            }
                         }
                         if (!kind[0]) snprintf(kind, sizeof(kind), "doc");
                         int64_t bytes = extract_json_i64_field(obj, "bytes");
@@ -1030,9 +1165,10 @@ static bool lb_catalog_ensure_db(const char *cat_path, const char *cache_db) {
                         sqlite3_bind_text(ins, 5, col, -1, SQLITE_TRANSIENT);
                         sqlite3_bind_text(ins, 6, cat, -1, SQLITE_TRANSIENT);
                         sqlite3_bind_text(ins, 7, path, -1, SQLITE_TRANSIENT);
-                        sqlite3_bind_int64(ins, 8, bytes > 0 ? bytes : 0);
-                        sqlite3_bind_int64(ins, 9, pages > 0 ? pages : 0);
-                        sqlite3_bind_int64(ins, 10, dur > 0 ? dur : 0);
+                        sqlite3_bind_text(ins, 8, surl, -1, SQLITE_TRANSIENT);
+                        sqlite3_bind_int64(ins, 9, bytes > 0 ? bytes : 0);
+                        sqlite3_bind_int64(ins, 10, pages > 0 ? pages : 0);
+                        sqlite3_bind_int64(ins, 11, dur > 0 ? dur : 0);
                         (void)sqlite3_step(ins);
                     }
                 }
@@ -1044,6 +1180,38 @@ static bool lb_catalog_ensure_db(const char *cat_path, const char *cache_db) {
     sqlite3_finalize(ins);
     fclose(f);
     free(iobuf);
+
+    /* Disambiguate duplicate titles within the same category using source_url slug or filename */
+    sqlite3_stmt *dq = NULL, *du = NULL;
+    if (sqlite3_prepare_v2(db,
+            "SELECT i.rowid, i.title, i.path, i.src_url, i.pages FROM items i "
+            "JOIN (SELECT category, title FROM items GROUP BY category, title HAVING COUNT(*) > 1) d "
+            "ON i.category = d.category AND i.title = d.title;",
+            -1, &dq, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "UPDATE items SET title=?1 WHERE rowid=?2;", -1, &du, NULL) == SQLITE_OK) {
+        while (sqlite3_step(dq) == SQLITE_ROW) {
+            int64_t rid = sqlite3_column_int64(dq, 0);
+            const char *ot = (const char *)sqlite3_column_text(dq, 1);
+            const char *op = (const char *)sqlite3_column_text(dq, 2);
+            const char *ou = (const char *)sqlite3_column_text(dq, 3);
+            int64_t pgs    = sqlite3_column_int64(dq, 4);
+            if (!ot) continue;
+            char slug[180] = "", nt[320] = "";
+            if (ou && lb_url_slug_title(ou, slug, sizeof(slug)) && strcasecmp(slug, ot) != 0) {
+                snprintf(nt, sizeof(nt), "%.120s — %.180s", ot, slug);
+            } else if (op && lb_path_suffix_label(op, pgs, slug, sizeof(slug))) {
+                snprintf(nt, sizeof(nt), "%.180s (%.120s)", ot, slug);
+            }
+            if (nt[0]) {
+                sqlite3_reset(du);
+                sqlite3_bind_text(du, 1, nt, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int64(du, 2, rid);
+                (void)sqlite3_step(du);
+            }
+        }
+    }
+    if (dq) sqlite3_finalize(dq);
+    if (du) sqlite3_finalize(du);
 
     sqlite3_stmt *ms = NULL;
     if (sqlite3_prepare_v2(db, "REPLACE INTO meta(k,v) VALUES('sig',?1);", -1, &ms, NULL) == SQLITE_OK) {
