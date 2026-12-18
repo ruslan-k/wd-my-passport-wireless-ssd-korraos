@@ -56,8 +56,19 @@ apply_tz() {
 }
 
 sync_http() {
-    for url in "http://connectivitycheck.gstatic.com/generate_204" "http://1.1.1.1/"; do
-        hdr="$(curl -sI --max-time 5 "$url" 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="date:" {print $3, $4, $5, $6; exit}')"
+    now_ep="$(date -u +%s 2>/dev/null || echo 0)"
+    ca_arg=""
+    [ -r /etc/ssl/certs/ca-certificates.crt ] && ca_arg="--cacert /etc/ssl/certs/ca-certificates.crt"
+    # Prefer TLS-authenticated HTTPS Date headers whenever clock is already plausible;
+    # fall back to plain HTTP only on cold boot before initial RTC sync.
+    if [ "$now_ep" -ge 1704067200 ] && [ -f "$RUN_META" ]; then
+        urls="https://1.1.1.1/ https://connectivitycheck.gstatic.com/generate_204"
+    else
+        urls="https://1.1.1.1/ https://connectivitycheck.gstatic.com/generate_204 http://connectivitycheck.gstatic.com/generate_204 http://1.1.1.1/"
+    fi
+    for url in $urls; do
+        # shellcheck disable=SC2086
+        hdr="$(curl -sI --max-time 5 $ca_arg "$url" 2>/dev/null | tr -d '\r' | awk 'tolower($1)=="date:" {print $3, $4, $5, $6; exit}')"
         [ -n "$hdr" ] || continue
         iso="$(echo "$hdr" | awk '
             BEGIN {
@@ -72,7 +83,10 @@ sync_http() {
             }')"
         if [ -n "$iso" ]; then
             if date -u -s "$iso" >/dev/null 2>&1; then
-                save_meta "http"
+                case "$url" in
+                    https://*) save_meta "https" ;;
+                    *)         save_meta "http" ;;
+                esac
                 return 0
             fi
         fi
@@ -83,9 +97,18 @@ sync_http() {
 sync_once() {
     srv="${NTP_SERVER:-pool.ntp.org}"
     if [ -x /usr/sbin/korra-sntp ] && [ -n "$srv" ]; then
-        if /usr/sbin/korra-sntp sync "$srv" >/dev/null 2>&1; then
-            save_meta "ntp:${srv}"
-            return 0
+        now_ep="$(date -u +%s 2>/dev/null || echo 0)"
+        if [ -f "$RUN_META" ] && [ "$now_ep" -ge 1704067200 ]; then
+            # After initial boot sync, bound unauthenticated UDP NTP jumps to <= 1 hour
+            if /usr/sbin/korra-sntp sync "$srv" --max-step 3600 >/dev/null 2>&1; then
+                save_meta "ntp:${srv}"
+                return 0
+            fi
+        else
+            if /usr/sbin/korra-sntp sync "$srv" >/dev/null 2>&1; then
+                save_meta "ntp:${srv}"
+                return 0
+            fi
         fi
     fi
     sync_http

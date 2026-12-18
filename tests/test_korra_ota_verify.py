@@ -85,7 +85,19 @@ def main():
         assert rc != 0, "Expected failure on trailing manifest garbage"
         print("7. Trailing manifest garbage rejected: PASS")
 
-        print("ALL 7 KORRA-OTA-VERIFY ED25519 TESTS PASSED!")
+        # 8. Anti-rollback (--min-version): older version blocked, same & newer (incl. 1.10.0 > 1.9.9) allowed
+        rc = subprocess.call([BIN, "--pubkey", pk_hex, "--min-version", "1.2.0", img_p, man_p],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        assert rc != 0, "Expected downgrade 1.1.0 < 1.2.0 to be rejected"
+        out_eq = subprocess.check_output([BIN, "--pubkey", pk_hex, "--min-version", "1.1.0", img_p, man_p]).decode()
+        assert out_eq.startswith("OK version=1.1.0 ")
+        man_110 = os.path.join(tmpd, "v110.manifest")
+        subprocess.check_call(["python3", SIGN, img_p, "--version", "1.10.0", "--key", key_p, "-o", man_110])
+        out_gt = subprocess.check_output([BIN, "--pubkey", pk_hex, "--min-version", "1.9.9", img_p, man_110]).decode()
+        assert out_gt.startswith("OK version=1.10.0 ")
+        print("8. Anti-rollback (--min-version semver check): PASS")
+
+        print("ALL 8 KORRA-OTA-VERIFY ED25519 TESTS PASSED!")
     finally:
         shutil.rmtree(tmpd, ignore_errors=True)
 

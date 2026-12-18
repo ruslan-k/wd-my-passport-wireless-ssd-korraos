@@ -138,7 +138,7 @@ static int cmd_write_tzif(const char *posix_tz, const char *out_path) {
     return 0;
 }
 
-static int cmd_sync(const char *server, const char *port_str, bool dry_run) {
+static int cmd_sync(const char *server, const char *port_str, bool dry_run, uint64_t max_step) {
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
@@ -170,9 +170,19 @@ static int cmd_sync(const char *server, const char *port_str, bool dry_run) {
         }
 
         uint8_t rsp[64];
-        ssize_t n = recv(fd, rsp, sizeof(rsp), 0);
+        struct sockaddr_in from;
+        socklen_t from_len = sizeof(from);
+        ssize_t n = recvfrom(fd, rsp, sizeof(rsp), 0, (struct sockaddr *)&from, &from_len);
         close(fd);
-        if (n < 48) continue;
+        if (n < 48 || from_len < sizeof(struct sockaddr_in)) continue;
+
+        /* Reject off-path spoofed UDP packets not matching the queried server IP & port */
+        const struct sockaddr_in *want = (const struct sockaddr_in *)ai->ai_addr;
+        if (from.sin_family != AF_INET ||
+            from.sin_addr.s_addr != want->sin_addr.s_addr ||
+            from.sin_port != want->sin_port) {
+            continue;
+        }
 
         uint8_t mode = rsp[0] & 0x07;
         uint8_t stratum = rsp[1];
@@ -184,6 +194,21 @@ static int cmd_sync(const char *server, const char *port_str, bool dry_run) {
         uint64_t epoch = (uint64_t)ntp_sec - NTP_UNIX_OFFSET;
         if (epoch < MIN_VALID_EPOCH || epoch > MAX_VALID_EPOCH) continue;
         uint32_t usec = (uint32_t)(((uint64_t)ntp_frac * 1000000ULL) >> 32);
+
+        /* MITM clock-jump guard: when clock is already valid, bound step delta */
+        if (max_step > 0) {
+            struct timeval cur;
+            if (gettimeofday(&cur, NULL) == 0 && (uint64_t)cur.tv_sec >= MIN_VALID_EPOCH) {
+                uint64_t now_s = (uint64_t)cur.tv_sec;
+                uint64_t delta = (epoch > now_s) ? (epoch - now_s) : (now_s - epoch);
+                if (delta > max_step) {
+                    fprintf(stderr, "{\"ok\":false,\"error\":\"ntp_step_too_large\",\"delta\":%llu,\"max_step\":%llu}\n",
+                            (unsigned long long)delta, (unsigned long long)max_step);
+                    ret = 1;
+                    break;
+                }
+            }
+        }
 
         if (!dry_run) {
             struct timeval tv;
@@ -206,7 +231,7 @@ static int cmd_sync(const char *server, const char *port_str, bool dry_run) {
 
 int main(int argc, char **argv) {
     if (argc < 3) {
-        fprintf(stderr, "Usage:\n  %s sync <server> [--port PORT] [--dry-run]\n  %s write-tzif <posix_tz> <path>\n",
+        fprintf(stderr, "Usage:\n  %s sync <server> [--port PORT] [--max-step SEC] [--dry-run]\n  %s write-tzif <posix_tz> <path>\n",
                 argv[0], argv[0]);
         return 2;
     }
@@ -217,11 +242,13 @@ int main(int argc, char **argv) {
         const char *server = argv[2];
         const char *port = "123";
         bool dry_run = false;
+        uint64_t max_step = 0;
         for (int i = 3; i < argc; i++) {
             if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = argv[++i];
+            else if (strcmp(argv[i], "--max-step") == 0 && i + 1 < argc) max_step = strtoull(argv[++i], NULL, 10);
             else if (strcmp(argv[i], "--dry-run") == 0) dry_run = true;
         }
-        return cmd_sync(server, port, dry_run);
+        return cmd_sync(server, port, dry_run, max_step);
     }
     return 2;
 }

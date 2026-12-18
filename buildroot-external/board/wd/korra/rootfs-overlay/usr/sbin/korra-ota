@@ -6,10 +6,14 @@
 set -eu
 
 ALLOW_UNSIGNED=0
-if [ "${1:-}" = "--allow-unsigned" ]; then
-    ALLOW_UNSIGNED=1
-    shift
-fi
+ALLOW_DOWNGRADE=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --allow-unsigned)  ALLOW_UNSIGNED=1; shift ;;
+        --allow-downgrade) ALLOW_DOWNGRADE=1; shift ;;
+        *) break ;;
+    esac
+done
 
 IMG="${1:-}"
 ARG2="${2:-}"
@@ -19,7 +23,7 @@ VERIFIER="/usr/sbin/korra-ota-verify"
 STATIC_VERIFIER="/usr/sbin/korra-ota-verify-static"
 
 if [ -z "$IMG" ] || [ -z "$ARG2" ]; then
-    echo "Usage: $0 <rootfs.tar.gz> <signed.manifest>" >&2
+    echo "Usage: $0 [--allow-downgrade] <rootfs.tar.gz> <signed.manifest>" >&2
     echo "       $0 --allow-unsigned <rootfs.tar.gz> <expected_sha256>" >&2
     exit 2
 fi
@@ -32,20 +36,56 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
 fi
 TAR_LIST="/run/korra-ota-list.$$"
 TAR_VERB="/run/korra-ota-verb.$$"
-trap 'rm -f "$TAR_LIST" "$TAR_VERB"; rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
+STAGE_IMG="${OTA_DIR}/rootfs.tar.gz.tmp"
+STAGE_MAN="${OTA_DIR}/rootfs.tar.gz.manifest.tmp"
+STAGE_SHA="${OTA_DIR}/rootfs.tar.gz.sha256.tmp"
+STAGE_VER="${OTA_DIR}/korra-ota-verify.tmp"
+trap 'rm -f "$TAR_LIST" "$TAR_VERB" "$STAGE_IMG" "$STAGE_MAN" "$STAGE_SHA" "$STAGE_VER"; rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
+
+# 1. Verify free space on /config and copy inputs into root-only 0700 staging BEFORE verification
+#    to eliminate TOCTOU races if the source file lives on a shared volume (/mnt/data).
+mountpoint -q /config 2>/dev/null || { echo "ERROR: /config is not mounted" >&2; exit 1; }
+IMG_KB=$(( $(wc -c < "$IMG" | tr -d ' ') / 1024 ))
+FREE_KB="$(df -k /config | awk 'NR==2 {print $4}')"
+NEED_KB=$((IMG_KB + 20480))
+if [ "$FREE_KB" -lt "$NEED_KB" ]; then
+    echo "ERROR: insufficient space on /config (free=${FREE_KB} KiB, need=${NEED_KB} KiB)" >&2
+    exit 1
+fi
+
+umask 077
+mkdir -p "$OTA_DIR"
+chmod 0700 "$OTA_DIR"
+cp "$IMG" "$STAGE_IMG"
+chmod 0600 "$STAGE_IMG"
 
 MANIFEST=""
 WANT_SHA=""
 
 if [ "$ALLOW_UNSIGNED" = "0" ]; then
-    MANIFEST="$ARG2"
-    [ -f "$MANIFEST" ] || { echo "ERROR: signed manifest not found: $MANIFEST" >&2; exit 1; }
+    [ -f "$ARG2" ] || { echo "ERROR: signed manifest not found: $ARG2" >&2; exit 1; }
     [ -x "$VERIFIER" ] || { echo "ERROR: Ed25519 verifier missing: $VERIFIER" >&2; exit 1; }
-    # 1. Verify Ed25519 signature, board ID, exact file size, and SHA-256 BEFORE touching tar or flash
-    VOUT="$("$VERIFIER" "$IMG" "$MANIFEST")" || {
-        echo "ERROR: Ed25519 manifest verification failed" >&2
-        exit 1
-    }
+    cp "$ARG2" "$STAGE_MAN"
+    chmod 0600 "$STAGE_MAN"
+    MANIFEST="$STAGE_MAN"
+
+    CUR_VER=""
+    if [ "$ALLOW_DOWNGRADE" = "0" ] && [ -r /etc/korraos-release ]; then
+        CUR_VER="$(sed -n 's/^VERSION="\([^"]*\)"/\1/p' /etc/korraos-release | head -n 1)"
+    fi
+
+    # 2. Verify Ed25519 signature, board ID, anti-rollback version, exact size & SHA-256 on private copy
+    if [ -n "$CUR_VER" ]; then
+        VOUT="$("$VERIFIER" --min-version "$CUR_VER" "$STAGE_IMG" "$STAGE_MAN")" || {
+            echo "ERROR: Ed25519 manifest or anti-rollback verification failed" >&2
+            exit 1
+        }
+    else
+        VOUT="$("$VERIFIER" "$STAGE_IMG" "$STAGE_MAN")" || {
+            echo "ERROR: Ed25519 manifest verification failed" >&2
+            exit 1
+        }
+    fi
     WANT_SHA="$(printf '%s\n' "$VOUT" | sed -n 's/.*sha256=\([0-9a-f]\{64\}\).*/\1/p')"
     if [ -z "$WANT_SHA" ]; then
         echo "ERROR: failed to extract verified sha256 from verifier output" >&2
@@ -53,19 +93,19 @@ if [ "$ALLOW_UNSIGNED" = "0" ]; then
     fi
 else
     WANT_SHA="$ARG2"
-    GOT_SHA="$(sha256sum "$IMG" | awk '{print $1}')"
+    GOT_SHA="$(sha256sum "$STAGE_IMG" | awk '{print $1}')"
     if [ "$GOT_SHA" != "$WANT_SHA" ]; then
         echo "ERROR: SHA-256 mismatch (expected=${WANT_SHA}, got=${GOT_SHA})" >&2
         exit 1
     fi
 fi
 
-# 2. Verify tarball integrity, reject path traversal / absolute paths / device nodes / FIFOs, and require ./sbin/init
-if ! gzip -dc "$IMG" 2>/dev/null | tar -tvf - > "$TAR_VERB" 2>/dev/null; then
+# 3. Verify tarball integrity on private copy: reject traversal / absolute paths / device nodes / FIFOs, require ./sbin/init
+if ! gzip -dc "$STAGE_IMG" 2>/dev/null | tar -tvf - > "$TAR_VERB" 2>/dev/null; then
     echo "ERROR: corrupt or invalid gzip tarball" >&2
     exit 1
 fi
-if ! gzip -dc "$IMG" 2>/dev/null | tar -tf - > "$TAR_LIST" 2>/dev/null; then
+if ! gzip -dc "$STAGE_IMG" 2>/dev/null | tar -tf - > "$TAR_LIST" 2>/dev/null; then
     echo "ERROR: failed to list tarball paths" >&2
     exit 1
 fi
@@ -83,38 +123,21 @@ if ! grep -q '^\./sbin/init$' "$TAR_LIST"; then
 fi
 rm -f "$TAR_LIST" "$TAR_VERB"
 
-# 3. Verify free space on /config (need image size + 20 MiB headroom)
-mountpoint -q /config 2>/dev/null || { echo "ERROR: /config is not mounted" >&2; exit 1; }
-IMG_KB=$(( $(wc -c < "$IMG" | tr -d ' ') / 1024 ))
-FREE_KB="$(df -k /config | awk 'NR==2 {print $4}')"
-NEED_KB=$((IMG_KB + 20480))
-if [ "$FREE_KB" -lt "$NEED_KB" ]; then
-    echo "ERROR: insufficient space on /config (free=${FREE_KB} KiB, need=${NEED_KB} KiB)" >&2
-    exit 1
-fi
-
-# 4. Stage atomically (tmp -> mv) with strict permissions
-umask 077
-mkdir -p "$OTA_DIR"
-chmod 0700 "$OTA_DIR"
-cp "$IMG" "${OTA_DIR}/rootfs.tar.gz.tmp"
-chmod 0600 "${OTA_DIR}/rootfs.tar.gz.tmp"
-echo "${WANT_SHA}  ${OTA_DIR}/rootfs.tar.gz" > "${OTA_DIR}/rootfs.tar.gz.sha256.tmp"
-chmod 0600 "${OTA_DIR}/rootfs.tar.gz.sha256.tmp"
+# 4. Commit verified private copies atomically
+echo "${WANT_SHA}  ${OTA_DIR}/rootfs.tar.gz" > "$STAGE_SHA"
+chmod 0600 "$STAGE_SHA"
 if [ -n "$MANIFEST" ]; then
-    cp "$MANIFEST" "${OTA_DIR}/rootfs.tar.gz.manifest.tmp"
-    chmod 0600 "${OTA_DIR}/rootfs.tar.gz.manifest.tmp"
-    mv "${OTA_DIR}/rootfs.tar.gz.manifest.tmp" "${OTA_DIR}/rootfs.tar.gz.manifest"
+    mv "$STAGE_MAN" "${OTA_DIR}/rootfs.tar.gz.manifest"
     if [ -x "$STATIC_VERIFIER" ]; then
-        cp "$STATIC_VERIFIER" "${OTA_DIR}/korra-ota-verify.tmp"
-        chmod 0700 "${OTA_DIR}/korra-ota-verify.tmp"
-        mv "${OTA_DIR}/korra-ota-verify.tmp" "${OTA_DIR}/korra-ota-verify"
+        cp "$STATIC_VERIFIER" "$STAGE_VER"
+        chmod 0700 "$STAGE_VER"
+        mv "$STAGE_VER" "${OTA_DIR}/korra-ota-verify"
     fi
 else
     rm -f "${OTA_DIR}/rootfs.tar.gz.manifest"
 fi
-mv "${OTA_DIR}/rootfs.tar.gz.tmp" "${OTA_DIR}/rootfs.tar.gz"
-mv "${OTA_DIR}/rootfs.tar.gz.sha256.tmp" "${OTA_DIR}/rootfs.tar.gz.sha256"
+mv "$STAGE_IMG" "${OTA_DIR}/rootfs.tar.gz"
+mv "$STAGE_SHA" "${OTA_DIR}/rootfs.tar.gz.sha256"
 touch /config/korraos/ota-pending
 chmod 0600 /config/korraos/ota-pending
 sync

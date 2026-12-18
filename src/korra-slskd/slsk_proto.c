@@ -155,7 +155,7 @@ bool slsk_zlib_decompress(const uint8_t *in, size_t in_len, size_t max_out, uint
     memset(&zs, 0, sizeof(zs));
     if (inflateInit(&zs) != Z_OK) return false;
 
-    size_t cap = in_len * 4;
+    size_t cap = (in_len <= max_out / 4) ? (in_len * 4) : max_out;
     if (cap < 4096) cap = 4096;
     if (cap > max_out) cap = max_out;
     uint8_t *buf = malloc(cap);
@@ -165,11 +165,11 @@ bool slsk_zlib_decompress(const uint8_t *in, size_t in_len, size_t max_out, uint
     zs.avail_in = (uInt)in_len;
     size_t total = 0;
 
+    int rc = Z_OK;
     for (;;) {
         if (total >= cap) {
             if (cap >= max_out) { free(buf); inflateEnd(&zs); return false; }
-            size_t ncap = cap * 2;
-            if (ncap > max_out) ncap = max_out;
+            size_t ncap = (cap <= max_out / 2) ? (cap * 2) : max_out;
             uint8_t *nb = realloc(buf, ncap);
             if (!nb) { free(buf); inflateEnd(&zs); return false; }
             buf = nb;
@@ -177,7 +177,7 @@ bool slsk_zlib_decompress(const uint8_t *in, size_t in_len, size_t max_out, uint
         }
         zs.next_out = buf + total;
         zs.avail_out = (uInt)(cap - total);
-        int rc = inflate(&zs, Z_NO_FLUSH);
+        rc = inflate(&zs, Z_NO_FLUSH);
         total = zs.total_out;
         if (rc == Z_STREAM_END) break;
         if (rc != Z_OK && rc != Z_BUF_ERROR) {
@@ -188,6 +188,10 @@ bool slsk_zlib_decompress(const uint8_t *in, size_t in_len, size_t max_out, uint
         if (zs.avail_in == 0 && zs.avail_out > 0) break;
     }
     inflateEnd(&zs);
+    if (rc != Z_STREAM_END) {
+        free(buf);
+        return false;
+    }
     *out = buf;
     *out_len = total;
     return true;

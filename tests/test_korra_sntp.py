@@ -37,6 +37,29 @@ def test_sntp_mock():
     assert res["ok"] is True and res["epoch"] == target_epoch and res["stratum"] == 2
     print("1. SNTPv4 client query & stratum/timestamp parse: PASS")
 
+    # 1b. MITM clock-jump guard (--max-step) rejects huge skew when host clock is valid
+    srv2 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    srv2.bind(("127.0.0.1", 0))
+    port2 = srv2.getsockname()[1]
+    far_epoch = 1710000000  # 2024-03 (far from current clock)
+
+    def serve2():
+        data, addr = srv2.recvfrom(128)
+        rsp = bytearray(48)
+        rsp[0] = (0 << 6) | (4 << 3) | 4
+        rsp[1] = 2
+        struct.pack_into("!II", rsp, 40, far_epoch + NTP_UNIX_OFFSET, 0)
+        srv2.sendto(bytes(rsp), addr)
+
+    t2 = threading.Thread(target=serve2, daemon=True)
+    t2.start()
+    p2 = subprocess.run([BIN, "sync", "127.0.0.1", "--port", str(port2), "--max-step", "3600", "--dry-run"],
+                        capture_output=True, text=True)
+    t2.join(timeout=2)
+    srv2.close()
+    assert p2.returncode != 0 and "ntp_step_too_large" in p2.stderr, (p2.returncode, p2.stderr)
+    print("1b. SNTPv4 --max-step MITM clock-jump guard: PASS")
+
 
 def test_tzif2_writer():
     with tempfile.TemporaryDirectory() as td:

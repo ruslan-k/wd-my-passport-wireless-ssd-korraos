@@ -566,8 +566,40 @@ static bool load_pubkey(const char *arg, uint8_t pk[32]) {
     return ok;
 }
 
+static bool parse_semver(const char *s, unsigned long out[3]) {
+    if (!s || !*s) return false;
+    if (*s == 'v' || *s == 'V') s++;
+    out[0] = out[1] = out[2] = 0;
+    for (int i = 0; i < 3; i++) {
+        if (*s < '0' || *s > '9') return false;
+        char *ep = NULL;
+        errno = 0;
+        unsigned long v = strtoul(s, &ep, 10);
+        if (errno != 0 || ep == s) return false;
+        out[i] = v;
+        s = ep;
+        if (i < 2) {
+            if (*s == '.') s++;
+            else if (*s == '\0' || *s == '-' || *s == '+') break;
+            else return false;
+        }
+    }
+    return (*s == '\0' || *s == '-' || *s == '+');
+}
+
+static int compare_semver(const char *a, const char *b) {
+    unsigned long va[3], vb[3];
+    if (!parse_semver(a, va) || !parse_semver(b, vb)) return -2;
+    for (int i = 0; i < 3; i++) {
+        if (va[i] < vb[i]) return -1;
+        if (va[i] > vb[i]) return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *pk_arg = NULL;
+    const char *min_ver = NULL;
     const char *img_path = NULL;
     const char *man_path = NULL;
 
@@ -581,17 +613,19 @@ int main(int argc, char **argv) {
             return 1;
         } else if (strcmp(argv[i], "--pubkey") == 0 && i + 1 < argc) {
             pk_arg = argv[++i];
+        } else if (strcmp(argv[i], "--min-version") == 0 && i + 1 < argc) {
+            min_ver = argv[++i];
         } else if (!img_path) {
             img_path = argv[i];
         } else if (!man_path) {
             man_path = argv[i];
         } else {
-            fprintf(stderr, "Usage: %s [--self-test] [--pubkey <hex|file>] <rootfs.tar.gz> <manifest>\n", argv[0]);
+            fprintf(stderr, "Usage: %s [--self-test] [--pubkey <hex|file>] [--min-version <ver>] <rootfs.tar.gz> <manifest>\n", argv[0]);
             return 2;
         }
     }
     if (!img_path || !man_path) {
-        fprintf(stderr, "Usage: %s [--self-test] [--pubkey <hex|file>] <rootfs.tar.gz> <manifest>\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--self-test] [--pubkey <hex|file>] [--min-version <ver>] <rootfs.tar.gz> <manifest>\n", argv[0]);
         return 2;
     }
 
@@ -682,6 +716,13 @@ int main(int argc, char **argv) {
     if (!hdr_ok || !version[0] || !have_size || strcmp(board, KORRA_EXPECTED_BOARD) != 0) {
         fprintf(stderr, "ERROR: manifest header/board/metadata invalid (board=%s)\n", board);
         return 1;
+    }
+    if (min_ver && min_ver[0]) {
+        int cmp = compare_semver(version, min_ver);
+        if (cmp < 0) {
+            fprintf(stderr, "ERROR: OTA downgrade blocked (manifest=%s < current=%s)\n", version, min_ver);
+            return 1;
+        }
     }
     uint8_t want_sha[32];
     if (!hex_decode(sha_hex, want_sha, 32)) {

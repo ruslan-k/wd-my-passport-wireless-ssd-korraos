@@ -919,6 +919,19 @@ def main():
         assert (os.stat(os.path.join(shared_lib, "wr.txt")).st_mode & 0o060) == 0o060
         print("14g. Shared-library permission alignment (move/copy/upload/write vs private): PASS")
 
+        # 14h. DNS Rebinding defense: reject external FQDN Host headers, allow IPv4 / korraos.local
+        import socket as _sock
+        for bad_host in ("rebind.attacker.com", "192.168.50.53.nip.io:80"):
+            with _sock.create_connection(("127.0.0.1", 18899), timeout=5) as s:
+                s.sendall(f"GET /api/auth/status HTTP/1.1\r\nHost: {bad_host}\r\nConnection: close\r\n\r\n".encode())
+                resp = s.makefile("rb").read()
+                assert b"403 Forbidden" in resp and b"invalid_host" in resp, (bad_host, resp[:200])
+        with _sock.create_connection(("127.0.0.1", 18899), timeout=5) as s:
+            s.sendall(b"GET /api/auth/status HTTP/1.1\r\nHost: korraos.local\r\nConnection: close\r\n\r\n")
+            resp = s.makefile("rb").read()
+            assert b"200 OK" in resp, resp[:200]
+        print("14h. DNS Rebinding Host-header guard (rejects external FQDNs, allows IP/.local): PASS")
+
         # 15. Login brute-force rate limiting (5 fails -> 429)
         cj_bf = http.cookiejar.CookieJar()
         op_bf = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj_bf))

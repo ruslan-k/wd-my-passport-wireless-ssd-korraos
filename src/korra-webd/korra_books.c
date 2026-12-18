@@ -495,7 +495,8 @@ static uint8_t *zip_extract(const zip_ctx_t *z, const zip_ent_t *e, size_t max_b
     }
     if (e->method != 8) { free(cbuf); return NULL; }
 
-    size_t cap = e->uncomp_size > 0 ? (size_t)e->uncomp_size : (e->comp_size * 4);
+    size_t cap = (e->uncomp_size > 0) ? (size_t)e->uncomp_size
+                 : ((e->comp_size <= max_bytes / 4) ? ((size_t)e->comp_size * 4) : max_bytes);
     if (cap < 4096) cap = 4096;
     if (cap > max_bytes) cap = max_bytes;
     uint8_t *obuf = malloc(cap + 1);
@@ -517,10 +518,11 @@ static uint8_t *zip_extract(const zip_ctx_t *z, const zip_ent_t *e, size_t max_b
         got = (size_t)zs.total_out;
         if (rc == Z_STREAM_END) break;
         if (rc != Z_OK && rc != Z_BUF_ERROR) break;
-        if (got >= max_bytes || zs.avail_in == 0) break;
+        if (got >= max_bytes) { rc = Z_BUF_ERROR; break; }
+        if (zs.avail_in == 0 && zs.avail_out > 0) break;
         if (got == cap) {
             size_t ncap = (cap <= max_bytes / 2) ? cap * 2 : max_bytes;
-            if (ncap <= cap) break;
+            if (ncap <= cap) { rc = Z_BUF_ERROR; break; }
             uint8_t *nb = realloc(obuf, ncap + 1);
             if (!nb) { rc = Z_MEM_ERROR; break; }
             obuf = nb;
@@ -532,7 +534,8 @@ static uint8_t *zip_extract(const zip_ctx_t *z, const zip_ent_t *e, size_t max_b
     inflateEnd(&zs);
     free(cbuf);
 
-    if ((rc != Z_STREAM_END && rc != Z_OK && rc != Z_BUF_ERROR) || got == 0) {
+    /* Reject incomplete/corrupt streams and Zip Bombs exceeding max_bytes */
+    if (rc != Z_STREAM_END || got == 0) {
         free(obuf);
         return NULL;
     }

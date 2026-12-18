@@ -796,6 +796,92 @@ static bool is_authenticated(const char *hdrs) {
     return found;
 }
 
+/* DNS Rebinding defense: reject external public FQDNs in Host header.
+   Allows IPv4/IPv6 literals, single-label local hostnames (localhost, korraos),
+   mDNS/LAN suffixes (.local, .lan, .home.arpa), and exact system hostname. */
+static bool check_host_header(const char *hdrs, const char *proto) {
+    const char *host = strcasestr(hdrs, "\r\nHost:");
+    if (!host) {
+        return (proto && strncasecmp(proto, "HTTP/1.0", 8) == 0);
+    }
+    if (strcasestr(host + 7, "\r\nHost:") != NULL) return false;
+    host += 7;
+    while (*host == ' ' || *host == '\t') host++;
+    const char *heol = strstr(host, "\r\n");
+    size_t hlen = heol ? (size_t)(heol - host) : strlen(host);
+    while (hlen > 0 && (host[hlen - 1] == ' ' || host[hlen - 1] == '\t')) hlen--;
+    if (hlen == 0 || hlen >= 256) return false;
+
+    char hbuf[256];
+    memcpy(hbuf, host, hlen);
+    hbuf[hlen] = '\0';
+
+    /* Strip optional :port (handling [IPv6]:port) */
+    char addr[256];
+    if (hbuf[0] == '[') {
+        char *rb = strchr(hbuf + 1, ']');
+        if (!rb) return false;
+        size_t alen = (size_t)(rb - (hbuf + 1));
+        if (alen == 0 || alen >= sizeof(addr)) return false;
+        memcpy(addr, hbuf + 1, alen);
+        addr[alen] = '\0';
+        if (rb[1] == ':') {
+            for (const char *p = rb + 2; *p; p++) {
+                if (!isdigit((unsigned char)*p)) return false;
+            }
+        } else if (rb[1] != '\0') {
+            return false;
+        }
+        struct in6_addr v6;
+        return inet_pton(AF_INET6, addr, &v6) == 1;
+    }
+
+    char *colon = strchr(hbuf, ':');
+    if (colon) {
+        if (strchr(colon + 1, ':') != NULL) return false;
+        for (const char *p = colon + 1; *p; p++) {
+            if (!isdigit((unsigned char)*p)) return false;
+        }
+        *colon = '\0';
+    }
+    size_t alen = strlen(hbuf);
+    if (alen == 0) return false;
+
+    /* IPv4 literal */
+    struct in_addr v4;
+    if (inet_pton(AF_INET, hbuf, &v4) == 1) return true;
+
+    /* Validate RFC 1123 hostname characters */
+    for (size_t i = 0; i < alen; i++) {
+        unsigned char c = (unsigned char)hbuf[i];
+        if (!(isalnum(c) || c == '-' || c == '.')) return false;
+    }
+    if (hbuf[0] == '.' || hbuf[0] == '-' || hbuf[alen - 1] == '-') return false;
+    /* Strip optional trailing dot (FQDN root) */
+    if (hbuf[alen - 1] == '.') {
+        hbuf[--alen] = '\0';
+        if (alen == 0 || hbuf[alen - 1] == '.') return false;
+    }
+
+    /* Single-label local hostname (localhost, korraos, router shortname) */
+    if (strchr(hbuf, '.') == NULL) return true;
+
+    /* Local mDNS / LAN domains */
+    if ((alen > 6 && strcasecmp(hbuf + alen - 6, ".local") == 0) ||
+        (alen > 4 && strcasecmp(hbuf + alen - 4, ".lan") == 0) ||
+        (alen > 10 && strcasecmp(hbuf + alen - 10, ".home.arpa") == 0)) {
+        return true;
+    }
+
+    /* Exact match to device hostname */
+    char sys_hn[128] = "";
+    if (gethostname(sys_hn, sizeof(sys_hn) - 1) == 0 && sys_hn[0] &&
+        strcasecmp(hbuf, sys_hn) == 0) {
+        return true;
+    }
+    return false;
+}
+
 /* Defense-in-depth CSRF check: if browser sends Origin on POST, require exact Host match */
 static bool check_csrf_origin(const char *hdrs) {
     const char *orig = strcasestr(hdrs, "\r\nOrigin:");
@@ -12212,6 +12298,12 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     char method[16] = "", target[PATH_MAX] = "", proto[16] = "";
     if (sscanf(hdrs, "%15s %4095s %15s", method, target, proto) < 2) return;
     g_client_conn.accepts_gzip = header_contains_ci(hdrs, "Accept-Encoding", "gzip");
+
+    if (!check_host_header(hdrs, proto)) {
+        g_client_conn.keep_alive = false;
+        send_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_host\"}");
+        return;
+    }
 
     if (!g_client_conn.is_tls && g_tls_ready && g_force_https) {
         send_https_redirect(cfd, hdrs, target);
