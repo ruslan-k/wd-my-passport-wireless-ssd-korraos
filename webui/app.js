@@ -35,9 +35,10 @@
       sync_dev_id_lbl: 'Remote Device ID', sync_dev_name: 'Device Name',
       sync_dev_auto: 'Auto-accept folders shared by this device', btn_cancel: 'Cancel',
       nav_network: 'Network', nav_import: 'SD / USB Import', nav_slsk: 'Soulseek', nav_debrid: 'Debrid', nav_music: 'Music', nav_audiobooks: 'Audiobooks', nav_books: 'Books', nav_photos: 'Photos', nav_knowledge: 'Knowledge', nav_system: 'System',
-      ph_tab_timeline: 'Timeline', ph_tab_folders: 'Folders', ph_tab_map: 'Photo Map',
-      ph_rescan: 'Rescan', ph_del_rejected: 'Delete Rejected', ph_cfg_title: 'Photos Library Settings',
-      ph_cfg_roots: 'Photo Folders (comma-separated)', ph_cfg_xmp: 'Write Adobe .xmp sidecars on rating (Lightroom / Darktable)',
+      ph_tab_timeline: 'Timeline', ph_tab_folders: 'Folders',
+      ph_rescan: 'Rescan', ph_cfg_title: 'Photos Library Settings',
+      ph_cfg_roots: 'Photo Folders (comma-separated)', ph_filter_title: 'Search & Filter',
+      ph_search_lbl: 'Search (filename, folder, camera, lens)', ph_camera_lbl: 'Camera',
       ph_empty_title: 'No photos indexed yet', ph_empty_hint: 'Place JPEG, PNG, WebP, HEIC or camera RAW (.ARW, .NEF, .CR2, .CR3, .RAF, .DNG, .ORF, .RW2) files in /mnt/data/Photos or import from an SD card.',
       ph_load_more: 'Load more',
       kn_tab_wiki: 'Wiki (ZIM)', kn_tab_map: 'World Map', kn_tab_lastbook: 'Survival / Lastbook', kn_tab_packs: 'Packs & Downloads',
@@ -212,9 +213,10 @@
       sync_dev_id_lbl: 'ID удалённого устройства', sync_dev_name: 'Имя устройства',
       sync_dev_auto: 'Автоматически принимать папки от этого устройства', btn_cancel: 'Отмена',
       nav_network: 'Сеть', nav_import: 'Импорт SD / USB', nav_slsk: 'Soulseek', nav_debrid: 'Debrid', nav_music: 'Музыка', nav_audiobooks: 'Аудиокниги', nav_books: 'Книги', nav_photos: 'Фото', nav_knowledge: 'База знаний', nav_system: 'Система',
-      ph_tab_timeline: 'Лента', ph_tab_folders: 'Папки', ph_tab_map: 'Карта фото',
-      ph_rescan: 'Пересканировать', ph_del_rejected: 'Удалить отбракованные', ph_cfg_title: 'Настройки фототеки',
-      ph_cfg_roots: 'Папки с фото (через запятую)', ph_cfg_xmp: 'Сохранять Adobe .xmp sidecar при оценке (Lightroom / Darktable)',
+      ph_tab_timeline: 'Лента', ph_tab_folders: 'Папки',
+      ph_rescan: 'Пересканировать', ph_cfg_title: 'Настройки фототеки',
+      ph_cfg_roots: 'Папки с фото (через запятую)', ph_filter_title: 'Поиск и фильтр',
+      ph_search_lbl: 'Поиск (имя файла, папка, камера, объектив)', ph_camera_lbl: 'Камера',
       ph_empty_title: 'Фотографии ещё не проиндексированы', ph_empty_hint: 'Положите JPEG, PNG, WebP, HEIC или RAW (.ARW, .NEF, .CR2, .CR3, .RAF, .DNG, .ORF, .RW2) в /mnt/data/Photos или импортируйте с SD-карты.',
       ph_load_more: 'Загрузить ещё',
       kn_tab_wiki: 'Вики (ZIM)', kn_tab_map: 'Карта мира', kn_tab_lastbook: 'Выживание / Lastbook', kn_tab_packs: 'Паки и загрузки',
@@ -9882,18 +9884,53 @@
   let phItems = [];
   let phCursorTs = 0, phCursorId = 0, phHasMore = false, phLoading = false;
   let phFolder = '', phRawOnly = false, phAbort = null, phScanTimer = null;
-  let phLbIdx = -1, phZebraOn = false, phAutoXmp = true, phLastDay = '';
-  let phMap = null, phMapMarkers = [], phInited = false;
+  let phLbIdx = -1, phZebraOn = false, phLastDay = '';
+  let phInited = false;
+  let phRotMap = {};
+  try { phRotMap = JSON.parse(localStorage.getItem('korra_ph_rot') || '{}') || {}; } catch (_) { phRotMap = {}; }
+
+  function phGetRot(id) {
+    return ((Number(phRotMap[String(id)]) || 0) % 360 + 360) % 360;
+  }
+
+  function phSaveRot(id, deg) {
+    const norm = ((deg % 360) + 360) % 360;
+    if (norm === 0) delete phRotMap[String(id)];
+    else phRotMap[String(id)] = norm;
+    try { localStorage.setItem('korra_ph_rot', JSON.stringify(phRotMap)); } catch (_) {}
+    return norm;
+  }
+
+  function phApplyLbRotation(deg) {
+    const wrap = $('ph-lb-imgwrap');
+    const img = $('ph-lb-img');
+    const stage = $('ph-lb-stage');
+    if (!wrap || !img || !stage) return;
+    wrap.style.transform = deg ? `rotate(${deg}deg)` : '';
+    const sw = Math.max(200, stage.clientWidth - 24);
+    const sh = Math.max(200, stage.clientHeight - 24);
+    if (deg === 90 || deg === 270) {
+      img.style.maxWidth = `${sh}px`;
+      img.style.maxHeight = `${sw}px`;
+    } else {
+      img.style.maxWidth = `${sw}px`;
+      img.style.maxHeight = `${sh}px`;
+    }
+  }
+
+  function phRotateCurrent(delta) {
+    if (phLbIdx < 0 || phLbIdx >= phItems.length) return;
+    const it = phItems[phLbIdx];
+    const deg = phSaveRot(it.id, phGetRot(it.id) + delta);
+    phApplyLbRotation(deg);
+    const cardImg = $('ph-grid').querySelector(`.ph-card[data-pid="${it.id}"] img`);
+    if (cardImg) cardImg.style.transform = deg ? `rotate(${deg}deg)` : '';
+  }
 
   function phFmtShutter(us) {
     if (!us) return '';
     if (us >= 500000) return `${(us / 1e6).toFixed(us % 1e6 ? 1 : 0)}s`;
     return `1/${Math.max(1, Math.round(1e6 / us))}s`;
-  }
-
-  function phOrientCss(o) {
-    const map = { 2: 'scaleX(-1)', 3: 'rotate(180deg)', 4: 'scaleY(-1)', 5: 'rotate(90deg) scaleX(-1)', 6: 'rotate(90deg)', 7: 'rotate(-90deg) scaleX(-1)', 8: 'rotate(-90deg)' };
-    return map[o] || '';
   }
 
   function phDayStr(ts) {
@@ -9906,20 +9943,14 @@
     try {
       const d = await api('/api/photos/status');
       if (!d || !d.ok) return d;
-      phAutoXmp = !!d.auto_xmp;
-      if ($('ph-roots-in') && !$('ph-cfg-card').classList.contains('hidden') === false) {
+      if ($('ph-roots-in') && $('ph-cfg-card').classList.contains('hidden')) {
         $('ph-roots-in').value = d.roots || '';
-        $('ph-xmp-chk').checked = phAutoXmp;
       }
       const parts = [`${d.total} ${tr('photos', 'фото')}`];
       if (d.raw_count) parts.push(`${d.raw_count} RAW`);
       if (d.gps_count) parts.push(`${d.gps_count} GPS`);
       if (d.scanning) parts.push(tr('scanning…', 'сканирование…'));
       $('ph-stats').textContent = parts.join(' · ');
-      $('btn-ph-del-rej').classList.toggle('hidden', !(d.rejected_count > 0));
-      if (d.rejected_count > 0) {
-        $('btn-ph-del-rej').textContent = `${tr('Delete Rejected', 'Удалить отбракованные')} (${d.rejected_count})`;
-      }
       if (d.scanning && !phScanTimer) {
         phScanTimer = setTimeout(async () => {
           phScanTimer = null;
@@ -10019,14 +10050,15 @@
 
   function renderPhotoCard(item, idx) {
     const card = document.createElement('div');
-    card.className = 'ph-card' + (item.rating < 0 ? ' rejected' : '');
+    card.className = 'ph-card';
     card.dataset.pid = String(item.id);
     const img = document.createElement('img');
     img.loading = 'lazy';
     img.decoding = 'async';
     img.src = `/api/photos/thumb?id=${item.id}`;
     img.alt = item.name;
-    if (item.is_raw && item.orient > 1) img.style.transform = phOrientCss(item.orient);
+    const deg = phGetRot(item.id);
+    if (deg) img.style.transform = `rotate(${deg}deg)`;
     card.appendChild(img);
 
     if (item.is_raw) {
@@ -10040,12 +10072,6 @@
       g.className = 'ph-badge-tr';
       g.textContent = 'GPS';
       card.appendChild(g);
-    }
-    if (item.rating > 0 || item.rating < 0) {
-      const r = document.createElement('span');
-      r.className = 'ph-badge-bl';
-      r.textContent = item.rating < 0 ? '✕' : '★'.repeat(item.rating);
-      card.appendChild(r);
     }
     card.onclick = () => openPhotoLightbox(idx);
     return card;
@@ -10071,7 +10097,6 @@
       }
       if (phFolder) params.set('folder', phFolder);
       if (phRawOnly) params.set('raw_only', '1');
-      if ($('ph-rating').value) params.set('rating', $('ph-rating').value);
       if ($('ph-camera').value) params.set('camera', $('ph-camera').value);
       const q = $('ph-search').value.trim();
       if (q) params.set('q', q);
@@ -10185,9 +10210,6 @@
     $('ph-lb-idx').textContent = `${phLbIdx + 1} / ${phItems.length}`;
     $('ph-lb-dl').href = `/api/photos/original?id=${it.id}`;
     $('ph-lb-dl').textContent = it.is_raw ? `↓ RAW (${fmtBytes(it.size)})` : `↓ ${fmtBytes(it.size)}`;
-    $('ph-rate-bar').querySelectorAll('button').forEach((b) => {
-      b.classList.toggle('active', Number(b.dataset.rate) === it.rating);
-    });
     const kv = $('ph-exif-kv');
     kv.textContent = '';
     const rows = [
@@ -10218,11 +10240,13 @@
     phLbIdx = idx;
     const it = phItems[idx];
     $('ph-lb').classList.remove('hidden');
-    $('ph-lb-xmp-note').textContent = '';
     renderLightboxMeta(it);
     const img = $('ph-lb-img');
-    img.style.transform = (it.is_raw && it.orient > 1) ? phOrientCss(it.orient) : '';
-    img.onload = () => phDrawHistogramAndZebra(img);
+    phApplyLbRotation(phGetRot(it.id));
+    img.onload = () => {
+      phApplyLbRotation(phGetRot(it.id));
+      phDrawHistogramAndZebra(img);
+    };
     img.src = `/api/photos/preview?id=${it.id}`;
     /* Prefetch neighbor previews in background */
     [idx + 1, idx - 1].forEach((ni) => {
@@ -10233,100 +10257,11 @@
     });
   }
 
-  async function rateCurrentPhoto(rating) {
-    if (phLbIdx < 0 || phLbIdx >= phItems.length) return;
-    const it = phItems[phLbIdx];
-    try {
-      const r = await api('/api/photos/rate', {
-        method: 'POST',
-        body: JSON.stringify({ id: it.id, rating })
-      });
-      if (!r || !r.ok) return;
-      it.rating = rating;
-      renderLightboxMeta(it);
-      $('ph-lb-xmp-note').textContent = r.xmp ? tr('Saved + .xmp updated', 'Сохранено + .xmp обновлён') : tr('Saved', 'Сохранено');
-      const card = $('ph-grid').querySelector(`.ph-card[data-pid="${it.id}"]`);
-      if (card) {
-        card.classList.toggle('rejected', rating < 0);
-        let bl = card.querySelector('.ph-badge-bl');
-        if (rating === 0) { if (bl) bl.remove(); }
-        else {
-          if (!bl) { bl = document.createElement('span'); bl.className = 'ph-badge-bl'; card.appendChild(bl); }
-          bl.textContent = rating < 0 ? '✕' : '★'.repeat(rating);
-        }
-      }
-      refreshPhotosStatus();
-    } catch (_) {}
-  }
-
-  async function initPhotosMap() {
-    const notice = $('ph-map-notice');
-    const mapEl = $('ph-map');
-    notice.classList.add('hidden');
-    mapEl.classList.remove('hidden');
-    try {
-      const [mapsRes, geoRes] = await Promise.all([api('/api/knowledge/maps/list'), api('/api/photos/geo')]);
-      const pts = (geoRes && geoRes.points) || [];
-      const maps = (mapsRes && mapsRes.maps) || [];
-      if (!maps.length) {
-        mapEl.classList.add('hidden');
-        notice.classList.remove('hidden');
-        notice.textContent = tr('Install the offline World Planet Map in Knowledge → Packs to view photo locations offline.', 'Установите офлайн-карту мира в Базе знаний → Паки, чтобы просматривать геоточки фото.');
-        return;
-      }
-      if (!pts.length) {
-        mapEl.classList.add('hidden');
-        notice.classList.remove('hidden');
-        notice.textContent = tr('No geotagged photos (EXIF GPS) found yet.', 'Фотографии с GPS-координатами в EXIF пока не найдены.');
-        return;
-      }
-      await ensureMapLibre();
-      const dark = document.documentElement.dataset.theme !== 'light';
-      if (!phMap) {
-        phMap = new window.maplibregl.Map({
-          container: mapEl,
-          style: buildOfflineMapStyle(maps[0], dark),
-          center: [pts[0][2], pts[0][1]],
-          zoom: 5
-        });
-        phMap.addControl(new window.maplibregl.NavigationControl(), 'top-right');
-      } else {
-        phMap.resize();
-      }
-      phMapMarkers.forEach((m) => m.remove());
-      phMapMarkers = [];
-      const bounds = new window.maplibregl.LngLatBounds();
-      pts.slice(0, 500).forEach(([id, lat, lon, , isRaw, fname]) => {
-        const el = document.createElement('div');
-        el.style.cssText = `width:14px;height:14px;border-radius:50%;background:${isRaw ? '#f59e0b' : '#3b82f6'};border:2px solid #fff;cursor:pointer;box-shadow:0 1px 4px rgba(0,0,0,.5)`;
-        el.title = fname;
-        el.onclick = () => {
-          const idx = phItems.findIndex((x) => x.id === id);
-          if (idx >= 0) openPhotoLightbox(idx);
-          else {
-            phItems.unshift({ id, name: fname, fmt: isRaw ? 'raw' : 'jpg', is_raw: !!isRaw, size: 0, rating: 0, lat, lon, orient: 1 });
-            openPhotoLightbox(0);
-          }
-        };
-        const mk = new window.maplibregl.Marker({ element: el }).setLngLat([lon, lat]).addTo(phMap);
-        phMapMarkers.push(mk);
-        bounds.extend([lon, lat]);
-      });
-      if (pts.length > 1) phMap.fitBounds(bounds, { padding: 48, maxZoom: 12 });
-    } catch (e) {
-      mapEl.classList.add('hidden');
-      notice.classList.remove('hidden');
-      notice.textContent = String(e && e.message ? e.message : e);
-    }
-  }
-
   function switchPhotosSubtab(name) {
     phTab = name;
     document.querySelectorAll('#ph-subtabs .subtab').forEach((b) => b.classList.toggle('active', b.dataset.phTab === name));
     $('ph-view-timeline').classList.toggle('hidden', name !== 'timeline');
     $('ph-view-folders').classList.toggle('hidden', name !== 'folders');
-    $('ph-view-map').classList.toggle('hidden', name !== 'map');
-    if (name === 'map') initPhotosMap();
   }
 
   function initPhotosTab() {
@@ -10348,15 +10283,10 @@
       $('btn-ph-cfg-save').onclick = async () => {
         await api('/api/photos/config', {
           method: 'POST',
-          body: JSON.stringify({ roots: $('ph-roots-in').value.trim(), auto_xmp: $('ph-xmp-chk').checked ? 1 : 0 })
+          body: JSON.stringify({ roots: $('ph-roots-in').value.trim() })
         });
         $('ph-cfg-card').classList.add('hidden');
         refreshPhotosStatus();
-      };
-      $('btn-ph-del-rej').onclick = async () => {
-        if (!confirm(tr('Permanently delete all rejected photos (and their .xmp sidecars) from disk?', 'Безвозвратно удалить все отбракованные фото (и их .xmp) с диска?'))) return;
-        await api('/api/photos/delete', { method: 'POST', body: JSON.stringify({ delete_rejected: 1 }) });
-        refreshPhotosStatus(); loadPhotosBuckets(); loadPhotosList(true);
       };
       $('btn-ph-raw').onclick = () => {
         phRawOnly = !phRawOnly;
@@ -10371,7 +10301,6 @@
         loadPhotosList(true);
       };
       $('ph-camera').onchange = () => loadPhotosList(true);
-      $('ph-rating').onchange = () => loadPhotosList(true);
       let phSearchT = null;
       $('ph-search').oninput = () => {
         clearTimeout(phSearchT);
@@ -10385,20 +10314,22 @@
         io.observe($('ph-more-wrap'));
       }
 
-      /* Lightbox controls & keyboard culling */
+      /* Lightbox controls, rotation & keyboard shortcuts */
       $('ph-lb-close').onclick = () => $('ph-lb').classList.add('hidden');
       $('ph-lb-prev').onclick = () => openPhotoLightbox(phLbIdx - 1);
       $('ph-lb-next').onclick = () => openPhotoLightbox(phLbIdx + 1);
-      $('ph-lb-info').onclick = () => $('ph-lb-side').classList.toggle('hidden');
+      $('ph-lb-rotl').onclick = () => phRotateCurrent(-90);
+      $('ph-lb-rotr').onclick = () => phRotateCurrent(90);
+      $('ph-lb-info').onclick = () => {
+        $('ph-lb-side').classList.toggle('hidden');
+        if (phLbIdx >= 0 && phLbIdx < phItems.length) phApplyLbRotation(phGetRot(phItems[phLbIdx].id));
+      };
       $('ph-lb-zebra').onclick = () => {
         phZebraOn = !phZebraOn;
         $('ph-lb-zebra').classList.toggle('primary', phZebraOn);
         $('ph-lb-zebra').classList.toggle('ghost', !phZebraOn);
         phDrawHistogramAndZebra($('ph-lb-img'));
       };
-      $('ph-rate-bar').querySelectorAll('button').forEach((b) => {
-        b.onclick = () => rateCurrentPhoto(Number(b.dataset.rate));
-      });
       $('ph-lb-del').onclick = async () => {
         if (phLbIdx < 0 || phLbIdx >= phItems.length) return;
         const it = phItems[phLbIdx];
@@ -10413,6 +10344,11 @@
           refreshPhotosStatus(); loadPhotosBuckets();
         }
       };
+      window.addEventListener('resize', () => {
+        if (!$('ph-lb').classList.contains('hidden') && phLbIdx >= 0 && phLbIdx < phItems.length) {
+          phApplyLbRotation(phGetRot(phItems[phLbIdx].id));
+        }
+      });
       let sx = 0;
       $('ph-lb-stage').addEventListener('touchstart', (e) => { sx = e.touches[0].clientX; }, { passive: true });
       $('ph-lb-stage').addEventListener('touchend', (e) => {
@@ -10425,9 +10361,9 @@
         if (e.key === 'Escape') $('ph-lb').classList.add('hidden');
         else if (e.key === 'ArrowRight') openPhotoLightbox(phLbIdx + 1);
         else if (e.key === 'ArrowLeft') openPhotoLightbox(phLbIdx - 1);
-        else if (e.key >= '0' && e.key <= '5') rateCurrentPhoto(Number(e.key));
-        else if (e.key === 'x' || e.key === 'X') rateCurrentPhoto(-1);
-        else if (e.key === 'h' || e.key === 'H') $('ph-lb-side').classList.toggle('hidden');
+        else if (e.key === 'l' || e.key === 'L' || e.key === '[') phRotateCurrent(-90);
+        else if (e.key === 'r' || e.key === 'R' || e.key === ']') phRotateCurrent(90);
+        else if (e.key === 'h' || e.key === 'H') $('ph-lb-info').click();
         else if (e.key === 'z' || e.key === 'Z') $('ph-lb-zebra').click();
       });
     }

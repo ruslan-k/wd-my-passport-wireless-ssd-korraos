@@ -1680,47 +1680,45 @@
         <div id="ph-subtabs" class="subtabs" style="margin-bottom:0">
           <button type="button" class="subtab active" data-ph-tab="timeline" data-i18n="ph_tab_timeline">Timeline</button>
           <button type="button" class="subtab" data-ph-tab="folders" data-i18n="ph_tab_folders">Folders</button>
-          <button type="button" class="subtab" data-ph-tab="map" data-i18n="ph_tab_map">Photo Map</button>
         </div>
         <div class="actions" style="margin:0;gap:6px">
           <button id="btn-ph-rescan" type="button" class="btn sm" data-i18n="ph_rescan">Rescan</button>
-          <button id="btn-ph-del-rej" type="button" class="btn sm ghost hidden" data-i18n="ph_del_rejected">Delete Rejected</button>
           <button id="btn-ph-cfg" type="button" class="btn sm ghost" title="Photos settings">⚙</button>
         </div>
       </div>
 
       <div id="ph-cfg-card" class="card hidden" style="margin-bottom:12px">
-        <h3 data-i18n="ph_cfg_title">Photos Library Settings</h3>
-        <div class="form-row">
-          <label><span data-i18n="ph_cfg_roots">Photo Folders (comma-separated)</span>
+        <div class="card-h" data-i18n="ph_cfg_title">Photos Library Settings</div>
+        <div class="debrid-form-row" style="align-items:end;margin-top:8px">
+          <label class="field" style="flex:1;min-width:220px">
+            <span data-i18n="ph_cfg_roots">Photo Folders (comma-separated)</span>
             <input id="ph-roots-in" type="text" placeholder="/mnt/data/Photos,/mnt/data/Imports">
           </label>
-          <label class="chk" style="margin-top:8px">
-            <input id="ph-xmp-chk" type="checkbox" checked>
-            <span data-i18n="ph_cfg_xmp">Write Adobe .xmp sidecars on rating (Lightroom / Darktable)</span>
-          </label>
-        </div>
-        <div class="actions">
-          <button id="btn-ph-cfg-save" type="button" class="btn primary sm" data-i18n="btn_save">Save</button>
-          <button id="btn-ph-cfg-close" type="button" class="btn ghost sm" data-i18n="btn_cancel">Cancel</button>
+          <div class="actions" style="margin:0;gap:6px">
+            <button id="btn-ph-cfg-save" type="button" class="btn primary sm" data-i18n="btn_save">Save</button>
+            <button id="btn-ph-cfg-close" type="button" class="btn ghost sm" data-i18n="btn_cancel">Cancel</button>
+          </div>
         </div>
       </div>
 
-      <div class="card" style="padding:10px 12px;margin-bottom:12px">
-        <div class="ph-bar">
-          <input id="ph-search" type="search" placeholder="Search filename, folder, camera, lens..." style="flex:1;min-width:180px">
-          <select id="ph-camera" style="min-width:150px"><option value="">All cameras</option></select>
-          <select id="ph-rating" style="min-width:130px">
-            <option value="">All ratings</option>
-            <option value="starred">★ Starred</option>
-            <option value="3">★★★ 3+</option>
-            <option value="4">★★★★ 4+</option>
-            <option value="5">★★★★★ 5</option>
-            <option value="rejected">✕ Rejected</option>
-          </select>
-          <button id="btn-ph-raw" type="button" class="btn sm ghost" aria-pressed="false">RAW</button>
-          <span id="ph-folder-pill" class="ph-pill hidden"><span id="ph-folder-lbl"></span> <button id="btn-ph-folder-clr" type="button" aria-label="Clear">×</button></span>
-          <span id="ph-stats" class="muted" style="font-size:12px;margin-left:auto">—</span>
+      <div class="card" style="margin-bottom:12px">
+        <div class="ix-heading" style="margin:0 0 10px">
+          <div class="card-h" data-i18n="ph_filter_title">Search &amp; Filter</div>
+          <span id="ph-stats" class="muted" style="font-size:12px">—</span>
+        </div>
+        <div class="debrid-form-row" style="align-items:end">
+          <label class="field" style="flex:3;min-width:200px">
+            <span data-i18n="ph_search_lbl">Search (filename, folder, camera, lens)</span>
+            <input id="ph-search" type="search" autocomplete="off" spellcheck="false" placeholder="DSC0001, Fujifilm, 50mm...">
+          </label>
+          <label class="field" style="flex:1;min-width:160px">
+            <span data-i18n="ph_camera_lbl">Camera</span>
+            <select id="ph-camera"><option value="">All cameras</option></select>
+          </label>
+          <div class="actions" style="margin:0;gap:6px">
+            <button id="btn-ph-raw" type="button" class="btn sm ghost" aria-pressed="false" style="min-height:var(--control-h)">RAW</button>
+            <span id="ph-folder-pill" class="ph-pill hidden"><span id="ph-folder-lbl"></span> <button id="btn-ph-folder-clr" type="button" aria-label="Clear">×</button></span>
+          </div>
         </div>
         <div id="ph-months" class="ph-months hidden"></div>
       </div>
@@ -1738,11 +1736,6 @@
 
       <div id="ph-view-folders" class="hidden">
         <div id="ph-folders" class="ph-folders"></div>
-      </div>
-
-      <div id="ph-view-map" class="hidden">
-        <div id="ph-map-notice" class="card hidden" style="text-align:center;padding:24px"></div>
-        <div id="ph-map" class="ph-map"></div>
       </div>
     </section>
 
@@ -2069,6 +2062,8 @@
       <span id="ph-lb-idx" class="muted" style="font-size:12px"></span>
     </div>
     <div class="ph-lb-acts">
+      <button id="ph-lb-rotl" type="button" class="btn sm ghost" title="Rotate 90° left (L)">↺</button>
+      <button id="ph-lb-rotr" type="button" class="btn sm ghost" title="Rotate 90° right (R)">↻</button>
       <button id="ph-lb-zebra" type="button" class="btn sm ghost" title="Overexposure Zebra (Z)">Zebra</button>
       <button id="ph-lb-info" type="button" class="btn sm ghost" title="EXIF &amp; Histogram (H)">EXIF</button>
       <a id="ph-lb-dl" href="#" class="btn sm ghost" title="Download Original">↓ RAW / Orig</a>
@@ -2079,7 +2074,7 @@
   <div class="ph-lb-body">
     <div class="ph-lb-stage" id="ph-lb-stage">
       <button id="ph-lb-prev" type="button" class="ph-lb-nav left" aria-label="Previous">‹</button>
-      <div class="ph-lb-imgwrap">
+      <div class="ph-lb-imgwrap" id="ph-lb-imgwrap">
         <img id="ph-lb-img" alt="">
         <canvas id="ph-zebra-cv" class="ph-zebra-cv hidden"></canvas>
       </div>
@@ -2092,18 +2087,6 @@
       </div>
       <div id="ph-exif-kv" class="ph-exif-kv"></div>
     </aside>
-  </div>
-  <div class="ph-lb-foot">
-    <div class="ph-rate-bar" id="ph-rate-bar">
-      <button type="button" class="btn sm ghost" data-rate="-1" title="Reject (X)">✕ Reject</button>
-      <button type="button" class="btn sm ghost" data-rate="0" title="Clear rating (0)">0</button>
-      <button type="button" class="btn sm ghost" data-rate="1">★</button>
-      <button type="button" class="btn sm ghost" data-rate="2">★★</button>
-      <button type="button" class="btn sm ghost" data-rate="3">★★★</button>
-      <button type="button" class="btn sm ghost" data-rate="4">★★★★</button>
-      <button type="button" class="btn sm ghost" data-rate="5">★★★★★</button>
-    </div>
-    <span id="ph-lb-xmp-note" class="muted" style="font-size:12px"></span>
   </div>
 </div>
 <script src="/app.js"></script>
