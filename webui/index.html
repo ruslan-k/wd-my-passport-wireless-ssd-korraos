@@ -49,8 +49,30 @@
       <button data-tab="system" data-i18n="nav_system">System</button>
     </nav>
     <div class="sidebar-foot">
-      <button id="btn-lang" class="btn ghost sm">RU / EN</button>
-      <button id="btn-theme" class="btn ghost sm" data-i18n="theme_toggle">Theme</button>
+      <div id="sb-player" class="sb-player hidden">
+        <div id="sb-pl-open" class="sb-pl-top" title="Open player">
+          <div id="sb-pl-art" class="sb-pl-art">♪</div>
+          <div class="sb-pl-meta">
+            <div class="sb-pl-krow">
+              <span id="sb-pl-eq" class="sb-pl-eq" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span id="sb-pl-kind" class="sb-pl-kind">MUSIC</span>
+            </div>
+            <div id="sb-pl-title" class="sb-pl-title">—</div>
+            <div id="sb-pl-sub" class="sb-pl-sub">—</div>
+          </div>
+        </div>
+        <div id="sb-pl-prog" class="sb-pl-prog" title="Seek">
+          <div id="sb-pl-bar" class="sb-pl-bar"></div>
+        </div>
+        <div class="sb-pl-row">
+          <span id="sb-pl-time" class="sb-pl-time">0:00 / 0:00</span>
+          <div class="sb-pl-ctrls">
+            <button id="sb-pl-prev" type="button" class="btn ghost sm" title="Previous">⏮</button>
+            <button id="sb-pl-play" type="button" class="btn primary sm" title="Play / Pause">▶</button>
+            <button id="sb-pl-next" type="button" class="btn ghost sm" title="Next">⏭</button>
+          </div>
+        </div>
+      </div>
     </div>
   </aside>
 
@@ -1823,6 +1845,24 @@
               <button id="btn-reboot" class="btn" data-i18n="btn_reboot">Reboot</button>
               <button id="btn-poweroff" class="btn danger" data-i18n="btn_poweroff">Power Off</button>
             </div>
+          </div>
+          <div class="card">
+            <div class="card-h" data-i18n="sys_ui_title">Interface &amp; Language</div>
+            <p class="muted" data-i18n="sys_ui_hint">Choose Web UI language and color theme (saved per browser).</p>
+            <label class="field">
+              <span data-i18n="sys_lang_lbl">Language</span>
+              <select id="sys-lang">
+                <option value="en">English</option>
+                <option value="ru">Русский</option>
+              </select>
+            </label>
+            <label class="field">
+              <span data-i18n="sys_theme_lbl">Theme</span>
+              <select id="sys-theme">
+                <option value="dark" data-i18n="theme_dark">Dark</option>
+                <option value="light" data-i18n="theme_light">Light</option>
+              </select>
+            </label>
           </div>
         </div>
       </div>

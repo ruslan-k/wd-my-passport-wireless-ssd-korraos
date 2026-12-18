@@ -48,6 +48,10 @@
       fw_sta_http_lbl: 'Allow HTTP (80) on STA/LAN', fw_sta_https_lbl: 'Allow HTTPS (443) on STA/LAN',
       fw_sta_ssh_lbl: 'Allow SSH (22) on STA/LAN', fw_sta_smb_lbl: 'Allow SMB (445) on STA/LAN',
       ota_manifest: 'Signed Manifest (.manifest, Ed25519)',
+      sys_ui_title: 'Interface & Language',
+      sys_ui_hint: 'Choose Web UI language and color theme (saved per browser).',
+      sys_lang_lbl: 'Language', sys_theme_lbl: 'Theme',
+      theme_dark: 'Dark', theme_light: 'Light',
       kn_tab_wiki: 'Wiki (ZIM)', kn_tab_map: 'World Map', kn_tab_lastbook: 'Survival / Lastbook', kn_tab_packs: 'Packs & Downloads',
       kn_cfg_title: 'Offline Knowledge Directories', kn_cfg_kdir: 'Knowledge Directory (ZIM/ & Maps/)', kn_cfg_ldir: 'Lastbook Directory (LastbookData)',
       kn_random: 'Random', kn_map_none_title: 'No Offline World Map Installed',
@@ -233,6 +237,10 @@
       fw_sta_http_lbl: 'Разрешить HTTP (80) на STA/LAN', fw_sta_https_lbl: 'Разрешить HTTPS (443) на STA/LAN',
       fw_sta_ssh_lbl: 'Разрешить SSH (22) на STA/LAN', fw_sta_smb_lbl: 'Разрешить SMB (445) на STA/LAN',
       ota_manifest: 'Подписанный манифест (.manifest, Ed25519)',
+      sys_ui_title: 'Интерфейс и язык',
+      sys_ui_hint: 'Выбор языка и цветовой темы веб-интерфейса (сохраняется в браузере).',
+      sys_lang_lbl: 'Язык', sys_theme_lbl: 'Тема',
+      theme_dark: 'Тёмная', theme_light: 'Светлая',
       kn_tab_wiki: 'Вики (ZIM)', kn_tab_map: 'Карта мира', kn_tab_lastbook: 'Выживание / Lastbook', kn_tab_packs: 'Паки и загрузки',
       kn_cfg_title: 'Папки офлайн-базы знаний', kn_cfg_kdir: 'Папка базы знаний (ZIM/ и Maps/)', kn_cfg_ldir: 'Папка Lastbook (LastbookData)',
       kn_random: 'Случайная', kn_map_none_title: 'Офлайн-карта мира ещё не установлена',
@@ -464,6 +472,7 @@
     checkDefaultCredStatus();
     refreshOverview(true);
     refreshMemory();
+    sbPlayerRestore();
     if (timer) clearInterval(timer);
     timer = setInterval(() => refreshOverview(false), 5000);
   }
@@ -5335,6 +5344,8 @@
   let musicEditTarget = null;   // { type: 'track', track } | { type: 'folder', folder }
   let musicCfg = { dir_fmt: '{album_artist}/{year} - {album}', file_fmt: '{track:02d} - {title}' };
   let musicSeeking = false;
+  let musicPendingSeek = null;
+  let musicFolderHydrated = false;
   const mAudio = $('music-audio');
 
   const savedVol = parseInt(localStorage.getItem('korra_music_vol') || '85', 10);
@@ -5343,7 +5354,8 @@
 
   function fmtDur(sec) {
     if (!sec || !isFinite(sec) || sec < 0) return '0:00';
-    const s = Math.floor(sec), m = Math.floor(s / 60), rs = s % 60;
+    const s = Math.floor(sec), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), rs = s % 60;
+    if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(rs).padStart(2, '0')}`;
     return `${m}:${String(rs).padStart(2, '0')}`;
   }
   function fmtQual(t) {
@@ -5415,7 +5427,23 @@
     });
   }
 
-  function playMusicAt(index) {
+  async function hydrateMusicFolderQueue(track) {
+    if (!track || !track.folder_id || musicFolderHydrated) return;
+    musicFolderHydrated = true;
+    try {
+      const r = await api(`/api/music/tracks?folder=${encodeURIComponent(track.folder_id)}&limit=200`);
+      if (r && r.tracks && r.tracks.length && musicQueue[musicIdx] && musicQueue[musicIdx].id === track.id) {
+        const idx = r.tracks.findIndex((x) => x.id === track.id);
+        if (idx >= 0) {
+          musicQueue = r.tracks;
+          musicIdx = idx;
+          updateShuffleButtons();
+        }
+      }
+    } catch (_) {}
+  }
+
+  function playMusicAt(index, startPos) {
     if (!musicQueue.length) return;
     if (index < 0) index = musicQueue.length - 1;
     if (index >= musicQueue.length) {
@@ -5424,9 +5452,13 @@
     }
     musicIdx = index;
     const t = musicQueue[musicIdx];
+    musicPendingSeek = (typeof startPos === 'number' && isFinite(startPos) && startPos > 0) ? startPos : null;
     renderNowPlaying(t);
     mAudio.src = `/api/music/stream?id=${encodeURIComponent(t.id)}`;
     mAudio.play().catch(() => {});
+    if (musicQueue.length === 1 && t.folder_id) hydrateMusicFolderQueue(t);
+    sbPlayerActivate('music', true);
+    sbPlayerSave('music', true);
   }
 
   mAudio.addEventListener('play', () => {
@@ -5435,15 +5467,35 @@
     $('btn-music-play').textContent = '⏸';
     $('music-art').classList.add('playing');
     msActivate('music', true);
+    sbPlayerActivate('music', true);
+    sbPlayerSave('music', true);
   });
   mAudio.addEventListener('pause', () => {
     $('btn-music-play').textContent = '▶';
     $('music-art').classList.remove('playing');
     msOnPause('music');
+    sbPlayerRender();
+    sbPlayerSave('music', true);
   });
-  mAudio.addEventListener('loadedmetadata', () => { msSyncPos('music', true); });
-  mAudio.addEventListener('seeked', () => { msSyncPos('music', true); });
+  mAudio.addEventListener('loadedmetadata', () => {
+    const dur = isFinite(mAudio.duration) && mAudio.duration > 0 ? mAudio.duration : 0;
+    if (musicPendingSeek !== null) {
+      const target = dur > 1 ? Math.min(musicPendingSeek, dur - 0.5) : musicPendingSeek;
+      musicPendingSeek = null;
+      if (target > 0) {
+        try { mAudio.currentTime = target; } catch (_) {}
+      }
+    }
+    msSyncPos('music', true);
+    sbPlayerRender();
+  });
+  mAudio.addEventListener('seeked', () => {
+    msSyncPos('music', true);
+    sbPlayerRender();
+    sbPlayerSave('music', true);
+  });
   mAudio.addEventListener('timeupdate', () => {
+    if (musicPendingSeek !== null) return;
     const dur = isFinite(mAudio.duration) && mAudio.duration > 0 ? mAudio.duration : ((musicQueue[musicIdx] && musicQueue[musicIdx].duration) || 0);
     $('music-t-cur').textContent = fmtDur(mAudio.currentTime);
     $('music-t-dur').textContent = fmtDur(dur);
@@ -5451,6 +5503,8 @@
       $('music-seek').value = String(Math.min(1000, Math.round((mAudio.currentTime / dur) * 1000)));
     }
     msSyncPos('music', false);
+    sbPlayerRender();
+    if (!mAudio.paused) sbPlayerSave('music', false);
   });
   mAudio.addEventListener('ended', () => {
     if (musicRepeat === 'one') { mAudio.currentTime = 0; mAudio.play().catch(() => {}); }
@@ -5470,7 +5524,11 @@
     localStorage.setItem('korra_music_vol', String(v));
   };
   $('btn-music-play').onclick = () => {
-    if (!mAudio.src && musicQueue.length) { playMusicAt(0); return; }
+    if (!mAudio.src && musicQueue.length) {
+      const idx = musicIdx >= 0 ? musicIdx : 0;
+      playMusicAt(idx, musicPendingSeek || 0);
+      return;
+    }
     if (!mAudio.src) { startMusicShuffle('tracks'); return; }
     if (mAudio.paused) mAudio.play().catch(() => {});
     else mAudio.pause();
@@ -6244,41 +6302,48 @@
     };
   }
 
-  $('btn-theme').onclick = () => {
-    const cur = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
-    document.documentElement.dataset.theme = cur;
-    localStorage.setItem('korra_theme', cur);
-  };
-  const savedTheme = localStorage.getItem('korra_theme');
-  if (savedTheme) document.documentElement.dataset.theme = savedTheme;
+  const savedTheme = localStorage.getItem('korra_theme') || 'dark';
+  if (savedTheme === 'light') document.documentElement.dataset.theme = 'light';
+  if ($('sys-theme')) {
+    $('sys-theme').value = savedTheme === 'light' ? 'light' : 'dark';
+    $('sys-theme').onchange = () => {
+      const cur = $('sys-theme').value === 'light' ? 'light' : 'dark';
+      document.documentElement.dataset.theme = cur;
+      localStorage.setItem('korra_theme', cur);
+    };
+  }
 
-  $('btn-lang').onclick = () => {
-    lang = lang === 'en' ? 'ru' : 'en';
-    localStorage.setItem('korra_lang', lang);
-    applyI18n();
-    if (!$('app').classList.contains('hidden')) {
-      refreshOverview(true);
-      const activeTab = document.querySelector('.tab.active');
-      const id = activeTab ? activeTab.id : '';
-      if (id === 'tab-storage') { if (lastStorageVol) renderStorageVol(lastStorageVol); refreshStorage(); refreshFsck(); }
-      else if (id === 'tab-network') refreshNetwork();
-      else if (id === 'tab-import') refreshImport();
-      else if (id === 'tab-slsk') { refreshSlsk(); refreshSlskTransfers(); }
-      else if (id === 'tab-debrid') { refreshDebridStatus(false); refreshDebridTasks(); }
-      else if (id === 'tab-sync') refreshSyncStatus(false);
-      else if (id === 'tab-files') renderFilesTable();
-      else if (id === 'tab-system') {
-        if (lastOverviewHw) renderBatProtect(lastOverviewHw);
-        const activeSys = document.querySelector('#sys-subtabs .subtab.active');
-        const k = (activeSys && activeSys.dataset.sysTab) || 'general';
-        if (k === 'general') { refreshServices(); refreshTime(); }
-        else if (k === 'memory') refreshMemory();
-        else if (k === 'services') { refreshSsh(); refreshSmb(); refreshWebdav(); }
-        else if (k === 'security') { refreshTls(); refreshFirewall(); refreshAppPasswords(); }
-        else if (k === 'logs') refreshSystemLogs(false);
+  if ($('sys-lang')) {
+    $('sys-lang').value = lang;
+    $('sys-lang').onchange = () => {
+      lang = $('sys-lang').value === 'ru' ? 'ru' : 'en';
+      localStorage.setItem('korra_lang', lang);
+      applyI18n();
+      sbPlayerRender();
+      if (!$('app').classList.contains('hidden')) {
+        refreshOverview(true);
+        const activeTab = document.querySelector('.tab.active');
+        const id = activeTab ? activeTab.id : '';
+        if (id === 'tab-storage') { if (lastStorageVol) renderStorageVol(lastStorageVol); refreshStorage(); refreshFsck(); }
+        else if (id === 'tab-network') refreshNetwork();
+        else if (id === 'tab-import') refreshImport();
+        else if (id === 'tab-slsk') { refreshSlsk(); refreshSlskTransfers(); }
+        else if (id === 'tab-debrid') { refreshDebridStatus(false); refreshDebridTasks(); }
+        else if (id === 'tab-sync') refreshSyncStatus(false);
+        else if (id === 'tab-files') renderFilesTable();
+        else if (id === 'tab-system') {
+          if (lastOverviewHw) renderBatProtect(lastOverviewHw);
+          const activeSys = document.querySelector('#sys-subtabs .subtab.active');
+          const k = (activeSys && activeSys.dataset.sysTab) || 'general';
+          if (k === 'general') { refreshServices(); refreshTime(); }
+          else if (k === 'memory') refreshMemory();
+          else if (k === 'services') { refreshSsh(); refreshSmb(); refreshWebdav(); }
+          else if (k === 'security') { refreshTls(); refreshFirewall(); refreshAppPasswords(); }
+          else if (k === 'logs') refreshSystemLogs(false);
+        }
       }
-    }
-  };
+    };
+  }
 
   $('fm-hidden').onchange = () => {
     showHiddenFiles = $('fm-hidden').checked;
@@ -8178,6 +8243,8 @@
       msActivate('audiobooks', false);
     }
     saveAbState(true);
+    sbPlayerActivate('audiobooks', true);
+    sbPlayerSave('audiobooks', true);
     renderAbGrid();
   }
 
@@ -8592,6 +8659,7 @@
       if (dur > 0) $('ab-seek').value = String(Math.min(1000, Math.round(((abAudio.currentTime || target) / dur) * 1000)));
     }
     msSyncPos('audiobooks', true);
+    sbPlayerRender();
   });
   abAudio.addEventListener('play', () => {
     if (!mAudio.paused) mAudio.pause();
@@ -8599,12 +8667,16 @@
     $('btn-ab-play').textContent = '⏸';
     $('ab-art').classList.add('playing');
     msActivate('audiobooks', true);
+    sbPlayerActivate('audiobooks', true);
+    sbPlayerSave('audiobooks', true);
   });
   abAudio.addEventListener('pause', () => {
     $('btn-ab-play').textContent = '▶';
     $('ab-art').classList.remove('playing');
     if (abCurBook && abIdx >= 0) saveAbState(true);
     msOnPause('audiobooks');
+    sbPlayerRender();
+    sbPlayerSave('audiobooks', true);
   });
   abAudio.addEventListener('timeupdate', () => {
     if (abPendingSeek !== null) return;
@@ -8616,10 +8688,14 @@
     }
     if (!abAudio.paused && abCurBook && abIdx >= 0) saveAbState(false);
     msSyncPos('audiobooks', false);
+    sbPlayerRender();
+    if (!abAudio.paused) sbPlayerSave('audiobooks', false);
   });
   abAudio.addEventListener('seeked', () => {
     if (abPendingSeek === null && abCurBook && abIdx >= 0) saveAbState(true);
     msSyncPos('audiobooks', true);
+    sbPlayerRender();
+    sbPlayerSave('audiobooks', true);
   });
   abAudio.addEventListener('ratechange', () => {
     msSyncPos('audiobooks', true);
@@ -8949,11 +9025,264 @@
     clearTimeout(abSearchTimer);
     abSearchTimer = setTimeout(() => loadAudiobooks(), 200);
   };
+  /* ---- Persistent Sidebar Mini-Player (Music & Audiobooks) ---- */
+  let sbPlayerKind = '';
+  let sbSavedMedia = null;
+  let sbLastSaveTs = 0;
+  let sbArtSrcKey = '';
+
+  function sbPlayerActivate(kind, show) {
+    sbPlayerKind = kind;
+    if (show) sbPlayerRender();
+  }
+
+  function sbPlayerSave(kind, force) {
+    const now = Date.now();
+    if (!force && now - sbLastSaveTs < 3000) return;
+    sbLastSaveTs = now;
+    let payload = null;
+    if (kind === 'music' && musicIdx >= 0 && musicQueue[musicIdx]) {
+      const t = musicQueue[musicIdx];
+      const pos = musicPendingSeek !== null ? musicPendingSeek : (isFinite(mAudio.currentTime) ? mAudio.currentTime : 0);
+      const dur = isFinite(mAudio.duration) && mAudio.duration > 0 ? mAudio.duration : (t.duration || 0);
+      payload = {
+        kind: 'music',
+        updated: Math.floor(now / 1000),
+        pos: Math.round(pos * 100) / 100,
+        dur: Math.round(dur * 100) / 100,
+        track: {
+          id: t.id, title: t.title || '', artist: t.artist || '', album: t.album || '',
+          folder: t.folder || '', folder_id: t.folder_id || '', rel_path: t.rel_path || '',
+          fmt: t.fmt || '', sample_rate: t.sample_rate || 0, bitrate: t.bitrate || 0,
+          duration: t.duration || 0, has_cover: !!t.has_cover, cover_id: t.cover_id || '',
+          root_name: t.root_name || ''
+        }
+      };
+    } else if (kind === 'audiobooks' && abCurBook && abIdx >= 0 && abQueue[abIdx]) {
+      const t = abQueue[abIdx];
+      const pos = abPendingSeek !== null ? abPendingSeek : (isFinite(abAudio.currentTime) ? abAudio.currentTime : 0);
+      const dur = isFinite(abAudio.duration) && abAudio.duration > 0 ? abAudio.duration : ((abState.books[abCurBook] && abState.books[abCurBook].dur) || 0);
+      payload = {
+        kind: 'audiobooks',
+        updated: Math.floor(now / 1000),
+        book: abCurBook,
+        has_cover: !!(abCurBookObj && abCurBookObj.has_cover),
+        track_rel: t.rel || '',
+        track_name: t.name || '',
+        track_folder: t.folder || '',
+        idx: abIdx,
+        total: abQueue.length,
+        pos: Math.round(pos * 100) / 100,
+        dur: Math.round(dur * 100) / 100
+      };
+    }
+    if (!payload) return;
+    sbSavedMedia = payload;
+    try { localStorage.setItem('korra_last_media', JSON.stringify(payload)); } catch (_) {}
+  }
+
+  function sbPlayerGetView() {
+    const k = sbPlayerKind || (sbSavedMedia && sbSavedMedia.kind) || '';
+    if (k === 'music') {
+      const t = (musicIdx >= 0 && musicQueue[musicIdx]) || (sbSavedMedia && sbSavedMedia.kind === 'music' ? sbSavedMedia.track : null);
+      if (!t) return null;
+      const loaded = !!(mAudio.src && musicIdx >= 0 && musicQueue[musicIdx] && musicQueue[musicIdx].id === t.id);
+      const pos = loaded && musicPendingSeek === null ? (isFinite(mAudio.currentTime) ? mAudio.currentTime : 0)
+        : (musicPendingSeek !== null ? musicPendingSeek : ((sbSavedMedia && sbSavedMedia.pos) || 0));
+      const dur = loaded && isFinite(mAudio.duration) && mAudio.duration > 0 ? mAudio.duration
+        : (t.duration || (sbSavedMedia && sbSavedMedia.dur) || 0);
+      return {
+        kind: 'music',
+        playing: loaded && !mAudio.paused,
+        label: tr('Music', 'Музыка'),
+        title: t.title || (t.rel_path || '').split('/').pop() || 'Music',
+        sub: t.artist || t.album || t.folder || tr('Unknown Artist', 'Неизвестный'),
+        coverUrl: (t.has_cover && t.cover_id) ? `/api/music/cover?id=${encodeURIComponent(t.cover_id)}` : '',
+        pos, dur
+      };
+    }
+    if (k === 'audiobooks') {
+      const hasLive = !!(abCurBook && abIdx >= 0 && abQueue[abIdx]);
+      const book = hasLive ? abCurBook : (sbSavedMedia && sbSavedMedia.kind === 'audiobooks' ? sbSavedMedia.book : '');
+      if (!book) return null;
+      const t = hasLive ? abQueue[abIdx] : null;
+      const hasCov = hasLive ? !!(abCurBookObj && abCurBookObj.has_cover) : !!(sbSavedMedia && sbSavedMedia.has_cover);
+      const pos = hasLive && abPendingSeek === null ? (isFinite(abAudio.currentTime) ? abAudio.currentTime : 0)
+        : (abPendingSeek !== null ? abPendingSeek : ((sbSavedMedia && sbSavedMedia.pos) || 0));
+      const dur = hasLive && isFinite(abAudio.duration) && abAudio.duration > 0 ? abAudio.duration
+        : ((sbSavedMedia && sbSavedMedia.dur) || (abState.books && abState.books[book] && abState.books[book].dur) || 0);
+      const sub = t ? ([t.folder, t.name].filter(Boolean).join(' / ')) : ((sbSavedMedia && (sbSavedMedia.track_name || sbSavedMedia.track_rel)) || '');
+      return {
+        kind: 'audiobooks',
+        playing: hasLive && !abAudio.paused,
+        label: tr('Audiobooks', 'Аудиокниги'),
+        title: book,
+        sub: sub || '/mnt/data/Audiobooks',
+        coverUrl: hasCov ? `/api/audiobooks/cover?book=${encodeURIComponent(book)}` : '',
+        pos, dur
+      };
+    }
+    return null;
+  }
+
+  function sbPlayerRender() {
+    const box = $('sb-player');
+    if (!box) return;
+    const v = sbPlayerGetView();
+    if (!v) { box.classList.add('hidden'); return; }
+    box.classList.remove('hidden');
+    box.classList.toggle('playing', v.playing);
+    $('sb-pl-kind').textContent = v.label;
+    $('sb-pl-title').textContent = v.title;
+    $('sb-pl-title').title = v.title;
+    $('sb-pl-sub').textContent = v.sub;
+    $('sb-pl-sub').title = v.sub;
+    $('sb-pl-play').textContent = v.playing ? '⏸' : '▶';
+    $('sb-pl-time').textContent = `${fmtDur(v.pos)} / ${fmtDur(v.dur)}`;
+    const pct = v.dur > 0 ? Math.max(0, Math.min(100, (v.pos / v.dur) * 100)) : 0;
+    $('sb-pl-bar').style.width = `${pct.toFixed(1)}%`;
+
+    const artKey = `${v.kind}|${v.coverUrl}`;
+    if (artKey !== sbArtSrcKey) {
+      sbArtSrcKey = artKey;
+      const art = $('sb-pl-art');
+      art.textContent = '';
+      if (v.coverUrl) {
+        const img = document.createElement('img');
+        img.src = v.coverUrl;
+        img.alt = '';
+        img.onerror = () => { art.textContent = v.kind === 'audiobooks' ? '🎧' : '♪'; };
+        art.appendChild(img);
+      } else {
+        art.textContent = v.kind === 'audiobooks' ? '🎧' : '♪';
+      }
+    }
+  }
+
+  async function sbPlayerRestore() {
+    try {
+      const raw = localStorage.getItem('korra_last_media');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && (parsed.kind === 'music' || parsed.kind === 'audiobooks')) {
+          sbSavedMedia = parsed;
+          sbPlayerKind = parsed.kind;
+          if (parsed.kind === 'music' && parsed.track && parsed.track.id && !mAudio.src) {
+            musicQueue = [parsed.track];
+            musicIdx = 0;
+            musicFolderHydrated = false;
+            musicPendingSeek = parsed.pos > 0 ? parsed.pos : null;
+            renderNowPlaying(parsed.track);
+            $('music-t-cur').textContent = fmtDur(parsed.pos || 0);
+            $('music-t-dur').textContent = fmtDur(parsed.dur || parsed.track.duration || 0);
+            const d0 = parsed.dur || parsed.track.duration || 0;
+            if (d0 > 0) $('music-seek').value = String(Math.min(1000, Math.round(((parsed.pos || 0) / d0) * 1000)));
+          }
+          sbPlayerRender();
+          return;
+        }
+      }
+    } catch (_) {}
+
+    /* Fallback on fresh browser/device: check server-side last played audiobook */
+    try {
+      const stRes = await api('/api/audiobooks/state');
+      if (stRes && stRes.ok && stRes.last_book) {
+        const b = (stRes.books && stRes.books[stRes.last_book]) || {};
+        sbSavedMedia = {
+          kind: 'audiobooks',
+          updated: b.updated || 0,
+          book: stRes.last_book,
+          has_cover: true,
+          track_rel: b.track || '',
+          track_name: (b.track || '').split('/').pop() || '',
+          idx: b.idx || 0,
+          total: b.total || 0,
+          pos: b.pos || 0,
+          dur: b.dur || 0
+        };
+        sbPlayerKind = 'audiobooks';
+        sbPlayerRender();
+      }
+    } catch (_) {}
+  }
+
+  $('sb-pl-open').onclick = () => {
+    const k = sbPlayerKind || (sbSavedMedia && sbSavedMedia.kind) || 'music';
+    const btn = document.querySelector(`#nav [data-tab="${k === 'audiobooks' ? 'audiobooks' : 'music'}"]`);
+    if (btn) btn.click();
+  };
+  $('sb-pl-play').onclick = async () => {
+    const k = sbPlayerKind || (sbSavedMedia && sbSavedMedia.kind) || '';
+    if (k === 'music') {
+      if (!mAudio.src && musicQueue.length) {
+        playMusicAt(musicIdx >= 0 ? musicIdx : 0, musicPendingSeek || 0);
+      } else {
+        $('btn-music-play').click();
+      }
+    } else if (k === 'audiobooks') {
+      if (!abAudio.src && sbSavedMedia && sbSavedMedia.book) {
+        await selectAbBookAndPlay(sbSavedMedia.book, false, true);
+      } else {
+        $('btn-ab-play').click();
+      }
+    }
+  };
+  $('sb-pl-prev').onclick = async () => {
+    const k = sbPlayerKind || (sbSavedMedia && sbSavedMedia.kind) || '';
+    if (k === 'music') {
+      if (musicQueue.length === 1 && musicQueue[0].folder_id && !musicFolderHydrated) {
+        await hydrateMusicFolderQueue(musicQueue[0]);
+      }
+      $('btn-music-prev').click();
+    } else if (k === 'audiobooks') {
+      if (!abQueue.length && sbSavedMedia && sbSavedMedia.book) {
+        await selectAbBookAndPlay(sbSavedMedia.book, false, false);
+      }
+      $('btn-ab-prev').click();
+    }
+  };
+  $('sb-pl-next').onclick = async () => {
+    const k = sbPlayerKind || (sbSavedMedia && sbSavedMedia.kind) || '';
+    if (k === 'music') {
+      if (musicQueue.length === 1 && musicQueue[0].folder_id && !musicFolderHydrated) {
+        await hydrateMusicFolderQueue(musicQueue[0]);
+      }
+      $('btn-music-next').click();
+    } else if (k === 'audiobooks') {
+      if (!abQueue.length && sbSavedMedia && sbSavedMedia.book) {
+        await selectAbBookAndPlay(sbSavedMedia.book, false, false);
+      }
+      $('btn-ab-next').click();
+    }
+  };
+  $('sb-pl-prog').onclick = (ev) => {
+    const rect = $('sb-pl-prog').getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+    const k = sbPlayerKind || (sbSavedMedia && sbSavedMedia.kind) || '';
+    if (k === 'music' && isFinite(mAudio.duration) && mAudio.duration > 0) {
+      musicPendingSeek = null;
+      mAudio.currentTime = frac * mAudio.duration;
+      sbPlayerRender();
+      sbPlayerSave('music', true);
+    } else if (k === 'audiobooks' && isFinite(abAudio.duration) && abAudio.duration > 0) {
+      abPendingSeek = null;
+      abAudio.currentTime = frac * abAudio.duration;
+      saveAbState(true);
+      sbPlayerRender();
+      sbPlayerSave('audiobooks', true);
+    }
+  };
+
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden && abCurBook && abIdx >= 0) saveAbState(true, true);
+    if (document.hidden) {
+      if (abCurBook && abIdx >= 0) saveAbState(true, true);
+      if (sbPlayerKind) sbPlayerSave(sbPlayerKind, true);
+    }
   });
   window.addEventListener('pagehide', () => {
     if (abCurBook && abIdx >= 0) saveAbState(true, true);
+    if (sbPlayerKind) sbPlayerSave(sbPlayerKind, true);
   });
   updateAbRepeatUi();
   applyAbRateUi();
