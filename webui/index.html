@@ -1399,7 +1399,10 @@
         <div id="vault-unlocked-view" class="hidden">
           <div class="vault-layout">
             <aside class="card vault-groups-card">
-              <div class="card-h" data-i18n="vault_groups">Groups</div>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+                <div class="card-h" style="margin:0" data-i18n="vault_groups">Groups</div>
+                <button id="vault-add-group" type="button" class="btn ghost sm" style="padding:2px 8px;min-height:24px" title="Add group">+</button>
+              </div>
               <div id="vault-groups-list" class="vault-groups"></div>
             </aside>
             <div class="card" style="flex:1;min-width:0">
@@ -1479,6 +1482,24 @@
             <div class="actions" style="justify-content:flex-end">
               <button type="button" id="ve-mcancel" class="btn sm" data-i18n="btn_cancel">Cancel</button>
               <button type="submit" class="btn primary sm" data-i18n="btn_save">Save</button>
+            </div>
+          </div>
+        </form>
+      </div>
+
+      <!-- Add Group Modal -->
+      <div id="vault-group-modal" class="fm-modal hidden">
+        <form id="vault-group-form" class="fm-modal-box" style="width:min(420px,95vw)">
+          <div class="fm-modal-head">
+            <span class="fm-m-title" data-i18n="vault_add_grp">New Group</span>
+            <button type="button" id="vg-mclose" class="btn sm" style="margin-left:auto">✕</button>
+          </div>
+          <div style="padding:14px;display:flex;flex-direction:column;gap:10px">
+            <label class="field"><span data-i18n="vault_grp_parent">Parent Group</span><select id="vg-parent" class="fm-sel"></select></label>
+            <label class="field"><span data-i18n="vault_grp_name">Group Name</span><input id="vg-name" type="text" autocomplete="off" placeholder="Work, Finance, Servers..." required></label>
+            <div class="actions" style="justify-content:flex-end">
+              <button type="button" id="vg-mcancel" class="btn sm" data-i18n="btn_cancel">Cancel</button>
+              <button type="submit" class="btn primary sm" data-i18n="vault_create_grp">Create</button>
             </div>
           </div>
         </form>

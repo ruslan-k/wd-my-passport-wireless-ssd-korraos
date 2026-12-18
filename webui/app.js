@@ -48,6 +48,7 @@
       fw_sta_http_lbl: 'Allow HTTP (80) on STA/LAN', fw_sta_https_lbl: 'Allow HTTPS (443) on STA/LAN',
       fw_sta_ssh_lbl: 'Allow SSH (22) on STA/LAN', fw_sta_smb_lbl: 'Allow SMB (445) on STA/LAN',
       ota_manifest: 'Signed Manifest (.manifest, Ed25519)',
+      vault_add_grp: 'New Group', vault_grp_parent: 'Parent Group', vault_grp_name: 'Group Name', vault_create_grp: 'Create',
       sys_ui_title: 'Interface & Language',
       sys_ui_hint: 'Choose Web UI language and color theme (saved per browser).',
       sys_lang_lbl: 'Language', sys_theme_lbl: 'Theme',
@@ -237,6 +238,7 @@
       fw_sta_http_lbl: 'Разрешить HTTP (80) на STA/LAN', fw_sta_https_lbl: 'Разрешить HTTPS (443) на STA/LAN',
       fw_sta_ssh_lbl: 'Разрешить SSH (22) на STA/LAN', fw_sta_smb_lbl: 'Разрешить SMB (445) на STA/LAN',
       ota_manifest: 'Подписанный манифест (.manifest, Ed25519)',
+      vault_add_grp: 'Новая группа', vault_grp_parent: 'Родительская группа', vault_grp_name: 'Название группы', vault_create_grp: 'Создать',
       sys_ui_title: 'Интерфейс и язык',
       sys_ui_hint: 'Выбор языка и цветовой темы веб-интерфейса (сохраняется в браузере).',
       sys_lang_lbl: 'Язык', sys_theme_lbl: 'Тема',
@@ -7386,6 +7388,8 @@
     $('vault-keyfile').value = '';
     $('vault-locked-view').classList.remove('hidden');
     $('vault-unlocked-view').classList.add('hidden');
+    $('vault-entry-modal').classList.add('hidden');
+    $('vault-group-modal').classList.add('hidden');
     $('vault-btn-save').classList.add('hidden');
     $('vault-btn-lock').classList.add('hidden');
     $('vault-pill-timer').classList.add('hidden');
@@ -7504,24 +7508,100 @@
     ).join('');
   }
 
+  function vaultCollectGroupSubtree(rootUuid) {
+    const groups = (vaultState.data && vaultState.data.groups) || [];
+    const set = new Set([rootUuid]);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const g of groups) {
+        if (g.parentUuid && set.has(g.parentUuid) && !set.has(g.uuid)) {
+          set.add(g.uuid);
+          changed = true;
+        }
+      }
+    }
+    return set;
+  }
+
+  function deleteVaultGroup(g) {
+    if (!vaultState.open || !vaultState.data || !g || !g.parentUuid) return;
+    const toRemove = vaultCollectGroupSubtree(g.uuid);
+    const subCnt = toRemove.size - 1;
+    const entryCnt = (vaultState.data.entries || []).filter((e) => toRemove.has(e.groupUuid)).length;
+    let msg;
+    if (entryCnt === 0 && subCnt === 0) {
+      msg = tr(`Delete empty group "${g.name}"?`, `Удалить пустую группу «${g.name}»?`);
+    } else {
+      const parts = [];
+      if (entryCnt > 0) parts.push(`${entryCnt} ${tr('entries', 'записей')}`);
+      if (subCnt > 0) parts.push(`${subCnt} ${tr('subgroups', 'подгрупп')}`);
+      msg = tr(
+        `Delete group "${g.name}" along with ${parts.join(' and ')}?`,
+        `Удалить группу «${g.name}» вместе с ${parts.join(' и ')}?`
+      );
+    }
+    if (!confirm(msg)) return;
+    vaultState.data.groups = vaultState.data.groups.filter((x) => !toRemove.has(x.uuid));
+    vaultState.data.entries = vaultState.data.entries.filter((e) => !toRemove.has(e.groupUuid));
+    if (toRemove.has(vaultState.groupUuid)) vaultState.groupUuid = '__all__';
+    vaultState.dirty = true;
+    touchVaultActivity();
+    $('vault-msg').textContent = tr('Group deleted — click Save to write .kdbx.', 'Группа удалена — нажмите «Сохранить» для записи .kdbx.');
+    updateVaultHeader(); renderVaultGroups(); renderVaultEntries();
+  }
+
+  function openVaultGroupModal() {
+    if (!vaultState.open || !vaultState.data) return;
+    touchVaultActivity();
+    const sel = $('vg-parent');
+    sel.textContent = '';
+    const groups = vaultState.data.groups || [];
+    groups.forEach((g) => {
+      const opt = document.createElement('option');
+      opt.value = g.uuid;
+      opt.textContent = '  '.repeat(g.depth || 0) + g.name;
+      sel.appendChild(opt);
+    });
+    const defParent = (vaultState.groupUuid && vaultState.groupUuid !== '__all__' && groups.some((g) => g.uuid === vaultState.groupUuid))
+      ? vaultState.groupUuid
+      : (groups[0] ? groups[0].uuid : '');
+    sel.value = defParent;
+    $('vg-name').value = '';
+    $('vault-group-modal').classList.remove('hidden');
+    setTimeout(() => $('vg-name').focus(), 20);
+  }
+
   function renderVaultGroups() {
     const wrap = $('vault-groups-list');
     wrap.textContent = '';
     const ents = (vaultState.data && vaultState.data.entries) || [];
     const groups = (vaultState.data && vaultState.data.groups) || [];
-    const mkBtn = (uuid, label, cnt, depth) => {
+    const mkRow = (uuid, label, cnt, depth, groupObj) => {
+      const row = document.createElement('div');
+      row.className = 'vault-grp-row';
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'vault-grp-btn' + (vaultState.groupUuid === uuid ? ' active' : '');
       b.style.paddingLeft = (9 + depth * 12) + 'px';
       b.innerHTML = `<span>${escHtml(label)}</span><span class="muted">${cnt}</span>`;
       b.onclick = () => { vaultState.groupUuid = uuid; touchVaultActivity(); renderVaultGroups(); renderVaultEntries(); };
-      wrap.appendChild(b);
+      row.appendChild(b);
+      if (groupObj && groupObj.parentUuid) {
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'vault-grp-del';
+        del.textContent = '×';
+        del.title = tr('Delete group', 'Удалить группу');
+        del.onclick = (ev) => { ev.stopPropagation(); deleteVaultGroup(groupObj); };
+        row.appendChild(del);
+      }
+      wrap.appendChild(row);
     };
-    mkBtn('__all__', tr('All Entries', 'Все записи'), ents.length, 0);
+    mkRow('__all__', tr('All Entries', 'Все записи'), ents.length, 0, null);
     groups.forEach((g) => {
       const cnt = ents.filter((e) => e.groupUuid === g.uuid).length;
-      mkBtn(g.uuid, g.name, cnt, g.depth || 0);
+      mkRow(g.uuid, g.name, cnt, g.depth || 0, g);
     });
   }
 
@@ -7755,6 +7835,39 @@
     $('ve-notes').value = e ? e.notes : '';
     $('vault-entry-modal').classList.remove('hidden');
   }
+
+  $('vault-add-group').onclick = openVaultGroupModal;
+  $('vg-mclose').onclick = $('vg-mcancel').onclick = () => $('vault-group-modal').classList.add('hidden');
+  $('vault-group-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    if (!vaultState.open || !vaultState.data) return;
+    const name = $('vg-name').value.trim();
+    if (!name) return;
+    const groups = vaultState.data.groups || [];
+    const parentUuid = $('vg-parent').value || (groups[0] ? groups[0].uuid : null);
+    const parent = groups.find((g) => g.uuid === parentUuid) || groups[0];
+    if (!parent) return;
+    const K = await loadKdbx();
+    const newGrp = {
+      uuid: K.newUuid(),
+      name,
+      parentUuid: parent.uuid,
+      depth: (parent.depth || 0) + 1
+    };
+    /* Insert right after the last descendant of parent so tree order stays intact */
+    const subtree = vaultCollectGroupSubtree(parent.uuid);
+    let insertAt = groups.length;
+    for (let i = groups.length - 1; i >= 0; i--) {
+      if (subtree.has(groups[i].uuid)) { insertAt = i + 1; break; }
+    }
+    groups.splice(insertAt, 0, newGrp);
+    vaultState.groupUuid = newGrp.uuid;
+    vaultState.dirty = true;
+    touchVaultActivity();
+    $('vault-group-modal').classList.add('hidden');
+    $('vault-msg').textContent = tr('Group added — click Save to write .kdbx.', 'Группа добавлена — нажмите «Сохранить» для записи .kdbx.');
+    updateVaultHeader(); renderVaultGroups(); renderVaultEntries();
+  };
 
   $('vault-add-entry').onclick = () => openVaultEntryModal(null);
   $('ve-mclose').onclick = $('ve-mcancel').onclick = () => $('vault-entry-modal').classList.add('hidden');
