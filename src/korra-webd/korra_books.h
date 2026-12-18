@@ -78,6 +78,10 @@ bool korra_books_browse(const char *cache_dir, const char *dir, bool sort_recent
                         korra_book_folder_t **folders_out, size_t *folders_cnt,
                         korra_book_t **books_out, size_t *books_cnt);
 
+/* Collect all indexed books inside relative folder `dir` and all its subdirectories.
+   Caller must free(*out). */
+size_t korra_books_in_folder(const char *cache_dir, const char *dir, korra_book_t **out);
+
 /* Lookup single book by 16-hex id */
 bool korra_books_get_by_id(const char *cache_dir, const char *id, korra_book_t *out);
 

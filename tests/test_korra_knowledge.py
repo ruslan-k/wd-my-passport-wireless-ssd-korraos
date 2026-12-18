@@ -769,6 +769,41 @@ shutil.copyfile(src, p)
         Path(lb_dir, 'Lastbook-Bad.zip').unlink()
         print('  [PASS] Native ZIP64 (STORE + DEFLATE) Lastbook extraction & CRC error reporting (no unzip needed)')
 
+        # Catalog.json fallback (real Lastbook-All.zip format without topics/*.json) + /api/knowledge/lastbook/items + HTML sandbox
+        shutil.rmtree(os.path.join(lb_dir, 'LastbookData', 'library-data', 'topics'), ignore_errors=True)
+        cat_html = Path(lb_dir, 'LastbookData', 'library-data', 'pages', 'medical', 'triage.html')
+        cat_html.parent.mkdir(parents=True, exist_ok=True)
+        cat_html.write_text('<!doctype html><html><body><h1>Field Triage</h1></body></html>', encoding='utf-8')
+        cat_entries = [
+            {"id": "doc-1", "title": "Field Triage Guide", "kind": "html", "publisher": "WHO",
+             "collection": "Medical Field", "category": "medical", "path": "pages/medical/triage.html", "bytes": 62},
+            {"id": "doc-2", "title": "Solar Wiring Manual", "kind": "pdf", "publisher": "NREL",
+             "collection": "Power Systems", "category": "water-sanitation", "path": "docs/fire_notes.txt", "bytes": 4000, "pages": 12},
+            {"id": "meta-1", "title": "Meta Ignore", "kind": "metadata", "category": "medical", "path": "meta.json", "bytes": 10},
+        ]
+        Path(lb_dir, 'LastbookData', 'library-data', 'catalog.json').write_text(json.dumps(cat_entries), encoding='utf-8')
+
+        st, _, raw = req(port, 'GET', '/api/knowledge/lastbook/status', headers=auth)
+        assert st == 200
+        lbst = json.loads(raw)
+        assert lbst['ok'] and lbst['has_catalog'] is True and lbst['topic_count'] == 2 and lbst['catalog_items'] == 2, lbst
+
+        st, _, raw = req(port, 'GET', '/api/knowledge/lastbook/topics', headers=auth)
+        assert st == 200
+        ctops = json.loads(raw)['topics']
+        assert len(ctops) == 2 and all(t['source'] == 'catalog' for t in ctops), ctops
+        assert any(t['category'] == 'water-sanitation' and t['title'] == 'Water Sanitation' for t in ctops), ctops
+
+        st, _, raw = req(port, 'GET', '/api/knowledge/lastbook/items?category=medical&kind=html&q=Triage', headers=auth)
+        assert st == 200
+        citems = json.loads(raw)
+        assert citems['ok'] and citems['total'] == 1 and citems['items'][0]['title'] == 'Field Triage Guide', citems
+
+        st, rh, hraw = req(port, 'GET', '/api/knowledge/lastbook/file?path=pages/medical/triage.html', headers=auth)
+        assert st == 200 and 'text/html' in rh.get('content-type', '') and 'sandbox' in rh.get('content-security-policy', ''), (st, rh)
+        assert b'Field Triage' in hraw
+        print('  [PASS] Lastbook catalog.json SQLite index, /items pagination & sandboxed HTML view')
+
         # Delete ZIM cleanly
         st, _, raw = req(port, "POST", "/api/knowledge/delete", {"kind": "zim", "id": zid}, headers=auth)
         assert st == 200 and json.loads(raw)["ok"]

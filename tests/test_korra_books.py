@@ -700,7 +700,47 @@ def main():
             api(url, expected=404, creds=auth)
             print("13. RAR-magic CBR via unrar (cover, natural-sorted pages, page extraction): PASS")
 
-            print("ALL 13 KORRA-BOOKS / READER / FOLDERS / PROGRESS / OPDS / KOREADER TESTS PASSED!")
+            # 14. Folder actions: recursive mark-all read/unread, streaming ZIP download, folder delete + jail guard
+            st, _, body = req(port, "POST", "/api/books/folder/progress",
+                              {"dir": "SciFi", "finished": True}, headers={"Cookie": cookie})
+            assert st == 200, (st, body)
+            fp = json.loads(body)
+            assert fp["ok"] and fp["finished"] is True and fp["updated"] >= 3, fp
+            st, _, body = req(port, "GET", "/api/books/browse", headers={"Cookie": cookie})
+            sf = next(x for x in json.loads(body)["folders"] if x["path"] == "SciFi")
+            assert sf["all_finished"] is True and sf["progress_pct"] == 100 and sf["finished_count"] == sf["book_count"], sf
+
+            st, _, body = req(port, "POST", "/api/books/folder/progress",
+                              {"dir": "SciFi", "finished": False}, headers={"Cookie": cookie})
+            assert st == 200 and json.loads(body)["finished"] is False
+            st, _, body = req(port, "GET", "/api/books/browse", headers={"Cookie": cookie})
+            sf2 = next(x for x in json.loads(body)["folders"] if x["path"] == "SciFi")
+            assert sf2["all_finished"] is False and sf2["finished_count"] == 0, sf2
+
+            # Streaming ZIP download of SciFi folder + nested subfolders
+            st, zhdrs, zdata = req(port, "GET", "/api/books/folder/download?dir=SciFi", headers={"Cookie": cookie})
+            assert st == 200 and zhdrs.get("content-type") == "application/zip", (st, zhdrs)
+            assert int(zhdrs.get("content-length", "0")) == len(zdata), (zhdrs, len(zdata))
+            with zipfile.ZipFile(io.BytesIO(zdata), "r") as zf:
+                assert zf.testzip() is None, "Streaming ZIP CRC verification failed"
+                names = zf.namelist()
+                assert any(n.startswith("SciFi/") and n.endswith(".epub") for n in names), names
+                assert len(names) >= 3, names
+
+            # Traversal & empty dir guards
+            assert req(port, "POST", "/api/books/folder/delete", {"dir": "../cfg"}, headers={"Cookie": cookie})[0] == 400
+            assert req(port, "POST", "/api/books/folder/delete", {"dir": ""}, headers={"Cookie": cookie})[0] == 400
+            assert req(port, "GET", "/api/books/folder/download?dir=../cfg", headers={"Cookie": cookie})[0] == 400
+
+            # Delete entire SoloFolder from disk
+            st, _, body = req(port, "POST", "/api/books/folder/delete", {"dir": "SoloFolder"}, headers={"Cookie": cookie})
+            assert st == 200, (st, body)
+            fd_res = json.loads(body)
+            assert fd_res["ok"] and fd_res["deleted"] >= 1, fd_res
+            assert not os.path.exists(os.path.join(books_dir, "SoloFolder"))
+            print("14. Folder actions (recursive mark-all read/unread, streaming ZIP download, folder delete): PASS")
+
+            print("ALL 14 KORRA-BOOKS / READER / FOLDERS / PROGRESS / OPDS / KOREADER TESTS PASSED!")
         finally:
             proc.terminate()
             proc.wait(timeout=5)

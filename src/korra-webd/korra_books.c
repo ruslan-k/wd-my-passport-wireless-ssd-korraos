@@ -2398,6 +2398,50 @@ bool korra_books_browse(const char *cache_dir, const char *dir, bool sort_recent
     return true;
 }
 
+size_t korra_books_in_folder(const char *cache_dir, const char *dir, korra_book_t **out) {
+    *out = NULL;
+    if (!dir || !dir[0]) return 0;
+
+    const char *p = dir;
+    while (*p == '/') p++;
+    size_t l = strlen(p);
+    while (l > 0 && p[l - 1] == '/') l--;
+    if (l == 0 || l >= 510) return 0;
+
+    char prefix[516];
+    for (size_t i = 0; i < l; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c < 0x20 || c == 0x7f || c == '\\') return 0;
+        prefix[i] = (char)c;
+    }
+    prefix[l] = '/';
+    prefix[l + 1] = '\0';
+    if (strstr(prefix, "..") != NULL) return 0;
+    size_t plen = l + 1;
+
+    loaded_idx_t li;
+    if (!load_index(cache_dir, &li)) return 0;
+
+    korra_book_t *arr = NULL;
+    size_t cnt = 0, cap = 0;
+    for (uint32_t i = 0; i < li.hdr.count; i++) {
+        const idx_rec_t *r = &li.recs[i];
+        const char *rp = sp_str(&li, r->rel_off);
+        if (strncmp(rp, prefix, plen) != 0) continue;
+        if (cnt >= cap) {
+            size_t nc = cap ? cap * 2 : 32;
+            korra_book_t *na = realloc(arr, nc * sizeof(*na));
+            if (!na) break;
+            arr = na;
+            cap = nc;
+        }
+        rec_to_book(&li, r, &arr[cnt++]);
+    }
+    free_index(&li);
+    *out = arr;
+    return cnt;
+}
+
 /* ---- Built-in Multi-Format Book Reader Extractors ---- */
 
 typedef struct {

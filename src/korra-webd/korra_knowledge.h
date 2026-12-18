@@ -99,6 +99,19 @@ void korra_lastbook_get_status(const char *lastbook_dir, korra_lb_status_t *st);
    Caller frees *json_out. */
 bool korra_lastbook_read_topics_json(const char *lastbook_dir, char **json_out, size_t *len_out);
 
+/* Build/query cached SQLite index of LastbookData library-data/catalog.json for category browsing.
+   Caller frees *json_out. */
+bool korra_lastbook_catalog_topics_json(const char *lastbook_dir, const char *cache_db,
+                                        char **json_out, size_t *len_out,
+                                        uint32_t *cat_cnt_out, uint32_t *item_cnt_out);
+
+/* Paginated document listing inside a Lastbook catalog category (optional kind & substring query).
+   Caller frees *json_out. */
+bool korra_lastbook_catalog_items_json(const char *lastbook_dir, const char *cache_db,
+                                       const char *category, const char *kind, const char *query,
+                                       size_t offset, size_t limit,
+                                       char **json_out, size_t *len_out);
+
 /* Full-text SQLite FTS5 search on LastbookData search.sqlite.
    Uses native libsqlite3 when KORRA_SQLITE is defined, else safe sqlite3 CLI fallback. */
 size_t korra_lastbook_search(const char *lastbook_dir, const char *query,

@@ -2935,8 +2935,59 @@
     info.className = 'book-info';
     const tEl = document.createElement('div'); tEl.className = 'book-title'; tEl.textContent = f.name; tEl.title = f.name;
     const sub = document.createElement('div'); sub.className = 'book-author';
-    sub.textContent = `${fmtBookCount(f.book_count)} · ${fmtBytes(f.total_bytes || 0)}`;
-    info.append(tEl, sub);
+    sub.textContent = fmtBookCount(f.book_count);
+
+    const foot = document.createElement('div');
+    foot.className = 'book-foot';
+    const szEl = document.createElement('span'); szEl.className = 'book-sz'; szEl.textContent = fmtBytes(f.total_bytes || 0);
+    const acts = document.createElement('div'); acts.className = 'actions';
+
+    const markBtn = document.createElement('button');
+    markBtn.type = 'button';
+    markBtn.className = 'btn sm ' + (f.all_finished ? 'primary' : 'ghost');
+    markBtn.textContent = '✓';
+    markBtn.title = f.all_finished
+      ? tr('Mark all as unread', 'Снять отметку со всех книг в папке')
+      : tr('Mark all as read', 'Пометить все книги в папке как прочитанные');
+    markBtn.onclick = async (ev) => {
+      ev.stopPropagation();
+      await api('/api/books/folder/progress', {
+        method: 'POST',
+        body: JSON.stringify({ dir: f.path, finished: !f.all_finished })
+      });
+      loadBooks(booksOffset);
+    };
+
+    const dl = document.createElement('a');
+    dl.className = 'btn primary sm';
+    dl.href = `/api/books/folder/download?dir=${encodeURIComponent(f.path)}`;
+    dl.textContent = '↓';
+    dl.title = tr('Download folder (ZIP)', 'Скачать папку целиком (ZIP)');
+    dl.onclick = (ev) => ev.stopPropagation();
+
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'btn ghost sm';
+    del.textContent = '×';
+    del.title = tr('Delete folder', 'Удалить папку');
+    del.onclick = async (ev) => {
+      ev.stopPropagation();
+      const msg = tr(
+        `Are you sure you want to permanently delete folder "${f.name}" (${fmtBookCount(f.book_count)}, ${fmtBytes(f.total_bytes || 0)}) from disk?`,
+        `Вы точно хотите безвозвратно удалить папку "${f.name}" (${fmtBookCount(f.book_count)}, ${fmtBytes(f.total_bytes || 0)}) с диска?`
+      );
+      if (!confirm(msg)) return;
+      const r = await api('/api/books/folder/delete', { method: 'POST', body: JSON.stringify({ dir: f.path }) });
+      if (!r || !r.ok) {
+        alert(tr('Failed to delete folder: ', 'Не удалось удалить папку: ') + ((r && r.error) || 'error'));
+        return;
+      }
+      setTimeout(() => { refreshBooksStatus(); loadBooks(0); }, 500);
+    };
+
+    acts.append(markBtn, dl, del);
+    foot.append(szEl, acts);
+    info.append(tEl, sub, foot);
 
     const pLeft = f.all_finished
       ? tr('Finished ✓', 'Прочитано ✓')
@@ -9535,25 +9586,172 @@
       return;
     }
 
+    const itemSuffix = st.catalog_items ? ` · ${st.catalog_items.toLocaleString()} ${tr('items', 'матер.')}` : '';
     badge.textContent = st.has_search_db
-      ? tr(`FTS5 Ready · ${st.topic_count || 0} topics`, `FTS5 готов · ${st.topic_count || 0} тем`)
-      : tr('Installed', 'Установлен');
+      ? `${tr('FTS5 Ready', 'FTS5 готов')} · ${st.topic_count || 0} ${tr('topics', 'тем')}${itemSuffix}`
+      : `${tr('Installed', 'Установлен')} · ${st.topic_count || 0} ${tr('topics', 'тем')}${itemSuffix}`;
     badge.className = 'pill kn-badge-ok';
 
     const td = await api('/api/knowledge/lastbook/topics');
     const topics = (td && td.ok && Array.isArray(td.topics)) ? td.topics : [];
+
+    async function openLastbookCatalogCategory(tp) {
+      let curKind = '';
+      let curQ = '';
+      let curOffset = 0;
+      let curTotal = 0;
+      const pageLim = 50;
+
+      det.textContent = '';
+      const h = document.createElement('div');
+      h.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap';
+      const hLeft = document.createElement('div');
+      hLeft.style.cssText = 'display:flex;align-items:center;gap:8px;flex-wrap:wrap';
+      const ht = document.createElement('strong');
+      ht.textContent = tp.title || tp.category;
+      const hCnt = document.createElement('span');
+      hCnt.className = 'pill mono';
+      hCnt.textContent = `${tp.count || 0}`;
+      hLeft.append(ht, hCnt);
+      const hc = document.createElement('button');
+      hc.type = 'button'; hc.className = 'btn ghost sm'; hc.textContent = '✕';
+      hc.onclick = () => det.classList.add('hidden');
+      h.append(hLeft, hc);
+      det.appendChild(h);
+
+      const bar = document.createElement('div');
+      bar.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px';
+      const kinds = [
+        ['', tr('All', 'Все'), tp.count || 0],
+        ['pdf', 'PDF', tp.pdf_count || 0],
+        ['html', 'HTML', tp.html_count || 0],
+        ['video', tr('Video', 'Видео'), tp.video_count || 0]
+      ];
+      const kindBtns = [];
+      kinds.forEach(([kv, kl, kc]) => {
+        if (kv && !kc) return;
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = kv === '' ? 'btn sm primary' : 'btn sm ghost';
+        b.textContent = `${kl} (${kc})`;
+        b.onclick = () => {
+          curKind = kv;
+          kindBtns.forEach(([bk, btn]) => {
+            btn.classList.toggle('primary', bk === curKind);
+            btn.classList.toggle('ghost', bk !== curKind);
+          });
+          loadCatItems(true);
+        };
+        kindBtns.push([kv, b]);
+        bar.appendChild(b);
+      });
+      const qWrap = document.createElement('label');
+      qWrap.className = 'field';
+      qWrap.style.cssText = 'flex:1;min-width:180px;margin:0';
+      const qIn = document.createElement('input');
+      qIn.type = 'search';
+      qIn.placeholder = tr('Filter inside topic…', 'Фильтр внутри темы…');
+      let qTimer = null;
+      qIn.oninput = () => {
+        clearTimeout(qTimer);
+        qTimer = setTimeout(() => { curQ = qIn.value.trim(); loadCatItems(true); }, 220);
+      };
+      qWrap.appendChild(qIn);
+      bar.appendChild(qWrap);
+      det.appendChild(bar);
+
+      const listWrap = document.createElement('div');
+      listWrap.className = 'kn-hits';
+      det.appendChild(listWrap);
+
+      const moreWrap = document.createElement('div');
+      moreWrap.className = 'hidden';
+      moreWrap.style.cssText = 'text-align:center;margin-top:10px';
+      const moreBtn = document.createElement('button');
+      moreBtn.type = 'button';
+      moreBtn.className = 'btn sm';
+      moreBtn.textContent = tr('Load more', 'Загрузить ещё');
+      moreBtn.onclick = () => loadCatItems(false);
+      moreWrap.appendChild(moreBtn);
+      det.appendChild(moreWrap);
+
+      async function loadCatItems(reset) {
+        if (reset) { curOffset = 0; listWrap.textContent = ''; }
+        const p = new URLSearchParams({ category: tp.category, offset: String(curOffset), limit: String(pageLim) });
+        if (curKind) p.set('kind', curKind);
+        if (curQ) p.set('q', curQ);
+        const res = await api(`/api/knowledge/lastbook/items?${p.toString()}`);
+        if (!res || !res.ok) return;
+        curTotal = res.total || 0;
+        hCnt.textContent = `${curTotal}`;
+        const items = res.items || [];
+        if (reset && !items.length) {
+          const em = document.createElement('div');
+          em.className = 'muted';
+          em.style.padding = '8px';
+          em.textContent = tr('No matching documents in this topic.', 'Нет подходящих материалов в этой теме.');
+          listWrap.appendChild(em);
+        }
+        items.forEach((doc) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'kn-hit';
+          const head = document.createElement('div');
+          head.className = 'kn-hit-t';
+          const t = document.createElement('span');
+          t.textContent = doc.title || doc.path;
+          const badgeBits = [(doc.kind || 'doc').toUpperCase()];
+          if (doc.pages > 0) badgeBits.push(`${doc.pages} p.`);
+          if (doc.duration > 0) {
+            const m = Math.floor(doc.duration / 60), s = doc.duration % 60;
+            badgeBits.push(`${m}:${String(s).padStart(2, '0')}`);
+          }
+          if (doc.bytes > 0) badgeBits.push(fmtBytes(doc.bytes));
+          const meta = document.createElement('span');
+          meta.className = 'pill mono';
+          meta.textContent = badgeBits.join(' · ');
+          head.append(t, meta);
+          const sub = document.createElement('div');
+          sub.className = 'kn-hit-s';
+          sub.textContent = [doc.collection, doc.publisher].filter(Boolean).join(' — ') || doc.path;
+          b.append(head, sub);
+          b.onclick = () => openLastbookFile(doc.path, doc.title, doc.collection || tp.title, 1);
+          listWrap.appendChild(b);
+        });
+        curOffset += items.length;
+        moreWrap.classList.toggle('hidden', curOffset >= curTotal);
+      }
+
+      det.classList.remove('hidden');
+      det.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      loadCatItems(true);
+    }
+
     topics.forEach((tp) => {
       const card = document.createElement('div');
       card.className = 'card kn-card';
       card.style.cursor = 'pointer';
+      const titleRow = document.createElement('div');
+      titleRow.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:6px';
       const title = document.createElement('div');
       title.className = 'kn-title';
       title.textContent = tp.title || tp.name || tp.id || 'Topic';
+      titleRow.appendChild(title);
+      if (tp.count > 0) {
+        const cnt = document.createElement('span');
+        cnt.className = 'pill mono';
+        cnt.textContent = String(tp.count);
+        titleRow.appendChild(cnt);
+      }
       const desc = document.createElement('div');
       desc.className = 'kn-desc';
       desc.textContent = tp.summary || tp.subtitle || tp.description || '';
-      card.append(title, desc);
+      card.append(titleRow, desc);
       card.onclick = () => {
+        if (tp.source === 'catalog') {
+          openLastbookCatalogCategory(tp);
+          return;
+        }
         det.textContent = '';
         const h = document.createElement('div');
         h.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px';

@@ -13,6 +13,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -774,6 +776,491 @@ bool korra_lastbook_read_topics_json(const char *lastbook_dir, char **json_out, 
     *len_out = len;
     return true;
 }
+
+/* ---- LastbookData Catalog SQLite Index (from library-data/catalog.json) ---- */
+
+#ifdef KORRA_SQLITE
+
+static bool lb_ensure_parent_dir(const char *path) {
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    char *sl = strrchr(tmp, '/');
+    if (!sl || sl == tmp) return true;
+    *sl = '\0';
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            (void)mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+    return (mkdir(tmp, 0755) == 0 || errno == EEXIST);
+}
+
+static void lb_json_escape(const char *src, char *dst, size_t dsz) {
+    if (!dst || dsz == 0) return;
+    size_t j = 0;
+    for (size_t i = 0; src && src[i] && j + 2 < dsz; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '"' || c == '\\') {
+            if (j + 2 >= dsz) break;
+            dst[j++] = '\\'; dst[j++] = (char)c;
+        } else if (c < 0x20) {
+            dst[j++] = ' ';
+        } else {
+            dst[j++] = (char)c;
+        }
+    }
+    dst[j] = '\0';
+}
+
+static bool lb_buf_fmt(char **buf, size_t *len, size_t *cap, const char *fmt, ...) {
+    va_list ap;
+    for (;;) {
+        va_start(ap, fmt);
+        int need = vsnprintf(*buf + *len, *cap - *len, fmt, ap);
+        va_end(ap);
+        if (need < 0) return false;
+        if (*len + (size_t)need < *cap) {
+            *len += (size_t)need;
+            return true;
+        }
+        size_t ncap = (*cap) * 2;
+        while (ncap <= *len + (size_t)need) ncap *= 2;
+        if (ncap > 2U * 1024U * 1024U) return false;
+        char *nb = realloc(*buf, ncap);
+        if (!nb) return false;
+        *buf = nb;
+        *cap = ncap;
+    }
+}
+
+static int64_t extract_json_i64_field(const char *json, const char *key) {
+    if (!json || !key) return 0;
+    char pat[80];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return 0;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '-' && !isdigit((unsigned char)*p)) return 0;
+    return strtoll(p, NULL, 10);
+}
+
+static void lb_format_cat_title(const char *slug, char *out, size_t osz) {
+    if (!slug || !slug[0] || !out || osz < 2) {
+        if (out && osz > 0) out[0] = '\0';
+        return;
+    }
+    size_t j = 0;
+    const char *p = slug;
+    if (strncmp(p, "creator-", 8) == 0 && p[8]) {
+        const char *pfx = "Creator: ";
+        while (*pfx && j + 1 < osz) out[j++] = *pfx++;
+        p += 8;
+    }
+    bool word_start = true;
+    while (*p && j + 1 < osz) {
+        unsigned char c = (unsigned char)*p++;
+        if (c == '-' || c == '_') {
+            if (j > 0 && out[j - 1] != ' ') out[j++] = ' ';
+            word_start = true;
+        } else {
+            out[j++] = word_start ? (char)toupper(c) : (char)c;
+            word_start = (c == ' ' || c == '/');
+        }
+    }
+    out[j] = '\0';
+}
+
+static bool lb_catalog_ensure_db(const char *cat_path, const char *cache_db) {
+    struct stat sb;
+    if (!cat_path || !cat_path[0] || !cache_db || !cache_db[0]) return false;
+    if (stat(cat_path, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size <= 2) return false;
+
+    char sig[768];
+    snprintf(sig, sizeof(sig), "%s|%lld|%lld", cat_path, (long long)sb.st_mtime, (long long)sb.st_size);
+
+    /* Fast check: if cache_db already exists with matching signature, skip rebuild */
+    sqlite3 *db = NULL;
+    if (access(cache_db, R_OK) == 0 &&
+        sqlite3_open_v2(cache_db, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
+        sqlite3_busy_timeout(db, 1500);
+        sqlite3_stmt *st = NULL;
+        bool fresh = false;
+        if (sqlite3_prepare_v2(db, "SELECT v FROM meta WHERE k='sig';", -1, &st, NULL) == SQLITE_OK) {
+            if (sqlite3_step(st) == SQLITE_ROW) {
+                const char *v = (const char *)sqlite3_column_text(st, 0);
+                if (v && strcmp(v, sig) == 0) fresh = true;
+            }
+            sqlite3_finalize(st);
+        }
+        sqlite3_close(db);
+        if (fresh) return true;
+    } else if (db) {
+        sqlite3_close(db);
+    }
+
+    if (!lb_ensure_parent_dir(cache_db)) return false;
+    char tmp_db[700];
+    snprintf(tmp_db, sizeof(tmp_db), "%s.tmp.%ld", cache_db, (long)getpid());
+    unlink(tmp_db);
+
+    db = NULL;
+    if (sqlite3_open_v2(tmp_db, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        unlink(tmp_db);
+        return false;
+    }
+    sqlite3_busy_timeout(db, 3000);
+    static const char *schema =
+        "PRAGMA journal_mode=OFF;"
+        "PRAGMA synchronous=OFF;"
+        "PRAGMA temp_store=MEMORY;"
+        "CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);"
+        "CREATE TABLE items ("
+        "  id         TEXT NOT NULL DEFAULT '',"
+        "  title      TEXT NOT NULL,"
+        "  kind       TEXT NOT NULL,"
+        "  publisher  TEXT NOT NULL DEFAULT '',"
+        "  collection TEXT NOT NULL DEFAULT '',"
+        "  category   TEXT NOT NULL DEFAULT '',"
+        "  path       TEXT NOT NULL,"
+        "  bytes      INTEGER NOT NULL DEFAULT 0,"
+        "  pages      INTEGER NOT NULL DEFAULT 0,"
+        "  duration   INTEGER NOT NULL DEFAULT 0"
+        ");";
+    if (sqlite3_exec(db, schema, NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        unlink(tmp_db);
+        return false;
+    }
+
+    FILE *f = fopen(cat_path, "rb");
+    if (!f) {
+        sqlite3_close(db);
+        unlink(tmp_db);
+        return false;
+    }
+    char *iobuf = malloc(65536);
+    if (iobuf) setvbuf(f, iobuf, _IOFBF, 65536);
+
+    sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL);
+    sqlite3_stmt *ins = NULL;
+    if (sqlite3_prepare_v2(db,
+            "INSERT INTO items(id,title,kind,publisher,collection,category,path,bytes,pages,duration) "
+            "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10);", -1, &ins, NULL) != SQLITE_OK) {
+        fclose(f); free(iobuf); sqlite3_close(db); unlink(tmp_db);
+        return false;
+    }
+
+    size_t ocap = 8192, olen = 0;
+    char *obj = malloc(ocap);
+    if (!obj) {
+        sqlite3_finalize(ins); fclose(f); free(iobuf); sqlite3_close(db); unlink(tmp_db);
+        return false;
+    }
+
+    int depth = 0;
+    bool in_str = false, esc = false, overflow = false;
+    int ch;
+    while ((ch = fgetc(f)) != EOF) {
+        if (depth == 0) {
+            if (ch == '{') {
+                depth = 1;
+                olen = 0;
+                in_str = false;
+                esc = false;
+                overflow = false;
+                obj[olen++] = '{';
+            }
+            continue;
+        }
+        if (!overflow) {
+            if (olen + 2 >= ocap) {
+                if (ocap < 65536) {
+                    size_t ncap = ocap * 2;
+                    char *nb = realloc(obj, ncap);
+                    if (nb) { obj = nb; ocap = ncap; }
+                    else overflow = true;
+                } else {
+                    overflow = true;
+                }
+            }
+            if (!overflow) obj[olen++] = (char)ch;
+        }
+        if (in_str) {
+            if (esc) esc = false;
+            else if (ch == '\\') esc = true;
+            else if (ch == '"') in_str = false;
+        } else {
+            if (ch == '"') in_str = true;
+            else if (ch == '{') depth++;
+            else if (ch == '}') {
+                depth--;
+                if (depth == 0 && !overflow) {
+                    obj[olen] = '\0';
+                    char id[128] = "", title[256] = "", kind[32] = "";
+                    char pub[160] = "", col[160] = "", cat[128] = "", path[512] = "";
+                    (void)extract_json_string_field(obj, "id", id, sizeof(id));
+                    (void)extract_json_string_field(obj, "title", title, sizeof(title));
+                    (void)extract_json_string_field(obj, "kind", kind, sizeof(kind));
+                    (void)extract_json_string_field(obj, "publisher", pub, sizeof(pub));
+                    (void)extract_json_string_field(obj, "collection", col, sizeof(col));
+                    (void)extract_json_string_field(obj, "category", cat, sizeof(cat));
+                    (void)extract_json_string_field(obj, "path", path, sizeof(path));
+                    if (path[0] && strcasecmp(kind, "metadata") != 0 && strcasecmp(kind, "zim") != 0) {
+                        if (!cat[0]) snprintf(cat, sizeof(cat), "%.127s", col[0] ? col : "general");
+                        if (!title[0]) {
+                            const char *bn = strrchr(path, '/');
+                            snprintf(title, sizeof(title), "%.255s", bn ? bn + 1 : path);
+                        }
+                        if (!kind[0]) snprintf(kind, sizeof(kind), "doc");
+                        int64_t bytes = extract_json_i64_field(obj, "bytes");
+                        int64_t pages = extract_json_i64_field(obj, "pages");
+                        int64_t dur   = extract_json_i64_field(obj, "duration");
+                        sqlite3_reset(ins);
+                        sqlite3_bind_text(ins, 1, id, -1, SQLITE_TRANSIENT);
+                        sqlite3_bind_text(ins, 2, title, -1, SQLITE_TRANSIENT);
+                        sqlite3_bind_text(ins, 3, kind, -1, SQLITE_TRANSIENT);
+                        sqlite3_bind_text(ins, 4, pub, -1, SQLITE_TRANSIENT);
+                        sqlite3_bind_text(ins, 5, col, -1, SQLITE_TRANSIENT);
+                        sqlite3_bind_text(ins, 6, cat, -1, SQLITE_TRANSIENT);
+                        sqlite3_bind_text(ins, 7, path, -1, SQLITE_TRANSIENT);
+                        sqlite3_bind_int64(ins, 8, bytes > 0 ? bytes : 0);
+                        sqlite3_bind_int64(ins, 9, pages > 0 ? pages : 0);
+                        sqlite3_bind_int64(ins, 10, dur > 0 ? dur : 0);
+                        (void)sqlite3_step(ins);
+                    }
+                }
+            }
+        }
+    }
+
+    free(obj);
+    sqlite3_finalize(ins);
+    fclose(f);
+    free(iobuf);
+
+    sqlite3_stmt *ms = NULL;
+    if (sqlite3_prepare_v2(db, "REPLACE INTO meta(k,v) VALUES('sig',?1);", -1, &ms, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(ms, 1, sig, -1, SQLITE_TRANSIENT);
+        (void)sqlite3_step(ms);
+        sqlite3_finalize(ms);
+    }
+    bool ok = (sqlite3_exec(db,
+        "CREATE INDEX idx_lb_cat ON items(category, kind, title COLLATE NOCASE);"
+        "COMMIT;", NULL, NULL, NULL) == SQLITE_OK);
+    sqlite3_close(db);
+    if (!ok || rename(tmp_db, cache_db) != 0) {
+        unlink(tmp_db);
+        return false;
+    }
+    return true;
+}
+
+bool korra_lastbook_catalog_topics_json(const char *lastbook_dir, const char *cache_db,
+                                        char **json_out, size_t *len_out,
+                                        uint32_t *cat_cnt_out, uint32_t *item_cnt_out) {
+    if (json_out) *json_out = NULL;
+    if (len_out) *len_out = 0;
+    if (cat_cnt_out) *cat_cnt_out = 0;
+    if (item_cnt_out) *item_cnt_out = 0;
+
+    korra_lb_status_t st;
+    resolve_lastbook_layout(lastbook_dir, &st);
+    if (!st.has_catalog || !st.data_dir[0]) return false;
+
+    char cat_path[640];
+    snprintf(cat_path, sizeof(cat_path), "%.511s/catalog.json", st.data_dir);
+    if (!lb_catalog_ensure_db(cat_path, cache_db)) return false;
+
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(cache_db, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return false;
+    }
+    sqlite3_busy_timeout(db, 1500);
+
+    size_t cap = 4096, len = 0;
+    char *buf = json_out ? malloc(cap) : NULL;
+    if (json_out && !buf) { sqlite3_close(db); return false; }
+    if (buf) buf[len++] = '[';
+
+    sqlite3_stmt *q = NULL;
+    uint32_t cats = 0, total_items = 0;
+    if (sqlite3_prepare_v2(db,
+            "SELECT category, COUNT(*), "
+            "SUM(CASE WHEN kind='pdf' THEN 1 ELSE 0 END), "
+            "SUM(CASE WHEN kind='html' THEN 1 ELSE 0 END), "
+            "SUM(CASE WHEN kind='video' THEN 1 ELSE 0 END), "
+            "SUM(bytes) "
+            "FROM items GROUP BY category ORDER BY COUNT(*) DESC, category ASC;",
+            -1, &q, NULL) == SQLITE_OK) {
+        while (sqlite3_step(q) == SQLITE_ROW) {
+            const char *cat = (const char *)sqlite3_column_text(q, 0);
+            int64_t cnt = sqlite3_column_int64(q, 1);
+            int64_t pdfs = sqlite3_column_int64(q, 2);
+            int64_t htmls = sqlite3_column_int64(q, 3);
+            int64_t vids = sqlite3_column_int64(q, 4);
+            int64_t bytes = sqlite3_column_int64(q, 5);
+            if (!cat || !cat[0] || cnt <= 0) continue;
+            cats++;
+            total_items += (uint32_t)cnt;
+            if (buf) {
+                char pretty[180], ecat[260], etitle[360], esum[256];
+                lb_format_cat_title(cat, pretty, sizeof(pretty));
+                lb_json_escape(cat, ecat, sizeof(ecat));
+                lb_json_escape(pretty, etitle, sizeof(etitle));
+                char sum[220] = "";
+                size_t sp = 0;
+                if (pdfs > 0) sp += (size_t)snprintf(sum + sp, sizeof(sum) - sp, "%s%" PRId64 " PDF", sp ? " · " : "", pdfs);
+                if (htmls > 0) sp += (size_t)snprintf(sum + sp, sizeof(sum) - sp, "%s%" PRId64 " HTML", sp ? " · " : "", htmls);
+                if (vids > 0) sp += (size_t)snprintf(sum + sp, sizeof(sum) - sp, "%s%" PRId64 " Video", sp ? " · " : "", vids);
+                int64_t other = cnt - pdfs - htmls - vids;
+                if (other > 0) sp += (size_t)snprintf(sum + sp, sizeof(sum) - sp, "%s%" PRId64 " Other", sp ? " · " : "", other);
+                lb_json_escape(sum, esum, sizeof(esum));
+                lb_buf_fmt(&buf, &len, &cap,
+                    "%s{\"id\":\"%s\",\"category\":\"%s\",\"title\":\"%s\",\"source\":\"catalog\","
+                    "\"count\":%" PRId64 ",\"pdf_count\":%" PRId64 ",\"html_count\":%" PRId64 ","
+                    "\"video_count\":%" PRId64 ",\"total_bytes\":%" PRId64 ",\"summary\":\"%s\"}",
+                    cats > 1 ? "," : "", ecat, ecat, etitle, cnt, pdfs, htmls, vids, bytes, esum);
+            }
+        }
+        sqlite3_finalize(q);
+    }
+    sqlite3_close(db);
+
+    if (cat_cnt_out) *cat_cnt_out = cats;
+    if (item_cnt_out) *item_cnt_out = total_items;
+    if (buf) {
+        lb_buf_fmt(&buf, &len, &cap, "]");
+        *json_out = buf;
+        if (len_out) *len_out = len;
+    }
+    return true;
+}
+
+bool korra_lastbook_catalog_items_json(const char *lastbook_dir, const char *cache_db,
+                                       const char *category, const char *kind, const char *query,
+                                       size_t offset, size_t limit,
+                                       char **json_out, size_t *len_out) {
+    *json_out = NULL;
+    *len_out = 0;
+    if (limit == 0 || limit > 100) limit = 50;
+
+    korra_lb_status_t st;
+    resolve_lastbook_layout(lastbook_dir, &st);
+    if (!st.has_catalog || !st.data_dir[0]) return false;
+
+    char cat_path[640];
+    snprintf(cat_path, sizeof(cat_path), "%.511s/catalog.json", st.data_dir);
+    if (!lb_catalog_ensure_db(cat_path, cache_db)) return false;
+
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(cache_db, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return false;
+    }
+    sqlite3_busy_timeout(db, 1500);
+
+    bool has_cat  = (category && category[0]);
+    bool has_kind = (kind && kind[0]);
+    bool has_q    = (query && query[0]);
+
+    char where[256] = "WHERE 1=1";
+    if (has_cat)  strncat(where, " AND category=?1", sizeof(where) - strlen(where) - 1);
+    if (has_kind) strncat(where, " AND kind=?2", sizeof(where) - strlen(where) - 1);
+    if (has_q)    strncat(where, " AND (title LIKE ?3 OR collection LIKE ?3 OR publisher LIKE ?3)", sizeof(where) - strlen(where) - 1);
+
+    char qpat[192] = "";
+    if (has_q) snprintf(qpat, sizeof(qpat), "%%%s%%", query);
+
+    int64_t total = 0;
+    char sql_cnt[384];
+    snprintf(sql_cnt, sizeof(sql_cnt), "SELECT COUNT(*) FROM items %s;", where);
+    sqlite3_stmt *cs = NULL;
+    if (sqlite3_prepare_v2(db, sql_cnt, -1, &cs, NULL) == SQLITE_OK) {
+        if (has_cat)  sqlite3_bind_text(cs, 1, category, -1, SQLITE_STATIC);
+        if (has_kind) sqlite3_bind_text(cs, 2, kind, -1, SQLITE_STATIC);
+        if (has_q)    sqlite3_bind_text(cs, 3, qpat, -1, SQLITE_STATIC);
+        if (sqlite3_step(cs) == SQLITE_ROW) total = sqlite3_column_int64(cs, 0);
+        sqlite3_finalize(cs);
+    }
+
+    size_t cap = 4096, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) { sqlite3_close(db); return false; }
+    lb_buf_fmt(&buf, &len, &cap,
+        "{\"ok\":true,\"total\":%" PRId64 ",\"offset\":%zu,\"limit\":%zu,\"items\":[",
+        total, offset, limit);
+
+    char sql_rows[512];
+    snprintf(sql_rows, sizeof(sql_rows),
+        "SELECT id,title,kind,publisher,collection,category,path,bytes,pages,duration "
+        "FROM items %s ORDER BY CASE kind WHEN 'pdf' THEN 0 WHEN 'html' THEN 1 WHEN 'video' THEN 2 ELSE 3 END, "
+        "title COLLATE NOCASE ASC LIMIT ?4 OFFSET ?5;", where);
+    sqlite3_stmt *rs = NULL;
+    int idx = 0;
+    if (sqlite3_prepare_v2(db, sql_rows, -1, &rs, NULL) == SQLITE_OK) {
+        if (has_cat)  sqlite3_bind_text(rs, 1, category, -1, SQLITE_STATIC);
+        if (has_kind) sqlite3_bind_text(rs, 2, kind, -1, SQLITE_STATIC);
+        if (has_q)    sqlite3_bind_text(rs, 3, qpat, -1, SQLITE_STATIC);
+        sqlite3_bind_int(rs, 4, (int)limit);
+        sqlite3_bind_int(rs, 5, (int)offset);
+        while (sqlite3_step(rs) == SQLITE_ROW) {
+            char eid[260], et[520], ek[64], epub[320], ecol[320], ecat[260], epath[1040];
+            lb_json_escape((const char *)sqlite3_column_text(rs, 0), eid, sizeof(eid));
+            lb_json_escape((const char *)sqlite3_column_text(rs, 1), et, sizeof(et));
+            lb_json_escape((const char *)sqlite3_column_text(rs, 2), ek, sizeof(ek));
+            lb_json_escape((const char *)sqlite3_column_text(rs, 3), epub, sizeof(epub));
+            lb_json_escape((const char *)sqlite3_column_text(rs, 4), ecol, sizeof(ecol));
+            lb_json_escape((const char *)sqlite3_column_text(rs, 5), ecat, sizeof(ecat));
+            lb_json_escape((const char *)sqlite3_column_text(rs, 6), epath, sizeof(epath));
+            lb_buf_fmt(&buf, &len, &cap,
+                "%s{\"id\":\"%s\",\"title\":\"%s\",\"kind\":\"%s\",\"publisher\":\"%s\","
+                "\"collection\":\"%s\",\"category\":\"%s\",\"path\":\"%s\","
+                "\"bytes\":%" PRId64 ",\"pages\":%" PRId64 ",\"duration\":%" PRId64 "}",
+                idx++ ? "," : "", eid, et, ek, epub, ecol, ecat, epath,
+                sqlite3_column_int64(rs, 7), sqlite3_column_int64(rs, 8), sqlite3_column_int64(rs, 9));
+        }
+        sqlite3_finalize(rs);
+    }
+    sqlite3_close(db);
+    lb_buf_fmt(&buf, &len, &cap, "]}");
+    *json_out = buf;
+    *len_out = len;
+    return true;
+}
+
+#else /* !KORRA_SQLITE */
+
+bool korra_lastbook_catalog_topics_json(const char *lastbook_dir, const char *cache_db,
+                                        char **json_out, size_t *len_out,
+                                        uint32_t *cat_cnt_out, uint32_t *item_cnt_out) {
+    (void)lastbook_dir; (void)cache_db;
+    if (json_out) *json_out = NULL;
+    if (len_out) *len_out = 0;
+    if (cat_cnt_out) *cat_cnt_out = 0;
+    if (item_cnt_out) *item_cnt_out = 0;
+    return false;
+}
+
+bool korra_lastbook_catalog_items_json(const char *lastbook_dir, const char *cache_db,
+                                       const char *category, const char *kind, const char *query,
+                                       size_t offset, size_t limit,
+                                       char **json_out, size_t *len_out) {
+    (void)lastbook_dir; (void)cache_db; (void)category; (void)kind; (void)query;
+    (void)offset; (void)limit;
+    if (json_out) *json_out = NULL;
+    if (len_out) *len_out = 0;
+    return false;
+}
+
+#endif /* KORRA_SQLITE */
 
 /* ---- LastbookData SQLite FTS5 Search ---- */
 
