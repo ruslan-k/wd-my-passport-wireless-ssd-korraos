@@ -10192,9 +10192,10 @@
       card.className = 'card kn-card';
       card.style.cursor = 'pointer';
       const titleRow = document.createElement('div');
-      titleRow.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:6px';
+      titleRow.style.cssText = 'display:flex;justify-content:space-between;align-items:flex-start;gap:10px';
       const title = document.createElement('div');
       title.className = 'kn-title';
+      title.style.minWidth = '0';
       title.textContent = tp.title || tp.name || tp.id || 'Topic';
       titleRow.appendChild(title);
       if (tp.count > 0) {
