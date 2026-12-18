@@ -1605,23 +1605,7 @@
             <button id="btn-kn-lb-video-close" type="button" class="btn sm ghost">✕</button>
           </div>
           <video id="kn-lb-video" controls style="width:100%;max-height:65vh;border-radius:8px;background:#000"></video>
-        </div>
-
-        <div id="kn-lb-reader" class="card kn-reader hidden" style="margin-bottom:12px;padding:0;overflow:hidden">
-          <div class="kn-reader-bar">
-            <div class="actions" style="margin:0;gap:6px;min-width:0">
-              <button id="kn-lb-back" type="button" class="btn ghost sm" title="Back">←</button>
-              <button id="kn-lb-fwd" type="button" class="btn ghost sm" title="Forward">→</button>
-              <span id="kn-lb-cur-title" class="kn-reader-title">—</span>
-            </div>
-            <div class="actions" style="margin:0;gap:6px">
-              <a id="kn-lb-dl" href="#" download class="btn ghost sm" title="Download">↓</a>
-              <button id="kn-lb-fs" type="button" class="btn ghost sm" title="Fullscreen">⛶</button>
-              <button id="kn-lb-close" type="button" class="btn sm" title="Close">✕</button>
-            </div>
-          </div>
-          <iframe id="kn-lb-frame" class="kn-zim-frame" sandbox="allow-same-origin" title="Lastbook Document"></iframe>
-          <pre id="kn-lb-pre" class="hidden" style="margin:0;padding:16px 20px;max-height:72vh;overflow:auto;white-space:pre-wrap;word-break:break-word;font-size:13.5px;line-height:1.6"></pre>
+          <div id="kn-lb-video-err" class="muted hidden" style="margin-top:8px;font-size:12.5px"></div>
         </div>
 
         <div id="kn-lb-topic-detail" class="card hidden" style="margin-bottom:12px"></div>
@@ -2068,6 +2052,30 @@
     <input id="br-slider" type="range" class="br-slider" min="0" max="100" value="0">
     <span id="br-pct-lbl" class="br-pct-lbl">0%</span>
     <button id="br-next" type="button" class="btn sm ghost">→</button>
+  </div>
+</div>
+
+<div id="kn-lb-reader" class="br-modal hidden" role="dialog" aria-modal="true">
+  <div class="br-head">
+    <div class="br-head-l">
+      <button id="kn-lb-back" type="button" class="btn ghost sm" title="Back">←</button>
+      <button id="kn-lb-fwd" type="button" class="btn ghost sm" title="Forward">→</button>
+      <div class="br-meta">
+        <div id="kn-lb-cur-title" class="br-title">Lastbook</div>
+        <div id="kn-lb-cur-sub" class="br-sub"></div>
+      </div>
+    </div>
+    <div class="br-head-r">
+      <a id="kn-lb-dl" href="#" download class="btn ghost sm" title="Download">↓</a>
+      <button id="kn-lb-fs" type="button" class="btn ghost sm" title="Fullscreen">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 6V2h4m4 0h4v4m0 4v4h-4m-4 0H2v-4"/></svg>
+      </button>
+      <button id="kn-lb-close" type="button" class="btn sm" title="Close (Esc)">✕</button>
+    </div>
+  </div>
+  <div class="br-main">
+    <iframe id="kn-lb-frame" style="flex:1;width:100%;height:100%;border:0;background:#fff" sandbox="allow-same-origin" title="Lastbook Document"></iframe>
+    <pre id="kn-lb-pre" class="hidden" style="flex:1;margin:0 auto;padding:24px 28px;overflow:auto;white-space:pre-wrap;word-break:break-word;font-size:14.5px;line-height:1.65;max-width:960px;width:100%"></pre>
   </div>
 </div>
 

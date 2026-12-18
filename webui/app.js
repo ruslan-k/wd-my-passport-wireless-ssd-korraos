@@ -9723,10 +9723,12 @@
   }
 
   function closeLastbookReader() {
+    if (document.fullscreenElement === $('kn-lb-reader')) document.exitFullscreen().catch(() => {});
     $('kn-lb-reader').classList.add('hidden');
     $('kn-lb-frame').src = 'about:blank';
     $('kn-lb-pre').textContent = '';
     $('kn-lb-pre').classList.add('hidden');
+    document.body.style.overflow = '';
   }
 
   async function openLastbookFile(relPath, title, collection, page) {
@@ -9734,11 +9736,12 @@
     const apiUrl = `/api/knowledge/lastbook/file?path=${encodeURIComponent(relPath)}`;
     const viewUrl = `/lastbook/${encodeRelPath(relPath)}`;
     const dispTitle = title || relPath.split('/').pop();
+    const dispSub = collection || 'Lastbook';
     if (ext === 'pdf') {
       openBookReader({
         id: 'lastbook-pdf',
         title: dispTitle,
-        author: collection || 'Lastbook',
+        author: dispSub,
         fmt: 'pdf',
         customUrl: apiUrl,
         readonly: true,
@@ -9747,6 +9750,8 @@
     } else if (['mp4', 'webm', 'mkv', 'm4v', 'mov'].includes(ext)) {
       closeLastbookReader();
       $('kn-lb-video-title').textContent = dispTitle;
+      $('kn-lb-video-err').classList.add('hidden');
+      $('kn-lb-video-err').textContent = '';
       $('kn-lb-video').src = apiUrl;
       $('kn-lb-video-wrap').classList.remove('hidden');
       $('kn-lb-video-wrap').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -9755,6 +9760,7 @@
       $('kn-lb-video').pause();
       $('kn-lb-video-wrap').classList.add('hidden');
       $('kn-lb-cur-title').textContent = dispTitle;
+      $('kn-lb-cur-sub').textContent = dispSub;
       $('kn-lb-dl').href = apiUrl;
       $('kn-lb-pre').classList.add('hidden');
       $('kn-lb-frame').classList.remove('hidden');
@@ -9762,11 +9768,12 @@
       $('kn-lb-fwd').classList.remove('hidden');
       $('kn-lb-frame').src = viewUrl;
       $('kn-lb-reader').classList.remove('hidden');
-      $('kn-lb-reader').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      document.body.style.overflow = 'hidden';
     } else if (['txt', 'md', 'vtt', 'srt', 'csv', 'log'].includes(ext)) {
       $('kn-lb-video').pause();
       $('kn-lb-video-wrap').classList.add('hidden');
       $('kn-lb-cur-title').textContent = dispTitle;
+      $('kn-lb-cur-sub').textContent = dispSub;
       $('kn-lb-dl').href = apiUrl;
       $('kn-lb-frame').src = 'about:blank';
       $('kn-lb-frame').classList.add('hidden');
@@ -9775,7 +9782,7 @@
       $('kn-lb-pre').textContent = tr('Loading…', 'Загрузка…');
       $('kn-lb-pre').classList.remove('hidden');
       $('kn-lb-reader').classList.remove('hidden');
-      $('kn-lb-reader').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      document.body.style.overflow = 'hidden';
       try {
         const r = await fetch(apiUrl, { credentials: 'same-origin' });
         $('kn-lb-pre').textContent = r.ok ? await r.text() : `${tr('Failed to load', 'Не удалось загрузить')} (${r.status})`;
@@ -9792,12 +9799,26 @@
     }
   }
 
+  $('kn-lb-video').addEventListener('error', () => {
+    if (!$('kn-lb-video').getAttribute('src')) return;
+    $('kn-lb-video-err').textContent = tr(
+      'Unable to load video (file may still be extracting from Lastbook archive or codec is unsupported).',
+      'Не удалось загрузить видео (возможно, файл ещё распаковывается из архива Lastbook или кодек не поддерживается).'
+    );
+    $('kn-lb-video-err').classList.remove('hidden');
+  });
   $('btn-kn-lb-video-close').onclick = () => {
     $('kn-lb-video').pause();
     $('kn-lb-video').removeAttribute('src');
+    $('kn-lb-video-err').classList.add('hidden');
     $('kn-lb-video-wrap').classList.add('hidden');
   };
   $('kn-lb-close').onclick = closeLastbookReader;
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !$('kn-lb-reader').classList.contains('hidden')) {
+      closeLastbookReader();
+    }
+  });
   $('kn-lb-back').onclick = () => { try { $('kn-lb-frame').contentWindow.history.back(); } catch (_) {} };
   $('kn-lb-fwd').onclick = () => { try { $('kn-lb-frame').contentWindow.history.forward(); } catch (_) {} };
   $('kn-lb-fs').onclick = () => {
