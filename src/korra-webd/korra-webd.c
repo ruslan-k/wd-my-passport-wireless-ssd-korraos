@@ -11035,8 +11035,9 @@ static void knowledge_write_err_file(const char *path, const char *msg) {
     int efd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (efd < 0) return;
     size_t len = strlen(msg);
-    (void)write(efd, msg, len);
-    (void)write(efd, "\n", 1);
+    if (write(efd, msg, len) > 0) {
+        if (write(efd, "\n", 1) < 0) { /* best-effort */ }
+    }
     close(efd);
 }
 

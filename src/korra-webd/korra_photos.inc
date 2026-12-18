@@ -86,7 +86,7 @@ static bool photos_start_scan(bool sync_now) {
         signal(SIGINT, SIG_DFL);
         signal(SIGCHLD, SIG_DFL);
         close_worker_inherited_fds();
-        (void)nice(10);
+        if (nice(10) < 0) { /* best-effort lower priority */ }
         korra_photos_scan_db(db_path, g_data_root, cfg.roots, NULL);
         _exit(0);
     }
