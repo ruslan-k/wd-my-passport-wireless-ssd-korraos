@@ -561,6 +561,10 @@ if p.name == 'fatal.zim.part':
     print('curl: (6) transient', file=sys.stderr)
     print('curl: (22) not found', file=sys.stderr)
     sys.exit(22)
+if p.name == 'range.zim.part' and p.stat().st_size < len(b'prefix') + 9:
+    with open(p, 'ab') as out: out.write(b'x')
+    print('curl: (33) HTTP server does not seem to support byte ranges. Cannot resume.', file=sys.stderr)
+    sys.exit(33)
 if p.name in ('dns.zim.part','cold.zim.part') and not p.with_suffix('.once').exists():
     assert p.read_bytes() == b'prefix'
     p.with_suffix('.once').touch()
@@ -637,15 +641,17 @@ while not pathlib.Path(__file__).with_suffix('.finish').exists(): time.sleep(.04
         print('  [PASS] Cold start resumes a legacy partial without a /run marker')
 
         Path(zim_dir, 'dns.zim.part').write_bytes(b'prefix')
-        for name in ('dns.zim','fatal.zim'):
+        Path(zim_dir, 'range.zim.part').write_bytes(b'prefix')
+        for name in ('dns.zim','range.zim','fatal.zim'):
             assert req(port, 'POST', '/api/knowledge/download', {'url':'https://example.org/'+name,
                        'target':'zim','filename':name},headers=auth)[0] == 202
-        for _ in range(180):
+        for _ in range(360):
             if state()['download']['state']=='error': break
             time.sleep(.05)
         assert Path(zim_dir,'dns.zim').read_bytes() == b'prefixresumed'
+        assert Path(zim_dir,'range.zim').read_bytes() == b'prefix' + b'x'*9 + b'resumed'
         assert state()['download']['error']=='curl: (22) not found', state()['download']
-        print('  [PASS] DNS + transient ignored Range resume; terminal curl error retained')
+        print('  [PASS] DNS + progress-reset Range resume; terminal curl error retained')
 
         # Delete ZIM cleanly
         st, _, raw = req(port, "POST", "/api/knowledge/delete", {"kind": "zim", "id": zid}, headers=auth)

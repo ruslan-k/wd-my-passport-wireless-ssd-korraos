@@ -11645,11 +11645,12 @@ static bool knowledge_dl_start_item(const knowledge_qitem_t *it) {
         }
 
         pid_t supervisor = getpid();
-        unsigned delay = 5, range_retries = 0;
+        unsigned delay = 1, range_retries = 0;
         /* Networking may come up well after the data volume on a cold boot.
          * Restart curl with a fresh offset, not a stale -C offset after a broken stream. */
 retry_transfer:
         ;
+        uint64_t before = stat(g_kn_dl.part_path, &pst) == 0 ? (uint64_t)pst.st_size : 0;
         pid_t cpid = fork();
         if (cpid == 0) {
             if (prctl(PR_SET_PDEATHSIG, SIGTERM) || getppid() != supervisor) _exit(1);
@@ -11689,11 +11690,16 @@ retry_transfer:
         int cst = 0;
         if (cpid < 0 || waitpid(cpid, &cst, 0) != cpid || !WIFEXITED(cst)) _exit(1);
         int rc = WEXITSTATUS(cst);
-        /* A CDN can transiently ignore Range (200). Never discard the partial. */
+        uint64_t after = stat(g_kn_dl.part_path, &pst) == 0 ? (uint64_t)pst.st_size : 0;
+        if (after > before) {
+            delay = 1;
+            range_retries = 0;
+        }
+        /* A CDN can transiently ignore Range (200); reset budget whenever the partial grows. */
         if (rc == 5 || rc == 6 || rc == 7 || rc == 18 || rc == 28 || rc == 52 || rc == 55 || rc == 56 ||
-            (rc == 33 && range_retries++ < 3)) {
+            (rc == 33 && range_retries++ < 8)) {
             sleep(delay);
-            delay = delay < 30 ? delay * 2 : 60;
+            delay = delay < 32 ? delay * 2 : 60;
             goto retry_transfer;
         }
         if (rc) _exit(rc);
