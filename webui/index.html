@@ -44,6 +44,7 @@
       <button data-tab="music" data-i18n="nav_music">Music</button>
       <button data-tab="audiobooks" data-i18n="nav_audiobooks">Audiobooks</button>
       <button data-tab="books" data-i18n="nav_books">Books</button>
+      <button data-tab="photos" data-i18n="nav_photos">Photos</button>
       <button data-tab="knowledge" data-i18n="nav_knowledge">Knowledge</button>
       <button data-tab="system" data-i18n="nav_system">System</button>
     </nav>
@@ -1674,6 +1675,77 @@
       </div>
     </section>
 
+    <section id="tab-photos" class="tab">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+        <div id="ph-subtabs" class="subtabs" style="margin-bottom:0">
+          <button type="button" class="subtab active" data-ph-tab="timeline" data-i18n="ph_tab_timeline">Timeline</button>
+          <button type="button" class="subtab" data-ph-tab="folders" data-i18n="ph_tab_folders">Folders</button>
+          <button type="button" class="subtab" data-ph-tab="map" data-i18n="ph_tab_map">Photo Map</button>
+        </div>
+        <div class="actions" style="margin:0;gap:6px">
+          <button id="btn-ph-rescan" type="button" class="btn sm" data-i18n="ph_rescan">Rescan</button>
+          <button id="btn-ph-del-rej" type="button" class="btn sm ghost hidden" data-i18n="ph_del_rejected">Delete Rejected</button>
+          <button id="btn-ph-cfg" type="button" class="btn sm ghost" title="Photos settings">⚙</button>
+        </div>
+      </div>
+
+      <div id="ph-cfg-card" class="card hidden" style="margin-bottom:12px">
+        <h3 data-i18n="ph_cfg_title">Photos Library Settings</h3>
+        <div class="form-row">
+          <label><span data-i18n="ph_cfg_roots">Photo Folders (comma-separated)</span>
+            <input id="ph-roots-in" type="text" placeholder="/mnt/data/Photos,/mnt/data/Imports">
+          </label>
+          <label class="chk" style="margin-top:8px">
+            <input id="ph-xmp-chk" type="checkbox" checked>
+            <span data-i18n="ph_cfg_xmp">Write Adobe .xmp sidecars on rating (Lightroom / Darktable)</span>
+          </label>
+        </div>
+        <div class="actions">
+          <button id="btn-ph-cfg-save" type="button" class="btn primary sm" data-i18n="btn_save">Save</button>
+          <button id="btn-ph-cfg-close" type="button" class="btn ghost sm" data-i18n="btn_cancel">Cancel</button>
+        </div>
+      </div>
+
+      <div class="card" style="padding:10px 12px;margin-bottom:12px">
+        <div class="ph-bar">
+          <input id="ph-search" type="search" placeholder="Search filename, folder, camera, lens..." style="flex:1;min-width:180px">
+          <select id="ph-camera" style="min-width:150px"><option value="">All cameras</option></select>
+          <select id="ph-rating" style="min-width:130px">
+            <option value="">All ratings</option>
+            <option value="starred">★ Starred</option>
+            <option value="3">★★★ 3+</option>
+            <option value="4">★★★★ 4+</option>
+            <option value="5">★★★★★ 5</option>
+            <option value="rejected">✕ Rejected</option>
+          </select>
+          <button id="btn-ph-raw" type="button" class="btn sm ghost" aria-pressed="false">RAW</button>
+          <span id="ph-folder-pill" class="ph-pill hidden"><span id="ph-folder-lbl"></span> <button id="btn-ph-folder-clr" type="button" aria-label="Clear">×</button></span>
+          <span id="ph-stats" class="muted" style="font-size:12px;margin-left:auto">—</span>
+        </div>
+        <div id="ph-months" class="ph-months hidden"></div>
+      </div>
+
+      <div id="ph-view-timeline">
+        <div id="ph-empty" class="card hidden" style="text-align:center;padding:32px 16px">
+          <div style="font-size:15px;font-weight:600;margin-bottom:6px" data-i18n="ph_empty_title">No photos indexed yet</div>
+          <div class="muted" style="font-size:13px" data-i18n="ph_empty_hint">Place JPEG, PNG, WebP, HEIC or camera RAW (.ARW, .NEF, .CR2, .CR3, .RAF, .DNG, .ORF, .RW2) files in /mnt/data/Photos or import from an SD card.</div>
+        </div>
+        <div id="ph-grid" class="ph-grid"></div>
+        <div id="ph-more-wrap" class="hidden" style="text-align:center;padding:14px">
+          <button id="btn-ph-more" type="button" class="btn sm" data-i18n="ph_load_more">Load more</button>
+        </div>
+      </div>
+
+      <div id="ph-view-folders" class="hidden">
+        <div id="ph-folders" class="ph-folders"></div>
+      </div>
+
+      <div id="ph-view-map" class="hidden">
+        <div id="ph-map-notice" class="card hidden" style="text-align:center;padding:24px"></div>
+        <div id="ph-map" class="ph-map"></div>
+      </div>
+    </section>
+
     <section id="tab-system" class="tab">
       <div id="sys-subtabs" class="subtabs">
         <button type="button" class="subtab active" data-sys-tab="general"><span data-i18n="sys_tab_general">Power &amp; Time</span></button>
@@ -1986,6 +2058,52 @@
     <input id="br-slider" type="range" class="br-slider" min="0" max="100" value="0">
     <span id="br-pct-lbl" class="br-pct-lbl">0%</span>
     <button id="br-next" type="button" class="btn sm ghost">→</button>
+  </div>
+</div>
+
+<div id="ph-lb" class="ph-lb hidden" role="dialog" aria-modal="true">
+  <div class="ph-lb-top">
+    <div class="ph-lb-title">
+      <strong id="ph-lb-name">—</strong>
+      <span id="ph-lb-badge" class="ph-fmt-badge"></span>
+      <span id="ph-lb-idx" class="muted" style="font-size:12px"></span>
+    </div>
+    <div class="ph-lb-acts">
+      <button id="ph-lb-zebra" type="button" class="btn sm ghost" title="Overexposure Zebra (Z)">Zebra</button>
+      <button id="ph-lb-info" type="button" class="btn sm ghost" title="EXIF &amp; Histogram (H)">EXIF</button>
+      <a id="ph-lb-dl" href="#" class="btn sm ghost" title="Download Original">↓ RAW / Orig</a>
+      <button id="ph-lb-del" type="button" class="btn sm ghost" title="Delete photo">🗑</button>
+      <button id="ph-lb-close" type="button" class="btn sm" title="Close (Esc)">✕</button>
+    </div>
+  </div>
+  <div class="ph-lb-body">
+    <div class="ph-lb-stage" id="ph-lb-stage">
+      <button id="ph-lb-prev" type="button" class="ph-lb-nav left" aria-label="Previous">‹</button>
+      <div class="ph-lb-imgwrap">
+        <img id="ph-lb-img" alt="">
+        <canvas id="ph-zebra-cv" class="ph-zebra-cv hidden"></canvas>
+      </div>
+      <button id="ph-lb-next" type="button" class="ph-lb-nav right" aria-label="Next">›</button>
+    </div>
+    <aside id="ph-lb-side" class="ph-lb-side">
+      <div class="ph-hist-wrap">
+        <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:4px"><span class="muted">RGB Histogram</span><span id="ph-clip-pct" class="muted"></span></div>
+        <canvas id="ph-hist-cv" width="256" height="80"></canvas>
+      </div>
+      <div id="ph-exif-kv" class="ph-exif-kv"></div>
+    </aside>
+  </div>
+  <div class="ph-lb-foot">
+    <div class="ph-rate-bar" id="ph-rate-bar">
+      <button type="button" class="btn sm ghost" data-rate="-1" title="Reject (X)">✕ Reject</button>
+      <button type="button" class="btn sm ghost" data-rate="0" title="Clear rating (0)">0</button>
+      <button type="button" class="btn sm ghost" data-rate="1">★</button>
+      <button type="button" class="btn sm ghost" data-rate="2">★★</button>
+      <button type="button" class="btn sm ghost" data-rate="3">★★★</button>
+      <button type="button" class="btn sm ghost" data-rate="4">★★★★</button>
+      <button type="button" class="btn sm ghost" data-rate="5">★★★★★</button>
+    </div>
+    <span id="ph-lb-xmp-note" class="muted" style="font-size:12px"></span>
   </div>
 </div>
 <script src="/app.js"></script>

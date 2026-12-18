@@ -2859,7 +2859,7 @@ static void handle_system_backup(int fd) {
         "printf 'KorraOS config backup (allowlist, secrets excluded)\\n' > \"$stg/MANIFEST.txt\"; "
         "for f in services.conf memory.conf power.conf pause-low time.conf firewall.conf import-history.jsonl "
         "tls/tls.conf ssh/ssh.conf ssh/authorized_keys books/books.conf books/progress.json "
-        "knowledge/knowledge.conf knowledge/pins.json slsk/wishlist.conf; do "
+        "photos/photos.conf knowledge/knowledge.conf knowledge/pins.json slsk/wishlist.conf; do "
         "src=\"$1/$f\"; "
         "if [ -f \"$src\" ] && [ ! -L \"$src\" ]; then "
         "d=\"$(dirname \"$f\")\"; [ \"$d\" != '.' ] && mkdir -p \"$stg/$d\"; "
@@ -12256,6 +12256,9 @@ static void handle_knowledge_delete(int fd, const char *body) {
 /* ---- Audiobookshelf-compatible API ---- */
 #include "korra_abs.inc"
 
+/* ---- Photos & Zero-Copy Camera RAW API ---- */
+#include "korra_photos.inc"
+
 /* ---- HTTP Connection Handler ---- */
 
 static void handle_client(int cfd, uint32_t peer_ip) {
@@ -12738,6 +12741,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_knowledge_download_cancel(cfd, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/knowledge/delete") == 0) {
         handle_knowledge_delete(cfd, body);
+    } else if (photos_dispatch(cfd, method, target, qs, hdrs, body)) {
+        /* handled by korra_photos.inc */
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/backup") == 0) {
         handle_system_backup(cfd);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/ssh") == 0) {
@@ -13112,6 +13117,7 @@ int main(int argc, char **argv) {
         (void)books_is_scanning();
         (void)music_is_scanning();
         knowledge_dl_reap();
+        photos_scan_reap();
         (void)abs_indexing();
         reap_workers();
         if (g_music_rescan_at > 0) {

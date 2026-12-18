@@ -47,6 +47,7 @@ jobs:
           python3 tests/test_korra_search.py
           cc ${SAN_FLAGS:--O2} -D_FILE_OFFSET_BITS=64 tests/test_korra_jacred.c -larchive -lz -lsqlite3 -lcurl -lgnutls -o "$RUNNER_TEMP/check-jacred" && "$RUNNER_TEMP/check-jacred"
           python3 tests/test_korra_knowledge.py
+          python3 tests/test_korra_photos.py
           make -C src/korra-webd clean
           make -C src/korra-debridd clean
       - name: Build and test korra-ota-verify (Ed25519 + SHA-256 signed OTA)
@@ -60,7 +61,7 @@ jobs:
           cc -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror \
              -std=gnu11 -D_FILE_OFFSET_BITS=64 -DTEST_WITH_BOOKS -DTEST_WITH_KNOWLEDGE -DKORRA_ZSTD -DKORRA_LZMA -Isrc/korra-webd \
              tests/test_parsers_32bit.c src/korra-webd/korra_music.c src/korra-webd/korra_books.c \
-             src/korra-webd/korra_zim.c src/korra-webd/korra_knowledge.c \
+             src/korra-webd/korra_zim.c src/korra-webd/korra_knowledge.c src/korra-webd/korra_photos.c \
              -lz -lzstd -llzma -o /tmp/test_parsers_asan
           /tmp/test_parsers_asan
           arm-linux-gnueabihf-gcc -O2 -Wall -Wextra -Werror -std=gnu11 -D_FILE_OFFSET_BITS=64 -static \
@@ -96,6 +97,7 @@ jobs:
           python3 tests/test_korra_search.py
           cc ${SAN_FLAGS:--O2} -D_FILE_OFFSET_BITS=64 tests/test_korra_jacred.c -larchive -lz -lsqlite3 -lcurl -lgnutls -o "$RUNNER_TEMP/check-jacred" && "$RUNNER_TEMP/check-jacred"
           python3 tests/test_korra_knowledge.py
+          python3 tests/test_korra_photos.py
           make -C src/korra-webd clean
           make -C src/korra-debridd clean
           make -C src/korra-hwd clean

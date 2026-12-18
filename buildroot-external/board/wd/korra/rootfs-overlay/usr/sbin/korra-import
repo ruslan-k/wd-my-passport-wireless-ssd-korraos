@@ -197,6 +197,7 @@ do_import() {
     sync
     [ "$DID_MOUNT" = "1" ] && umount "$MNT" 2>/dev/null || true
     write_status "done" "$SRC_DEV" "$DEST" "$COPIED" "$SKIPPED" "$FAILED" 100
+    touch /run/korra-photos-dirty 2>/dev/null || true
     send_led_progress 125
     cat "$STATUS_FILE" >> "${CFG_DIR}/import-history.jsonl"
     echo "[korra-import] Finished ${SRC_DEV} -> ${DEST}"

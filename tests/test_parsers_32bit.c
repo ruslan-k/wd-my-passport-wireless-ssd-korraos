@@ -32,6 +32,7 @@
 #ifdef TEST_WITH_KNOWLEDGE
 #include "korra_zim.h"
 #include "korra_knowledge.h"
+#include "korra_photos.h"
 #endif
 
 static void wr_be16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)(v & 0xFF); }
@@ -443,6 +444,21 @@ static void test_knowledge_overflow(void) {
         assert(!korra_knowledge_extract_zip(zp, zout, zerr, sizeof(zerr)));
         assert(strcmp(zerr, mode == 0 ? "zip_unsafe_path" : "zip_symlink_rejected") == 0);
     }
+
+    /* 6. Photos / RAW parser: cyclic NextIFD & wrapping 32/64-bit offsets must never hang or OOB */
+    uint8_t cyc[64];
+    memset(cyc, 0, sizeof(cyc));
+    cyc[0] = 'I'; cyc[1] = 'I';
+    wr_le16(cyc + 2, 42);
+    wr_le32(cyc + 4, 8);
+    wr_le16(cyc + 8, 1); /* 1 entry */
+    wr_le16(cyc + 10, 0x0201); wr_le16(cyc + 12, 4); wr_le32(cyc + 14, 1); wr_le32(cyc + 18, 0xFFFFFFFEU);
+    wr_le32(cyc + 22, 8); /* NextIFD points straight back to offset 8 (infinite loop if unguarded!) */
+    snprintf(zp, sizeof(zp), "%s/cyclic.arw", tmp);
+    write_file(zp, cyc, sizeof(cyc));
+    korra_photo_meta_t pm_raw;
+    assert(korra_photos_probe_file(zp, "cyclic.arw", &pm_raw));
+    assert(pm_raw.is_raw && pm_raw.prev_len == 0 && pm_raw.thumb_len == 0);
 
     char cmd[512];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmp);
