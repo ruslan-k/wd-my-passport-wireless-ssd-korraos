@@ -84,4 +84,7 @@ bool korra_photos_set_rating(const char *db_path, const char *data_root, int64_t
 /* Delete photo record from SQLite (caller unlinks file safely). */
 bool korra_photos_delete_row(const char *db_path, int64_t id);
 
+/* Delete all photo records in a folder (and nested subfolders when recursive=true). */
+int korra_photos_delete_folder_rows(const char *db_path, const char *folder, bool recursive);
+
 #endif /* KORRA_PHOTOS_H */

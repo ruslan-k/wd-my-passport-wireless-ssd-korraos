@@ -1583,6 +1583,26 @@ bool korra_photos_delete_row(const char *db_path, int64_t id) {
     return ok;
 }
 
+int korra_photos_delete_folder_rows(const char *db_path, const char *folder, bool recursive) {
+    if (!folder || !folder[0]) return -1;
+    sqlite3 *db = photos_open_db(db_path, false);
+    if (!db) return -1;
+    sqlite3_stmt *st = NULL;
+    int removed = -1;
+    const char *sql = recursive
+        ? "DELETE FROM photos WHERE folder=?1 OR (substr(folder, 1, length(?1) + 1) = ?1 || '/');"
+        : "DELETE FROM photos WHERE folder=?1;";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, folder, -1, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_DONE) {
+            removed = sqlite3_changes(db);
+        }
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(db);
+    return removed;
+}
+
 #else /* !KORRA_SQLITE */
 
 bool korra_photos_scan_db(const char *db_path, const char *data_root, const char *roots_csv,
@@ -1617,6 +1637,9 @@ bool korra_photos_set_rating(const char *db_path, const char *data_root, int64_t
 }
 bool korra_photos_delete_row(const char *db_path, int64_t id) {
     (void)db_path; (void)id; return false;
+}
+int korra_photos_delete_folder_rows(const char *db_path, const char *folder, bool recursive) {
+    (void)db_path; (void)folder; (void)recursive; return -1;
 }
 
 #endif /* KORRA_SQLITE */

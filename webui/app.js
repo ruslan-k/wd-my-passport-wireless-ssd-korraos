@@ -10013,7 +10013,8 @@
 
       const fEl = $('ph-folders');
       fEl.textContent = '';
-      (d.folders || []).forEach((f) => {
+      const allFolders = d.folders || [];
+      allFolders.forEach((f) => {
         const card = document.createElement('div');
         card.className = 'ph-fcard';
         const iw = document.createElement('div');
@@ -10028,12 +10029,46 @@
         const nm = document.createElement('div');
         nm.className = 'ph-fcard-name';
         nm.textContent = f.folder || '/';
+        nm.title = f.folder || '/';
+        const foot = document.createElement('div');
+        foot.className = 'book-foot';
         const sub = document.createElement('div');
         sub.className = 'muted';
         sub.style.fontSize = '12px';
         sub.textContent = `${f.count} ${tr('photos', 'фото')}${f.raw_count ? ` · ${f.raw_count} RAW` : ''}`;
+        foot.appendChild(sub);
+        if (f.folder) {
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'btn ghost sm';
+          delBtn.textContent = '×';
+          delBtn.title = tr('Delete folder', 'Удалить папку');
+          delBtn.onclick = async (ev) => {
+            ev.stopPropagation();
+            const hasSub = allFolders.some((x) => x.folder && x.folder.startsWith(`${f.folder}/`));
+            const subNote = hasSub ? tr(' and its subfolders', ' и все вложенные подпапки') : '';
+            const msg = tr(
+              `Are you sure you want to permanently delete folder "${f.folder}" (${f.count} photos)${subNote} from disk?`,
+              `Вы точно хотите безвозвратно удалить папку "${f.folder}" (${f.count} фото)${subNote} с диска?`
+            );
+            if (!confirm(msg)) return;
+            const r = await api('/api/photos/delete-folder', { method: 'POST', body: JSON.stringify({ folder: f.folder }) });
+            if (!r || !r.ok) {
+              alert(tr('Failed to delete folder: ', 'Не удалось удалить папку: ') + ((r && r.error) || 'error'));
+              return;
+            }
+            if (phFolder && (phFolder === f.folder || phFolder.startsWith(`${f.folder}/`))) {
+              phFolder = '';
+              $('ph-folder-pill').classList.add('hidden');
+            }
+            refreshPhotosStatus();
+            loadPhotosBuckets();
+            loadPhotosList(true);
+          };
+          foot.appendChild(delBtn);
+        }
         meta.appendChild(nm);
-        meta.appendChild(sub);
+        meta.appendChild(foot);
         card.appendChild(iw);
         card.appendChild(meta);
         card.onclick = () => {

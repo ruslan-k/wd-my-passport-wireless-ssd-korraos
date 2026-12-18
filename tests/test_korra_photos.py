@@ -404,6 +404,29 @@ def main():
             assert any("photos/photos.conf" in n for n in tf.getnames()), tf.getnames()
         print("  [PASS] Rating + .xmp sidecar export, Batch Delete Rejected & Config Backup")
 
+        # Folder delete: traversal & outside-root guards + subfolder delete + root-dir safe cleanup
+        other_dir = os.path.join(data_dir, "Music")
+        os.makedirs(other_dir, exist_ok=True)
+        assert req(port, "POST", "/api/photos/delete-folder", {"folder": "../cfg"}, headers=auth)[0] == 400
+        assert req(port, "POST", "/api/photos/delete-folder", {"folder": "Music"}, headers=auth)[0] == 403
+
+        st, _, raw = req(port, "POST", "/api/photos/delete-folder", {"folder": "Imports/SD_01"}, headers=auth)
+        assert st == 200, (st, raw)
+        df = json.loads(raw)
+        assert df["ok"] and df["removed_dir"] is True and df["deleted"] == 2, df
+        assert not os.path.exists(imp_dir)
+
+        root_png = os.path.join(data_dir, "Photos", "root_only.png")
+        open(root_png, "wb").write(build_png(320, 240))
+        assert req(port, "POST", "/api/photos/rescan?sync=1", {}, headers=auth)[0] == 200
+        st, _, raw = req(port, "POST", "/api/photos/delete-folder", {"folder": "Photos"}, headers=auth)
+        assert st == 200, (st, raw)
+        rf = json.loads(raw)
+        assert rf["ok"] and rf["removed_dir"] is False and rf["deleted"] == 1, rf
+        assert not os.path.exists(root_png) and os.path.isdir(os.path.join(data_dir, "Photos"))
+        assert os.path.isdir(ph_dir) and os.path.exists(os.path.join(ph_dir, "DSC00001.JPG"))
+        print("  [PASS] Folder delete (jailed guard, subfolder removal & safe root-dir cleanup)")
+
         print("ALL PHOTOS & ZERO-COPY RAW TESTS PASSED!")
         return 0
     finally:
