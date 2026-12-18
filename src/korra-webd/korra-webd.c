@@ -10296,9 +10296,71 @@ static pid_t knowledge_owner(int fd) {
     return lk.l_type == F_UNLCK ? 0 : lk.l_pid;
 }
 
+static bool knowledge_lock_write(int fd, char state, const knowledge_qitem_t *it) {
+    if (fd < 0 || !it || !it->qid[0]) return false;
+    char line[1664];
+    int n = snprintf(line, sizeof(line), "%c\t%s\t%s\t%s\t%s\t%llu\t%s\n",
+                     state, it->qid, it->pack_id, it->target, it->filename,
+                     (unsigned long long)it->expected_bytes, it->url);
+    if (n <= 0 || (size_t)n >= sizeof(line)) return false;
+    if (ftruncate(fd, 0) != 0) return false;
+    if (pwrite(fd, line, (size_t)n, 0) != (ssize_t)n) return false;
+    (void)fsync(fd);
+    return true;
+}
+
+static bool knowledge_lock_read(int fd, char *state_out, knowledge_qitem_t *out) {
+    if (fd < 0) return false;
+    char buf[1664];
+    ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    if (n == 16 && buf[1] != '\t') {
+        if (state_out) *state_out = 'D';
+        if (out) {
+            memset(out, 0, sizeof(*out));
+            snprintf(out->qid, sizeof(out->qid), "%.16s", buf);
+        }
+        return true;
+    }
+    if (n < 18 || (buf[0] != 'R' && buf[0] != 'D') || buf[1] != '\t') return false;
+    buf[strcspn(buf, "\r\n")] = '\0';
+    if (state_out) *state_out = buf[0];
+    char *cols[6] = { NULL };
+    int ci = 0;
+    char *p = buf + 2;
+    while (ci < 6) {
+        cols[ci++] = p;
+        char *tb = strchr(p, '\t');
+        if (!tb) break;
+        *tb = '\0';
+        p = tb + 1;
+    }
+    if (ci < 1 || strlen(cols[0]) != 16) return false;
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        snprintf(out->qid, sizeof(out->qid), "%.16s", cols[0]);
+        if (ci >= 6 && korra_knowledge_valid_filename(cols[2], cols[3]) &&
+            korra_knowledge_valid_url(cols[5])) {
+            snprintf(out->pack_id, sizeof(out->pack_id), "%.63s", cols[1]);
+            snprintf(out->target, sizeof(out->target), "%.15s", cols[2]);
+            snprintf(out->filename, sizeof(out->filename), "%.255s", cols[3]);
+            out->expected_bytes = strtoull(cols[4], NULL, 10);
+            snprintf(out->url, sizeof(out->url), "%.1023s", cols[5]);
+        }
+    }
+    return true;
+}
+
+static bool knowledge_completed_qid(int fd, const char *qid) {
+    if (!qid || !qid[0]) return false;
+    char st = 0;
+    knowledge_qitem_t lit;
+    return knowledge_lock_read(fd, &st, &lit) && st == 'D' && strcmp(lit.qid, qid) == 0;
+}
+
 static bool knowledge_completed(int fd) {
-    char id[17] = {0};
-    return pread(fd, id, 16, 0) == 16 && !strcmp(id, g_kn_current.qid);
+    return knowledge_completed_qid(fd, g_kn_current.qid);
 }
 
 static const char *knowledge_find_ca_bundle(void) {
@@ -10340,6 +10402,16 @@ static void knowledge_read_err_file(const char *path, char *out, size_t osz) {
     out[j] = '\0';
 }
 
+static void knowledge_write_err_file(const char *path, const char *msg) {
+    if (!path || !path[0] || !msg || !msg[0]) return;
+    int efd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (efd < 0) return;
+    size_t len = strlen(msg);
+    (void)write(efd, msg, len);
+    (void)write(efd, "\n", 1);
+    close(efd);
+}
+
 static void knowledge_queue_advance(void) {
     if (g_kn_dl.pid > 0 || g_kn_queue_paused || g_kn_queue_len == 0) return;
     knowledge_qitem_t next = g_kn_queue[0];
@@ -10359,6 +10431,30 @@ static void knowledge_dl_reap(void) {
     knowledge_queue_load();
     if (g_kn_dl.pid <= 0) {
         if (!g_kn_queue_paused && g_kn_queue_len > 0) knowledge_queue_advance();
+        if (g_kn_dl.pid <= 0) {
+            /* Re-attach an already-running supervisor even if queue.tsv was paused or emptied. */
+            int lock = knowledge_worker_file();
+            pid_t owner = knowledge_owner(lock);
+            char lst = 0;
+            knowledge_qitem_t lit;
+            bool has_live = (owner > 0 && knowledge_lock_read(lock, &lst, &lit) &&
+                             lst == 'R' && lit.filename[0]);
+            if (lock >= 0) close(lock);
+            if (has_live) {
+                for (size_t i = 0; i < g_kn_queue_len; i++) {
+                    if (strcmp(g_kn_queue[i].target, lit.target) == 0 &&
+                        strcmp(g_kn_queue[i].filename, lit.filename) == 0) {
+                        if (i + 1 < g_kn_queue_len) {
+                            memmove(&g_kn_queue[i], &g_kn_queue[i + 1],
+                                    (g_kn_queue_len - i - 1) * sizeof(g_kn_queue[0]));
+                        }
+                        g_kn_queue_len--;
+                        break;
+                    }
+                }
+                (void)knowledge_dl_start_item(&lit);
+            }
+        }
         return;
     }
     int status = 0;
@@ -10382,6 +10478,7 @@ static void knowledge_dl_reap(void) {
             snprintf(g_kn_dl.state, sizeof(g_kn_dl.state), "done");
             struct stat st;
             if (stat(g_kn_dl.dest_path, &st) == 0) g_kn_dl.bytes_done = (uint64_t)st.st_size;
+            else if (g_kn_dl.bytes_done == 0 && g_kn_dl.expected_bytes > 0) g_kn_dl.bytes_done = g_kn_dl.expected_bytes;
             g_kn_dl.error[0] = '\0';
             unlink(g_kn_dl.err_path);
             knowledge_hist_push(g_kn_dl.pack_id, g_kn_dl.filename, "done", g_kn_dl.bytes_done, "");
@@ -10619,7 +10716,7 @@ static void handle_knowledge_status(int fd) {
         "\"zim_count\":%zu,\"map_count\":%zu,\"free_bytes\":%llu,"
         "\"lastbook\":{\"installed\":%s,\"has_search_db\":%s,\"has_topics\":%s,\"topic_count\":%u},"
         "\"download\":{\"state\":\"%s\",\"pack_id\":\"%s\",\"target\":\"%s\",\"filename\":\"%s\","
-        "\"bytes_done\":%llu,\"expected_bytes\":%llu,\"speed_bps\":%llu,\"error\":\"%s\"},",
+        "\"bytes_done\":%llu,\"expected_bytes\":%llu,\"speed_bps\":%llu,\"has_part\":%s,\"error\":\"%s\"},",
         ekd, elbd, zcnt, mcnt, (unsigned long long)free_bytes,
         lb.installed ? "true" : "false",
         lb.has_search_db ? "true" : "false",
@@ -10629,6 +10726,7 @@ static void handle_knowledge_status(int fd) {
         (unsigned long long)g_kn_dl.bytes_done,
         (unsigned long long)g_kn_dl.expected_bytes,
         (unsigned long long)g_kn_dl.speed_bps,
+        (g_kn_dl.part_path[0] && access(g_kn_dl.part_path, F_OK) == 0) ? "true" : "false",
         eerr);
     knowledge_append_queue_json(&buf, &len, &cap);
     json_append_fmt(&buf, &len, &cap, "}");
@@ -11593,19 +11691,41 @@ static bool knowledge_dl_start_item(const knowledge_qitem_t *it) {
     }
 
     g_kn_current = *it;
+    int lock = knowledge_worker_file();
+    pid_t owner = knowledge_owner(lock);
+    if (owner > 0) {
+        char lst = 0;
+        knowledge_qitem_t lit;
+        if (knowledge_lock_read(lock, &lst, &lit) && lst == 'R' && lit.qid[0]) {
+            if (lit.filename[0] &&
+                (strcmp(lit.target, it->target) != 0 || strcmp(lit.filename, it->filename) != 0)) {
+                close(lock);
+                g_kn_current.qid[0] = 0;
+                snprintf(g_kn_dl.state, sizeof(g_kn_dl.state), "error");
+                snprintf(g_kn_dl.error, sizeof(g_kn_dl.error), "worker_busy");
+                return false;
+            }
+            /* Preserve the running supervisor's qid so completion matching never false-fails. */
+            snprintf(g_kn_current.qid, sizeof(g_kn_current.qid), "%.16s", lit.qid);
+        }
+        close(lock);
+        if (!knowledge_queue_save()) {
+            g_kn_current.qid[0] = 0;
+            snprintf(g_kn_dl.state, sizeof(g_kn_dl.state), "error");
+            snprintf(g_kn_dl.error, sizeof(g_kn_dl.error), "queue_save_failed");
+            return false;
+        }
+        g_kn_adopted = true;
+        g_kn_dl.pid = owner;
+        return true;
+    }
+    g_kn_adopted = false;
     if (!knowledge_queue_save()) {
+        if (lock >= 0) close(lock);
         g_kn_current.qid[0] = 0;
         snprintf(g_kn_dl.state, sizeof(g_kn_dl.state), "error");
         snprintf(g_kn_dl.error, sizeof(g_kn_dl.error), "queue_save_failed");
         return false;
-    }
-    int lock = knowledge_worker_file();
-    pid_t owner = knowledge_owner(lock);
-    g_kn_adopted = owner > 0;
-    if (g_kn_adopted) {
-        close(lock);
-        g_kn_dl.pid = owner;
-        return true;
     }
     unlink(g_kn_dl.err_path);
     const char *ca_bundle = knowledge_find_ca_bundle();
@@ -11634,8 +11754,8 @@ static bool knowledge_dl_start_item(const knowledge_qitem_t *it) {
         } else close_worker_inherited_fds();
         struct flock lk = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
         if (fcntl(lock, F_SETLK, &lk)) _exit(1);
-        if (knowledge_completed(lock)) _exit(0);
-        if (ftruncate(lock, 0)) _exit(1);
+        if (knowledge_completed_qid(lock, g_kn_current.qid)) _exit(0);
+        if (!knowledge_lock_write(lock, 'R', &g_kn_current)) _exit(1);
         int dn = open("/dev/null", O_RDWR);
         if (dn >= 0) {
             dup2(dn, STDIN_FILENO);
@@ -11707,25 +11827,22 @@ retry_transfer:
             _exit(2);
         }
 
-        /* Auto-extract Lastbook .zip pack if unzip is available */
+        /* Auto-extract Lastbook .zip / ZIP64 pack natively (no 4 GiB BusyBox unzip limit) */
         size_t flen = strlen(g_kn_dl.filename);
         if (strcmp(g_kn_dl.target, "lastbook") == 0 && flen > 4 &&
             strcasecmp(g_kn_dl.filename + flen - 4, ".zip") == 0) {
-            int sfd = open(g_kn_dl.stage_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            int sfd = open(g_kn_dl.stage_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
             if (sfd >= 0) close(sfd);
-            pid_t upid = fork();
-            if (upid == 0) {
-                char *uargv[] = { "unzip", "-o", "-q", g_kn_dl.dest_path, "-d", dir, NULL };
-                execvp("unzip", uargv);
-                _exit(127);
-            }
-            int ust = 0;
-            if (upid > 0 && waitpid(upid, &ust, 0) == upid && WIFEXITED(ust) && WEXITSTATUS(ust) == 0) {
-                unlink(g_kn_dl.dest_path);
-            }
+            char zerr[160] = "";
+            bool zok = korra_knowledge_extract_zip(g_kn_dl.dest_path, dir, zerr, sizeof(zerr));
             unlink(g_kn_dl.stage_path);
+            if (!zok) {
+                knowledge_write_err_file(g_kn_dl.err_path, zerr[0] ? zerr : "zip_extract_failed");
+                _exit(3);
+            }
+            unlink(g_kn_dl.dest_path);
         }
-        if (pwrite(lock, it->qid, 16, 0) == 16) (void)fsync(lock);
+        (void)knowledge_lock_write(lock, 'D', &g_kn_current);
         _exit(0);
     }
 
@@ -11750,7 +11867,11 @@ static void knowledge_dl_stop_active(bool remove_partial) {
             }
             if (pid > 0 && (!g_kn_adopted || knowledge_owner(lock) == pid)) {
                 kill(-pid, SIGKILL);
+                kill(pid, SIGKILL);
                 if (!g_kn_adopted) waitpid(pid, NULL, 0);
+                else {
+                    for (int i = 0; i < 10 && knowledge_owner(lock) == pid; i++) usleep(20000);
+                }
             }
         }
         if (lock >= 0) close(lock);
@@ -11792,12 +11913,13 @@ static void handle_knowledge_packs(int fd) {
     json_append_fmt(&buf, &len, &cap,
         "{\"ok\":true,\"free_bytes\":%llu,"
         "\"download\":{\"state\":\"%s\",\"pack_id\":\"%s\",\"target\":\"%s\",\"filename\":\"%s\","
-        "\"bytes_done\":%llu,\"expected_bytes\":%llu,\"speed_bps\":%llu,\"error\":\"%s\"},",
+        "\"bytes_done\":%llu,\"expected_bytes\":%llu,\"speed_bps\":%llu,\"has_part\":%s,\"error\":\"%s\"},",
         (unsigned long long)free_bytes,
         g_kn_dl.state, epk, g_kn_dl.target, efn,
         (unsigned long long)g_kn_dl.bytes_done,
         (unsigned long long)g_kn_dl.expected_bytes,
         (unsigned long long)g_kn_dl.speed_bps,
+        (g_kn_dl.part_path[0] && access(g_kn_dl.part_path, F_OK) == 0) ? "true" : "false",
         eerr);
     knowledge_append_queue_json(&buf, &len, &cap);
     json_append_fmt(&buf, &len, &cap, ",\"packs\":[");

@@ -389,10 +389,65 @@ static void test_knowledge_overflow(void) {
     assert(!korra_knowledge_valid_url("file:///etc/passwd"));
     assert(korra_knowledge_valid_url("https://build.protomaps.com/20261214.pmtiles"));
 
+    /* 5. Native ZIP/ZIP64 extractor: wrapping offsets, Zip-Slip & symlink rejection */
+    char zerr[128] = "", zout[512];
+    snprintf(zout, sizeof(zout), "%s/zout", tmp);
+
+    /* 5a. 32-bit EOCD with wrapping cd_off + cd_size */
+    uint8_t badzip[64];
+    memset(badzip, 0, sizeof(badzip));
+    memcpy(badzip + 42, "PK\x05\x06", 4);
+    wr_le16(badzip + 42 + 10, 1);
+    wr_le32(badzip + 42 + 12, 0x100);
+    wr_le32(badzip + 42 + 16, 0xFFFFFFFEU); /* wraps 32-bit! */
+    snprintf(zp, sizeof(zp), "%s/wrap32.zip", tmp);
+    write_file(zp, badzip, sizeof(badzip));
+    assert(!korra_knowledge_extract_zip(zp, zout, zerr, sizeof(zerr)));
+
+    /* 5b. ZIP64 EOCD Locator pointing to wrapping 64-bit eocd64_off */
+    uint8_t badz64[96];
+    memset(badz64, 0, sizeof(badz64));
+    memcpy(badz64 + 54, "PK\x06\x07", 4);
+    wr_le64(badz64 + 54 + 8, 0xFFFFFFFFFFFFFFF0ULL);
+    memcpy(badz64 + 74, "PK\x05\x06", 4);
+    wr_le16(badz64 + 74 + 10, 0xFFFF);
+    wr_le32(badz64 + 74 + 12, 0xFFFFFFFFU);
+    wr_le32(badz64 + 74 + 16, 0xFFFFFFFFU);
+    snprintf(zp, sizeof(zp), "%s/wrap64.zip", tmp);
+    write_file(zp, badz64, sizeof(badz64));
+    assert(!korra_knowledge_extract_zip(zp, zout, zerr, sizeof(zerr)));
+
+    /* 5c. Zip-Slip ("../escape.txt") and Unix symlink CD entry must be rejected */
+    for (int mode = 0; mode < 2; mode++) {
+        const char *ename = (mode == 0) ? "../escape.txt" : "link.txt";
+        size_t nlen = strlen(ename);
+        uint8_t slip[256];
+        memset(slip, 0, sizeof(slip));
+        memcpy(slip, "PK\x03\x04", 4);
+        wr_le16(slip + 26, (uint16_t)nlen);
+        memcpy(slip + 30, ename, nlen);
+        size_t cd_pos = 30 + nlen;
+        memcpy(slip + cd_pos, "PK\x01\x02", 4);
+        wr_le16(slip + cd_pos + 4, (3U << 8) | 20U); /* Unix */
+        wr_le16(slip + cd_pos + 28, (uint16_t)nlen);
+        if (mode == 1) wr_le32(slip + cd_pos + 38, (uint32_t)(0120777U << 16)); /* S_IFLNK */
+        memcpy(slip + cd_pos + 46, ename, nlen);
+        size_t eocd_pos = cd_pos + 46 + nlen;
+        memcpy(slip + eocd_pos, "PK\x05\x06", 4);
+        wr_le16(slip + eocd_pos + 8, 1);
+        wr_le16(slip + eocd_pos + 10, 1);
+        wr_le32(slip + eocd_pos + 12, (uint32_t)(46 + nlen));
+        wr_le32(slip + eocd_pos + 16, (uint32_t)cd_pos);
+        snprintf(zp, sizeof(zp), "%s/slip_%d.zip", tmp, mode);
+        write_file(zp, slip, eocd_pos + 22);
+        assert(!korra_knowledge_extract_zip(zp, zout, zerr, sizeof(zerr)));
+        assert(strcmp(zerr, mode == 0 ? "zip_unsafe_path" : "zip_symlink_rejected") == 0);
+    }
+
     char cmd[512];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmp);
     assert(system(cmd) == 0);
-    printf("  [PASS] OpenZIM v5/v6 & PMTiles v3 32/64-bit overflow & validator checks\n");
+    printf("  [PASS] OpenZIM v5/v6, PMTiles v3 & ZIP64 32/64-bit overflow & validator checks\n");
 }
 #endif
 

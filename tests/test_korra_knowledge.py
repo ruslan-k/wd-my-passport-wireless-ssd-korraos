@@ -22,6 +22,7 @@ import tarfile
 import tempfile
 import time
 import urllib.parse
+import zlib
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEBD_BIN = os.path.join(REPO_ROOT, "src", "korra-webd", "korra-webd")
@@ -652,6 +653,121 @@ while not pathlib.Path(__file__).with_suffix('.finish').exists(): time.sleep(.04
         assert Path(zim_dir,'range.zim').read_bytes() == b'prefix' + b'x'*9 + b'resumed'
         assert state()['download']['error']=='curl: (22) not found', state()['download']
         print('  [PASS] DNS + progress-reset Range resume; terminal curl error retained')
+
+        # Adopted supervisor qid mismatch regression (e.g. queue.tsv overwritten with new qid while lock owner runs)
+        tool.with_suffix('.finish').unlink(missing_ok=True)
+        assert req(port, 'POST', '/api/knowledge/download',
+                   {'url': 'https://example.org/adopted_qid.zim', 'target': 'zim', 'filename': 'adopted_qid.zim'},
+                   headers=auth)[0] == 202
+        aq_part = Path(zim_dir, 'adopted_qid.zim.part')
+        wait_until(lambda: aq_part.exists() and aq_part.stat().st_size == 5)
+        proc.terminate()
+        proc.wait(timeout=4)
+        # Overwrite queue.tsv with a brand-new qid while the background supervisor is still holding transfer.lock
+        Path(qfile).write_text('ffffffffffffffff\tcustom\tzim\tadopted_qid.zim\t5\thttps://example.org/adopted_qid.zim\n')
+        proc = subprocess.Popen(proc.args, env=dict(os.environ, PATH=tmp+':'+os.environ['PATH']),
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        for _ in range(80):
+            try:
+                st, h, _ = req(port, 'POST', '/api/auth/login', {'username': 'admin', 'password': 'korra'})
+                if st == 200:
+                    auth['Cookie'] = h['set-cookie'].split(';')[0]
+                    break
+            except OSError:
+                time.sleep(.05)
+        assert state()['download']['filename'] == 'adopted_qid.zim'
+        tool.with_suffix('.finish').touch()
+        wait_until(lambda: state()['download']['state'] in ('done', 'error'))
+        assert state()['download']['state'] == 'done', f"Adopted qid falsely failed: {state()['download']}"
+        assert Path(zim_dir, 'adopted_qid.zim').read_bytes() == b'first'
+        print('  [PASS] Adopted supervisor syncs live transfer.lock qid (no false curl_exit_1)')
+
+        # Native ZIP64 (STORE + DEFLATE) extraction for Lastbook packs without relying on /usr/bin/unzip
+        bad_unzip = Path(tmp, 'unzip')
+        bad_unzip.write_text("#!/bin/sh\nexit 127\n")
+        bad_unzip.chmod(0o700)
+
+        def build_explicit_zip64(entries):
+            # entries: list of (name_str, method_0_or_8, raw_bytes)
+            lfh_chunks, cd_chunks = [], []
+            offset = 0
+            for ename, meth, raw_b in entries:
+                nb = ename.encode('utf-8')
+                crc = zlib.crc32(raw_b) & 0xFFFFFFFF
+                if meth == 8:
+                    co = zlib.compressobj(6, zlib.DEFLATED, -zlib.MAX_WBITS)
+                    comp_b = co.compress(raw_b) + co.flush()
+                else:
+                    comp_b = raw_b
+                lfh = struct.pack('<4sHHHHHIIIHH', b'PK\x03\x04', 45, 0, meth, 0, 0,
+                                  crc, len(comp_b), len(raw_b), len(nb), 0) + nb + comp_b
+                z64_extra = struct.pack('<HHQQQ', 0x0001, 24, len(raw_b), len(comp_b), offset)
+                cd = struct.pack('<4sHHHHHHIIIHHHHHII', b'PK\x01\x02', 45, 45, 0, meth, 0, 0,
+                                 crc, 0xFFFFFFFF, 0xFFFFFFFF, len(nb), len(z64_extra), 0, 0, 0, 0,
+                                 0xFFFFFFFF) + nb + z64_extra
+                lfh_chunks.append(lfh)
+                cd_chunks.append(cd)
+                offset += len(lfh)
+            cd_blob = b''.join(cd_chunks)
+            cd_off = offset
+            cd_sz = len(cd_blob)
+            eocd64_off = cd_off + cd_sz
+            eocd64 = struct.pack('<4sQHHIIQQQQ', b'PK\x06\x06', 44, 45, 45, 0, 0,
+                                 len(entries), len(entries), cd_sz, cd_off)
+            loc64 = struct.pack('<4sIQI', b'PK\x06\x07', 0, eocd64_off, 1)
+            eocd = struct.pack('<4sHHHHIIH', b'PK\x05\x06', 0, 0, 0xFFFF, 0xFFFF,
+                               0xFFFFFFFF, 0xFFFFFFFF, 0)
+            return b''.join(lfh_chunks) + cd_blob + eocd64 + loc64 + eocd
+
+        fire_topic = json.dumps({
+            "id": "fire",
+            "title": "Firecraft & Shelter",
+            "summary": "Start fire in wet conditions.",
+            "steps": ["Gather dry tinder."],
+            "documents": []
+        }).encode('utf-8')
+        good_zip_bytes = build_explicit_zip64([
+            ("LastbookData/", 0, b""),
+            ("LastbookData/library-data/topics/fire.json", 0, fire_topic),
+            ("LastbookData/library-data/docs/fire_notes.txt", 8, b"Dry birch bark ignites reliably.\n" * 200),
+        ])
+        bad_zip_bytes = bytearray(good_zip_bytes)
+        bad_zip_bytes[120] ^= 0xFF  # Corrupt stored payload of fire.json -> CRC mismatch
+
+        Path(tmp, 'good_z64.bin').write_bytes(good_zip_bytes)
+        Path(tmp, 'bad_z64.bin').write_bytes(bytes(bad_zip_bytes))
+        tool.write_text("""#!/usr/bin/env python3
+import pathlib, shutil, sys
+p = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])
+base = pathlib.Path(__file__).parent
+src = base / ('good_z64.bin' if 'Good' in p.name else 'bad_z64.bin')
+shutil.copyfile(src, p)
+""")
+        tool.chmod(0o700)
+        restart()
+
+        shutil.rmtree(os.path.join(lb_dir, 'library-data'), ignore_errors=True)
+        assert req(port, 'POST', '/api/knowledge/download',
+                   {'url': 'https://example.org/Lastbook-Good.zip', 'target': 'lastbook', 'filename': 'Lastbook-Good.zip'},
+                   headers=auth)[0] == 202
+        wait_until(lambda: state()['download']['state'] in ('done', 'error'))
+        assert state()['download']['state'] == 'done', f"ZIP64 extract failed: {state()['download']}"
+        assert not Path(lb_dir, 'Lastbook-Good.zip').exists(), "ZIP64 archive should be unlinked after verified extraction"
+        assert (Path(lb_dir, 'LastbookData/library-data/docs/fire_notes.txt').read_bytes() ==
+                b"Dry birch bark ignites reliably.\n" * 200)
+        st, _, raw = req(port, 'GET', '/api/knowledge/lastbook/topics', headers=auth)
+        assert st == 200 and any(t['id'] == 'fire' for t in json.loads(raw)['topics'])
+
+        assert req(port, 'POST', '/api/knowledge/download',
+                   {'url': 'https://example.org/Lastbook-Bad.zip', 'target': 'lastbook', 'filename': 'Lastbook-Bad.zip'},
+                   headers=auth)[0] == 202
+        wait_until(lambda: state()['download']['state'] == 'error')
+        dl_err = state()['download']
+        assert dl_err['error'] == 'zip_crc_mismatch', f"Expected zip_crc_mismatch, got: {dl_err}"
+        assert dl_err['has_part'] is False
+        assert Path(lb_dir, 'Lastbook-Bad.zip').exists(), "Failed .zip must be preserved on disk"
+        Path(lb_dir, 'Lastbook-Bad.zip').unlink()
+        print('  [PASS] Native ZIP64 (STORE + DEFLATE) Lastbook extraction & CRC error reporting (no unzip needed)')
 
         # Delete ZIM cleanly
         st, _, raw = req(port, "POST", "/api/knowledge/delete", {"kind": "zim", "id": zid}, headers=auth)

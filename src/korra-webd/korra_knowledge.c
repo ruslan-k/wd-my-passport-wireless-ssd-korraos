@@ -53,6 +53,10 @@ static bool has_ext_ci(const char *name, const char *ext) {
     return strcasecmp(name + nl - el, ext) == 0;
 }
 
+static inline uint16_t rd_le16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
 static inline uint32_t rd_le32(const uint8_t *p) {
     return (uint32_t)p[0] |
            ((uint32_t)p[1] << 8) |
@@ -1003,4 +1007,499 @@ bool korra_knowledge_valid_url(const char *url) {
             return false;
     }
     return true;
+}
+
+/* ---- Native ZIP / ZIP64 Extractor (STORE & DEFLATE via zlib) ---- */
+
+static void zip_set_err(char *err_out, size_t err_sz, const char *msg) {
+    if (err_out && err_sz > 0) {
+        snprintf(err_out, err_sz, "%s", msg ? msg : "zip_error");
+    }
+}
+
+static bool zip_pread_full(int fd, void *buf, size_t len, uint64_t off) {
+    if (off > (uint64_t)INT64_MAX || (uint64_t)len > (uint64_t)INT64_MAX - off) return false;
+    uint8_t *p = (uint8_t *)buf;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(fd, p + done, len - done, (off_t)(off + (uint64_t)done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        done += (size_t)n;
+    }
+    return true;
+}
+
+static bool zip_write_full(int fd, const uint8_t *buf, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = write(fd, buf + done, len - done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        done += (size_t)n;
+    }
+    return true;
+}
+
+static bool zip_safe_rel_path(const char *name, size_t nlen) {
+    if (!name || nlen == 0 || name[0] == '/' || name[0] == '\\') return false;
+    if (memchr(name, '\0', nlen) != NULL) return false;
+    if (memchr(name, '\\', nlen) != NULL) return false;
+    const char *p = name;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *sl = strchr(p, '/');
+        size_t clen = sl ? (size_t)(sl - p) : strlen(p);
+        if ((clen == 1 && p[0] == '.') || (clen == 2 && p[0] == '.' && p[1] == '.'))
+            return false;
+        if (!sl) break;
+        p = sl + 1;
+    }
+    return true;
+}
+
+static bool zip_mkdir_p_nosym(const char *root_dir, const char *full_dir) {
+    char tmp[4096];
+    size_t rlen = strlen(root_dir);
+    size_t flen = strlen(full_dir);
+    if (flen == 0 || flen >= sizeof(tmp) || flen < rlen) return false;
+    memcpy(tmp, full_dir, flen + 1);
+    while (flen > 1 && tmp[flen - 1] == '/') tmp[--flen] = '\0';
+
+    /* Ensure root_dir itself exists first */
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            bool under_root = ((size_t)(p - tmp) >= rlen);
+            if (mkdir(tmp, 0775) != 0 && errno != EEXIST) return false;
+            if (under_root) {
+                struct stat st;
+                if (lstat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+            }
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, 0775) != 0 && errno != EEXIST) return false;
+    struct stat st;
+    if (lstat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    return true;
+}
+
+bool korra_knowledge_extract_zip(const char *zip_path, const char *dest_dir,
+                                 char *err_out, size_t err_sz) {
+    if (err_out && err_sz > 0) err_out[0] = '\0';
+    if (!zip_path || !zip_path[0] || !dest_dir || !dest_dir[0]) {
+        zip_set_err(err_out, err_sz, "zip_invalid_args");
+        return false;
+    }
+
+    int zfd = open(zip_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (zfd < 0) {
+        zip_set_err(err_out, err_sz, "zip_open_failed");
+        return false;
+    }
+    struct stat zst;
+    if (fstat(zfd, &zst) != 0 || !S_ISREG(zst.st_mode) || zst.st_size < 22) {
+        zip_set_err(err_out, err_sz, "zip_too_small");
+        close(zfd);
+        return false;
+    }
+    uint64_t fsize = (uint64_t)zst.st_size;
+
+    size_t tail_sz = (fsize < 65557ULL) ? (size_t)fsize : 65557U;
+    uint8_t *tail = malloc(tail_sz);
+    if (!tail) {
+        zip_set_err(err_out, err_sz, "zip_oom");
+        close(zfd);
+        return false;
+    }
+    if (!zip_pread_full(zfd, tail, tail_sz, fsize - (uint64_t)tail_sz)) {
+        zip_set_err(err_out, err_sz, "zip_read_tail_failed");
+        free(tail);
+        close(zfd);
+        return false;
+    }
+
+    ssize_t eocd_pos = -1;
+    for (ssize_t i = (ssize_t)tail_sz - 22; i >= 0; i--) {
+        if (tail[i] == 0x50 && tail[i + 1] == 0x4B && tail[i + 2] == 0x05 && tail[i + 3] == 0x06) {
+            uint16_t cmt = rd_le16(tail + i + 20);
+            if ((size_t)i + 22U + (size_t)cmt == tail_sz) {
+                eocd_pos = i;
+                break;
+            }
+        }
+    }
+    if (eocd_pos < 0) {
+        zip_set_err(err_out, err_sz, "zip_eocd_not_found");
+        free(tail);
+        close(zfd);
+        return false;
+    }
+
+    uint64_t total_entries = rd_le16(tail + eocd_pos + 10);
+    uint64_t cd_size = rd_le32(tail + eocd_pos + 12);
+    uint64_t cd_off = rd_le32(tail + eocd_pos + 16);
+    bool has_z64_eocd = false;
+
+    if (eocd_pos >= 20 &&
+        tail[eocd_pos - 20] == 0x50 && tail[eocd_pos - 19] == 0x4B &&
+        tail[eocd_pos - 18] == 0x06 && tail[eocd_pos - 17] == 0x07) {
+        uint64_t eocd64_off = rd_le64(tail + eocd_pos - 20 + 8);
+        uint8_t eocd64[56];
+        if (eocd64_off > fsize || fsize - eocd64_off < sizeof(eocd64) ||
+            !zip_pread_full(zfd, eocd64, sizeof(eocd64), eocd64_off) ||
+            memcmp(eocd64, "PK\x06\x06", 4) != 0) {
+            zip_set_err(err_out, err_sz, "zip_bad_eocd64");
+            free(tail);
+            close(zfd);
+            return false;
+        }
+        total_entries = rd_le64(eocd64 + 32);
+        cd_size = rd_le64(eocd64 + 40);
+        cd_off = rd_le64(eocd64 + 48);
+        has_z64_eocd = true;
+    }
+    free(tail);
+
+    if (!has_z64_eocd && (cd_off == 0xFFFFFFFFULL || cd_size == 0xFFFFFFFFULL || total_entries == 0xFFFFULL)) {
+        zip_set_err(err_out, err_sz, "zip64_locator_missing");
+        close(zfd);
+        return false;
+    }
+
+    char clean_root[2048];
+    size_t drlen = strlen(dest_dir);
+    if (drlen == 0 || drlen >= sizeof(clean_root)) {
+        zip_set_err(err_out, err_sz, "zip_dest_too_long");
+        close(zfd);
+        return false;
+    }
+    memcpy(clean_root, dest_dir, drlen + 1);
+    while (drlen > 1 && clean_root[drlen - 1] == '/') clean_root[--drlen] = '\0';
+
+    if (!zip_mkdir_p_nosym(clean_root, clean_root)) {
+        zip_set_err(err_out, err_sz, "zip_mkdir_failed");
+        close(zfd);
+        return false;
+    }
+
+    if (total_entries == 0 && cd_size == 0) {
+        close(zfd);
+        return true;
+    }
+
+    if (cd_size == 0 || cd_size > 256ULL * 1024ULL * 1024ULL ||
+        cd_off > fsize || cd_size > fsize - cd_off) {
+        zip_set_err(err_out, err_sz, "zip_bad_cd_bounds");
+        close(zfd);
+        return false;
+    }
+
+    uint8_t *cd = malloc((size_t)cd_size);
+    const size_t io_sz = 256U * 1024U;
+    uint8_t *in_buf = malloc(io_sz);
+    uint8_t *out_buf = malloc(io_sz);
+    if (!cd || !in_buf || !out_buf) {
+        zip_set_err(err_out, err_sz, "zip_oom");
+        free(out_buf);
+        free(in_buf);
+        free(cd);
+        close(zfd);
+        return false;
+    }
+
+    if (!zip_pread_full(zfd, cd, (size_t)cd_size, cd_off)) {
+        zip_set_err(err_out, err_sz, "zip_read_cd_failed");
+        free(out_buf);
+        free(in_buf);
+        free(cd);
+        close(zfd);
+        return false;
+    }
+
+    uint64_t pos = 0, seen = 0;
+    bool ok = true;
+
+    while (pos < cd_size) {
+        if (cd_size - pos < 46 || memcmp(cd + pos, "PK\x01\x02", 4) != 0) {
+            zip_set_err(err_out, err_sz, "zip_corrupt_cd");
+            ok = false;
+            break;
+        }
+        uint16_t vmade = rd_le16(cd + pos + 4);
+        uint16_t gpbf = rd_le16(cd + pos + 8);
+        uint16_t method = rd_le16(cd + pos + 10);
+        uint32_t expected_crc = rd_le32(cd + pos + 16);
+        uint32_t csize32 = rd_le32(cd + pos + 20);
+        uint32_t usize32 = rd_le32(cd + pos + 24);
+        uint16_t nlen = rd_le16(cd + pos + 28);
+        uint16_t elen = rd_le16(cd + pos + 30);
+        uint16_t clen = rd_le16(cd + pos + 32);
+        uint32_t ext_attr = rd_le32(cd + pos + 38);
+        uint32_t lhoff32 = rd_le32(cd + pos + 42);
+
+        uint64_t var_len = (uint64_t)nlen + (uint64_t)elen + (uint64_t)clen;
+        if (cd_size - pos - 46 < var_len) {
+            zip_set_err(err_out, err_sz, "zip_truncated_cd_entry");
+            ok = false;
+            break;
+        }
+        if (gpbf & 0x0001U) {
+            zip_set_err(err_out, err_sz, "zip_encrypted_unsupported");
+            ok = false;
+            break;
+        }
+        if ((vmade >> 8) == 3 && S_ISLNK((mode_t)(ext_attr >> 16))) {
+            zip_set_err(err_out, err_sz, "zip_symlink_rejected");
+            ok = false;
+            break;
+        }
+
+        char name[2048];
+        if (nlen == 0 || nlen >= sizeof(name)) {
+            zip_set_err(err_out, err_sz, "zip_bad_entry_name");
+            ok = false;
+            break;
+        }
+        memcpy(name, cd + pos + 46, nlen);
+        name[nlen] = '\0';
+        if (!zip_safe_rel_path(name, nlen)) {
+            zip_set_err(err_out, err_sz, "zip_unsafe_path");
+            ok = false;
+            break;
+        }
+
+        uint64_t usize = usize32, csize = csize32, lh_off = lhoff32;
+        bool need_u = (usize32 == 0xFFFFFFFFU);
+        bool need_c = (csize32 == 0xFFFFFFFFU);
+        bool need_o = (lhoff32 == 0xFFFFFFFFU);
+
+        const uint8_t *ex = cd + pos + 46 + nlen;
+        size_t epos = 0;
+        while (epos + 4 <= elen) {
+            uint16_t eid = rd_le16(ex + epos);
+            uint16_t esz = rd_le16(ex + epos + 2);
+            if ((size_t)elen - epos - 4 < esz) break;
+            if (eid == 0x0001U) {
+                const uint8_t *z64 = ex + epos + 4;
+                size_t zp = 0;
+                if (need_u && esz - zp >= 8) { usize = rd_le64(z64 + zp); zp += 8; need_u = false; }
+                if (need_c && esz - zp >= 8) { csize = rd_le64(z64 + zp); zp += 8; need_c = false; }
+                if (need_o && esz - zp >= 8) { lh_off = rd_le64(z64 + zp); zp += 8; need_o = false; }
+                break;
+            }
+            epos += 4U + (size_t)esz;
+        }
+        if (need_u || need_c || need_o) {
+            zip_set_err(err_out, err_sz, "zip64_extra_missing");
+            ok = false;
+            break;
+        }
+
+        pos += 46ULL + var_len;
+        seen++;
+
+        char full[4096];
+        int fn = snprintf(full, sizeof(full), "%s/%s", clean_root, name);
+        if (fn <= 0 || (size_t)fn >= sizeof(full)) {
+            zip_set_err(err_out, err_sz, "zip_path_too_long");
+            ok = false;
+            break;
+        }
+
+        if (name[nlen - 1] == '/') {
+            if (!zip_mkdir_p_nosym(clean_root, full)) {
+                zip_set_err(err_out, err_sz, "zip_mkdir_failed");
+                ok = false;
+                break;
+            }
+            continue;
+        }
+
+        if (method != 0 && method != 8) {
+            if (err_out && err_sz > 0) snprintf(err_out, err_sz, "zip_unsupported_method_%u", method);
+            ok = false;
+            break;
+        }
+
+        char *slash = strrchr(full, '/');
+        if (slash && (size_t)(slash - full) > drlen) {
+            *slash = '\0';
+            bool md_ok = zip_mkdir_p_nosym(clean_root, full);
+            *slash = '/';
+            if (!md_ok) {
+                zip_set_err(err_out, err_sz, "zip_mkdir_failed");
+                ok = false;
+                break;
+            }
+        }
+
+        uint8_t lfh[30];
+        if (lh_off > fsize || fsize - lh_off < sizeof(lfh) ||
+            !zip_pread_full(zfd, lfh, sizeof(lfh), lh_off) ||
+            memcmp(lfh, "PK\x03\x04", 4) != 0) {
+            zip_set_err(err_out, err_sz, "zip_bad_local_header");
+            ok = false;
+            break;
+        }
+        uint16_t l_nlen = rd_le16(lfh + 26);
+        uint16_t l_elen = rd_le16(lfh + 28);
+        uint64_t l_hdr = 30ULL + (uint64_t)l_nlen + (uint64_t)l_elen;
+        if (l_hdr > fsize - lh_off) {
+            zip_set_err(err_out, err_sz, "zip_bad_local_header");
+            ok = false;
+            break;
+        }
+        uint64_t data_off = lh_off + l_hdr;
+        if (csize > fsize - data_off) {
+            zip_set_err(err_out, err_sz, "zip_entry_truncated");
+            ok = false;
+            break;
+        }
+
+        struct stat lst;
+        if (lstat(full, &lst) == 0) {
+            if (S_ISLNK(lst.st_mode) || S_ISDIR(lst.st_mode)) {
+                zip_set_err(err_out, err_sz, "zip_target_conflict");
+                ok = false;
+                break;
+            }
+            if (unlink(full) != 0) {
+                zip_set_err(err_out, err_sz, "zip_unlink_old_failed");
+                ok = false;
+                break;
+            }
+        }
+
+        int outfd = open(full, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0664);
+        if (outfd < 0) {
+            zip_set_err(err_out, err_sz, "zip_create_file_failed");
+            ok = false;
+            break;
+        }
+
+        uLong crc = crc32(0L, Z_NULL, 0);
+        uint64_t rem = csize;
+        uint64_t roff = data_off;
+        uint64_t written = 0;
+
+        if (method == 0) {
+            if (csize != usize) {
+                zip_set_err(err_out, err_sz, "zip_store_size_mismatch");
+                ok = false;
+            }
+            while (ok && rem > 0) {
+                size_t chunk = (rem > (uint64_t)io_sz) ? io_sz : (size_t)rem;
+                if (!zip_pread_full(zfd, in_buf, chunk, roff)) {
+                    zip_set_err(err_out, err_sz, "zip_read_data_failed");
+                    ok = false;
+                    break;
+                }
+                crc = crc32(crc, in_buf, (uInt)chunk);
+                if (!zip_write_full(outfd, in_buf, chunk)) {
+                    zip_set_err(err_out, err_sz, "zip_write_failed");
+                    ok = false;
+                    break;
+                }
+                roff += (uint64_t)chunk;
+                rem -= (uint64_t)chunk;
+                written += (uint64_t)chunk;
+            }
+        } else {
+            z_stream zs;
+            memset(&zs, 0, sizeof(zs));
+            if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
+                zip_set_err(err_out, err_sz, "zip_inflate_init_failed");
+                ok = false;
+            } else {
+                int zret = Z_OK;
+                while (ok && zret != Z_STREAM_END) {
+                    if (zs.avail_in == 0 && rem > 0) {
+                        size_t chunk = (rem > (uint64_t)io_sz) ? io_sz : (size_t)rem;
+                        if (!zip_pread_full(zfd, in_buf, chunk, roff)) {
+                            zip_set_err(err_out, err_sz, "zip_read_data_failed");
+                            ok = false;
+                            break;
+                        }
+                        roff += (uint64_t)chunk;
+                        rem -= (uint64_t)chunk;
+                        zs.next_in = in_buf;
+                        zs.avail_in = (uInt)chunk;
+                    }
+                    zs.next_out = out_buf;
+                    zs.avail_out = (uInt)io_sz;
+                    zret = inflate(&zs, Z_NO_FLUSH);
+                    if (zret != Z_OK && zret != Z_STREAM_END && zret != Z_BUF_ERROR) {
+                        zip_set_err(err_out, err_sz, "zip_inflate_corrupt");
+                        ok = false;
+                        break;
+                    }
+                    size_t have = io_sz - (size_t)zs.avail_out;
+                    if (have > 0) {
+                        if (written > usize || (uint64_t)have > usize - written) {
+                            zip_set_err(err_out, err_sz, "zip_inflate_size_mismatch");
+                            ok = false;
+                            break;
+                        }
+                        crc = crc32(crc, out_buf, (uInt)have);
+                        if (!zip_write_full(outfd, out_buf, have)) {
+                            zip_set_err(err_out, err_sz, "zip_write_failed");
+                            ok = false;
+                            break;
+                        }
+                        written += (uint64_t)have;
+                    } else if (zret == Z_BUF_ERROR && rem == 0 && zs.avail_in == 0) {
+                        zip_set_err(err_out, err_sz, "zip_inflate_truncated");
+                        ok = false;
+                        break;
+                    }
+                }
+                inflateEnd(&zs);
+                if (ok && (zret != Z_STREAM_END || written != usize)) {
+                    zip_set_err(err_out, err_sz, "zip_inflate_size_mismatch");
+                    ok = false;
+                }
+            }
+        }
+
+#ifdef POSIX_FADV_DONTNEED
+        if (usize >= 4ULL * 1024ULL * 1024ULL) {
+            (void)posix_fadvise(outfd, 0, 0, POSIX_FADV_DONTNEED);
+            if (data_off <= (uint64_t)INT64_MAX && csize <= (uint64_t)INT64_MAX - data_off) {
+                (void)posix_fadvise(zfd, (off_t)data_off, (off_t)csize, POSIX_FADV_DONTNEED);
+            }
+        }
+#endif
+        if (close(outfd) != 0 && ok) {
+            zip_set_err(err_out, err_sz, "zip_write_failed");
+            ok = false;
+        }
+        if (ok && (uint32_t)crc != expected_crc) {
+            unlink(full);
+            zip_set_err(err_out, err_sz, "zip_crc_mismatch");
+            ok = false;
+        }
+        if (!ok) {
+            unlink(full);
+            break;
+        }
+    }
+
+    if (ok && seen != total_entries) {
+        zip_set_err(err_out, err_sz, "zip_entry_count_mismatch");
+        ok = false;
+    }
+
+    free(out_buf);
+    free(in_buf);
+    free(cd);
+    close(zfd);
+    return ok;
 }

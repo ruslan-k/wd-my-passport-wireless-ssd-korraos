@@ -9659,7 +9659,8 @@
         $('kn-dl-title').textContent = `${dl.state === 'cancelled' ? tr('Paused', 'Приостановлено') : tr('Download Error', 'Ошибка загрузки')}: ${dl.filename}`;
         $('kn-dl-speed').textContent = dl.state === 'cancelled' ? tr('Paused', 'Пауза') : tr('Error', 'Ошибка');
         const errTxt = dl.error ? ` — ${dl.error}` : '';
-        $('kn-dl-meta').textContent = `${fmtBytes(dl.bytes_done)} ${tr('saved (.part resumable)', 'сохранено (доступна докачка)')}${errTxt}`;
+        const partNote = dl.has_part ? ` ${tr('saved (.part resumable)', 'сохранено (доступна докачка)')}` : '';
+        $('kn-dl-meta').textContent = `${fmtBytes(dl.bytes_done)}${partNote}${errTxt}`;
         $('btn-kn-dl-cancel').classList.add('hidden');
         if (!q.length || queuePaused) stopKnowledgeDlPoll();
       }

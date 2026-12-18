@@ -110,4 +110,9 @@ bool korra_knowledge_valid_filename(const char *target, const char *filename);
 /* Validate HTTPS pack download URL (strict https://, no whitespace/control chars). */
 bool korra_knowledge_valid_url(const char *url);
 
+/* Extract a ZIP or ZIP64 (> 4 GiB) archive (STORE & DEFLATE) into dest_dir with
+   CRC-32 verification, path-traversal/symlink protection, and page-cache shedding. */
+bool korra_knowledge_extract_zip(const char *zip_path, const char *dest_dir,
+                                 char *err_out, size_t err_sz);
+
 #endif /* KORRA_KNOWLEDGE_H */
