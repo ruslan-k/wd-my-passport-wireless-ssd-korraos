@@ -5413,11 +5413,15 @@
     if (aba && !aba.paused) aba.pause();
     $('btn-music-play').textContent = '⏸';
     $('music-art').classList.add('playing');
+    msActivate('music', true);
   });
   mAudio.addEventListener('pause', () => {
     $('btn-music-play').textContent = '▶';
     $('music-art').classList.remove('playing');
+    msOnPause('music');
   });
+  mAudio.addEventListener('loadedmetadata', () => { msSyncPos('music', true); });
+  mAudio.addEventListener('seeked', () => { msSyncPos('music', true); });
   mAudio.addEventListener('timeupdate', () => {
     const dur = isFinite(mAudio.duration) && mAudio.duration > 0 ? mAudio.duration : ((musicQueue[musicIdx] && musicQueue[musicIdx].duration) || 0);
     $('music-t-cur').textContent = fmtDur(mAudio.currentTime);
@@ -5425,6 +5429,7 @@
     if (!musicSeeking && dur > 0) {
       $('music-seek').value = String(Math.min(1000, Math.round((mAudio.currentTime / dur) * 1000)));
     }
+    msSyncPos('music', false);
   });
   mAudio.addEventListener('ended', () => {
     if (musicRepeat === 'one') { mAudio.currentTime = 0; mAudio.play().catch(() => {}); }
@@ -8148,6 +8153,8 @@
     abAudio.playbackRate = Number(abState.rate) || 1.0;
     if (autoplay) {
       abAudio.play().catch(() => {});
+    } else if (msActiveKind === 'audiobooks') {
+      msActivate('audiobooks', false);
     }
     saveAbState(true);
     renderAbGrid();
@@ -8563,17 +8570,20 @@
       $('ab-t-cur').textContent = fmtAbDur(abAudio.currentTime || target);
       if (dur > 0) $('ab-seek').value = String(Math.min(1000, Math.round(((abAudio.currentTime || target) / dur) * 1000)));
     }
+    msSyncPos('audiobooks', true);
   });
   abAudio.addEventListener('play', () => {
     if (!mAudio.paused) mAudio.pause();
     abAudio.playbackRate = Number(abState.rate) || 1.0;
     $('btn-ab-play').textContent = '⏸';
     $('ab-art').classList.add('playing');
+    msActivate('audiobooks', true);
   });
   abAudio.addEventListener('pause', () => {
     $('btn-ab-play').textContent = '▶';
     $('ab-art').classList.remove('playing');
     if (abCurBook && abIdx >= 0) saveAbState(true);
+    msOnPause('audiobooks');
   });
   abAudio.addEventListener('timeupdate', () => {
     if (abPendingSeek !== null) return;
@@ -8584,9 +8594,14 @@
       if (!abSeeking) $('ab-seek').value = String(Math.min(1000, Math.round((abAudio.currentTime / dur) * 1000)));
     }
     if (!abAudio.paused && abCurBook && abIdx >= 0) saveAbState(false);
+    msSyncPos('audiobooks', false);
   });
   abAudio.addEventListener('seeked', () => {
     if (abPendingSeek === null && abCurBook && abIdx >= 0) saveAbState(true);
+    msSyncPos('audiobooks', true);
+  });
+  abAudio.addEventListener('ratechange', () => {
+    msSyncPos('audiobooks', true);
   });
   abAudio.addEventListener('ended', () => {
     if (!abQueue.length || abIdx < 0) return;
@@ -8649,6 +8664,225 @@
     if (!abQueue.length) return;
     if (abIdx + 1 < abQueue.length) loadAbTrack(abIdx + 1, 0, !abAudio.paused);
   };
+
+  /* ---- OS Media Session API (macOS Control Center / Linux MPRIS / Windows SMTC / Lock Screen) ---- */
+  let msActiveKind = '';
+  let msLastPosTs = 0;
+  let msMetaToken = 0;
+  const msArtCache = new Map();
+  let msFallbackArt = {};
+
+  function msMakeFallbackArt(kind) {
+    if (msFallbackArt[kind]) return msFallbackArt[kind];
+    try {
+      const cv = document.createElement('canvas');
+      cv.width = 256; cv.height = 256;
+      const ctx = cv.getContext('2d');
+      const g = ctx.createLinearGradient(0, 0, 256, 256);
+      g.addColorStop(0, kind === 'audiobooks' ? '#1e3a5f' : '#1e293b');
+      g.addColorStop(1, '#0f172a');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, 256, 256);
+      ctx.fillStyle = '#3b82f6';
+      ctx.font = 'bold 116px system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(kind === 'audiobooks' ? '🎧' : '♪', 128, 122);
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '600 22px system-ui, -apple-system, sans-serif';
+      ctx.fillText('KorraOS', 128, 218);
+      msFallbackArt[kind] = cv.toDataURL('image/png');
+      return msFallbackArt[kind];
+    } catch (_) {
+      return '';
+    }
+  }
+
+  async function msFetchArtworkDataUrl(url) {
+    if (!url) return '';
+    if (msArtCache.has(url)) return msArtCache.get(url);
+    try {
+      const r = await fetch(url, { credentials: 'same-origin' });
+      if (!r.ok) return '';
+      const blob = await r.blob();
+      let dataUrl = '';
+      if (blob.size <= 262144 && /^image\/(jpeg|png|webp)$/.test(blob.type)) {
+        dataUrl = await new Promise((resolve) => {
+          const fr = new FileReader();
+          fr.onload = () => resolve(typeof fr.result === 'string' ? fr.result : '');
+          fr.onerror = () => resolve('');
+          fr.readAsDataURL(blob);
+        });
+      } else {
+        const objUrl = URL.createObjectURL(blob);
+        try {
+          const img = await new Promise((resolve, reject) => {
+            const im = new Image();
+            im.onload = () => resolve(im);
+            im.onerror = reject;
+            im.src = objUrl;
+          });
+          const maxD = 512;
+          const sc = Math.min(1, maxD / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+          const cv = document.createElement('canvas');
+          cv.width = Math.max(1, Math.round((img.naturalWidth || maxD) * sc));
+          cv.height = Math.max(1, Math.round((img.naturalHeight || maxD) * sc));
+          cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+          dataUrl = cv.toDataURL('image/jpeg', 0.88);
+        } finally {
+          URL.revokeObjectURL(objUrl);
+        }
+      }
+      if (dataUrl) {
+        if (msArtCache.size >= 16) msArtCache.delete(msArtCache.keys().next().value);
+        msArtCache.set(url, dataUrl);
+      }
+      return dataUrl;
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function msBuildPayload(kind) {
+    if (kind === 'music') {
+      const t = musicIdx >= 0 ? musicQueue[musicIdx] : null;
+      if (!t) return null;
+      return {
+        title: t.title || (t.rel_path || '').split('/').pop() || 'Music',
+        artist: t.artist || tr('Unknown Artist', 'Неизвестный'),
+        album: t.album || t.folder || 'KorraOS Music',
+        coverUrl: (t.has_cover && t.cover_id) ? `/api/music/cover?id=${encodeURIComponent(t.cover_id)}` : ''
+      };
+    }
+    if (kind === 'audiobooks') {
+      const t = abIdx >= 0 ? abQueue[abIdx] : null;
+      if (!t || !abCurBook) return null;
+      const trackLabel = [t.folder, t.name].filter(Boolean).join(' / ') || abCurBook;
+      return {
+        title: trackLabel,
+        artist: abCurBook,
+        album: `KorraOS · ${tr('Audiobooks', 'Аудиокниги')} (${abIdx + 1}/${abQueue.length})`,
+        coverUrl: (abCurBookObj && abCurBookObj.has_cover) ? `/api/audiobooks/cover?book=${encodeURIComponent(abCurBook)}` : ''
+      };
+    }
+    return null;
+  }
+
+  function msApplyMetadata(kind, payload, artSrc) {
+    if (!('mediaSession' in navigator) || typeof MediaMetadata !== 'function') return;
+    const artwork = [];
+    if (artSrc) {
+      const mime = artSrc.startsWith('data:image/png') ? 'image/png'
+        : (artSrc.startsWith('data:image/webp') ? 'image/webp' : 'image/jpeg');
+      artwork.push({ src: artSrc, sizes: '512x512', type: mime });
+    }
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: payload.title,
+        artist: payload.artist,
+        album: payload.album,
+        artwork
+      });
+    } catch (_) {}
+  }
+
+  function msSyncPos(kind, force) {
+    if (!('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function') return;
+    if (msActiveKind !== kind) return;
+    const now = Date.now();
+    if (!force && now - msLastPosTs < 1000) return;
+    msLastPosTs = now;
+    const el = kind === 'music' ? mAudio : abAudio;
+    const dur = isFinite(el.duration) && el.duration > 0 ? el.duration : 0;
+    if (!dur) return;
+    const pos = Math.max(0, Math.min(dur, isFinite(el.currentTime) ? el.currentTime : 0));
+    const rate = isFinite(el.playbackRate) && el.playbackRate > 0 ? el.playbackRate : 1.0;
+    try {
+      navigator.mediaSession.setPositionState({ duration: dur, playbackRate: rate, position: pos });
+    } catch (_) {}
+  }
+
+  function msActivate(kind, isPlaying) {
+    if (!('mediaSession' in navigator)) return;
+    msActiveKind = kind;
+    const payload = msBuildPayload(kind);
+    if (!payload) return;
+    const tok = ++msMetaToken;
+    const cached = payload.coverUrl ? msArtCache.get(payload.coverUrl) : '';
+    const initArt = cached || msMakeFallbackArt(kind);
+    msApplyMetadata(kind, payload, initArt);
+    try { navigator.mediaSession.playbackState = isPlaying ? 'playing' : 'paused'; } catch (_) {}
+    msSyncPos(kind, true);
+    if (payload.coverUrl && !cached) {
+      msFetchArtworkDataUrl(payload.coverUrl).then((dataUrl) => {
+        if (dataUrl && tok === msMetaToken && msActiveKind === kind) {
+          msApplyMetadata(kind, payload, dataUrl);
+        }
+      });
+    }
+  }
+
+  function msOnPause(kind) {
+    if (!('mediaSession' in navigator) || msActiveKind !== kind) return;
+    try { navigator.mediaSession.playbackState = 'paused'; } catch (_) {}
+    msSyncPos(kind, true);
+  }
+
+  if ('mediaSession' in navigator) {
+    const msSetHandler = (act, fn) => {
+      try { navigator.mediaSession.setActionHandler(act, fn); } catch (_) {}
+    };
+    const msActiveEl = () => (msActiveKind === 'audiobooks' ? abAudio : (msActiveKind === 'music' ? mAudio : null));
+    msSetHandler('play', () => {
+      if (msActiveKind === 'audiobooks') $('btn-ab-play').click();
+      else if (msActiveKind === 'music') $('btn-music-play').click();
+    });
+    msSetHandler('pause', () => {
+      const el = msActiveEl();
+      if (el && !el.paused) el.pause();
+    });
+    msSetHandler('stop', () => {
+      const el = msActiveEl();
+      if (!el) return;
+      el.pause();
+      if (msActiveKind === 'music') el.currentTime = 0;
+      msOnPause(msActiveKind);
+    });
+    msSetHandler('previoustrack', () => {
+      if (msActiveKind === 'audiobooks') $('btn-ab-prev').click();
+      else if (msActiveKind === 'music') $('btn-music-prev').click();
+    });
+    msSetHandler('nexttrack', () => {
+      if (msActiveKind === 'audiobooks') $('btn-ab-next').click();
+      else if (msActiveKind === 'music') $('btn-music-next').click();
+    });
+    msSetHandler('seekbackward', (details) => {
+      const el = msActiveEl();
+      if (!el) return;
+      const off = (details && details.seekOffset) || (msActiveKind === 'audiobooks' ? 15 : 10);
+      el.currentTime = Math.max(0, (el.currentTime || 0) - off);
+      if (msActiveKind === 'audiobooks' && abCurBook && abIdx >= 0) saveAbState(true);
+      msSyncPos(msActiveKind, true);
+    });
+    msSetHandler('seekforward', (details) => {
+      const el = msActiveEl();
+      if (!el) return;
+      const off = (details && details.seekOffset) || (msActiveKind === 'audiobooks' ? 15 : 10);
+      const dur = isFinite(el.duration) && el.duration > 0 ? el.duration : Infinity;
+      el.currentTime = Math.min(dur, (el.currentTime || 0) + off);
+      if (msActiveKind === 'audiobooks' && abCurBook && abIdx >= 0) saveAbState(true);
+      msSyncPos(msActiveKind, true);
+    });
+    msSetHandler('seekto', (details) => {
+      const el = msActiveEl();
+      if (!el || !details || typeof details.seekTime !== 'number' || !isFinite(details.seekTime)) return;
+      const dur = isFinite(el.duration) && el.duration > 0 ? el.duration : details.seekTime;
+      if (msActiveKind === 'audiobooks') abPendingSeek = null;
+      el.currentTime = Math.max(0, Math.min(dur, details.seekTime));
+      if (msActiveKind === 'audiobooks' && abCurBook && abIdx >= 0) saveAbState(true);
+      msSyncPos(msActiveKind, true);
+    });
+  }
   $('btn-ab-back15').onclick = () => {
     if (!abAudio.src) return;
     abPendingSeek = null;
