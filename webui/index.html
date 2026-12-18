@@ -1786,6 +1786,7 @@
     <section id="tab-system" class="tab">
       <div id="sys-subtabs" class="subtabs">
         <button type="button" class="subtab active" data-sys-tab="general"><span data-i18n="sys_tab_general">Power &amp; Time</span></button>
+        <button type="button" class="subtab" data-sys-tab="interface"><span data-i18n="sys_tab_interface">Interface</span></button>
         <button type="button" class="subtab" data-sys-tab="memory"><span data-i18n="sys_tab_memory">Memory &amp; ZRAM</span></button>
         <button type="button" class="subtab" data-sys-tab="services"><span data-i18n="sys_tab_services">SSH, SMB &amp; WebDAV</span></button>
         <button type="button" class="subtab" data-sys-tab="security"><span data-i18n="sys_tab_security">Security &amp; TLS</span></button>
@@ -1867,24 +1868,27 @@
               <button id="btn-poweroff" class="btn danger" data-i18n="btn_poweroff">Power Off</button>
             </div>
           </div>
-          <div class="card">
-            <div class="card-h" data-i18n="sys_ui_title">Interface &amp; Language</div>
-            <p class="muted" data-i18n="sys_ui_hint">Choose Web UI language and color theme (saved per browser).</p>
-            <label class="field">
-              <span data-i18n="sys_lang_lbl">Language</span>
-              <select id="sys-lang">
-                <option value="en">English</option>
-                <option value="ru">Русский</option>
-              </select>
-            </label>
-            <label class="field">
-              <span data-i18n="sys_theme_lbl">Theme</span>
-              <select id="sys-theme">
-                <option value="dark" data-i18n="theme_dark">Dark</option>
-                <option value="light" data-i18n="theme_light">Light</option>
-              </select>
-            </label>
-          </div>
+        </div>
+      </div>
+
+      <div id="sys-pane-interface" class="subpanel">
+        <div class="card card-narrow">
+          <div class="card-h" data-i18n="sys_ui_title">Interface &amp; Language</div>
+          <p class="muted" data-i18n="sys_ui_hint">Choose Web UI language and color theme (saved per browser).</p>
+          <label class="field">
+            <span data-i18n="sys_lang_lbl">Language</span>
+            <select id="sys-lang">
+              <option value="en">English</option>
+              <option value="ru">Русский</option>
+            </select>
+          </label>
+          <label class="field">
+            <span data-i18n="sys_theme_lbl">Theme</span>
+            <select id="sys-theme">
+              <option value="dark" data-i18n="theme_dark">Dark</option>
+              <option value="light" data-i18n="theme_light">Light</option>
+            </select>
+          </label>
         </div>
       </div>
 
