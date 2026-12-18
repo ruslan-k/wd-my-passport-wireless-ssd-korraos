@@ -41,6 +41,13 @@
       ph_search_lbl: 'Search (filename, folder, camera, lens)', ph_camera_lbl: 'Camera',
       ph_empty_title: 'No photos indexed yet', ph_empty_hint: 'Place JPEG, PNG, WebP, HEIC or camera RAW (.ARW, .NEF, .CR2, .CR3, .RAF, .DNG, .ORF, .RW2) files in /mnt/data/Photos or import from an SD card.',
       ph_load_more: 'Load more',
+      col_type: 'Format', debrid_dest_lbl: 'Download Folder',
+      fw_title: 'Firewall (iptables Default-Deny)',
+      fw_hint: 'Blocks all unexpected inbound ports. Local AP (br0) stays accessible; control upstream STA/LAN exposure below.',
+      fw_en_lbl: 'Enable Default-Deny Firewall',
+      fw_sta_http_lbl: 'Allow HTTP (80) on STA/LAN', fw_sta_https_lbl: 'Allow HTTPS (443) on STA/LAN',
+      fw_sta_ssh_lbl: 'Allow SSH (22) on STA/LAN', fw_sta_smb_lbl: 'Allow SMB (445) on STA/LAN',
+      ota_manifest: 'Signed Manifest (.manifest, Ed25519)',
       kn_tab_wiki: 'Wiki (ZIM)', kn_tab_map: 'World Map', kn_tab_lastbook: 'Survival / Lastbook', kn_tab_packs: 'Packs & Downloads',
       kn_cfg_title: 'Offline Knowledge Directories', kn_cfg_kdir: 'Knowledge Directory (ZIM/ & Maps/)', kn_cfg_ldir: 'Lastbook Directory (LastbookData)',
       kn_random: 'Random', kn_map_none_title: 'No Offline World Map Installed',
@@ -219,6 +226,13 @@
       ph_search_lbl: 'Поиск (имя файла, папка, камера, объектив)', ph_camera_lbl: 'Камера',
       ph_empty_title: 'Фотографии ещё не проиндексированы', ph_empty_hint: 'Положите JPEG, PNG, WebP, HEIC или RAW (.ARW, .NEF, .CR2, .CR3, .RAF, .DNG, .ORF, .RW2) в /mnt/data/Photos или импортируйте с SD-карты.',
       ph_load_more: 'Загрузить ещё',
+      col_type: 'Формат', debrid_dest_lbl: 'Папка загрузки',
+      fw_title: 'Файрвол (iptables Default-Deny)',
+      fw_hint: 'Блокирует все неожиданные входящие порты. Локальная точка доступа (br0) остаётся доступной; ниже настраивается доступ со стороны STA/LAN.',
+      fw_en_lbl: 'Включить файрвол (Default-Deny)',
+      fw_sta_http_lbl: 'Разрешить HTTP (80) на STA/LAN', fw_sta_https_lbl: 'Разрешить HTTPS (443) на STA/LAN',
+      fw_sta_ssh_lbl: 'Разрешить SSH (22) на STA/LAN', fw_sta_smb_lbl: 'Разрешить SMB (445) на STA/LAN',
+      ota_manifest: 'Подписанный манифест (.manifest, Ed25519)',
       kn_tab_wiki: 'Вики (ZIM)', kn_tab_map: 'Карта мира', kn_tab_lastbook: 'Выживание / Lastbook', kn_tab_packs: 'Паки и загрузки',
       kn_cfg_title: 'Папки офлайн-базы знаний', kn_cfg_kdir: 'Папка базы знаний (ZIM/ и Maps/)', kn_cfg_ldir: 'Папка Lastbook (LastbookData)',
       kn_random: 'Случайная', kn_map_none_title: 'Офлайн-карта мира ещё не установлена',
@@ -9146,7 +9160,7 @@
     knZims.forEach((z) => {
       const o = document.createElement('option');
       o.value = z.id;
-      o.textContent = `${z.title} (${fmtBytes(z.size)})`;
+      o.textContent = `${z.title}${z.source === 'lastbook' ? ' [Lastbook]' : ''} (${fmtBytes(z.size)})`;
       sel.appendChild(o);
     });
     if (prevVal && knZims.some((z) => z.id === prevVal)) sel.value = prevVal;
@@ -9201,6 +9215,7 @@
 
       const meta = document.createElement('div');
       meta.className = 'kn-meta';
+      if (z.source === 'lastbook') { const p = document.createElement('span'); p.className = 'pill'; p.textContent = 'Lastbook'; meta.appendChild(p); }
       if (z.language) { const p = document.createElement('span'); p.className = 'pill'; p.textContent = z.language.toUpperCase(); meta.appendChild(p); }
       const pSz = document.createElement('span'); pSz.className = 'pill mono'; pSz.textContent = fmtBytes(z.size); meta.appendChild(pSz);
       const pArt = document.createElement('span'); pArt.textContent = `${Number(z.articles || 0).toLocaleString()} ${tr('entries', 'записей')}`; meta.appendChild(pArt);

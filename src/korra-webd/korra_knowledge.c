@@ -1002,13 +1002,24 @@ static bool lb_path_suffix_label(const char *path, int64_t pages, char *out, siz
     return true;
 }
 
+static bool lb_same_alnum(const char *a, const char *b) {
+    if (!a || !b) return false;
+    while (1) {
+        while (*a && !isalnum((unsigned char)*a)) a++;
+        while (*b && !isalnum((unsigned char)*b)) b++;
+        if (!*a || !*b) return (!*a && !*b);
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
+        a++; b++;
+    }
+}
+
 static bool lb_catalog_ensure_db(const char *cat_path, const char *cache_db) {
     struct stat sb;
     if (!cat_path || !cat_path[0] || !cache_db || !cache_db[0]) return false;
     if (stat(cat_path, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size <= 2) return false;
 
     char sig[768];
-    snprintf(sig, sizeof(sig), "v2|%s|%lld|%lld", cat_path, (long long)sb.st_mtime, (long long)sb.st_size);
+    snprintf(sig, sizeof(sig), "v3|%s|%lld|%lld", cat_path, (long long)sb.st_mtime, (long long)sb.st_size);
 
     /* Fast check: if cache_db already exists with matching signature, skip rebuild */
     sqlite3 *db = NULL;
@@ -1181,12 +1192,12 @@ static bool lb_catalog_ensure_db(const char *cat_path, const char *cache_db) {
     fclose(f);
     free(iobuf);
 
-    /* Disambiguate duplicate titles within the same category using source_url slug or filename */
+    /* Disambiguate duplicate titles within the same (category, kind) using source_url slug or filename */
     sqlite3_stmt *dq = NULL, *du = NULL;
     if (sqlite3_prepare_v2(db,
             "SELECT i.rowid, i.title, i.path, i.src_url, i.pages FROM items i "
-            "JOIN (SELECT category, title FROM items GROUP BY category, title HAVING COUNT(*) > 1) d "
-            "ON i.category = d.category AND i.title = d.title;",
+            "JOIN (SELECT category, kind, title FROM items GROUP BY category, kind, title HAVING COUNT(*) > 1) d "
+            "ON i.category = d.category AND i.kind = d.kind AND i.title = d.title;",
             -1, &dq, NULL) == SQLITE_OK &&
         sqlite3_prepare_v2(db, "UPDATE items SET title=?1 WHERE rowid=?2;", -1, &du, NULL) == SQLITE_OK) {
         while (sqlite3_step(dq) == SQLITE_ROW) {
@@ -1197,9 +1208,9 @@ static bool lb_catalog_ensure_db(const char *cat_path, const char *cache_db) {
             int64_t pgs    = sqlite3_column_int64(dq, 4);
             if (!ot) continue;
             char slug[180] = "", nt[320] = "";
-            if (ou && lb_url_slug_title(ou, slug, sizeof(slug)) && strcasecmp(slug, ot) != 0) {
+            if (ou && lb_url_slug_title(ou, slug, sizeof(slug)) && !lb_same_alnum(slug, ot)) {
                 snprintf(nt, sizeof(nt), "%.120s — %.180s", ot, slug);
-            } else if (op && lb_path_suffix_label(op, pgs, slug, sizeof(slug))) {
+            } else if (op && lb_path_suffix_label(op, pgs, slug, sizeof(slug)) && !lb_same_alnum(slug, ot)) {
                 snprintf(nt, sizeof(nt), "%.180s (%.120s)", ot, slug);
             }
             if (nt[0]) {
