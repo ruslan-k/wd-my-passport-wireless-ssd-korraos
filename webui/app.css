@@ -28,7 +28,7 @@ body { margin: 0; font: 14px/1.45 system-ui, -apple-system, sans-serif; backgrou
 #nav button:hover, #nav button.active { background: var(--panel-2); color: var(--text); }
 #nav button.active { color: var(--accent); }
 .sidebar-foot { margin-top: auto; display: flex; flex-direction: column; gap: 8px; }
-.sb-player { background: var(--panel-2); border: 1px solid var(--border); border-radius: 12px; padding: 9px 10px; display: flex; flex-direction: column; gap: 8px; transition: border-color .2s; }
+.sb-player { background: var(--panel-2); border: 1px solid var(--border); border-radius: 12px; padding: 9px 10px; display: flex; flex-direction: column; gap: 7px; transition: border-color .2s; overflow: hidden; }
 .sb-player.playing { border-color: rgba(59,130,246,.55); }
 .sb-pl-top { display: flex; align-items: center; gap: 9px; cursor: pointer; min-width: 0; }
 .sb-pl-art { width: 40px; height: 40px; border-radius: 8px; flex-shrink: 0; background: var(--panel); border: 1px solid var(--border); display: flex; align-items: center; justify-content: center; overflow: hidden; color: var(--accent); font-size: 18px; }
@@ -47,10 +47,10 @@ body { margin: 0; font: 14px/1.45 system-ui, -apple-system, sans-serif; backgrou
 .sb-pl-sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.25; }
 .sb-pl-prog { height: 4px; border-radius: 99px; background: rgba(148,163,184,.2); cursor: pointer; overflow: hidden; }
 .sb-pl-bar { height: 100%; width: 0%; background: var(--accent); border-radius: 99px; transition: width .15s linear; }
-.sb-pl-row { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
-.sb-pl-time { font-family: ui-monospace, monospace; font-size: 10.5px; color: var(--muted); white-space: nowrap; }
-.sb-pl-ctrls { display: flex; align-items: center; gap: 3px; }
-.sb-pl-ctrls .btn.sm { padding: 3px 6px; min-width: 26px; font-size: 11.5px; line-height: 1.1; }
+.sb-pl-row { display: flex; flex-direction: column; align-items: center; gap: 5px; }
+.sb-pl-time { font-family: ui-monospace, monospace; font-size: 10.5px; color: var(--muted); white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; line-height: 1.1; }
+.sb-pl-ctrls { display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; }
+.sb-pl-ctrls .btn.sm { padding: 3px 8px; min-width: 30px; height: 26px; font-size: 11.5px; line-height: 1.1; }
 .main { flex: 1; min-width: 0; padding: 24px 28px; max-width: 1320px; width: 100%; }
 .topbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; flex-wrap: wrap; gap: 12px; }
 .topbar h1 { margin: 0; font-size: 22px; letter-spacing: -0.02em; }
