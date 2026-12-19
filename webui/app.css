@@ -567,3 +567,15 @@ form.grid > .field { min-width: 0; }
 .du-center:hover circle{filter:brightness(1.18)}
 .du-hover{font-size:12.5px;min-height:19px;text-align:center;word-break:break-word;padding:0 6px}
 @media(max-width:900px){.du-body{grid-template-columns:1fr}.du-list-wrap{max-height:300px}.du-svg{max-width:340px}}
+.grid-kpi .card-span-2{grid-column:span 2}
+.th-card{padding:14px 18px 10px;gap:6px;justify-content:space-between}
+.th-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.th-legend{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.th-chip{display:inline-flex;align-items:center;gap:4px;background:var(--panel-2);border:1px solid var(--border);border-radius:999px;padding:2px 7px;font-size:11px;font-weight:600;color:var(--text);cursor:pointer;user-select:none;line-height:1.25;transition:opacity .15s,border-color .15s}
+.th-chip:hover{border-color:var(--accent)}
+.th-chip.off{opacity:.38}
+.th-chip-dot{width:7px;height:7px;border-radius:50%;flex-shrink:0}
+.th-plot-wrap{position:relative;display:flex;flex-direction:column;gap:2px}
+.th-svg{width:100%;height:auto;max-height:102px;display:block;user-select:none;cursor:crosshair}
+.th-tip{font-size:11px;line-height:1.2;min-height:13px;text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@media(max-width:720px){.grid-kpi .card-span-2{grid-column:span 1}.th-tip{white-space:normal;text-align:left}}

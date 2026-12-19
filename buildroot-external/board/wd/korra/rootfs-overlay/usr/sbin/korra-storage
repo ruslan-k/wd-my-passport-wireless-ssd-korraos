@@ -3,16 +3,38 @@
 set -eu
 
 history=/run/korra-smart-history
+thistory=/run/korra-thermal-history
 sample() {
     [ -b /dev/sda ] && [ -r /run/korra-time-sync ] && [ ! -e /run/korra-fsck/running.pid ] || return 0
     grep -q '"das_locked":false' /run/korra-hwd.json || return 0
+    ts="$(date +%s)"
     sm="$(smartctl -d sat -A /dev/sda 2>/dev/null || true)"
-    row=$(printf '%s\n' "$sm" | awk -v ts="$(date +%s)" '
+    row=$(printf '%s\n' "$sm" | awk -v ts="$ts" '
         $1==190 || $1==194 {temp=$10+0} $1==177 {wear=$4+0} $1==241 {lba=$10}
         END {if(lba~/^[0-9]+$/ && temp!="") printf "%s %d %d %s",ts,temp,wear,lba}')
     [ -n "$row" ] || return 0
-    { tail -n 24 "$history" 2>/dev/null || true; echo "$row"; } > "$history.new"
-    mv -f "$history.new" "$history"
+
+    # Keep /run/korra-smart-history hourly (25 samples = 24h) for 24h TBW delta
+    last_sm_ts="$(tail -n 1 "$history" 2>/dev/null | awk '{print $1+0}' || echo 0)"
+    case "$last_sm_ts" in ''|*[!0-9]*) last_sm_ts=0 ;; esac
+    if [ "$last_sm_ts" -eq 0 ] || [ $((ts - last_sm_ts)) -ge 3300 ]; then
+        { tail -n 24 "$history" 2>/dev/null || true; echo "$row"; } > "$history.new"
+        mv -f "$history.new" "$history"
+    fi
+
+    # Record 10-min 24h multi-sensor thermal history (145 samples = 24h):
+    # format: ts cpu_mc ssd_c t0 t1 t2 t3
+    ssd_t="$(printf '%s' "$row" | awk '{print $2}')"
+    cpu_mc="$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo -1)"
+    case "$cpu_mc" in ''|*[!0-9-]*) cpu_mc=-1 ;; esac
+    mcu_t="$(sed -n 's/.*"temp_c":\[\([-0-9]*\),\([-0-9]*\),\([-0-9]*\),\([-0-9]*\)\].*/\1 \2 \3 \4/p' /run/korra-hwd.json 2>/dev/null | head -n 1)"
+    [ -n "$mcu_t" ] || mcu_t="-1 -1 -1 -1"
+    if [ ! -r "$thistory" ] && [ -r "$history" ]; then
+        awk 'NF==4 && $0~/^[0-9 ]+$/ {printf "%s -1 %d -1 -1 -1 -1\n",$1,$2}' "$history" > "$thistory.seed" 2>/dev/null || true
+        [ -s "$thistory.seed" ] && mv -f "$thistory.seed" "$thistory" || rm -f "$thistory.seed"
+    fi
+    { tail -n 144 "$thistory" 2>/dev/null || true; printf '%s %s %s %s\n' "$ts" "$cpu_mc" "$ssd_t" "$mcu_t"; } > "$thistory.new"
+    mv -f "$thistory.new" "$thistory"
 }
 
 cmd_info() {

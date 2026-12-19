@@ -1490,7 +1490,41 @@ static void handle_resources(int fd, const char *body) {
         }
         fclose(bf);
     }
-    strcpy(out+n, "]}");
+    n += snprintf(out+n, osz-n, "],\"thermal_history\":[");
+    const char *th_env = getenv("KORRA_THERMAL_HISTORY");
+    const char *th_path = (th_env && th_env[0]) ? th_env : "/run/korra-thermal-history";
+    FILE *tf = fopen(th_path, "r");
+    int tcnt = 0;
+    if (tf) {
+        char tline[128];
+        while (fgets(tline, sizeof(tline), tf) && tcnt < 180 && n + 80 < osz) {
+            long long tts = 0;
+            long tcpu = -1;
+            int tssd = -1, tt0 = -1, tt1 = -1, tt2 = -1, tt3 = -1;
+            if (sscanf(tline, "%lld %ld %d %d %d %d %d", &tts, &tcpu, &tssd, &tt0, &tt1, &tt2, &tt3) == 7 && tts > 0) {
+                n += snprintf(out+n, osz-n, "%s[%lld,%ld,%d,%d,%d,%d,%d]",
+                              tcnt++ ? "," : "", tts, tcpu, tssd, tt0, tt1, tt2, tt3);
+            }
+        }
+        fclose(tf);
+    } else {
+        /* Fallback to hourly /run/korra-smart-history if thermal history not seeded yet */
+        FILE *sf = fopen("/run/korra-smart-history", "r");
+        if (sf) {
+            char sline[128];
+            while (fgets(sline, sizeof(sline), sf) && tcnt < 48 && n + 80 < osz) {
+                long long sts = 0;
+                int sssd = -1, swear = 0;
+                unsigned long long slba = 0;
+                if (sscanf(sline, "%lld %d %d %llu", &sts, &sssd, &swear, &slba) == 4 && sts > 0) {
+                    n += snprintf(out+n, osz-n, "%s[%lld,-1,%d,-1,-1,-1,-1]",
+                                  tcnt++ ? "," : "", sts, sssd);
+                }
+            }
+            fclose(sf);
+        }
+    }
+    n += snprintf(out+n, osz-n, "],\"now\":%lld}", (long long)time(NULL));
     send_json(fd, 200, "OK", out);
     free(out);
 }

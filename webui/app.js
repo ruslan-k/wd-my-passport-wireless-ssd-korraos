@@ -68,7 +68,7 @@
       sys_logs_title: 'System & Kernel Logs', sys_logs_noise: 'Hide DVFS/I2C noise', sys_logs_auto: 'Auto (5s)', sys_logs_dl: 'Download',
       theme_toggle: 'Theme', card_cpu: 'CPU & Load', card_ram: 'Memory (RAM)',
       card_storage: 'SSD Storage', card_power: 'Battery & Thermal', card_zram: 'ZRAM & Swap',
-      card_net: 'Network I/O', btn_up: 'Up', btn_mkdir: 'New Folder', btn_upload: 'Upload', fm_show_hidden: 'Hidden', btn_cut: 'Cut', btn_copy: 'Copy', btn_paste: 'Paste', btn_rename: 'Rename', btn_info: 'Info', btn_download: 'Download', btn_delete: 'Delete', btn_open_tab: 'Open',
+      card_net: 'Network I/O', card_temps_24h: 'Temperatures · 24 h', btn_up: 'Up', btn_mkdir: 'New Folder', btn_upload: 'Upload', fm_show_hidden: 'Hidden', btn_cut: 'Cut', btn_copy: 'Copy', btn_paste: 'Paste', btn_rename: 'Rename', btn_info: 'Info', btn_download: 'Download', btn_delete: 'Delete', btn_open_tab: 'Open',
       fm_t_all: 'All types', fm_t_dir: 'Folders', fm_t_img: 'Photos', fm_t_aud: 'Audio', fm_t_vid: 'Video', fm_t_doc: 'Documents', fm_t_arc: 'Archives',
       fm_recursive: 'Subfolders', fm_exit_search: 'Back to folder', fm_drop_hint: 'Drop files here to upload', col_mtime: 'Modified',
       col_name: 'Name', col_size: 'Size', col_actions: 'Actions',
@@ -259,7 +259,7 @@
       sys_logs_title: 'Системные логи и ядро', sys_logs_noise: 'Скрыть шум DVFS/I2C', sys_logs_auto: 'Авто (5с)', sys_logs_dl: 'Скачать',
       theme_toggle: 'Тема', card_cpu: 'Процессор и нагрузка', card_ram: 'Оперативная память',
       card_storage: 'SSD Накопитель', card_power: 'Батарея и температура', card_zram: 'ZRAM и Swap',
-      card_net: 'Сетевой трафик', btn_up: 'Наверх', btn_mkdir: 'Новая папка', btn_upload: 'Загрузить', fm_show_hidden: 'Скрытые', btn_cut: 'Вырезать', btn_copy: 'Копировать', btn_paste: 'Вставить', btn_rename: 'Переименовать', btn_info: 'Инфо', btn_download: 'Скачать', btn_delete: 'Удалить', btn_open_tab: 'Открыть',
+      card_net: 'Сетевой трафик', card_temps_24h: 'Температуры · 24 ч', btn_up: 'Наверх', btn_mkdir: 'Новая папка', btn_upload: 'Загрузить', fm_show_hidden: 'Скрытые', btn_cut: 'Вырезать', btn_copy: 'Копировать', btn_paste: 'Вставить', btn_rename: 'Переименовать', btn_info: 'Инфо', btn_download: 'Скачать', btn_delete: 'Удалить', btn_open_tab: 'Открыть',
       fm_t_all: 'Все типы', fm_t_dir: 'Папки', fm_t_img: 'Фото', fm_t_aud: 'Аудио', fm_t_vid: 'Видео', fm_t_doc: 'Документы', fm_t_arc: 'Архивы',
       fm_recursive: 'Подпапки', fm_exit_search: 'Назад в папку', fm_drop_hint: 'Перетащите файлы сюда для загрузки', col_mtime: 'Изменён',
       col_name: 'Имя', col_size: 'Размер', col_actions: 'Действия',
@@ -620,6 +620,247 @@
       [tr('Written since boot','Записано с загрузки'),fmtBytes(r.written)],
       [tr('Battery remaining','Осталось от батареи'),etaTxt]
     ]);
+    renderThermal24h(r, hw);
+  }
+
+  let thHidden = {};
+  let thLiveTail = [];
+  let thHoverX = null;
+  let thLastPts = [];
+  let thLastNow = 0;
+
+  function getThermalSeriesMeta() {
+    return [
+      { key: 'cpu', idx: 1, scale: 0.001, dec: 1, color: '#ef4444', label: 'CPU' },
+      { key: 'ssd', idx: 2, scale: 1,     dec: 0, color: '#3b82f6', label: 'SSD' },
+      { key: 'soc', idx: 3, scale: 1,     dec: 0, color: '#f59e0b', label: tr('SoC', 'Плата SoC') },
+      { key: 'brg', idx: 4, scale: 1,     dec: 0, color: '#a855f7', label: tr('Bridge', 'Мост') },
+      { key: 'bat', idx: 6, scale: 1,     dec: 0, color: '#10b981', label: tr('Bat', 'Батарея') },
+      { key: 'pcb', idx: 5, scale: 1,     dec: 0, color: '#06b6d4', label: 'PCB' },
+    ];
+  }
+
+  function drawThermalSvg() {
+    const svg = $('th-svg');
+    if (!svg) return;
+    const NS = 'http://www.w3.org/2000/svg';
+    svg.textContent = '';
+    const pts = thLastPts;
+    const nowTs = thLastNow || Math.floor(Date.now() / 1000);
+    const tMin = nowTs - 86400, tMax = nowTs;
+    const W = 580, H = 96;
+    const padL = 30, padR = 8, padT = 8, padB = 17;
+    const pw = W - padL - padR, ph = H - padT - padB;
+    const series = getThermalSeriesMeta();
+
+    let vMin = Infinity, vMax = -Infinity;
+    pts.forEach((p) => {
+      series.forEach((s) => {
+        if (thHidden[s.key]) return;
+        const raw = p[s.idx];
+        if (raw != null && raw > 0) {
+          const v = raw * s.scale;
+          if (v > 5 && v < 120) {
+            if (v < vMin) vMin = v;
+            if (v > vMax) vMax = v;
+          }
+        }
+      });
+    });
+    if (!isFinite(vMin) || !isFinite(vMax)) { vMin = 25; vMax = 55; }
+    vMin = Math.floor((vMin - 3) / 5) * 5;
+    vMax = Math.ceil((vMax + 3) / 5) * 5;
+    if (vMax - vMin < 15) vMax = vMin + 15;
+
+    const xOf = (ts) => padL + Math.max(0, Math.min(1, (ts - tMin) / (tMax - tMin))) * pw;
+    const yOf = (v) => padT + (1 - (v - vMin) / (vMax - vMin)) * ph;
+
+    [vMin, Math.round((vMin + vMax) / 2), vMax].forEach((gv) => {
+      const y = yOf(gv);
+      const ln = document.createElementNS(NS, 'line');
+      ln.setAttribute('x1', String(padL));
+      ln.setAttribute('x2', String(W - padR));
+      ln.setAttribute('y1', y.toFixed(1));
+      ln.setAttribute('y2', y.toFixed(1));
+      ln.setAttribute('stroke', 'var(--border)');
+      ln.setAttribute('stroke-dasharray', '3,3');
+      ln.setAttribute('stroke-width', '1');
+      svg.appendChild(ln);
+
+      const tx = document.createElementNS(NS, 'text');
+      tx.setAttribute('x', String(padL - 4));
+      tx.setAttribute('y', (y + 3.5).toFixed(1));
+      tx.setAttribute('text-anchor', 'end');
+      tx.setAttribute('fill', 'var(--muted)');
+      tx.setAttribute('font-size', '9.5');
+      tx.textContent = `${gv}°`;
+      svg.appendChild(tx);
+    });
+
+    [-24, -18, -12, -6, 0].forEach((dh) => {
+      const ts = nowTs + dh * 3600;
+      const x = xOf(ts);
+      const tx = document.createElementNS(NS, 'text');
+      tx.setAttribute('x', x.toFixed(1));
+      tx.setAttribute('y', String(H - 2));
+      tx.setAttribute('text-anchor', dh === -24 ? 'start' : (dh === 0 ? 'end' : 'middle'));
+      tx.setAttribute('fill', 'var(--muted)');
+      tx.setAttribute('font-size', '9.5');
+      if (dh === 0) {
+        tx.textContent = tr('now', 'сейчас');
+      } else {
+        const d = new Date(ts * 1000);
+        tx.textContent = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      }
+      svg.appendChild(tx);
+    });
+
+    series.forEach((s) => {
+      if (thHidden[s.key]) return;
+      const coords = [];
+      pts.forEach((p) => {
+        const raw = p[s.idx];
+        if (raw != null && raw > 0) {
+          const v = raw * s.scale;
+          if (v > 5 && v < 120) coords.push([xOf(p[0]), yOf(v), v, p[0]]);
+        }
+      });
+      if (coords.length >= 2) {
+        const poly = document.createElementNS(NS, 'polyline');
+        poly.setAttribute('fill', 'none');
+        poly.setAttribute('stroke', s.color);
+        poly.setAttribute('stroke-width', s.key === 'cpu' || s.key === 'ssd' ? '2' : '1.45');
+        poly.setAttribute('stroke-linejoin', 'round');
+        poly.setAttribute('stroke-linecap', 'round');
+        poly.setAttribute('points', coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' '));
+        svg.appendChild(poly);
+      }
+      if (coords.length >= 1) {
+        const [lx, ly] = coords[coords.length - 1];
+        const dot = document.createElementNS(NS, 'circle');
+        dot.setAttribute('cx', lx.toFixed(1));
+        dot.setAttribute('cy', ly.toFixed(1));
+        dot.setAttribute('r', s.key === 'cpu' || s.key === 'ssd' ? '2.8' : '2.2');
+        dot.setAttribute('fill', s.color);
+        svg.appendChild(dot);
+      }
+    });
+
+    const tip = $('th-tip');
+    if (thHoverX !== null && pts.length) {
+      const clampedX = Math.max(padL, Math.min(W - padR, thHoverX));
+      const targetTs = tMin + ((clampedX - padL) / pw) * (tMax - tMin);
+      let best = pts[0], bestDist = Math.abs(pts[0][0] - targetTs);
+      for (let i = 1; i < pts.length; i++) {
+        const dist = Math.abs(pts[i][0] - targetTs);
+        if (dist < bestDist) { best = pts[i]; bestDist = dist; }
+      }
+      const bx = xOf(best[0]);
+      const vline = document.createElementNS(NS, 'line');
+      vline.setAttribute('x1', bx.toFixed(1));
+      vline.setAttribute('x2', bx.toFixed(1));
+      vline.setAttribute('y1', String(padT));
+      vline.setAttribute('y2', String(padT + ph));
+      vline.setAttribute('stroke', 'var(--text)');
+      vline.setAttribute('stroke-opacity', '0.45');
+      vline.setAttribute('stroke-width', '1');
+      svg.appendChild(vline);
+
+      const dtStr = new Date(best[0] * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const parts = [];
+      series.forEach((s) => {
+        if (thHidden[s.key]) return;
+        const raw = best[s.idx];
+        if (raw != null && raw > 0) {
+          const v = raw * s.scale;
+          if (v > 5 && v < 120) parts.push(`${s.label} ${v.toFixed(s.dec)}°`);
+        }
+      });
+      if (tip) tip.textContent = `${dtStr} · ${parts.join(' · ')}`;
+    } else if (tip) {
+      tip.textContent = '';
+    }
+  }
+
+  function renderThermal24h(r, hw) {
+    const leg = $('th-legend');
+    const svg = $('th-svg');
+    if (!leg || !svg) return;
+
+    const nowTs = r.now || Math.floor(Date.now() / 1000);
+    const tMin = nowTs - 86400;
+    const hist = Array.isArray(r.thermal_history) ? r.thermal_history : [];
+    const lastSsdFromHist = (() => {
+      for (let i = hist.length - 1; i >= 0; i--) {
+        if (hist[i][2] > 0) return hist[i][2];
+      }
+      return (lastStorageInfo && lastStorageInfo.smart && lastStorageInfo.smart.temp_c) || -1;
+    })();
+
+    const tc = Array.isArray(hw && hw.temp_c) ? hw.temp_c : [];
+    const livePt = [
+      nowTs,
+      r.temp_mc > 0 ? r.temp_mc : -1,
+      lastSsdFromHist > 0 ? lastSsdFromHist : -1,
+      tc[0] > 0 ? tc[0] : -1,
+      tc[1] > 0 ? tc[1] : -1,
+      tc[2] > 0 ? tc[2] : -1,
+      tc[3] > 0 ? tc[3] : -1,
+    ];
+
+    if (!thLiveTail.length || nowTs - thLiveTail[thLiveTail.length - 1][0] >= 60) {
+      thLiveTail.push(livePt);
+      if (thLiveTail.length > 300) thLiveTail.shift();
+    }
+
+    const merged = [];
+    hist.forEach((p) => { if (p[0] >= tMin) merged.push(p); });
+    const lastHistTs = merged.length ? merged[merged.length - 1][0] : 0;
+    thLiveTail.forEach((p) => { if (p[0] > lastHistTs && p[0] >= tMin) merged.push(p); });
+    if (!merged.length || merged[merged.length - 1][0] < nowTs) merged.push(livePt);
+
+    thLastPts = merged;
+    thLastNow = nowTs;
+
+    const series = getThermalSeriesMeta();
+    leg.textContent = '';
+    series.forEach((s) => {
+      const raw = livePt[s.idx];
+      const valTxt = (raw != null && raw > 0) ? `${(raw * s.scale).toFixed(s.dec)}°` : '—';
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'th-chip' + (thHidden[s.key] ? ' off' : '');
+      const dot = document.createElement('span');
+      dot.className = 'th-chip-dot';
+      dot.style.background = s.color;
+      const txt = document.createElement('span');
+      txt.textContent = `${s.label} ${valTxt}`;
+      chip.appendChild(dot);
+      chip.appendChild(txt);
+      chip.onclick = () => {
+        thHidden[s.key] = !thHidden[s.key];
+        chip.classList.toggle('off', !!thHidden[s.key]);
+        drawThermalSvg();
+      };
+      leg.appendChild(chip);
+    });
+
+    if (!svg._thBound) {
+      svg._thBound = true;
+      svg.addEventListener('mousemove', (ev) => {
+        const rect = svg.getBoundingClientRect();
+        if (rect.width > 0) {
+          thHoverX = ((ev.clientX - rect.left) / rect.width) * 580;
+          drawThermalSvg();
+        }
+      });
+      svg.addEventListener('mouseleave', () => {
+        thHoverX = null;
+        drawThermalSvg();
+      });
+    }
+
+    drawThermalSvg();
   }
 
   async function refreshMemory() {
@@ -1468,10 +1709,9 @@
       badge.className = 'big ' + (sm.health === 'PASSED' ? 'ok-txt' : (sm.health === 'FAILED' ? 'err-txt' : ''));
       const poh = sm.power_on_hours != null ? `${sm.power_on_hours} ${tr('h', 'ч')} (${Math.floor(sm.power_on_hours / 24)} ${tr('d', 'д')})` : 'n/a';
       const hist = info.history || [], end = hist.at(-1);
-      const day = hist.find(v => end[0]-v[0] >= 86400-120 && end[0]-v[0] <= 86400+120);
+      const day = end && hist.find(v => end[0]-v[0] >= 86400-900 && end[0]-v[0] <= 86400+900);
       fillKv($('smart-detail'), [
         [tr('Written in 24 h · hourly samples','Записано за сутки · почасовые замеры'), day && end[3]>=day[3] ? fmtBytes((end[3]-day[3])*512) : '—'],
-        [tr('SMART · °C / health, last 6 h (RAM)','SMART · °C / ресурс, последние 6 ч (RAM)'),hist.slice(-6).map(x=>`${x[1]}°/${x[2]}%`).join(' · ') || '—'],
         [tr('Overall Health', 'Общее состояние'), sm.health || 'unknown', sm.health === 'PASSED' ? 'ok-txt' : 'err-txt'],
         [tr('SSD Temperature', 'Температура SSD'), sm.temp_c != null ? `${sm.temp_c} °C` : 'n/a', ''],
         [tr('SSD Health Remaining', 'Остаток ресурса SSD'), sm.wear_level_pct != null ? `${sm.wear_level_pct}%` : 'n/a', ''],
