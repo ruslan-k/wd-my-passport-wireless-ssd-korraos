@@ -1418,6 +1418,175 @@ static void read_file_str(const char *path, char *out, size_t osz, const char *f
 }
 
 /* Return cumulative counters: two browser samples provide rates without a daemon. */
+#define NET_HIST_CAP 288
+typedef struct {
+    char     name[32];
+    uint64_t rx;
+    uint64_t tx;
+    bool     seen;
+} net_if_prev_t;
+
+typedef struct {
+    int64_t  ts;
+    uint64_t rx_bps;
+    uint64_t tx_bps;
+} net_bucket_t;
+
+static net_if_prev_t g_net_ifs[16];
+static net_bucket_t  g_net_ring[NET_HIST_CAP];
+static int           g_net_ring_len = 0;
+static bool          g_net_inited   = false;
+static int64_t       g_net_last_ms  = 0;
+static uint64_t      g_net_rx_total = 0;
+static uint64_t      g_net_tx_total = 0;
+static uint64_t      g_net_rx_bps   = 0;
+static uint64_t      g_net_tx_bps   = 0;
+static int64_t       g_net_cur_bid  = 0;
+static uint64_t      g_net_cur_rx   = 0;
+static uint64_t      g_net_cur_tx   = 0;
+static uint64_t      g_net_cur_ms   = 0;
+
+static const char *net_hist_file_path(void) {
+    const char *e = getenv("KORRA_NET_HISTORY");
+    return (e && e[0]) ? e : "/run/korra-net-history";
+}
+
+static void net_hist_save(void) {
+    const char *p = net_hist_file_path();
+    char tmp[640];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", p);
+    FILE *fp = fopen(tmp, "wb");
+    if (!fp) return;
+    int64_t cutoff = (int64_t)time(NULL) - 86400;
+    for (int i = 0; i < g_net_ring_len; i++) {
+        if (g_net_ring[i].ts >= cutoff) {
+            fprintf(fp, "%lld %llu %llu\n",
+                    (long long)g_net_ring[i].ts,
+                    (unsigned long long)g_net_ring[i].rx_bps,
+                    (unsigned long long)g_net_ring[i].tx_bps);
+        }
+    }
+    fclose(fp);
+    chmod(tmp, 0644);
+    if (rename(tmp, p) != 0) unlink(tmp);
+}
+
+static void net_hist_push_bucket(int64_t ts, uint64_t rx_bps, uint64_t tx_bps) {
+    if (g_net_ring_len >= NET_HIST_CAP) {
+        memmove(&g_net_ring[0], &g_net_ring[1], (NET_HIST_CAP - 1) * sizeof(g_net_ring[0]));
+        g_net_ring_len = NET_HIST_CAP - 1;
+    }
+    g_net_ring[g_net_ring_len++] = (net_bucket_t){ .ts = ts, .rx_bps = rx_bps, .tx_bps = tx_bps };
+}
+
+static void net_hist_sample(void) {
+    int64_t now_ms = mono_now_ms();
+    if (g_net_inited && now_ms - g_net_last_ms < 2000) return;
+
+    FILE *f = fopen("/proc/net/dev", "r");
+    if (!f) return;
+    char line[256];
+    if (!fgets(line, sizeof(line), f) || !fgets(line, sizeof(line), f)) {
+        fclose(f);
+        return;
+    }
+
+    uint64_t raw_rx_sum = 0, raw_tx_sum = 0;
+    uint64_t drx_sum = 0, dtx_sum = 0;
+
+    while (fgets(line, sizeof(line), f)) {
+        char iface[32];
+        unsigned long long rx = 0, tx = 0, d;
+        if (sscanf(line, " %31[^:]: %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                   iface, &rx, &d, &d, &d, &d, &d, &d, &d, &tx) != 10) continue;
+        if (strcmp(iface, "lo") == 0 || strncmp(iface, "br", 2) == 0) continue;
+        raw_rx_sum += rx;
+        raw_tx_sum += tx;
+
+        int slot = -1, free_slot = -1;
+        for (int i = 0; i < 16; i++) {
+            if (g_net_ifs[i].seen && strcmp(g_net_ifs[i].name, iface) == 0) { slot = i; break; }
+            if (!g_net_ifs[i].seen && free_slot < 0) free_slot = i;
+        }
+        if (slot >= 0) {
+            uint64_t prx = g_net_ifs[slot].rx, ptx = g_net_ifs[slot].tx;
+            uint64_t drx = 0, dtx = 0;
+            if (rx >= prx) drx = rx - prx;
+            else if (prx <= 0xFFFFFFFFULL && rx <= 0xFFFFFFFFULL) drx = (uint64_t)((uint32_t)rx - (uint32_t)prx);
+            if (tx >= ptx) dtx = tx - ptx;
+            else if (ptx <= 0xFFFFFFFFULL && tx <= 0xFFFFFFFFULL) dtx = (uint64_t)((uint32_t)tx - (uint32_t)ptx);
+            drx_sum += drx;
+            dtx_sum += dtx;
+            g_net_ifs[slot].rx = rx;
+            g_net_ifs[slot].tx = tx;
+        } else if (free_slot >= 0) {
+            snprintf(g_net_ifs[free_slot].name, sizeof(g_net_ifs[free_slot].name), "%s", iface);
+            g_net_ifs[free_slot].rx = rx;
+            g_net_ifs[free_slot].tx = tx;
+            g_net_ifs[free_slot].seen = true;
+        }
+    }
+    fclose(f);
+
+    int64_t now_ts = (int64_t)time(NULL);
+    int64_t bid = now_ts > 0 ? (now_ts / 300) : 0;
+
+    if (!g_net_inited) {
+        g_net_inited = true;
+        g_net_last_ms = now_ms;
+        g_net_rx_total = raw_rx_sum;
+        g_net_tx_total = raw_tx_sum;
+        g_net_cur_bid = bid;
+        return;
+    }
+
+    int64_t dt_ms = now_ms - g_net_last_ms;
+    g_net_last_ms = now_ms;
+    if (dt_ms <= 0) return;
+
+    g_net_rx_total += drx_sum;
+    g_net_tx_total += dtx_sum;
+    g_net_rx_bps = (drx_sum * 1000ULL) / (uint64_t)dt_ms;
+    g_net_tx_bps = (dtx_sum * 1000ULL) / (uint64_t)dt_ms;
+
+    if (bid > 0) {
+        if (g_net_cur_bid > 0 && bid != g_net_cur_bid) {
+            if (g_net_cur_ms >= 1000) {
+                net_hist_push_bucket((g_net_cur_bid + 1) * 300,
+                                     (g_net_cur_rx * 1000ULL) / g_net_cur_ms,
+                                     (g_net_cur_tx * 1000ULL) / g_net_cur_ms);
+                net_hist_save();
+            }
+            g_net_cur_bid = bid;
+            g_net_cur_rx = 0;
+            g_net_cur_tx = 0;
+            g_net_cur_ms = 0;
+        } else if (g_net_cur_bid == 0) {
+            g_net_cur_bid = bid;
+        }
+        g_net_cur_rx += drx_sum;
+        g_net_cur_tx += dtx_sum;
+        g_net_cur_ms += (uint64_t)dt_ms;
+    }
+}
+
+static void net_hist_init(void) {
+    FILE *fp = fopen(net_hist_file_path(), "r");
+    if (fp) {
+        int64_t cutoff = (int64_t)time(NULL) - 86400;
+        char line[128];
+        while (fgets(line, sizeof(line), fp)) {
+            long long ts = 0;
+            unsigned long long rxb = 0, txb = 0;
+            if (sscanf(line, "%lld %llu %llu", &ts, &rxb, &txb) == 3 && ts >= cutoff) {
+                net_hist_push_bucket((int64_t)ts, (uint64_t)rxb, (uint64_t)txb);
+            }
+        }
+        fclose(fp);
+    }
+    net_hist_sample();
+}
+
 static void handle_resources(int fd, const char *body) {
     char path[600], buf[1024];
     snprintf(path, sizeof(path), "%s/pause-low", g_cfg_dir);
@@ -1524,7 +1693,29 @@ static void handle_resources(int fd, const char *body) {
             fclose(sf);
         }
     }
-    n += snprintf(out+n, osz-n, "],\"now\":%lld}", (long long)time(NULL));
+    net_hist_sample();
+    int64_t now_ts = (int64_t)time(NULL);
+    int64_t net_cutoff = now_ts - 86400;
+    n += snprintf(out+n, osz-n, "],\"net_rx_bps\":%llu,\"net_tx_bps\":%llu,\"net_history\":[",
+                  (unsigned long long)g_net_rx_bps, (unsigned long long)g_net_tx_bps);
+    int ncnt = 0;
+    for (int i = 0; i < g_net_ring_len && n + 80 < osz; i++) {
+        if (g_net_ring[i].ts >= net_cutoff) {
+            n += snprintf(out+n, osz-n, "%s[%lld,%llu,%llu]",
+                          ncnt++ ? "," : "",
+                          (long long)g_net_ring[i].ts,
+                          (unsigned long long)g_net_ring[i].rx_bps,
+                          (unsigned long long)g_net_ring[i].tx_bps);
+        }
+    }
+    if (g_net_cur_ms >= 1000 && n + 80 < osz) {
+        n += snprintf(out+n, osz-n, "%s[%lld,%llu,%llu]",
+                      ncnt++ ? "," : "",
+                      (long long)now_ts,
+                      (unsigned long long)((g_net_cur_rx * 1000ULL) / g_net_cur_ms),
+                      (unsigned long long)((g_net_cur_tx * 1000ULL) / g_net_cur_ms));
+    }
+    n += snprintf(out+n, osz-n, "],\"now\":%lld}", (long long)now_ts);
     send_json(fd, 200, "OK", out);
     free(out);
 }
@@ -1579,11 +1770,13 @@ static void handle_overview(int fd) {
             unsigned long long rx = 0, tx = 0, d;
             if (sscanf(line, " %31[^:]: %llu %llu %llu %llu %llu %llu %llu %llu %llu",
                        iface, &rx, &d, &d, &d, &d, &d, &d, &d, &tx) == 10) {
-                if (strcmp(iface, "lo") != 0) { net_rx += rx; net_tx += tx; }
+                if (strcmp(iface, "lo") != 0 && strncmp(iface, "br", 2) != 0) { net_rx += rx; net_tx += tx; }
             }
         }
         fclose(f);
     }
+    if (g_net_inited && g_net_rx_total > net_rx) net_rx = g_net_rx_total;
+    if (g_net_inited && g_net_tx_total > net_tx) net_tx = g_net_tx_total;
 
     /* Hardware daemon JSON (battery, temps, MCU) */
     char hw_json[512];
@@ -13904,8 +14097,10 @@ int main(int argc, char **argv) {
         }
         music_watch_init();
     }
+    net_hist_init();
 
     while (g_running) {
+        if (mono_now_ms() - g_net_last_ms >= 30000) net_hist_sample();
         (void)books_is_scanning();
         (void)music_is_scanning();
         knowledge_dl_reap();
@@ -13968,7 +14163,7 @@ int main(int argc, char **argv) {
         pfds[nfds++] = (struct pollfd){ .fd = vault_in_fd, .events = POLLIN };
 
         /* A reattached supervisor sends SIGCHLD to init, not this process. */
-        int poll_ms = (chld_idx < 0 || (g_kn_adopted && g_kn_dl.pid > 0)) ? 1000 : -1;
+        int poll_ms = (chld_idx < 0 || (g_kn_adopted && g_kn_dl.pid > 0)) ? 1000 : 30000;
         if (g_music_rescan_at > 0) {
             time_t rem = g_music_rescan_at - time(NULL);
             int dms = (rem <= 0) ? 50 : (int)(rem * 1000);

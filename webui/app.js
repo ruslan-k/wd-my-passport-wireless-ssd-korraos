@@ -68,7 +68,7 @@
       sys_logs_title: 'System & Kernel Logs', sys_logs_noise: 'Hide DVFS/I2C noise', sys_logs_auto: 'Auto (5s)', sys_logs_dl: 'Download',
       theme_toggle: 'Theme', card_cpu: 'CPU & Load', card_ram: 'Memory (RAM)',
       card_storage: 'SSD Storage', card_power: 'Battery & Thermal', card_zram: 'ZRAM & Swap',
-      card_net: 'Network I/O', card_temps_24h: 'Temperatures · 24 h', btn_up: 'Up', btn_mkdir: 'New Folder', btn_upload: 'Upload', fm_show_hidden: 'Hidden', btn_cut: 'Cut', btn_copy: 'Copy', btn_paste: 'Paste', btn_rename: 'Rename', btn_info: 'Info', btn_download: 'Download', btn_delete: 'Delete', btn_open_tab: 'Open',
+      card_net: 'Network I/O', card_net_24h: 'Network Speed · 24 h', card_temps_24h: 'Temperatures · 24 h', btn_up: 'Up', btn_mkdir: 'New Folder', btn_upload: 'Upload', fm_show_hidden: 'Hidden', btn_cut: 'Cut', btn_copy: 'Copy', btn_paste: 'Paste', btn_rename: 'Rename', btn_info: 'Info', btn_download: 'Download', btn_delete: 'Delete', btn_open_tab: 'Open',
       fm_t_all: 'All types', fm_t_dir: 'Folders', fm_t_img: 'Photos', fm_t_aud: 'Audio', fm_t_vid: 'Video', fm_t_doc: 'Documents', fm_t_arc: 'Archives',
       fm_recursive: 'Subfolders', fm_exit_search: 'Back to folder', fm_drop_hint: 'Drop files here to upload', col_mtime: 'Modified',
       col_name: 'Name', col_size: 'Size', col_actions: 'Actions',
@@ -259,7 +259,7 @@
       sys_logs_title: 'Системные логи и ядро', sys_logs_noise: 'Скрыть шум DVFS/I2C', sys_logs_auto: 'Авто (5с)', sys_logs_dl: 'Скачать',
       theme_toggle: 'Тема', card_cpu: 'Процессор и нагрузка', card_ram: 'Оперативная память',
       card_storage: 'SSD Накопитель', card_power: 'Батарея и температура', card_zram: 'ZRAM и Swap',
-      card_net: 'Сетевой трафик', card_temps_24h: 'Температуры · 24 ч', btn_up: 'Наверх', btn_mkdir: 'Новая папка', btn_upload: 'Загрузить', fm_show_hidden: 'Скрытые', btn_cut: 'Вырезать', btn_copy: 'Копировать', btn_paste: 'Вставить', btn_rename: 'Переименовать', btn_info: 'Инфо', btn_download: 'Скачать', btn_delete: 'Удалить', btn_open_tab: 'Открыть',
+      card_net: 'Сетевой трафик', card_net_24h: 'Скорость сети · 24 ч', card_temps_24h: 'Температуры · 24 ч', btn_up: 'Наверх', btn_mkdir: 'Новая папка', btn_upload: 'Загрузить', fm_show_hidden: 'Скрытые', btn_cut: 'Вырезать', btn_copy: 'Копировать', btn_paste: 'Вставить', btn_rename: 'Переименовать', btn_info: 'Инфо', btn_download: 'Скачать', btn_delete: 'Удалить', btn_open_tab: 'Открыть',
       fm_t_all: 'Все типы', fm_t_dir: 'Папки', fm_t_img: 'Фото', fm_t_aud: 'Аудио', fm_t_vid: 'Видео', fm_t_doc: 'Документы', fm_t_arc: 'Архивы',
       fm_recursive: 'Подпапки', fm_exit_search: 'Назад в папку', fm_drop_hint: 'Перетащите файлы сюда для загрузки', col_mtime: 'Изменён',
       col_name: 'Имя', col_size: 'Размер', col_actions: 'Действия',
@@ -533,8 +533,9 @@
       $('pill-up').textContent = `up ${fmtUptime(d.uptime_s || 0)}`;
 
       $('val-swap').textContent = `${(d.mem.swap_used_kb / 1024).toFixed(1)} / ${(d.mem.swap_total_kb / 1024).toFixed(0)} MiB`;
-      $('val-net').textContent = `↓ ${fmtBytes(d.network.rx_bytes)}`;
-      $('sub-net').textContent = `↑ ${fmtBytes(d.network.tx_bytes)}`;
+      updateNetOverviewSample(d.network);
+      if ($('val-net')) $('val-net').textContent = `↓ ${fmtBytes(d.network.rx_bytes)}`;
+      if ($('sub-net')) $('sub-net').textContent = `↑ ${fmtBytes(d.network.tx_bytes)}`;
       if ($('tab-dashboard').classList.contains('active') || $('tab-system').classList.contains('active')) await refreshResources(hw);
       if ($('net-detail')) $('net-detail').textContent = `RX: ${fmtBytes(d.network.rx_bytes)}   TX: ${fmtBytes(d.network.tx_bytes)}`;
     } catch (_) {
@@ -620,7 +621,246 @@
       [tr('Written since boot','Записано с загрузки'),fmtBytes(r.written)],
       [tr('Battery remaining','Осталось от батареи'),etaTxt]
     ]);
+    renderNet24h(r);
     renderThermal24h(r, hw);
+  }
+
+  let netHidden = {};
+  let netLiveTail = [];
+  let netHoverX = null;
+  let netLastPts = [];
+  let netLastNow = 0;
+  let netLastTotals = { rx_bytes: 0, tx_bytes: 0, ts_ms: 0, rx_bps: null, tx_bps: null };
+
+  function updateNetOverviewSample(net) {
+    if (!net) return;
+    const nowMs = Date.now();
+    if (netLastTotals.ts_ms > 0 && nowMs > netLastTotals.ts_ms) {
+      const dt = (nowMs - netLastTotals.ts_ms) / 1000;
+      if (dt >= 0.5 && net.rx_bytes >= netLastTotals.rx_bytes && net.tx_bytes >= netLastTotals.tx_bytes) {
+        netLastTotals.rx_bps = Math.round((net.rx_bytes - netLastTotals.rx_bytes) / dt);
+        netLastTotals.tx_bps = Math.round((net.tx_bytes - netLastTotals.tx_bytes) / dt);
+      }
+    }
+    netLastTotals.rx_bytes = net.rx_bytes || 0;
+    netLastTotals.tx_bytes = net.tx_bytes || 0;
+    netLastTotals.ts_ms = nowMs;
+  }
+
+  function fmtRateShort(bps) {
+    const v = Math.max(0, Number(bps) || 0);
+    if (v < 1024) return `${Math.round(v)} B/s`;
+    if (v < 1048576) return `${(v / 1024).toFixed(v >= 102400 ? 0 : 1)} KiB/s`;
+    if (v < 1073741824) return `${(v / 1048576).toFixed(v >= 104857600 ? 0 : 1)} MiB/s`;
+    return `${(v / 1073741824).toFixed(1)} GiB/s`;
+  }
+
+  function fmtAxisRate(bps) {
+    const v = Math.max(0, Number(bps) || 0);
+    if (v === 0) return '0';
+    if (v < 1024) return `${Math.round(v)}B`;
+    if (v < 1048576) return `${Math.round(v / 1024)}K`;
+    return `${(v / 1048576).toFixed(v >= 10485760 ? 0 : 1)}M`;
+  }
+
+  function drawNetSvg() {
+    const svg = $('net-svg');
+    if (!svg) return;
+    const NS = 'http://www.w3.org/2000/svg';
+    svg.textContent = '';
+    const pts = netLastPts;
+    const nowTs = netLastNow || Math.floor(Date.now() / 1000);
+    const tMin = nowTs - 86400, tMax = nowTs;
+    const W = 520, H = 96;
+    const padL = 34, padR = 8, padT = 8, padB = 17;
+    const pw = W - padL - padR, ph = H - padT - padB;
+    const series = [
+      { key: 'rx', idx: 1, color: '#3b82f6', fill: 'rgba(59,130,246,0.16)', label: '↓' },
+      { key: 'tx', idx: 2, color: '#10b981', fill: 'rgba(16,185,129,0.14)', label: '↑' },
+    ];
+
+    let vMax = 0;
+    pts.forEach((p) => {
+      series.forEach((s) => {
+        if (netHidden[s.key]) return;
+        const v = Number(p[s.idx]) || 0;
+        if (v > vMax) vMax = v;
+      });
+    });
+    /* Round vMax up to a clean binary rate step (min 64 KiB/s) */
+    const steps = [65536, 131072, 262144, 524288, 1048576, 2097152, 5242880, 10485760, 20971520, 52428800, 104857600];
+    let ceilMax = steps.find((st) => st >= vMax * 1.1) || Math.ceil((vMax * 1.1) / 10485760) * 10485760 || 65536;
+
+    const xOf = (ts) => padL + Math.max(0, Math.min(1, (ts - tMin) / (tMax - tMin))) * pw;
+    const yOf = (v) => padT + (1 - Math.min(1, Math.max(0, v) / ceilMax)) * ph;
+
+    [0, ceilMax / 2, ceilMax].forEach((gv) => {
+      const y = yOf(gv);
+      const ln = document.createElementNS(NS, 'line');
+      ln.setAttribute('x1', String(padL));
+      ln.setAttribute('x2', String(W - padR));
+      ln.setAttribute('y1', y.toFixed(1));
+      ln.setAttribute('y2', y.toFixed(1));
+      ln.setAttribute('stroke', 'var(--border)');
+      ln.setAttribute('stroke-dasharray', '3,3');
+      ln.setAttribute('stroke-width', '1');
+      svg.appendChild(ln);
+
+      const tx = document.createElementNS(NS, 'text');
+      tx.setAttribute('x', String(padL - 4));
+      tx.setAttribute('y', (y + 3.5).toFixed(1));
+      tx.setAttribute('text-anchor', 'end');
+      tx.setAttribute('fill', 'var(--muted)');
+      tx.setAttribute('font-size', '9.5');
+      tx.textContent = fmtAxisRate(gv);
+      svg.appendChild(tx);
+    });
+
+    [-24, -18, -12, -6, 0].forEach((dh) => {
+      const ts = nowTs + dh * 3600;
+      const x = xOf(ts);
+      const tx = document.createElementNS(NS, 'text');
+      tx.setAttribute('x', x.toFixed(1));
+      tx.setAttribute('y', String(H - 2));
+      tx.setAttribute('text-anchor', dh === -24 ? 'start' : (dh === 0 ? 'end' : 'middle'));
+      tx.setAttribute('fill', 'var(--muted)');
+      tx.setAttribute('font-size', '9.5');
+      if (dh === 0) {
+        tx.textContent = tr('now', 'сейчас');
+      } else {
+        const d = new Date(ts * 1000);
+        tx.textContent = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      }
+      svg.appendChild(tx);
+    });
+
+    const baseY = yOf(0);
+    series.forEach((s) => {
+      if (netHidden[s.key]) return;
+      const coords = pts.map((p) => [xOf(p[0]), yOf(Number(p[s.idx]) || 0)]);
+      if (coords.length >= 2) {
+        const area = document.createElementNS(NS, 'polygon');
+        const firstX = coords[0][0].toFixed(1), lastX = coords[coords.length - 1][0].toFixed(1);
+        area.setAttribute('fill', s.fill);
+        area.setAttribute('points', `${firstX},${baseY.toFixed(1)} ` + coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ') + ` ${lastX},${baseY.toFixed(1)}`);
+        svg.appendChild(area);
+
+        const poly = document.createElementNS(NS, 'polyline');
+        poly.setAttribute('fill', 'none');
+        poly.setAttribute('stroke', s.color);
+        poly.setAttribute('stroke-width', '1.9');
+        poly.setAttribute('stroke-linejoin', 'round');
+        poly.setAttribute('stroke-linecap', 'round');
+        poly.setAttribute('points', coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' '));
+        svg.appendChild(poly);
+      }
+      if (coords.length >= 1) {
+        const [lx, ly] = coords[coords.length - 1];
+        const dot = document.createElementNS(NS, 'circle');
+        dot.setAttribute('cx', lx.toFixed(1));
+        dot.setAttribute('cy', ly.toFixed(1));
+        dot.setAttribute('r', '2.6');
+        dot.setAttribute('fill', s.color);
+        svg.appendChild(dot);
+      }
+    });
+
+    const tip = $('net-tip');
+    if (netHoverX !== null && pts.length) {
+      const clampedX = Math.max(padL, Math.min(W - padR, netHoverX));
+      const targetTs = tMin + ((clampedX - padL) / pw) * (tMax - tMin);
+      let best = pts[0], bestDist = Math.abs(pts[0][0] - targetTs);
+      for (let i = 1; i < pts.length; i++) {
+        const dist = Math.abs(pts[i][0] - targetTs);
+        if (dist < bestDist) { best = pts[i]; bestDist = dist; }
+      }
+      const bx = xOf(best[0]);
+      const vline = document.createElementNS(NS, 'line');
+      vline.setAttribute('x1', bx.toFixed(1));
+      vline.setAttribute('x2', bx.toFixed(1));
+      vline.setAttribute('y1', String(padT));
+      vline.setAttribute('y2', String(padT + ph));
+      vline.setAttribute('stroke', 'var(--text)');
+      vline.setAttribute('stroke-opacity', '0.45');
+      vline.setAttribute('stroke-width', '1');
+      svg.appendChild(vline);
+
+      const dtStr = new Date(best[0] * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const parts = [];
+      if (!netHidden.rx) parts.push(`↓ ${fmtRateShort(best[1])}`);
+      if (!netHidden.tx) parts.push(`↑ ${fmtRateShort(best[2])}`);
+      if (tip) tip.textContent = `${dtStr} · ${parts.join(' · ')}`;
+    } else if (tip) {
+      tip.textContent = '';
+    }
+  }
+
+  function renderNet24h(r) {
+    const leg = $('net-legend');
+    const svg = $('net-svg');
+    if (!leg || !svg) return;
+
+    const nowTs = r.now || Math.floor(Date.now() / 1000);
+    const tMin = nowTs - 86400;
+    const hist = Array.isArray(r.net_history) ? r.net_history : [];
+    const liveRx = netLastTotals.rx_bps != null ? netLastTotals.rx_bps : (Number(r.net_rx_bps) || 0);
+    const liveTx = netLastTotals.tx_bps != null ? netLastTotals.tx_bps : (Number(r.net_tx_bps) || 0);
+    const livePt = [nowTs, liveRx, liveTx];
+
+    if (!netLiveTail.length || nowTs - netLiveTail[netLiveTail.length - 1][0] >= 15) {
+      netLiveTail.push(livePt);
+      if (netLiveTail.length > 360) netLiveTail.shift();
+    }
+
+    const merged = [];
+    hist.forEach((p) => { if (p[0] >= tMin) merged.push(p); });
+    const lastHistTs = merged.length ? merged[merged.length - 1][0] : 0;
+    netLiveTail.forEach((p) => { if (p[0] > lastHistTs && p[0] >= tMin) merged.push(p); });
+    if (!merged.length || merged[merged.length - 1][0] < nowTs) merged.push(livePt);
+
+    netLastPts = merged;
+    netLastNow = nowTs;
+
+    const defs = [
+      { key: 'rx', color: '#3b82f6', txt: `↓ ${fmtRateShort(liveRx)} (${fmtBytes(netLastTotals.rx_bytes)})` },
+      { key: 'tx', color: '#10b981', txt: `↑ ${fmtRateShort(liveTx)} (${fmtBytes(netLastTotals.tx_bytes)})` },
+    ];
+    leg.textContent = '';
+    defs.forEach((s) => {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'th-chip' + (netHidden[s.key] ? ' off' : '');
+      const dot = document.createElement('span');
+      dot.className = 'th-chip-dot';
+      dot.style.background = s.color;
+      const sp = document.createElement('span');
+      sp.textContent = s.txt;
+      chip.appendChild(dot);
+      chip.appendChild(sp);
+      chip.onclick = () => {
+        netHidden[s.key] = !netHidden[s.key];
+        chip.classList.toggle('off', !!netHidden[s.key]);
+        drawNetSvg();
+      };
+      leg.appendChild(chip);
+    });
+
+    if (!svg._netBound) {
+      svg._netBound = true;
+      svg.addEventListener('mousemove', (ev) => {
+        const rect = svg.getBoundingClientRect();
+        if (rect.width > 0) {
+          netHoverX = ((ev.clientX - rect.left) / rect.width) * 520;
+          drawNetSvg();
+        }
+      });
+      svg.addEventListener('mouseleave', () => {
+        netHoverX = null;
+        drawNetSvg();
+      });
+    }
+
+    drawNetSvg();
   }
 
   let thHidden = {};
@@ -633,9 +873,9 @@
     return [
       { key: 'cpu', idx: 1, scale: 0.001, dec: 1, color: '#ef4444', label: 'CPU' },
       { key: 'ssd', idx: 2, scale: 1,     dec: 0, color: '#3b82f6', label: 'SSD' },
-      { key: 'soc', idx: 3, scale: 1,     dec: 0, color: '#f59e0b', label: tr('SoC', 'Плата SoC') },
+      { key: 'soc', idx: 3, scale: 1,     dec: 0, color: '#f59e0b', label: 'SoC' },
       { key: 'brg', idx: 4, scale: 1,     dec: 0, color: '#a855f7', label: tr('Bridge', 'Мост') },
-      { key: 'bat', idx: 6, scale: 1,     dec: 0, color: '#10b981', label: tr('Bat', 'Батарея') },
+      { key: 'bat', idx: 6, scale: 1,     dec: 0, color: '#10b981', label: tr('Bat', 'Бат') },
       { key: 'pcb', idx: 5, scale: 1,     dec: 0, color: '#06b6d4', label: 'PCB' },
     ];
   }
@@ -648,7 +888,7 @@
     const pts = thLastPts;
     const nowTs = thLastNow || Math.floor(Date.now() / 1000);
     const tMin = nowTs - 86400, tMax = nowTs;
-    const W = 580, H = 96;
+    const W = 520, H = 96;
     const padL = 30, padR = 8, padT = 8, padB = 17;
     const pw = W - padL - padR, ph = H - padT - padB;
     const series = getThermalSeriesMeta();
@@ -850,7 +1090,7 @@
       svg.addEventListener('mousemove', (ev) => {
         const rect = svg.getBoundingClientRect();
         if (rect.width > 0) {
-          thHoverX = ((ev.clientX - rect.left) / rect.width) * 580;
+          thHoverX = ((ev.clientX - rect.left) / rect.width) * 520;
           drawThermalSvg();
         }
       });

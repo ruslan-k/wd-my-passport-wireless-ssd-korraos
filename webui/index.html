@@ -120,19 +120,26 @@
           <div id="val-swap" class="big">--</div>
           <div id="sub-swap" class="muted">--</div>
         </div>
-        <div class="card">
-          <div class="card-h" data-i18n="card_net">Network I/O</div>
-          <div id="val-net" class="big">--</div>
-          <div id="sub-net" class="muted">--</div>
-        </div>
-        <div class="card card-span-2 th-card">
-          <div class="th-head">
-            <div class="card-h" style="margin:0" data-i18n="card_temps_24h">Temperatures · 24 h</div>
-            <div id="th-legend" class="th-legend"></div>
+        <div class="kpi-charts-pair">
+          <div class="card th-card">
+            <div class="th-head">
+              <div class="card-h" style="margin:0" data-i18n="card_net_24h">Network Speed · 24 h</div>
+              <div id="net-legend" class="th-legend"></div>
+            </div>
+            <div class="th-plot-wrap">
+              <svg id="net-svg" class="th-svg" viewBox="0 0 520 96" role="img" aria-label="24-hour network speed"></svg>
+              <div id="net-tip" class="th-tip muted"></div>
+            </div>
           </div>
-          <div class="th-plot-wrap">
-            <svg id="th-svg" class="th-svg" viewBox="0 0 580 96" role="img" aria-label="24-hour temperatures"></svg>
-            <div id="th-tip" class="th-tip muted"></div>
+          <div class="card th-card">
+            <div class="th-head">
+              <div class="card-h" style="margin:0" data-i18n="card_temps_24h">Temperatures · 24 h</div>
+              <div id="th-legend" class="th-legend"></div>
+            </div>
+            <div class="th-plot-wrap">
+              <svg id="th-svg" class="th-svg" viewBox="0 0 520 96" role="img" aria-label="24-hour temperatures"></svg>
+              <div id="th-tip" class="th-tip muted"></div>
+            </div>
           </div>
         </div>
       </div>
