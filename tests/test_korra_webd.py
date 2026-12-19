@@ -932,6 +932,38 @@ def main():
             assert b"200 OK" in resp, resp[:200]
         print("14h. DNS Rebinding Host-header guard (rejects external FQDNs, allows IP/.local): PASS")
 
+        # 14i. Smart Disk Usage Analyzer (/api/storage/usage + /api/storage/usage/scan)
+        du_dir = os.path.join(tmpd, "data", "DiskUsageTest", "SubA")
+        os.makedirs(du_dir, exist_ok=True)
+        with open(os.path.join(du_dir, "blob.bin"), "wb") as fh:
+            fh.write(b"X" * 131072)
+        du1 = json.loads(op_ok.open(f"{base}/api/storage/usage").read())
+        assert du1["ok"] is True, du1
+        # Wait briefly for background worker to finish scanning tmp data_dir
+        du2 = du1
+        for _ in range(40):
+            if not du2.get("scanning") and du2.get("tree"):
+                break
+            time.sleep(0.1)
+            du2 = json.loads(op_ok.open(f"{base}/api/storage/usage").read())
+        assert du2.get("tree") is not None and du2["tree"]["b"] >= 131072, du2
+        kids = {c["n"]: c for c in du2["tree"].get("c", [])}
+        assert "DiskUsageTest" in kids and kids["DiskUsageTest"]["b"] >= 131072, kids
+        # Second immediate read should be cached & up_to_date without re-scanning
+        du3 = json.loads(op_ok.open(f"{base}/api/storage/usage").read())
+        assert du3["scanning"] is False and du3["reason"] == "up_to_date", du3
+        # Explicit POST rescan triggers scan cleanly
+        du4 = json.loads(op_ok.open(urllib.request.Request(
+            f"{base}/api/storage/usage/scan", data=b"{}", method="POST"
+        )).read())
+        assert du4["ok"] is True and du4["reason"] == "manual", du4
+        for _ in range(40):
+            du5 = json.loads(op_ok.open(f"{base}/api/storage/usage").read())
+            if not du5.get("scanning"):
+                break
+            time.sleep(0.1)
+        print("14i. Smart Disk Usage Analyzer (cache, auto-scan, up_to_date & manual rescan): PASS")
+
         # 15. Login brute-force rate limiting (5 fails -> 429)
         cj_bf = http.cookiejar.CookieJar()
         op_bf = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj_bf))

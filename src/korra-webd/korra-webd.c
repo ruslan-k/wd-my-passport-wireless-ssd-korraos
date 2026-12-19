@@ -12990,6 +12990,9 @@ static void handle_knowledge_delete(int fd, const char *body) {
 /* ---- Photos & Zero-Copy Camera RAW API ---- */
 #include "korra_photos.inc"
 
+/* ---- Smart Disk Usage Analyzer API ---- */
+#include "korra_diskusage.inc"
+
 /* ---- HTTP Connection Handler ---- */
 
 static void handle_client(int cfd, uint32_t peer_ip) {
@@ -13512,6 +13515,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/storage/info") == 0) {
         char *argv[] = { "/usr/sbin/korra-storage", "info", NULL };
         handle_exec_json(cfd, argv, "{\"disks\":[],\"smart\":{\"health\":\"unknown\"},\"trim_supported\":false}");
+    } else if (diskusage_dispatch(cfd, method, target, qs)) {
+        /* handled by korra_diskusage.inc */
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/storage/fsck") == 0) {
         char *argv[] = { "/usr/sbin/korra-fsck", "status", NULL };
         handle_exec_json(cfd, argv, "{\"ok\":true,\"running\":false,\"auto_enabled\":true,\"unclean_last_boot\":false,\"scheduled_on_boot\":false,\"last\":{\"status\":\"idle\"},\"partitions\":[],\"log\":\"\"}");

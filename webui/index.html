@@ -287,6 +287,44 @@
           </div>
         </div>
       </div>
+      <div class="card du-card" style="margin-top:16px">
+        <div class="du-head">
+          <div class="du-head-l">
+            <div class="card-h" style="margin:0" data-i18n="du_title">Disk Usage Analyzer</div>
+            <span id="du-status-pill" class="pill mono">—</span>
+          </div>
+          <div class="du-head-r">
+            <div class="du-mode-grp" role="group">
+              <button id="du-mode-sunburst" type="button" class="btn sm primary" title="Sunburst rings">◎</button>
+              <button id="du-mode-treemap" type="button" class="btn sm ghost" title="Treemap">▦</button>
+            </div>
+            <button id="btn-du-rescan" type="button" class="btn sm" data-i18n="du_rescan">Rescan</button>
+          </div>
+        </div>
+        <div class="du-nav">
+          <button id="btn-du-up" type="button" class="btn sm ghost" disabled title="Up">←</button>
+          <div id="du-crumbs" class="du-crumbs"></div>
+        </div>
+        <div class="du-body">
+          <div class="du-list-wrap">
+            <table class="tbl du-tbl">
+              <thead>
+                <tr>
+                  <th data-i18n="du_col_folder">Folder</th>
+                  <th style="width:86px">%</th>
+                  <th data-i18n="col_size">Size</th>
+                  <th data-i18n="du_col_items">Items</th>
+                </tr>
+              </thead>
+              <tbody id="du-tbody"><tr><td colspan="4" class="muted">Loading...</td></tr></tbody>
+            </table>
+          </div>
+          <div class="du-viz-wrap">
+            <svg id="du-svg" class="du-svg" viewBox="0 0 440 440" role="img" aria-label="Disk usage chart"></svg>
+            <div id="du-hover" class="du-hover muted"></div>
+          </div>
+        </div>
+      </div>
       <div class="card" style="margin-top:16px">
         <div class="card-h" data-i18n="fsck_title">Filesystem Check &amp; Unclean Shutdown Recovery (EXT4)</div>
         <p class="muted" data-i18n="fsck_hint">Automatically checks and repairs EXT4 volumes before mount after a sudden power loss or hard reset. Manual check temporarily pauses Samba, Soulseek &amp; Debrid while checking /mnt/data.</p>

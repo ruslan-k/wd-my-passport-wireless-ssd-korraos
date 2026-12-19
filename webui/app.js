@@ -73,6 +73,7 @@
       fm_recursive: 'Subfolders', fm_exit_search: 'Back to folder', fm_drop_hint: 'Drop files here to upload', col_mtime: 'Modified',
       col_name: 'Name', col_size: 'Size', col_actions: 'Actions',
       storage_title: 'Internal SSD & Filesystem', smart_title: 'SMART Health & Endurance',
+      du_title: 'Disk Usage Analyzer', du_rescan: 'Rescan', du_col_folder: 'Folder', du_col_items: 'Items',
       disks_title: 'Block Devices & Multi-LUN Layout', col_dev: 'Device', col_role: 'Role', col_model: 'Model', col_sectors: 'Sectors',
       fsck_title: 'Filesystem Check & Unclean Shutdown Recovery (EXT4)',
       fsck_hint: 'Automatically checks and repairs EXT4 volumes before mount after a sudden power loss or hard reset. Manual check temporarily pauses Samba, Soulseek & Debrid while checking /mnt/data.',
@@ -263,6 +264,7 @@
       fm_recursive: 'Подпапки', fm_exit_search: 'Назад в папку', fm_drop_hint: 'Перетащите файлы сюда для загрузки', col_mtime: 'Изменён',
       col_name: 'Имя', col_size: 'Размер', col_actions: 'Действия',
       storage_title: 'Внутренний SSD и ФС', smart_title: 'Здоровье SMART и ресурс SSD',
+      du_title: 'Анализ занятости диска', du_rescan: 'Пересканировать', du_col_folder: 'Папка', du_col_items: 'Элементов',
       disks_title: 'Блочные устройства и Multi-LUN', col_dev: 'Устройство', col_role: 'Назначение', col_model: 'Модель', col_sectors: 'Секторы',
       fsck_title: 'Проверка файловой системы и восстановление (EXT4)',
       fsck_hint: 'Автоматически проверяет и восстанавливает EXT4 перед монтированием после нештатного выключения. Ручная проверка на время останавливает Samba, Soulseek и Debrid для безопасного отмонтирования /mnt/data.',
@@ -1492,7 +1494,462 @@
         tb.appendChild(trEl);
       });
     } catch (_) {}
+    refreshDiskUsage(false);
   }
+
+  /* ---- Baobab-style Disk Usage Analyzer (Sunburst + Treemap) ---- */
+  let duData = null;
+  let duPath = [];       /* array of child names from root */
+  let duMode = 'sunburst';
+  let duPollTimer = null;
+  const DU_HUES = [355, 217, 152, 38, 272, 192, 14, 174, 326, 92, 240, 26];
+
+  function duStopPoll() {
+    if (duPollTimer) { clearTimeout(duPollTimer); duPollTimer = null; }
+  }
+
+  function duColor(hue, depth) {
+    const light = document.documentElement.dataset.theme === 'light';
+    const sat = Math.max(46, 74 - depth * 6);
+    const lum = light ? Math.min(62, 44 + depth * 5) : Math.min(60, 48 + depth * 3.5);
+    return `hsl(${hue}, ${sat}%, ${lum}%)`;
+  }
+
+  function duFmtAge(ts) {
+    if (!ts) return tr('never', 'не сканировалось');
+    const sec = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+    if (sec < 60) return tr('just now', 'только что');
+    if (sec < 3600) return `${Math.floor(sec / 60)}${tr('m ago', ' мин назад')}`;
+    if (sec < 86400) return `${Math.floor(sec / 3600)}${tr('h ago', ' ч назад')}`;
+    return `${Math.floor(sec / 86400)}${tr('d ago', ' дн назад')}`;
+  }
+
+  function duCurrentNode() {
+    if (!duData || !duData.tree) return null;
+    let cur = duData.tree;
+    const validPath = [];
+    for (const seg of duPath) {
+      const next = (cur.c || []).find((x) => x.n === seg);
+      if (!next) break;
+      cur = next;
+      validPath.push(seg);
+    }
+    duPath = validPath;
+    return cur;
+  }
+
+  function duUpdateStatusPill() {
+    const pill = $('du-status-pill');
+    const btn = $('btn-du-rescan');
+    if (!pill || !duData) return;
+    if (duData.scanning) {
+      pill.textContent = tr('Scanning SSD…', 'Сканирование SSD…');
+      pill.className = 'pill mono warn-txt';
+      if (btn) btn.disabled = true;
+    } else {
+      if (btn) btn.disabled = false;
+      const age = duFmtAge(duData.scanned_at);
+      const ms = duData.scan_ms ? ` · ${(duData.scan_ms / 1000).toFixed(1)}s` : '';
+      if (duData.reason === 'battery_hold') {
+        pill.textContent = `${tr('Battery ≤20% · cached', 'Батарея ≤20% · кэш')} ${age}`;
+        pill.className = 'pill mono warn-txt';
+      } else {
+        pill.textContent = `${tr('Up to date', 'Актуально')} · ${age}${ms}`;
+        pill.className = 'pill mono ok-txt';
+      }
+    }
+  }
+
+  function duSetHighlight(topIdx, hoverInfo) {
+    document.querySelectorAll('#du-tbody .du-row').forEach((r) => {
+      r.classList.toggle('du-active', topIdx !== null && r.dataset.duTop === String(topIdx));
+    });
+    document.querySelectorAll('#du-svg .du-slice').forEach((el) => {
+      el.classList.toggle('du-active', topIdx !== null && el.dataset.duTop === String(topIdx));
+    });
+    const h = $('du-hover');
+    if (h) h.textContent = hoverInfo || '';
+    const cName = $('du-c-name');
+    const cSize = $('du-c-size');
+    const cur = duCurrentNode();
+    if (cName && cSize && cur) {
+      if (hoverInfo && hoverInfo._name) {
+        cName.textContent = hoverInfo._name.length > 15 ? hoverInfo._name.slice(0, 14) + '…' : hoverInfo._name;
+        cSize.textContent = hoverInfo._size;
+        if (h) h.textContent = hoverInfo._text;
+      } else {
+        const lbl = duPath.length ? duPath[duPath.length - 1] : '/mnt/data';
+        cName.textContent = lbl.length > 15 ? lbl.slice(0, 14) + '…' : lbl;
+        cSize.textContent = fmtBytes(cur.b || 0);
+      }
+    }
+  }
+
+  function duRenderCrumbs() {
+    const wrap = $('du-crumbs');
+    const up = $('btn-du-up');
+    if (!wrap) return;
+    if (up) up.disabled = duPath.length === 0;
+    wrap.textContent = '';
+    const parts = ['/mnt/data', ...duPath];
+    parts.forEach((name, idx) => {
+      if (idx > 0) {
+        const sep = document.createElement('span');
+        sep.className = 'muted';
+        sep.textContent = '/';
+        wrap.appendChild(sep);
+      }
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'du-crumb' + (idx === parts.length - 1 ? ' cur' : '');
+      b.textContent = name;
+      if (idx < parts.length - 1) {
+        b.onclick = () => { duPath = duPath.slice(0, idx); duRender(); };
+      }
+      wrap.appendChild(b);
+    });
+  }
+
+  function duRenderTable(cur) {
+    const tb = $('du-tbody');
+    if (!tb) return;
+    tb.textContent = '';
+    const kids = cur.c || [];
+    const total = cur.b || 1;
+    if (!kids.length) {
+      const trEl = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 4;
+      td.className = 'muted';
+      td.textContent = tr('No subdirectories', 'Нет подпапок');
+      trEl.appendChild(td);
+      tb.appendChild(trEl);
+      return;
+    }
+    kids.forEach((k, idx) => {
+      const hue = DU_HUES[idx % DU_HUES.length];
+      const col = duColor(hue, 0);
+      const pct = Math.min(100, (k.b / total) * 100);
+      const canDrill = !!(k.d && k.c && k.c.length);
+
+      const trEl = document.createElement('tr');
+      trEl.className = 'du-row' + (canDrill ? '' : ' du-file');
+      trEl.dataset.duTop = String(idx);
+
+      const tdName = document.createElement('td');
+      const nWrap = document.createElement('div');
+      nWrap.className = 'du-name-cell';
+      const dot = document.createElement('span');
+      dot.className = 'du-dot';
+      dot.style.background = col;
+      const txt = document.createElement('span');
+      txt.className = 'du-name-txt';
+      txt.textContent = (k.d ? '▸ ' : '') + k.n;
+      txt.title = k.n;
+      nWrap.appendChild(dot);
+      nWrap.appendChild(txt);
+      if (k.d && !k.s) {
+        const openBtn = document.createElement('button');
+        openBtn.type = 'button';
+        openBtn.className = 'du-open-btn';
+        openBtn.textContent = '↗';
+        openBtn.title = tr('Open in Files', 'Открыть в Файлах');
+        openBtn.onclick = (ev) => {
+          ev.stopPropagation();
+          const rel = '/' + [...duPath, k.n].join('/');
+          document.querySelector('#nav [data-tab="files"]').click();
+          loadFiles(rel);
+        };
+        nWrap.appendChild(openBtn);
+      }
+      tdName.appendChild(nWrap);
+
+      const tdPct = document.createElement('td');
+      const pBar = document.createElement('div');
+      pBar.className = 'du-pct-bar';
+      const pFill = document.createElement('div');
+      pFill.className = 'du-pct-fill';
+      pFill.style.width = `${Math.max(pct > 0 ? 2 : 0, pct).toFixed(1)}%`;
+      pFill.style.background = col;
+      const pLbl = document.createElement('span');
+      pLbl.className = 'du-pct-lbl mono';
+      pLbl.textContent = pct >= 1 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`;
+      pBar.appendChild(pFill);
+      pBar.appendChild(pLbl);
+      tdPct.appendChild(pBar);
+
+      const tdSz = document.createElement('td');
+      tdSz.className = 'mono';
+      tdSz.textContent = fmtBytes(k.b || 0);
+
+      const tdIt = document.createElement('td');
+      tdIt.className = 'mono muted';
+      tdIt.textContent = (k.f || 0).toLocaleString();
+
+      trEl.appendChild(tdName);
+      trEl.appendChild(tdPct);
+      trEl.appendChild(tdSz);
+      trEl.appendChild(tdIt);
+
+      trEl.onmouseenter = () => {
+        duSetHighlight(idx, {
+          _name: k.n,
+          _size: fmtBytes(k.b || 0),
+          _text: `${k.n} · ${fmtBytes(k.b || 0)} (${pct.toFixed(1)}%) · ${(k.f || 0).toLocaleString()} ${tr('items', 'эл.')}`
+        });
+      };
+      trEl.onmouseleave = () => duSetHighlight(null, '');
+      if (canDrill) {
+        trEl.onclick = () => { duPath.push(k.n); duRender(); };
+      }
+      tb.appendChild(trEl);
+    });
+  }
+
+  function duArcPath(cx, cy, r1, r2, a0, a1) {
+    const span = a1 - a0;
+    if (span >= Math.PI * 1.999) a1 = a0 + Math.PI * 1.999;
+    const large = (a1 - a0) > Math.PI ? 1 : 0;
+    const x0 = cx + r2 * Math.cos(a0), y0 = cy + r2 * Math.sin(a0);
+    const x1 = cx + r2 * Math.cos(a1), y1 = cy + r2 * Math.sin(a1);
+    const x2 = cx + r1 * Math.cos(a1), y2 = cy + r1 * Math.sin(a1);
+    const x3 = cx + r1 * Math.cos(a0), y3 = cy + r1 * Math.sin(a0);
+    return `M${x0.toFixed(2)},${y0.toFixed(2)} A${r2},${r2} 0 ${large},1 ${x1.toFixed(2)},${y1.toFixed(2)} ` +
+           `L${x2.toFixed(2)},${y2.toFixed(2)} A${r1},${r1} 0 ${large},0 ${x3.toFixed(2)},${y3.toFixed(2)} Z`;
+  }
+
+  function duRenderSunburst(cur) {
+    const svg = $('du-svg');
+    if (!svg) return;
+    svg.setAttribute('viewBox', '0 0 440 440');
+    svg.textContent = '';
+    const NS = 'http://www.w3.org/2000/svg';
+    const cx = 220, cy = 220, innerR = 58, ringW = 36, maxRings = 4;
+    const total = cur.b || 1;
+
+    function drawLevel(node, depth, aStart, aEnd, topIdx, hue, relChain) {
+      if (depth >= maxRings) return;
+      const kids = node.c || [];
+      if (!kids.length || !node.b) return;
+      const r1 = innerR + depth * ringW;
+      const r2 = r1 + ringW - 1.5;
+      let a = aStart;
+      const span = aEnd - aStart;
+      kids.forEach((k, i) => {
+        if (!k.b) return;
+        const da = span * (k.b / node.b);
+        const myTop = depth === 0 ? i : topIdx;
+        const myHue = depth === 0 ? DU_HUES[i % DU_HUES.length] : hue;
+        const myChain = [...relChain, k.n];
+        if (da >= 0.012) {
+          const path = document.createElementNS(NS, 'path');
+          path.setAttribute('d', duArcPath(cx, cy, r1, r2, a, a + da));
+          path.setAttribute('fill', duColor(myHue, depth));
+          path.setAttribute('class', 'du-slice');
+          path.dataset.duTop = String(myTop);
+          const pct = (k.b / total) * 100;
+          path.onmouseenter = () => {
+            duSetHighlight(myTop, {
+              _name: k.n,
+              _size: fmtBytes(k.b || 0),
+              _text: `${myChain.join(' / ')} · ${fmtBytes(k.b || 0)} (${pct.toFixed(1)}%) · ${(k.f || 0).toLocaleString()} ${tr('items', 'эл.')}`
+            });
+          };
+          path.onmouseleave = () => duSetHighlight(null, '');
+          if (k.d && k.c && k.c.length) {
+            path.onclick = () => { duPath = [...duPath, ...myChain]; duRender(); };
+          }
+          svg.appendChild(path);
+          if (k.d && k.c && k.c.length && da >= 0.04) {
+            drawLevel(k, depth + 1, a, a + da, myTop, myHue, myChain);
+          }
+        }
+        a += da;
+      });
+    }
+
+    drawLevel(cur, 0, -Math.PI / 2, Math.PI * 1.5, 0, DU_HUES[0], []);
+
+    /* Center circle (click to go up) */
+    const g = document.createElementNS(NS, 'g');
+    g.setAttribute('class', 'du-center');
+    const c = document.createElementNS(NS, 'circle');
+    c.setAttribute('cx', String(cx));
+    c.setAttribute('cy', String(cy));
+    c.setAttribute('r', String(innerR - 3));
+    c.setAttribute('fill', 'var(--panel-2)');
+    c.setAttribute('stroke', 'var(--border)');
+    c.setAttribute('stroke-width', '1.5');
+    g.appendChild(c);
+
+    const t1 = document.createElementNS(NS, 'text');
+    t1.setAttribute('id', 'du-c-size');
+    t1.setAttribute('x', String(cx));
+    t1.setAttribute('y', String(cy - 3));
+    t1.setAttribute('text-anchor', 'middle');
+    t1.setAttribute('fill', 'var(--text)');
+    t1.setAttribute('font-size', '15');
+    t1.setAttribute('font-weight', '700');
+    t1.textContent = fmtBytes(cur.b || 0);
+    g.appendChild(t1);
+
+    const lbl = duPath.length ? duPath[duPath.length - 1] : '/mnt/data';
+    const t2 = document.createElementNS(NS, 'text');
+    t2.setAttribute('id', 'du-c-name');
+    t2.setAttribute('x', String(cx));
+    t2.setAttribute('y', String(cy + 15));
+    t2.setAttribute('text-anchor', 'middle');
+    t2.setAttribute('fill', 'var(--muted)');
+    t2.setAttribute('font-size', '11');
+    t2.textContent = lbl.length > 15 ? lbl.slice(0, 14) + '…' : lbl;
+    g.appendChild(t2);
+
+    if (duPath.length) {
+      g.onclick = () => { duPath.pop(); duRender(); };
+    }
+    svg.appendChild(g);
+  }
+
+  function duRenderTreemap(cur) {
+    const svg = $('du-svg');
+    if (!svg) return;
+    svg.setAttribute('viewBox', '0 0 440 380');
+    svg.textContent = '';
+    const NS = 'http://www.w3.org/2000/svg';
+    const kids = (cur.c || []).filter((k) => k.b > 0);
+    const total = cur.b || 1;
+    if (!kids.length) return;
+
+    /* Simple strip/slice-and-dice squarified layout */
+    let x = 2, y = 2, w = 436, h = 376;
+    let rem = kids.reduce((s, k) => s + k.b, 0) || 1;
+    let i = 0;
+    while (i < kids.length && w > 2 && h > 2) {
+      const horiz = w >= h;
+      const side = horiz ? h : w;
+      let row = [], rowSum = 0, bestRatio = Infinity;
+      while (i < kids.length) {
+        const k = kids[i];
+        const nextSum = rowSum + k.b;
+        const thickness = (nextSum / rem) * (horiz ? w : h);
+        const maxB = row.length ? row[0].b : k.b;
+        const minB = k.b;
+        const r1 = (thickness > 0 && side > 0) ? Math.max((thickness * nextSum) / (minB * side), (maxB * side) / (thickness * nextSum)) : Infinity;
+        if (row.length && r1 > bestRatio) break;
+        bestRatio = r1;
+        row.push({ k, idx: i });
+        rowSum = nextSum;
+        i++;
+      }
+      const stripLen = (rowSum / rem) * (horiz ? w : h);
+      let pos = horiz ? y : x;
+      row.forEach(({ k, idx }) => {
+        const seg = (k.b / rowSum) * side;
+        const rx = horiz ? x : pos;
+        const ry = horiz ? pos : y;
+        const rw = Math.max(0, (horiz ? stripLen : seg) - 1.5);
+        const rh = Math.max(0, (horiz ? seg : stripLen) - 1.5);
+        const hue = DU_HUES[idx % DU_HUES.length];
+        const pct = (k.b / total) * 100;
+
+        const rect = document.createElementNS(NS, 'rect');
+        rect.setAttribute('x', rx.toFixed(1));
+        rect.setAttribute('y', ry.toFixed(1));
+        rect.setAttribute('width', rw.toFixed(1));
+        rect.setAttribute('height', rh.toFixed(1));
+        rect.setAttribute('rx', '4');
+        rect.setAttribute('fill', duColor(hue, 0));
+        rect.setAttribute('class', 'du-slice');
+        rect.dataset.duTop = String(idx);
+        rect.onmouseenter = () => {
+          duSetHighlight(idx, {
+            _name: k.n,
+            _size: fmtBytes(k.b || 0),
+            _text: `${k.n} · ${fmtBytes(k.b || 0)} (${pct.toFixed(1)}%) · ${(k.f || 0).toLocaleString()} ${tr('items', 'эл.')}`
+          });
+        };
+        rect.onmouseleave = () => duSetHighlight(null, '');
+        if (k.d && k.c && k.c.length) {
+          rect.onclick = () => { duPath.push(k.n); duRender(); };
+        }
+        svg.appendChild(rect);
+
+        if (rw > 48 && rh > 24) {
+          const txt = document.createElementNS(NS, 'text');
+          txt.setAttribute('x', (rx + 6).toFixed(1));
+          txt.setAttribute('y', (ry + 16).toFixed(1));
+          txt.setAttribute('fill', '#fff');
+          txt.setAttribute('font-size', '11.5');
+          txt.setAttribute('font-weight', '600');
+          txt.style.pointerEvents = 'none';
+          const maxCh = Math.max(4, Math.floor((rw - 10) / 6.5));
+          txt.textContent = k.n.length > maxCh ? k.n.slice(0, maxCh - 1) + '…' : k.n;
+          svg.appendChild(txt);
+          if (rh > 38) {
+            const sub = document.createElementNS(NS, 'text');
+            sub.setAttribute('x', (rx + 6).toFixed(1));
+            sub.setAttribute('y', (ry + 30).toFixed(1));
+            sub.setAttribute('fill', 'rgba(255,255,255,.85)');
+            sub.setAttribute('font-size', '10.5');
+            sub.style.pointerEvents = 'none';
+            sub.textContent = `${fmtBytes(k.b)} (${pct.toFixed(0)}%)`;
+            svg.appendChild(sub);
+          }
+        }
+        pos += seg;
+      });
+      if (horiz) { x += stripLen; w -= stripLen; } else { y += stripLen; h -= stripLen; }
+      rem -= rowSum;
+    }
+  }
+
+  function duRender() {
+    duUpdateStatusPill();
+    duRenderCrumbs();
+    const cur = duCurrentNode();
+    if (!cur) {
+      const tb = $('du-tbody');
+      if (tb) tb.innerHTML = `<tr><td colspan="4" class="muted">${duData && duData.scanning ? tr('Scanning SSD…', 'Сканирование SSD…') : '—'}</td></tr>`;
+      const svg = $('du-svg');
+      if (svg) svg.textContent = '';
+      return;
+    }
+    duRenderTable(cur);
+    if (duMode === 'treemap') duRenderTreemap(cur);
+    else duRenderSunburst(cur);
+    const h = $('du-hover');
+    if (h) h.textContent = '';
+  }
+
+  async function refreshDiskUsage(forceScan) {
+    duStopPoll();
+    try {
+      const res = forceScan
+        ? await api('/api/storage/usage/scan', { method: 'POST', body: '{}' })
+        : await api('/api/storage/usage');
+      if (!res || !res.ok) return;
+      duData = res;
+      duRender();
+      if (res.scanning && $('tab-storage') && $('tab-storage').classList.contains('active')) {
+        duPollTimer = setTimeout(() => refreshDiskUsage(false), 1500);
+      }
+    } catch (_) {}
+  }
+
+  if ($('btn-du-rescan')) $('btn-du-rescan').onclick = () => refreshDiskUsage(true);
+  if ($('btn-du-up')) $('btn-du-up').onclick = () => { if (duPath.length) { duPath.pop(); duRender(); } };
+  if ($('du-mode-sunburst')) $('du-mode-sunburst').onclick = () => {
+    duMode = 'sunburst';
+    $('du-mode-sunburst').className = 'btn sm primary';
+    $('du-mode-treemap').className = 'btn sm ghost';
+    duRender();
+  };
+  if ($('du-mode-treemap')) $('du-mode-treemap').onclick = () => {
+    duMode = 'treemap';
+    $('du-mode-treemap').className = 'btn sm primary';
+    $('du-mode-sunburst').className = 'btn sm ghost';
+    duRender();
+  };
   let lastNetStatus = null;
   function renderNetwork(d) {
     if (!d) return;

@@ -27,7 +27,7 @@ KNOWLEDGE_LDFLAGS := $(ZSTD_LDFLAGS) $(LZMA_LDFLAGS) $(SQLITE_LDFLAGS)
 
 all: korra-webd
 
-korra-webd: korra-webd.c korra_books.c korra_books.h korra_music.c korra_music.h korra_syncthing.c korra_syncthing.h korra_zim.c korra_zim.h korra_knowledge.c korra_knowledge.h korra_photos.c korra_photos.h korra_photos.inc korra_exif.h korra_audiometa.c korra_audiometa.h korra_abs.inc korra_vault.inc korra_komga.inc
+korra-webd: korra-webd.c korra_books.c korra_books.h korra_music.c korra_music.h korra_syncthing.c korra_syncthing.h korra_zim.c korra_zim.h korra_knowledge.c korra_knowledge.h korra_photos.c korra_photos.h korra_photos.inc korra_exif.h korra_audiometa.c korra_audiometa.h korra_abs.inc korra_vault.inc korra_komga.inc korra_diskusage.inc
 	$(CC) $(CFLAGS) $(TLS_CFLAGS) $(KNOWLEDGE_CFLAGS) -o $@ korra-webd.c korra_books.c korra_music.c korra_syncthing.c korra_zim.c korra_knowledge.c korra_photos.c korra_audiometa.c $(LDFLAGS) $(TLS_LDFLAGS) $(KNOWLEDGE_LDFLAGS)
 
 clean:
