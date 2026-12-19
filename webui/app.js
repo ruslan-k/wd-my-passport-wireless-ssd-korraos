@@ -5464,12 +5464,13 @@
   }
 
   mAudio.addEventListener('play', () => {
+    sbPlayerActivate('music', false);
     const aba = $('ab-audio');
     if (aba && !aba.paused) aba.pause();
     $('btn-music-play').textContent = '⏸';
     $('music-art').classList.add('playing');
     msActivate('music', true);
-    sbPlayerActivate('music', true);
+    sbPlayerRender();
     sbPlayerSave('music', true);
   });
   mAudio.addEventListener('pause', () => {
@@ -8356,8 +8357,10 @@
       msActivate('audiobooks', false);
     }
     saveAbState(true);
-    sbPlayerActivate('audiobooks', true);
-    sbPlayerSave('audiobooks', true);
+    if (autoplay || sbPlayerKind === 'audiobooks') {
+      sbPlayerActivate('audiobooks', true);
+      sbPlayerSave('audiobooks', true);
+    }
     renderAbGrid();
   }
 
@@ -8775,12 +8778,13 @@
     sbPlayerRender();
   });
   abAudio.addEventListener('play', () => {
+    sbPlayerActivate('audiobooks', false);
     if (!mAudio.paused) mAudio.pause();
     abAudio.playbackRate = Number(abState.rate) || 1.0;
     $('btn-ab-play').textContent = '⏸';
     $('ab-art').classList.add('playing');
     msActivate('audiobooks', true);
-    sbPlayerActivate('audiobooks', true);
+    sbPlayerRender();
     sbPlayerSave('audiobooks', true);
   });
   abAudio.addEventListener('pause', () => {
@@ -9150,6 +9154,7 @@
   }
 
   function sbPlayerSave(kind, force) {
+    if (sbPlayerKind && sbPlayerKind !== kind) return;
     const now = Date.now();
     if (!force && now - sbLastSaveTs < 3000) return;
     sbLastSaveTs = now;
@@ -9369,6 +9374,9 @@
       $('btn-ab-next').click();
     }
   };
+  window.addEventListener('pagehide', () => {
+    if (sbPlayerKind) sbPlayerSave(sbPlayerKind, true);
+  });
   $('sb-pl-prog').onclick = (ev) => {
     const rect = $('sb-pl-prog').getBoundingClientRect();
     const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / Math.max(1, rect.width)));
