@@ -76,6 +76,9 @@ korra_zim_t *korra_knowledge_zim_acquire(const char *path);
 /* Close all cached ZIM handles (call before deleting a ZIM or on shutdown). */
 void korra_knowledge_zim_cache_clear(void);
 
+/* Close open ZIM handles idle for >= idle_sec seconds (keeps lightweight metadata). */
+int korra_knowledge_zim_reap_idle(int idle_sec);
+
 /* Inspect a PMTiles v3 file header + JSON metadata. */
 bool korra_pmtiles_inspect(const char *path, korra_pmtiles_info_t *out);
 

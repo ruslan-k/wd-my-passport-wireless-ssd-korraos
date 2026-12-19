@@ -20,8 +20,12 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <zlib.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 #ifdef KORRA_ZSTD
 #include <zstd.h>
@@ -33,7 +37,8 @@
 
 #define PMTILES_HEADER_SIZE   127U
 #define PMTILES_MAX_META_LEN  (256U * 1024U)
-#define ZIM_HANDLE_CACHE_MAX  16
+#define ZIM_HANDLE_CACHE_MAX  32
+#define ZIM_ACTIVE_HANDLE_MAX 2
 #define MAP_ID_CACHE_MAX      8
 
 static uint64_t fnv1a_64(const char *s) {
@@ -84,6 +89,8 @@ typedef struct {
     off_t            size;
     time_t           mtime;
     uint64_t         tick;
+    uint64_t         handle_tick;
+    time_t           last_used;
     korra_zim_t     *handle;
     bool             has_info;
     korra_zim_info_t info;
@@ -100,14 +107,142 @@ static zim_handle_slot_t g_zim_cache[ZIM_HANDLE_CACHE_MAX];
 static map_id_slot_t     g_map_id_cache[MAP_ID_CACHE_MAX];
 static uint64_t g_zim_tick = 0;
 
+static void zim_trim_heap(void) {
+#ifdef __GLIBC__
+    (void)malloc_trim(0);
+#endif
+}
+
+static void zim_enforce_active_limit(int keep_idx) {
+    for (;;) {
+        int open_cnt = 0;
+        int lru_idx = -1;
+        uint64_t oldest = UINT64_MAX;
+        for (int i = 0; i < ZIM_HANDLE_CACHE_MAX; i++) {
+            if (g_zim_cache[i].valid && g_zim_cache[i].handle) {
+                open_cnt++;
+                if (i != keep_idx && g_zim_cache[i].handle_tick < oldest) {
+                    oldest = g_zim_cache[i].handle_tick;
+                    lru_idx = i;
+                }
+            }
+        }
+        if (open_cnt <= ZIM_ACTIVE_HANDLE_MAX || lru_idx < 0) break;
+        korra_zim_close(g_zim_cache[lru_idx].handle);
+        g_zim_cache[lru_idx].handle = NULL;
+        g_zim_cache[lru_idx].last_used = 0;
+        zim_trim_heap();
+    }
+}
+
 void korra_knowledge_zim_cache_clear(void) {
+    bool freed = false;
     for (int i = 0; i < ZIM_HANDLE_CACHE_MAX; i++) {
         if (g_zim_cache[i].valid) {
-            korra_zim_close(g_zim_cache[i].handle);
+            if (g_zim_cache[i].handle) {
+                korra_zim_close(g_zim_cache[i].handle);
+                freed = true;
+            }
             memset(&g_zim_cache[i], 0, sizeof(g_zim_cache[i]));
         }
     }
     memset(g_map_id_cache, 0, sizeof(g_map_id_cache));
+    if (freed) zim_trim_heap();
+}
+
+int korra_knowledge_zim_reap_idle(int idle_sec) {
+    if (idle_sec < 0) idle_sec = 0;
+    time_t now = time(NULL);
+    int closed = 0;
+    for (int i = 0; i < ZIM_HANDLE_CACHE_MAX; i++) {
+        if (g_zim_cache[i].valid && g_zim_cache[i].handle) {
+            if (idle_sec == 0 || (now >= g_zim_cache[i].last_used && (now - g_zim_cache[i].last_used) >= idle_sec)) {
+                korra_zim_close(g_zim_cache[i].handle);
+                g_zim_cache[i].handle = NULL;
+                g_zim_cache[i].last_used = 0;
+                closed++;
+            }
+        }
+    }
+    if (closed > 0) zim_trim_heap();
+    return closed;
+}
+
+static zim_handle_slot_t *zim_find_or_alloc_slot(const char *path, const struct stat *st) {
+    for (int i = 0; i < ZIM_HANDLE_CACHE_MAX; i++) {
+        if (g_zim_cache[i].valid && strcmp(g_zim_cache[i].path, path) == 0) {
+            if (g_zim_cache[i].ino == st->st_ino &&
+                g_zim_cache[i].size == st->st_size &&
+                g_zim_cache[i].mtime == st->st_mtime) {
+                g_zim_cache[i].tick = ++g_zim_tick;
+                return &g_zim_cache[i];
+            }
+            if (g_zim_cache[i].handle) korra_zim_close(g_zim_cache[i].handle);
+            memset(&g_zim_cache[i], 0, sizeof(g_zim_cache[i]));
+            break;
+        }
+    }
+
+    int slot = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < ZIM_HANDLE_CACHE_MAX; i++) {
+        if (!g_zim_cache[i].valid) { slot = i; break; }
+        /* Prefer evicting metadata-only slots before active open handles */
+        if (!g_zim_cache[i].handle && g_zim_cache[i].tick < oldest) {
+            oldest = g_zim_cache[i].tick;
+            slot = i;
+        }
+    }
+    if (slot < 0) {
+        oldest = UINT64_MAX;
+        for (int i = 0; i < ZIM_HANDLE_CACHE_MAX; i++) {
+            if (g_zim_cache[i].tick < oldest) {
+                oldest = g_zim_cache[i].tick;
+                slot = i;
+            }
+        }
+    }
+    if (g_zim_cache[slot].valid && g_zim_cache[slot].handle) {
+        korra_zim_close(g_zim_cache[slot].handle);
+    }
+    memset(&g_zim_cache[slot], 0, sizeof(g_zim_cache[slot]));
+    g_zim_cache[slot].valid = true;
+    make_path_id(path, g_zim_cache[slot].id);
+    snprintf(g_zim_cache[slot].path, sizeof(g_zim_cache[slot].path), "%.639s", path);
+    g_zim_cache[slot].ino = st->st_ino;
+    g_zim_cache[slot].size = st->st_size;
+    g_zim_cache[slot].mtime = st->st_mtime;
+    g_zim_cache[slot].tick = ++g_zim_tick;
+    return &g_zim_cache[slot];
+}
+
+/* Inspect ZIM metadata without leaving the file descriptor or 2 MiB cluster buffers pinned in RAM. */
+static bool zim_get_cached_info(const char *path, korra_zim_info_t *out) {
+    if (!path || !path[0] || !out) return false;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+
+    zim_handle_slot_t *slot = zim_find_or_alloc_slot(path, &st);
+    if (!slot) return false;
+    if (slot->has_info) {
+        *out = slot->info;
+        return true;
+    }
+    if (slot->handle) {
+        if (!korra_zim_inspect(slot->handle, &slot->info)) return false;
+        slot->has_info = true;
+        *out = slot->info;
+        return true;
+    }
+    korra_zim_t *z = korra_zim_open(path);
+    if (!z) return false;
+    bool ok = korra_zim_inspect(z, &slot->info);
+    korra_zim_close(z);
+    zim_trim_heap();
+    if (!ok) return false;
+    slot->has_info = true;
+    *out = slot->info;
+    return true;
 }
 
 static zim_handle_slot_t *zim_acquire_slot(const char *path) {
@@ -115,45 +250,19 @@ static zim_handle_slot_t *zim_acquire_slot(const char *path) {
     struct stat st;
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return NULL;
 
-    for (int i = 0; i < ZIM_HANDLE_CACHE_MAX; i++) {
-        if (g_zim_cache[i].valid && strcmp(g_zim_cache[i].path, path) == 0) {
-            if (g_zim_cache[i].ino == st.st_ino &&
-                g_zim_cache[i].size == st.st_size &&
-                g_zim_cache[i].mtime == st.st_mtime) {
-                g_zim_cache[i].tick = ++g_zim_tick;
-                return &g_zim_cache[i];
-            }
-            korra_zim_close(g_zim_cache[i].handle);
-            memset(&g_zim_cache[i], 0, sizeof(g_zim_cache[i]));
-            break;
-        }
-    }
+    zim_handle_slot_t *slot = zim_find_or_alloc_slot(path, &st);
+    if (!slot) return NULL;
+    int idx = (int)(slot - g_zim_cache);
 
-    korra_zim_t *z = korra_zim_open(path);
-    if (!z) return NULL;
-
-    int slot = -1;
-    uint64_t oldest = UINT64_MAX;
-    for (int i = 0; i < ZIM_HANDLE_CACHE_MAX; i++) {
-        if (!g_zim_cache[i].valid) { slot = i; break; }
-        if (g_zim_cache[i].tick < oldest) {
-            oldest = g_zim_cache[i].tick;
-            slot = i;
-        }
+    if (!slot->handle) {
+        korra_zim_t *z = korra_zim_open(path);
+        if (!z) return NULL;
+        slot->handle = z;
     }
-    if (g_zim_cache[slot].valid) {
-        korra_zim_close(g_zim_cache[slot].handle);
-    }
-    memset(&g_zim_cache[slot], 0, sizeof(g_zim_cache[slot]));
-    g_zim_cache[slot].valid = true;
-    make_path_id(path, g_zim_cache[slot].id);
-    snprintf(g_zim_cache[slot].path, sizeof(g_zim_cache[slot].path), "%.639s", path);
-    g_zim_cache[slot].ino = st.st_ino;
-    g_zim_cache[slot].size = st.st_size;
-    g_zim_cache[slot].mtime = st.st_mtime;
-    g_zim_cache[slot].tick = ++g_zim_tick;
-    g_zim_cache[slot].handle = z;
-    return &g_zim_cache[slot];
+    slot->handle_tick = ++g_zim_tick;
+    slot->last_used = time(NULL);
+    zim_enforce_active_limit(idx);
+    return slot;
 }
 
 korra_zim_t *korra_knowledge_zim_acquire(const char *path) {
@@ -268,13 +377,8 @@ static void scan_zim_dir(const char *dir_path, const char *source, int depth,
         }
         if (dup) continue;
 
-        zim_handle_slot_t *slot = zim_acquire_slot(full);
-        if (!slot || !slot->handle) continue;
-        if (!slot->has_info) {
-            if (!korra_zim_inspect(slot->handle, &slot->info)) continue;
-            slot->has_info = true;
-        }
-        korra_zim_info_t info = slot->info;
+        korra_zim_info_t info;
+        if (!zim_get_cached_info(full, &info)) continue;
 
         if (*cnt >= *cap) {
             size_t ncap = (*cap) ? (*cap) * 2 : 16;

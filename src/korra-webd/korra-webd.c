@@ -14101,6 +14101,7 @@ int main(int argc, char **argv) {
 
     while (g_running) {
         if (mono_now_ms() - g_net_last_ms >= 30000) net_hist_sample();
+        (void)korra_knowledge_zim_reap_idle(60);
         (void)books_is_scanning();
         (void)music_is_scanning();
         knowledge_dl_reap();
