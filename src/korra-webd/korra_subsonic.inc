@@ -1954,7 +1954,10 @@ static void handle_music_radio_enrich_status(int fd) {
     bool running = music_is_enriching();
     char cache_dir[540], path[600];
     web_music_cache_dir(cache_dir, sizeof(cache_dir));
-    snprintf(path, sizeof(path), "%.540s/radio-enrich.status", cache_dir);
+    if (strncmp(cache_dir, "/mnt/data/", 10) == 0 && access("/run", W_OK) == 0)
+        snprintf(path, sizeof(path), "/run/korra-radio-enrich.status");
+    else
+        snprintf(path, sizeof(path), "%.540s/radio-enrich.status", cache_dir);
     bool pending = (!running && music_enrich_want_read(cache_dir, NULL));
 
     korra_radio_meta_load();
