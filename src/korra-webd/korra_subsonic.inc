@@ -1397,10 +1397,10 @@ static void handle_subsonic(int fd, const char *method, const char *target,
         return;
     }
 
-    /* ---- getGenres (Top 80 Style Radio directory, alphabetical) ---- */
+    /* ---- getGenres (Top 100 Style Radio directory, alphabetical) ---- */
     if (strcmp(op, "getGenres") == 0) {
-        korra_radio_genre_info_t *gs = calloc(80, sizeof(*gs));
-        size_t ng = gs ? korra_radio_list_genres(tracks, ntracks, gs, 80) : 0;
+        korra_radio_genre_info_t *gs = calloc(100, sizeof(*gs));
+        size_t ng = gs ? korra_radio_list_genres(tracks, ntracks, gs, 100) : 0;
         abs_sb_t sb; sub_sb_begin(&sb, true);
         abs_sb_puts(&sb, ",\"genres\":{\"genre\":[");
         for (size_t i = 0; i < ng; i++) {
@@ -2041,8 +2041,8 @@ static void handle_music_radio_options(int fd) {
 
     korra_radio_mood_info_t moods[32];
     size_t nm = korra_radio_list_moods(tracks, ntracks, moods, 32);
-    korra_radio_genre_info_t *genres = calloc(80, sizeof(*genres));
-    size_t ng = genres ? korra_radio_list_genres(tracks, ntracks, genres, 80) : 0;
+    korra_radio_genre_info_t *genres = calloc(100, sizeof(*genres));
+    size_t ng = genres ? korra_radio_list_genres(tracks, ntracks, genres, 100) : 0;
 
     size_t acap = 128, na = 0, total_albums = 0, enriched_albums = 0;
     radio_opt_artist_t *arts = calloc(acap, sizeof(*arts));
