@@ -53,9 +53,15 @@ ensure_ufsd() {
     grep -qw ufsd /proc/filesystems 2>/dev/null
 }
 
+file_size() {
+    # BusyBox on WD omits stat(1); ls -ln uses a single lstat() syscall and works on all filenames.
+    ls -ln -- "$1" 2>/dev/null | awk 'NR==1 && $5 ~ /^[0-9]+$/ {print $5; ok=1} END {if (!ok) print -1}'
+}
+
 mount_ro_source() {
     dev="$1"
     mnt="$2"
+    tune_sd_queue "$dev"
     if mount -o ro "$dev" "$mnt" 2>/dev/null; then
         return 0
     fi
@@ -63,6 +69,41 @@ mount_ro_source() {
     if ensure_ufsd; then
         mount -t ufsd -o ro,nls=utf8 "$dev" "$mnt" 2>/dev/null && return 0
     fi
+    return 1
+}
+
+tune_sd_queue() {
+    # Realtek RTD1195 crsd/rtksd hits DMA transfer timeouts ("rtksd - trans error 5") and
+    # kmalloc-524288 bounce-buffer allocation failures with default 512 KB max_sectors_kb
+    # and 1024 KB read_ahead_kb on UHS-I SDXC cards. Capping to 128 KB / 256 KB stabilizes reads.
+    dev="$1"
+    base=""
+    case "$dev" in
+        /dev/mmcblk[0-9]*) base="${dev#/dev/}"; base="${base%%p[0-9]*}" ;;
+        *) return 0 ;;
+    esac
+    [ -n "$base" ] || return 0
+    qdir="/sys/block/${base}/queue"
+    [ -w "${qdir}/max_sectors_kb" ] && echo 64 > "${qdir}/max_sectors_kb" 2>/dev/null || true
+    [ -w "${qdir}/read_ahead_kb" ] && echo 128 > "${qdir}/read_ahead_kb" 2>/dev/null || true
+}
+
+remount_source() {
+    # Recover cleanly when RTD1195 rtksd resets/re-enumerates the SDXC card mid-transfer,
+    # leaving the old ufsd/vfat mount returning EIO ("ufsd: media removed").
+    dev="$1"
+    mnt="$2"
+    umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
+    waited=0
+    while [ "$waited" -lt 8 ]; do
+        sleep 1
+        waited=$((waited + 1))
+        if [ -b "$dev" ]; then
+            if mount_ro_source "$dev" "$mnt"; then
+                return 0
+            fi
+        fi
+    done
     return 1
 }
 
@@ -76,11 +117,13 @@ do_import() {
     DID_MOUNT=0
     FLIST=""
     CUR_TMP=""
+    RC_FILE="/run/korra-import-rc.$$"
     cleanup() {
         [ -n "$CUR_TMP" ] && rm -f "$CUR_TMP" 2>/dev/null || true
         [ -n "$FLIST" ] && rm -f "$FLIST" 2>/dev/null || true
+        rm -f "$RC_FILE" 2>/dev/null || true
         if [ "$DID_MOUNT" = "1" ] && [ -n "$MNT" ]; then
-            umount "$MNT" 2>/dev/null || true
+            umount "$MNT" 2>/dev/null || umount -l "$MNT" 2>/dev/null || true
         fi
         rm -f "$LOCK_FILE"
     }
@@ -123,63 +166,103 @@ do_import() {
     mkdir -p "$DEST" "$CFG_DIR"
 
     FLIST="/run/korra-import-files.$$"
-    find "$MNT" -type f > "$FLIST"
+    find "$MNT" \
+        \( -name '.fseventsd' -o -name '.Spotlight-V100' -o -name '.Trashes' -o -name 'System Volume Information' \) -prune \
+        -o \( -type f ! -name '.DS_Store' ! -name '._*' -print \) > "$FLIST" || true
     TOTAL="$(wc -l < "$FLIST" | tr -d ' ')"
-    COPIED=0; SKIPPED=0; FAILED=0; DONE=0; LAST_PCT=-1; SINCE_SYNC=0
+    COPIED=0; SKIPPED=0; FAILED=0; DONE=0; LAST_PCT=-1; SINCE_SYNC=0; REMOUNTS=0
     write_status "running" "$SRC_DEV" "$DEST" 0 0 0 0 "$TOTAL"
     send_led_progress 0
 
     # Walk files safely via temp list (avoids subshell losing counters)
     while IFS= read -r f; do
         [ -n "$f" ] || continue
-        rel="${f#${MNT}/}"
+        rel="${f#"${MNT}"/}"
         out="${DEST}/${rel}"
         mkdir -p "$(dirname "$out")"
-        if [ -f "$out" ]; then
-            s1="$(stat -c %s "$f" 2>/dev/null || echo -1)"
-            s2="$(stat -c %s "$out" 2>/dev/null || echo -2)"
-            if [ "$s1" = "$s2" ]; then
-                h1="$(sha256sum "$f" | awk '{print $1}')"
-                h2="$(sha256sum "$out" | awk '{print $1}')"
-                if [ "$h1" = "$h2" ]; then
-                    SKIPPED=$((SKIPPED + 1))
-                    DONE=$((DONE + 1))
-                    PCT=100
-                    [ "$TOTAL" -gt 0 ] && PCT=$((DONE * 100 / TOTAL))
-                    write_status "running" "$SRC_DEV" "$DEST" "$COPIED" "$SKIPPED" "$FAILED" "$PCT" "$TOTAL"
-                    if [ "$PCT" != "$LAST_PCT" ]; then
-                        send_led_progress "$PCT"
-                        LAST_PCT="$PCT"
+
+        attempt=0
+        file_ok=0
+        file_skipped=0
+        while [ "$attempt" -lt 2 ]; do
+            attempt=$((attempt + 1))
+            src_sz="$(file_size "$f")"
+            if [ "$src_sz" = "-1" ]; then
+                if [ "$DID_MOUNT" = "1" ] && [ "$attempt" -eq 1 ] && [ "$REMOUNTS" -lt 12 ]; then
+                    REMOUNTS=$((REMOUNTS + 1))
+                    echo "[korra-import] Read/stat failure on ${rel}; remounting ${SRC_DEV} (attempt ${REMOUNTS})..." >&2
+                    if remount_source "$SRC_DEV" "$MNT"; then
+                        continue
                     fi
-                    continue
                 fi
-                # Name collision with different content: never overwrite!
-                out="${out}.$(date +%H%M%S)"
+                break
             fi
-        fi
-        tmp="${out}.korra_tmp"
-        CUR_TMP="$tmp"
-        # Single-pass SD read: tee writes to SSD while computing source SHA-256 on the fly
-        if h1="$(tee "$tmp" < "$f" | sha256sum | awk '{print $1}')" && [ -n "$h1" ]; then
-            touch -r "$f" "$tmp" 2>/dev/null || true
-            h2="$(sha256sum "$tmp" | awk '{print $1}')"
-            if [ "$h1" = "$h2" ]; then
-                mv "$tmp" "$out"
-                CUR_TMP=""
-                COPIED=$((COPIED + 1))
-                SINCE_SYNC=$((SINCE_SYNC + 1))
-                if [ "$SINCE_SYNC" -ge 50 ]; then
-                    sync
-                    SINCE_SYNC=0
+
+            target_out="$out"
+            if [ -f "$target_out" ]; then
+                s2="$(file_size "$target_out")"
+                if [ "$src_sz" = "$s2" ]; then
+                    h1="$(sha256sum "$f" 2>/dev/null | awk '{print $1}')" || h1=""
+                    h2="$(sha256sum "$target_out" 2>/dev/null | awk '{print $1}')" || h2=""
+                    if [ -n "$h1" ] && [ "$h1" = "$h2" ]; then
+                        file_skipped=1
+                        break
+                    fi
+                    if [ -z "$h1" ] && [ "$DID_MOUNT" = "1" ] && [ "$attempt" -eq 1 ] && [ "$REMOUNTS" -lt 12 ]; then
+                        REMOUNTS=$((REMOUNTS + 1))
+                        if remount_source "$SRC_DEV" "$MNT"; then
+                            continue
+                        fi
+                        break
+                    fi
+                    # Name collision with different content: never overwrite!
+                    target_out="${out}.$(date +%H%M%S)"
                 fi
-            else
-                rm -f "$tmp"
-                CUR_TMP=""
-                FAILED=$((FAILED + 1))
             fi
-        else
+
+            tmp="${target_out}.korra_tmp"
+            CUR_TMP="$tmp"
+            rm -f "$RC_FILE"
+            # Single-pass SD read: capture tee exit status explicitly (POSIX sh has no pipefail)
+            # AND verify exact byte size + SHA-256 on SSD so truncated reads NEVER pass!
+            h1="$({ tee_r=0; tee "$tmp" < "$f" 2>/dev/null || tee_r=$?; echo "$tee_r" > "$RC_FILE"; } | sha256sum | awk '{print $1}')" || h1=""
+            tee_rc="$(cat "$RC_FILE" 2>/dev/null || echo 1)"
+            rm -f "$RC_FILE"
+            dst_sz="$(file_size "$tmp")"
+
+            if [ "$tee_rc" = "0" ] && [ -n "$h1" ] && [ "$dst_sz" = "$src_sz" ]; then
+                touch -r "$f" "$tmp" 2>/dev/null || true
+                h2="$(sha256sum "$tmp" 2>/dev/null | awk '{print $1}')" || h2=""
+                if [ -n "$h2" ] && [ "$h1" = "$h2" ]; then
+                    mv "$tmp" "$target_out"
+                    CUR_TMP=""
+                    file_ok=1
+                    break
+                fi
+            fi
+
             rm -f "$tmp"
             CUR_TMP=""
+            if [ "$DID_MOUNT" = "1" ] && [ "$attempt" -eq 1 ] && [ "$REMOUNTS" -lt 12 ]; then
+                REMOUNTS=$((REMOUNTS + 1))
+                echo "[korra-import] Copy failed on ${rel} (rc=${tee_rc} dst=${dst_sz} src=${src_sz}); remounting ${SRC_DEV} (${REMOUNTS}/12)..." >&2
+                if remount_source "$SRC_DEV" "$MNT"; then
+                    continue
+                fi
+            fi
+            break
+        done
+
+        if [ "$file_skipped" = "1" ]; then
+            SKIPPED=$((SKIPPED + 1))
+        elif [ "$file_ok" = "1" ]; then
+            COPIED=$((COPIED + 1))
+            SINCE_SYNC=$((SINCE_SYNC + 1))
+            if [ "$SINCE_SYNC" -ge 50 ]; then
+                sync
+                SINCE_SYNC=0
+            fi
+        else
             FAILED=$((FAILED + 1))
         fi
         DONE=$((DONE + 1))
