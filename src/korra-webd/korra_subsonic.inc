@@ -1,4 +1,4 @@
-/* korra_subsonic.inc — OpenSubsonic 1.16.1 REST API + Plex-style Radio endpoints.
+/* korra_subsonic.inc — OpenSubsonic 1.16.1 REST API + Offline Radio endpoints.
  *
  * Included into korra-webd.c right after korra_radio.inc.
  * - Zero permanent RAM overhead: reads korra_music_mmap_tracks() zero-copy.
@@ -1314,10 +1314,10 @@ static void handle_subsonic(int fd, const char *method, const char *target,
         return;
     }
 
-    /* ---- getGenres (Style Radio directory) ---- */
+    /* ---- getGenres (Style Radio directory, alphabetical) ---- */
     if (strcmp(op, "getGenres") == 0) {
-        korra_radio_genre_info_t *gs = calloc(256, sizeof(*gs));
-        size_t ng = gs ? korra_radio_list_genres(tracks, ntracks, gs, 256) : 0;
+        korra_radio_genre_info_t *gs = calloc(512, sizeof(*gs));
+        size_t ng = gs ? korra_radio_list_genres(tracks, ntracks, gs, 512) : 0;
         abs_sb_t sb; sub_sb_begin(&sb, true);
         abs_sb_puts(&sb, ",\"genres\":{\"genre\":[");
         for (size_t i = 0; i < ng; i++) {
@@ -1358,7 +1358,7 @@ static void handle_subsonic(int fd, const char *method, const char *target,
         return;
     }
 
-    /* ---- getSimilarSongs2 / getSimilarSongs (Plex-Style Artist Radio!) ---- */
+    /* ---- getSimilarSongs2 / getSimilarSongs (Artist Radio) ---- */
     if (strcmp(op, "getSimilarSongs2") == 0 || strcmp(op, "getSimilarSongs") == 0) {
         char id[128] = "", cnt_s[16] = "50";
         sub_param(qs, body, "id", id, sizeof(id));
@@ -1787,7 +1787,7 @@ static void handle_music_radio_enrich_start(int fd, const char *body) {
     pid_t pid = fork();
     if (pid == 0) {
         close_extra_fds();
-        bool ok = korra_music_radio_enrich(cache_dir, c.lastfm_api_key, c.discogs_token,
+        bool ok = korra_music_radio_enrich(cache_dir, c.discogs_token,
                                            force, g_music_api_base[0] ? g_music_api_base : NULL);
         _exit(ok ? 0 : 1);
     } else if (pid > 0) {
@@ -1834,8 +1834,8 @@ static void handle_music_radio_options(int fd) {
 
     korra_radio_mood_info_t moods[32];
     size_t nm = korra_radio_list_moods(tracks, ntracks, moods, 32);
-    korra_radio_genre_info_t *genres = calloc(120, sizeof(*genres));
-    size_t ng = genres ? korra_radio_list_genres(tracks, ntracks, genres, 120) : 0;
+    korra_radio_genre_info_t *genres = calloc(512, sizeof(*genres));
+    size_t ng = genres ? korra_radio_list_genres(tracks, ntracks, genres, 512) : 0;
 
     size_t acap = 128, na = 0, total_albums = 0, enriched_albums = 0;
     radio_opt_artist_t *arts = calloc(acap, sizeof(*arts));
@@ -1892,9 +1892,8 @@ static void handle_music_radio_options(int fd) {
     abs_sb_t sb;
     abs_sb_init(&sb, 8192);
     abs_sb_printf(&sb, "{\"ok\":true,\"enriched_albums\":%zu,\"total_albums\":%zu,\"enriching\":%s,"
-                       "\"has_lastfm_key\":%s,\"has_discogs_token\":%s,\"moods\":[",
+                       "\"has_discogs_token\":%s,\"moods\":[",
                   enriched_albums, total_albums, music_is_enriching() ? "true" : "false",
-                  mcfg.lastfm_api_key[0] ? "true" : "false",
                   mcfg.discogs_token[0] ? "true" : "false");
     for (size_t i = 0; i < nm; i++) {
         if (i) abs_sb_puts(&sb, ",");

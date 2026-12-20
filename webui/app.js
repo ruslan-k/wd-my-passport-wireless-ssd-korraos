@@ -158,7 +158,7 @@
       btn_move_to: 'Move to folder', fm_move_lbl: 'Target Folder',
       music_nothing: 'Select a track or shuffle your library', btn_music_edit_tags: 'Edit Tags', btn_music_artist_radio: 'Artist Radio',
       music_tab_folders: 'Albums & Folders', music_tab_tracks: 'All Tracks', music_tab_radio: 'Radio', music_tab_tags: 'Tag Editor & Rename',
-      music_radio_mood_hdr: 'Mood Radio', music_radio_mix: 'Library Mix', music_radio_hint: 'Offline Plex-style stations built from your Music folder using Genre/Style, Mood tags (TMOO/MOOD), Era, BPM & artist diversity.',
+      music_radio_mood_hdr: 'Mood Radio', music_radio_mix: 'Library Mix', music_radio_hint: 'Offline radio stations built from your Music folder using Mood tags, Genre/Style, Era, BPM & artist diversity.',
       music_radio_artist_hdr: 'Artist Radio', music_radio_similar: 'Similar Artists', music_radio_style_hdr: 'Style / Genre & Era Radio',
       btn_radio_start: '▶ Start Radio', btn_radio_reroll: '↻ New Mix',
       music_sub_title: 'OpenSubsonic API (DAPs, GabagoolOS, Symfonium, Feishin)',
@@ -166,7 +166,6 @@
       music_enrich_hdr: 'Album-First Radio Metadata (Homonym-Safe)',
       music_enrich_hint: 'Enriches Music-folder albums with styles, moods, BPM & similar artists using free keyless sources (Deezer · MusicBrainz · ListenBrainz · Bandcamp · TheAudioDB) plus optional Discogs — without modifying audio files.',
       btn_radio_enrich: 'Enrich Metadata', btn_radio_enrich_force: 'Re-enrich All',
-      music_lastfm_lbl: 'Last.fm API Key (optional, requires Last.fm Pro — free sources work without a key)',
       btn_back: '← Back', btn_play_folder: '▶ Play Folder', btn_tag_album: '✎ Tag / Rename Album',
       music_col_dur: 'Time', music_col_album: 'Album / Folder', music_src_all: 'All (Music + Soulseek)',
       music_lookup_title: 'Online Metadata Lookup (Bandcamp · Deezer · iTunes · MusicBrainz · FreeDB · Discogs)',
@@ -358,7 +357,7 @@
       btn_move_to: 'Переместить в папку', fm_move_lbl: 'Целевая папка',
       music_nothing: 'Выберите трек или включите шафл по библиотеке', btn_music_edit_tags: 'Теги', btn_music_artist_radio: 'Радио артиста',
       music_tab_folders: 'Папки и альбомы', music_tab_tracks: 'Все треки', music_tab_radio: 'Радио', music_tab_tags: 'Теги и переименование',
-      music_radio_mood_hdr: 'Радио по настроению (Mood Radio)', music_radio_mix: 'Микс библиотеки', music_radio_hint: 'Офлайн-станции в стиле Plex по папке Music: жанры, стили, теги настроения (TMOO/MOOD), эпоха, BPM и разнообразие артистов.',
+      music_radio_mood_hdr: 'Радио по настроению (Mood Radio)', music_radio_mix: 'Микс библиотеки', music_radio_hint: 'Офлайн-радиостанции по папке Music на основе настроений, жанров, стилей, эпохи, BPM и разнообразия артистов.',
       music_radio_artist_hdr: 'Радио артиста (Artist Radio)', music_radio_similar: 'Похожие исполнители', music_radio_style_hdr: 'Радио по стилю / жанру и эпохе',
       btn_radio_start: '▶ Включить радио', btn_radio_reroll: '↻ Новый микс',
       music_sub_title: 'OpenSubsonic API (DAP, GabagoolOS, Symfonium, Feishin)',
@@ -366,7 +365,6 @@
       music_enrich_hdr: 'Обогащение метаданных радио по альбомам (защита от однофамильцев)',
       music_enrich_hint: 'Собирает стили, настроения, BPM и похожих артистов для папки Music из бесплатных источников без ключа (Deezer · MusicBrainz · ListenBrainz · Bandcamp · TheAudioDB) и опционально Discogs — аудиофайлы не изменяются.',
       btn_radio_enrich: 'Обогатить метаданные', btn_radio_enrich_force: 'Обновить всё',
-      music_lastfm_lbl: 'Ключ Last.fm API (опционально, нужен Last.fm Pro — бесплатные источники работают без ключа)',
       btn_back: '← Назад', btn_play_folder: '▶ Играть папку', btn_tag_album: '✎ Теги / Переименовать альбом',
       music_col_dur: 'Время', music_col_album: 'Альбом / Папка', music_src_all: 'Все (Music + Soulseek)',
       music_lookup_title: 'Подбор тегов онлайн (Bandcamp · Deezer · iTunes · MusicBrainz · FreeDB · Discogs)',
@@ -6672,11 +6670,6 @@
     $('mc-discogs').placeholder = st.has_discogs_token
       ? tr('Discogs token (saved — leave blank to keep)', 'Токен Discogs (сохранён — оставьте пустым)')
       : tr('Optional Discogs token', 'Опциональный токен Discogs');
-    if ($('mc-lastfm')) {
-      $('mc-lastfm').placeholder = st.has_lastfm_key
-        ? tr('Last.fm API key (saved — leave blank to keep)', 'Ключ Last.fm API (сохранён — оставьте пустым)')
-        : tr('Optional Last.fm API key', 'Опциональный ключ Last.fm API');
-    }
     updateFmtExample();
     if (st.scanning) {
       setTimeout(() => {
@@ -6700,7 +6693,7 @@
     if (musicQueue[musicIdx] && musicQueue[musicIdx].id === t.id) trEl.classList.add('music-row-active');
 
     const tdNum = document.createElement('td');
-    tdNum.className = 'muted';
+    tdNum.className = 'music-num muted';
     tdNum.textContent = t.track_no > 0 ? String(t.track_no) : String(idx + 1);
 
     const tdN = document.createElement('td');
@@ -6883,7 +6876,7 @@
       anyOpt.value = '';
       anyOpt.textContent = tr('Any Style / Genre', 'Любой стиль / жанр');
       gnSel.appendChild(anyOpt);
-      (r.genres || []).forEach((g) => {
+      (r.genres || []).slice().sort((a, b) => (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' })).forEach((g) => {
         const opt = document.createElement('option');
         opt.value = g.name;
         opt.textContent = `${g.name} (${g.songs})`;
@@ -6930,14 +6923,14 @@
       tracks.forEach((t, i) => {
         const trEl = document.createElement('tr');
         trEl.dataset.tid = t.id;
-        const tdNum = document.createElement('td'); tdNum.className = 'mono muted'; tdNum.textContent = String(i + 1);
+        const tdNum = document.createElement('td'); tdNum.className = 'music-num muted'; tdNum.textContent = String(i + 1);
         const tdN = document.createElement('td');
         const main = document.createElement('div'); main.className = 't-main'; main.textContent = t.title || t.rel_path;
         const sub = document.createElement('div'); sub.className = 't-sub'; sub.textContent = t.artist || '';
         tdN.append(main, sub);
         const tdAl = document.createElement('td'); tdAl.className = 'muted'; tdAl.textContent = t.album || t.folder || '';
-        const tdG = document.createElement('td'); tdG.className = 'muted'; tdG.textContent = [t.genre, t.mood].filter(Boolean).join(' · ') || '—';
-        const tdD = document.createElement('td'); tdD.className = 'mono muted'; tdD.textContent = fmtDur(t.duration);
+        const tdG = document.createElement('td'); tdG.className = 'muted'; tdG.textContent = t.genre || '—';
+        const tdD = document.createElement('td'); tdD.className = 'music-time'; tdD.textContent = fmtDur(t.duration);
         const tdA = document.createElement('td');
         const bPlay = document.createElement('button'); bPlay.type = 'button'; bPlay.className = 'btn ghost sm'; bPlay.textContent = '▶';
         bPlay.onclick = () => { musicShuffleMode = 'off'; musicSavedQueue = []; musicQueue = tracks.slice(); playMusicAt(i); };
@@ -7437,7 +7430,6 @@
       file_fmt: $('mc-file-fmt').value.trim(),
     };
     if ($('mc-discogs').value.trim()) payload.discogs_token = $('mc-discogs').value.trim();
-    if ($('mc-lastfm') && $('mc-lastfm').value.trim()) payload.lastfm_api_key = $('mc-lastfm').value.trim();
     const r = await api('/api/music/config', { method: 'POST', body: JSON.stringify(payload) });
     $('music-cfg-msg').textContent = r && r.ok
       ? tr('Saved.', 'Сохранено.')
@@ -7449,7 +7441,6 @@
       localStorage.setItem('korra_mr_dir_fmt', payload.dir_fmt);
       localStorage.setItem('korra_mr_file_fmt', payload.file_fmt);
       $('mc-discogs').value = '';
-      if ($('mc-lastfm')) $('mc-lastfm').value = '';
       refreshMusicStatus();
     }
   };

@@ -338,8 +338,9 @@ static void decode_id3_text(const uint8_t *buf, size_t len, char *out, size_t os
     }
 }
 
-static const char *id3v1_genre_name(int idx) {
-    static const char *genres[] = {
+const char *korra_music_id3v1_genre(int idx) {
+    static const char *const genres[] = {
+        /* 0..79: Standard ID3v1 */
         "Blues","Classic Rock","Country","Dance","Disco","Funk","Grunge","Hip-Hop","Jazz","Metal",
         "New Age","Oldies","Other","Pop","R&B","Rap","Reggae","Rock","Techno","Industrial",
         "Alternative","Ska","Death Metal","Pranks","Soundtrack","Euro-Techno","Ambient","Trip-Hop",
@@ -349,7 +350,27 @@ static const char *id3v1_genre_name(int idx) {
         "Electronic","Pop-Folk","Eurodance","Dream","Southern Rock","Comedy","Cult","Gangsta",
         "Top 40","Christian Rap","Pop/Funk","Jungle","Native American","Cabaret","New Wave",
         "Psychedelic","Rave","Showtunes","Trailer","Lo-Fi","Tribal","Acid Punk","Acid Jazz",
-        "Polka","Retro","Musical","Rock & Roll","Hard Rock"
+        "Polka","Retro","Musical","Rock & Roll","Hard Rock",
+        /* 80..125: Winamp extensions */
+        "Folk","Folk-Rock","National Folk","Swing","Fast Fusion","Bebop","Latin","Revival",
+        "Celtic","Bluegrass","Avant-Garde","Gothic Rock","Progressive Rock","Psychedelic Rock",
+        "Symphonic Rock","Slow Rock","Big Band","Chorus","Easy Listening","Acoustic","Humour",
+        "Speech","Chanson","Opera","Chamber Music","Sonata","Symphony","Booty Bass","Primus",
+        "Porn Groove","Satire","Slow Jam","Club","Tango","Samba","Folklore","Ballad",
+        "Power Ballad","Rhythmic Soul","Freestyle","Duet","Punk Rock","Drum Solo","A Cappella",
+        "Euro-House","Dance Hall",
+        /* 126..147: Winamp 1.91 */
+        "Goa","Drum & Bass","Club-House","Hardcore","Terror","Indie","BritPop","Punk",
+        "Polsk Punk","Beat","Christian Gangsta Rap","Heavy Metal","Black Metal","Crossover",
+        "Contemporary Christian","Christian Rock","Merengue","Salsa","Thrash Metal","Anime",
+        "JPop","Synthpop",
+        /* 148..191: Winamp 5.6 */
+        "Abstract","Art Rock","Baroque","Bhangra","Big Beat","Breakbeat","Chillout","Downtempo",
+        "Dub","EBM","Eclectic","Electro","Electroclash","Emo","Experimental","Garage","Global",
+        "IDM","Illbient","Industro-Goth","Jam Band","Krautrock","Leftfield","Lounge","Math Rock",
+        "New Romantic","Nu-Breakz","Post-Punk","Post-Rock","Psytrance","Shoegaze","Space Rock",
+        "Trop Rock","World Music","Neoclassical","Audiobook","Audio Theatre","Neue Deutsche Welle",
+        "Podcast","Indie Rock","G-Funk","Dubstep","Garage Rock","Psybient"
     };
     if (idx >= 0 && (size_t)idx < sizeof(genres) / sizeof(genres[0])) return genres[idx];
     return "";
@@ -364,7 +385,16 @@ static void clean_genre(char *g, size_t gsz) {
             memmove(g, rp + 1, strlen(rp + 1) + 1);
             trim_inplace(g);
         } else {
-            const char *nm = id3v1_genre_name(id);
+            const char *nm = korra_music_id3v1_genre(id);
+            if (nm[0]) snprintf(g, gsz, "%s", nm);
+        }
+    } else if (isdigit((unsigned char)g[0])) {
+        bool all_d = true;
+        for (const char *p = g; *p; p++) {
+            if (!isdigit((unsigned char)*p)) { all_d = false; break; }
+        }
+        if (all_d) {
+            const char *nm = korra_music_id3v1_genre(atoi(g));
             if (nm[0]) snprintf(g, gsz, "%s", nm);
         }
     }
@@ -493,7 +523,7 @@ static void parse_mp3_meta(const char *full_path, korra_track_t *t, const char *
                         decode_id3_text(fp, fsz, gtmp, sizeof(gtmp));
                         clean_genre(gtmp, sizeof(gtmp));
                         append_tag_token(t->genre, sizeof(t->genre), gtmp);
-                    } else if (strcmp(fid, "TMOO") == 0 || strcmp(fid, "TIT1") == 0) {
+                    } else if (strcmp(fid, "TMOO") == 0) {
                         char mtmp[64] = "";
                         decode_id3_text(fp, fsz, mtmp, sizeof(mtmp));
                         append_tag_token(t->mood, sizeof(t->mood), mtmp);
@@ -515,8 +545,10 @@ static void parse_mp3_meta(const char *full_path, korra_track_t *t, const char *
                                 char desc[64] = "", val[64] = "";
                                 decode_id3_text(dblk, dl + 1, desc, sizeof(desc));
                                 decode_id3_text(vblk, vl + 1, val, sizeof(val));
-                                if (strcasecmp(desc, "MOOD") == 0 || strcasecmp(desc, "STYLE") == 0)
+                                if (strcasecmp(desc, "MOOD") == 0)
                                     append_tag_token(t->mood, sizeof(t->mood), val);
+                                else if (strcasecmp(desc, "STYLE") == 0)
+                                    append_tag_token(t->genre, sizeof(t->genre), val);
                             }
                         } else {
                             while (dsep < fsz && fp[dsep] != 0) dsep++;
@@ -530,8 +562,10 @@ static void parse_mp3_meta(const char *full_path, korra_track_t *t, const char *
                                     if (vl > 64) vl = 64;
                                     vblk[0] = enc; memcpy(vblk + 1, fp + dsep + 1, vl);
                                     decode_id3_text(vblk, vl + 1, val, sizeof(val));
-                                    if (strcasecmp(desc, "MOOD") == 0 || strcasecmp(desc, "STYLE") == 0)
+                                    if (strcasecmp(desc, "MOOD") == 0)
                                         append_tag_token(t->mood, sizeof(t->mood), val);
+                                    else if (strcasecmp(desc, "STYLE") == 0)
+                                        append_tag_token(t->genre, sizeof(t->genre), val);
                                 }
                             }
                         }
@@ -571,7 +605,7 @@ static void parse_mp3_meta(const char *full_path, korra_track_t *t, const char *
             }
             if (t->track_no == 0 && v1[125] == 0 && v1[126] > 0) t->track_no = v1[126];
             if (!t->genre[0]) {
-                const char *gn = id3v1_genre_name(v1[127]);
+                const char *gn = korra_music_id3v1_genre(v1[127]);
                 if (gn[0]) snprintf(t->genre, sizeof(t->genre), "%s", gn);
             }
         }
@@ -631,8 +665,12 @@ static void apply_vorbis_kv(const char *k, const char *v, korra_track_t *t) {
     else if (strcasecmp(k, "ALBUMARTIST") == 0 || strcasecmp(k, "ALBUM_ARTIST") == 0 || strcasecmp(k, "ALBUM ARTIST") == 0)
                                             snprintf(t->album_artist, sizeof(t->album_artist), "%s", v);
     else if (strcasecmp(k, "ALBUM") == 0)   snprintf(t->album, sizeof(t->album), "%s", v);
-    else if (strcasecmp(k, "GENRE") == 0)   append_tag_token(t->genre, sizeof(t->genre), v);
-    else if (strcasecmp(k, "MOOD") == 0 || strcasecmp(k, "STYLE") == 0 || strcasecmp(k, "GROUPING") == 0)
+    else if (strcasecmp(k, "GENRE") == 0 || strcasecmp(k, "STYLE") == 0) {
+        char gtmp[64] = "";
+        snprintf(gtmp, sizeof(gtmp), "%.63s", v);
+        clean_genre(gtmp, sizeof(gtmp));
+        append_tag_token(t->genre, sizeof(t->genre), gtmp);
+    } else if (strcasecmp(k, "MOOD") == 0)
                                             append_tag_token(t->mood, sizeof(t->mood), v);
     else if (strcasecmp(k, "BPM") == 0 || strcasecmp(k, "TEMPO") == 0) {
         int bp = atoi(v); if (bp >= 30 && bp <= 300) t->bpm = (uint16_t)bp;
@@ -761,10 +799,8 @@ static void parse_m4a_ilst(const uint8_t *buf, size_t len, korra_track_t *t, con
                     char tmp[32]; decode_8bit_smart(val, vlen, tmp, sizeof(tmp)); extract_year(tmp, t->year);
                 } else if (memcmp(nm, "\xA9" "gen", 4) == 0) {
                     char gtmp[64] = ""; decode_8bit_smart(val, vlen, gtmp, sizeof(gtmp));
+                    clean_genre(gtmp, sizeof(gtmp));
                     append_tag_token(t->genre, sizeof(t->genre), gtmp);
-                } else if (memcmp(nm, "\xA9" "grp", 4) == 0) {
-                    char mtmp[64] = ""; decode_8bit_smart(val, vlen, mtmp, sizeof(mtmp));
-                    append_tag_token(t->mood, sizeof(t->mood), mtmp);
                 } else if (memcmp(nm, "tmpo", 4) == 0 && vlen >= 2) {
                     uint16_t bp = (uint16_t)((val[0] << 8) | val[1]);
                     if (bp >= 30 && bp <= 300) t->bpm = bp;

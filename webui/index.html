@@ -920,7 +920,7 @@
           </div>
           <div class="table-wrap" style="margin-top:8px">
             <table class="tbl">
-              <thead><tr><th>#</th><th data-i18n="col_name">Track</th><th data-i18n="slsk_col_qual">Quality</th><th data-i18n="music_col_dur">Time</th><th style="width:1%;white-space:nowrap" data-i18n="col_actions">Actions</th></tr></thead>
+              <thead><tr><th class="music-num">#</th><th data-i18n="col_name">Track</th><th data-i18n="slsk_col_qual">Quality</th><th data-i18n="music_col_dur">Time</th><th style="width:1%;white-space:nowrap" data-i18n="col_actions">Actions</th></tr></thead>
               <tbody id="music-fld-tracks"></tbody>
             </table>
           </div>
@@ -966,7 +966,7 @@
           <div id="music-trk-pager-top" class="pager-bar"></div>
           <div class="table-wrap">
             <table class="tbl">
-              <thead><tr><th>#</th><th data-i18n="col_name">Track</th><th data-i18n="music_col_album">Album / Folder</th><th data-i18n="slsk_col_qual">Quality</th><th data-i18n="music_col_dur">Time</th><th style="width:1%;white-space:nowrap" data-i18n="col_actions">Actions</th></tr></thead>
+              <thead><tr><th class="music-num">#</th><th data-i18n="col_name">Track</th><th data-i18n="music_col_album">Album / Folder</th><th data-i18n="slsk_col_qual">Quality</th><th data-i18n="music_col_dur">Time</th><th style="width:1%;white-space:nowrap" data-i18n="col_actions">Actions</th></tr></thead>
               <tbody id="music-trk-body"></tbody>
             </table>
           </div>
@@ -1002,7 +1002,7 @@
               <button id="btn-radio-refresh" type="button" class="btn sm ghost" data-i18n="btn_refresh">Refresh</button>
             </div>
           </div>
-          <p class="muted" style="margin-top:0" data-i18n="music_radio_hint">Offline Plex-style stations built from your Music folder using Genre/Style, Mood tags (TMOO/MOOD), Era, BPM &amp; artist diversity.</p>
+          <p class="muted" style="margin-top:0" data-i18n="music_radio_hint">Offline radio stations built from your Music folder using Mood tags, Genre/Style, Era, BPM &amp; artist diversity.</p>
           <div id="music-radio-moods" class="radio-chips"></div>
         </div>
 
@@ -1040,7 +1040,7 @@
           </div>
           <div class="table-wrap">
             <table class="tbl">
-              <thead><tr><th>#</th><th data-i18n="col_name">Track</th><th data-i18n="music_col_album">Album / Folder</th><th data-i18n="music_f_genre">Genre</th><th data-i18n="music_col_dur">Time</th><th style="width:1%;white-space:nowrap" data-i18n="col_actions">Actions</th></tr></thead>
+              <thead><tr><th class="music-num">#</th><th data-i18n="col_name">Track</th><th data-i18n="music_col_album">Album / Folder</th><th data-i18n="music_f_genre">Genre</th><th data-i18n="music_col_dur">Time</th><th style="width:1%;white-space:nowrap" data-i18n="col_actions">Actions</th></tr></thead>
               <tbody id="music-radio-tracks"></tbody>
             </table>
           </div>
@@ -1127,7 +1127,6 @@
           </div>
           <div id="mc-fmt-example" class="mono muted" style="background:var(--panel-2);padding:8px 10px;border-radius:8px"></div>
           <label class="field"><span data-i18n="music_discogs_lbl">Discogs Personal Access Token (free, optional, 0600, excluded from backups)</span><input id="mc-discogs" type="password" autocomplete="off" placeholder="Optional Discogs token"></label>
-          <label class="field"><span data-i18n="music_lastfm_lbl">Last.fm API Key (optional, requires Last.fm Pro — free sources work without a key)</span><input id="mc-lastfm" type="password" autocomplete="off" placeholder="Optional Last.fm Pro API key"></label>
           <div class="actions">
             <button type="submit" class="btn primary sm" data-i18n="btn_slsk_save">Save &amp; Apply</button>
             <span id="music-cfg-msg" class="muted"></span>

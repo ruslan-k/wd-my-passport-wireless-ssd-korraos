@@ -1,4 +1,4 @@
-/* korra_radio.inc — Plex-style offline Artist Radio, Style Radio & Mood Radio engine.
+/* korra_radio.inc — Offline Artist Radio, Style Radio & Mood Radio engine.
  *
  * Included into korra-webd.c (shared by OpenSubsonic /rest/ and Web UI /api/music/radio).
  * Operates directly over korra_music_mmap_tracks() + optional album-first radio-meta.tsv
@@ -47,39 +47,40 @@ typedef struct {
     uint16_t    bpm_max;
     uint16_t    year_min;
     uint16_t    year_max;
+    bool        in_mood_list; /* true for mood stations; false for legacy style/era aliases */
 } korra_mood_def_t;
 
 static const korra_mood_def_t k_korra_moods[] = {
     { "chill", "Chill",
       "chill|ambient|downtempo|lo-fi|lofi|trip-hop|triphop|chillout|lounge|bossa|dream pop|dreampop|shoegaze|new age|dub|balearic|chillwave|easy listening|relax|calm|mellow|soothing|peaceful|laid-back|tranquil|trippy",
-      55, 105, 0, 0 },
+      55, 105, 0, 0, true },
     { "energetic", "Energetic",
       "energetic|rock|punk|metal|drum and bass|drum & bass|dnb|techno|house|edm|electro|dance|hardcore|ska|funk|disco|power|up-tempo|breakbeat|big beat|trance|rave|fierce|driving|aggressive|brutal|intense|explosive|fiery|cathartic",
-      122, 220, 0, 0 },
+      122, 220, 0, 0, true },
     { "focus", "Focus",
       "focus|study|instrumental|classical|piano|ambient|soundtrack|score|minimal|post-rock|post rock|neoclassical|idm|baroque|chamber|modern classical|drone|meditative|hypnotic|atmospheric",
-      0, 0, 0, 0 },
+      0, 0, 0, 0, true },
     { "melancholic", "Melancholic",
       "melanchol|sad|shoegaze|slowcore|emo|goth|darkwave|blues|post-punk|post punk|grunge|doom|folk|singer-songwriter|ballad|dream pop|chamber pop|wistful|somber|bittersweet|depressive|gloomy|bleak|poignant|reflective|yearning",
-      0, 0, 0, 0 },
+      0, 0, 0, 0, true },
     { "dark", "Dark",
       "dark|industrial|ebm|witch house|black metal|sludge|doom|post-metal|blackened|goth|darkwave|noise|dark ambient|trip-hop|synthwave|coldwave|minimal wave|brooding|ominous|intense|sinister|haunting|eerie|bleak|creepy|confrontational|grim|menacing",
-      0, 0, 0, 0 },
+      0, 0, 0, 0, true },
     { "upbeat", "Upbeat",
       "upbeat|happy|joy|summer|pop|funk|disco|soul|reggae|ska|indie pop|synthpop|nu-disco|motown|swing|tropical|afrobeat|groove|party|feel-good|bright|sunny|uplifting|good natured|cheerful|playful|lively",
-      105, 145, 0, 0 },
+      105, 145, 0, 0, true },
     { "late-night", "Late Night",
       "late night|nocturn|jazz|trip-hop|downtempo|deep house|r&b|rnb|neo-soul|lo-fi|lofi|ambient|synthwave|chillwave|acid jazz|smooth|velvet|midnight|vaporwave|dub techno|intimate|sensual|lush",
-      65, 118, 0, 0 },
+      65, 118, 0, 0, true },
     { "acoustic", "Acoustic",
       "acoustic|folk|unplugged|americana|country|bluegrass|singer-songwriter|bossa|classical guitar|chamber|indie folk|roots|celtic|flamenco",
-      0, 0, 0, 0 },
+      0, 0, 0, 0, false },
     { "workout", "Workout",
       "workout|gym|hip-hop|hip hop|rap|trap|metal|hard rock|punk|hardcore|sludge|techno|house|dnb|drum and bass|big beat|breakbeat|industrial|aggressive|hype|driving|pump|furious",
-      125, 220, 0, 0 },
+      125, 220, 0, 0, true },
     { "retro", "Retro",
       "retro|classic rock|oldies|70s|80s|90s|synthpop|new wave|post-punk|disco|motown|soul|funk|grunge|britpop|glam|psychedelic|vintage|boogie|nostalgic",
-      0, 0, 1950, 1999 },
+      0, 0, 1950, 1999, false },
 };
 #define KORRA_BUILTIN_MOODS (sizeof(k_korra_moods) / sizeof(k_korra_moods[0]))
 
@@ -334,27 +335,136 @@ static size_t korra_radio_split_tokens(const char *raw, char toks[][48], size_t 
     return cnt;
 }
 
-/* Merge local track tags + album-first enriched metadata (local tags always preserved) */
+/* Strict mood whitelist so styles, dates, countries & catalog labels NEVER pollute Mood Radio */
+static bool korra_radio_is_valid_mood_tag(const char *tag) {
+    if (!tag || !tag[0]) return false;
+    static const char *const k_valid_moods[] = {
+        "chill", "chillout", "relax", "relaxed", "calm", "mellow", "peaceful", "soothing",
+        "laid-back", "tranquil", "warm", "lush", "smooth", "velvet",
+        "energetic", "aggressive", "angry", "furious", "fierce", "brutal", "heavy", "driving",
+        "intense", "hype", "raw", "chaotic", "visceral", "explosive", "fiery", "cathartic",
+        "confrontational", "workout",
+        "focus", "study", "meditative", "hypnotic", "atmospheric", "ethereal", "dreamy",
+        "spacey", "trippy",
+        "melancholic", "melancholy", "sad", "depressive", "somber", "wistful", "bittersweet",
+        "gloomy", "bleak", "poignant", "reflective", "yearning", "nostalgic",
+        "dark", "ominous", "brooding", "eerie", "haunting", "sinister", "creepy", "grim",
+        "menacing", "apocalyptic", "nihilistic", "cold",
+        "upbeat", "happy", "joyful", "sunny", "bright", "cheerful", "playful", "good natured",
+        "feel-good", "groovy", "party", "fun", "uplifting", "lively", "epic",
+        "late night", "nocturnal", "midnight", "sensual", "intimate", "romantic"
+    };
+    for (size_t i = 0; i < sizeof(k_valid_moods) / sizeof(k_valid_moods[0]); i++) {
+        if (strcasecmp(tag, k_valid_moods[i]) == 0) return true;
+    }
+    return false;
+}
+
+/* Normalize a genre/style token: decode ID3v1/Winamp numeric codes like "(138)" or "9",
+ * drop placeholder noise ("Other", "Unknown", bare undecodable numbers). */
+static bool korra_radio_norm_style_tok(const char *raw, char *out, size_t osz) {
+    if (!raw || !raw[0] || !osz) return false;
+    const char *p = raw;
+    while (*p && (unsigned char)*p <= ' ') p++;
+    size_t len = strlen(p);
+    while (len > 0 && (unsigned char)p[len - 1] <= ' ') len--;
+    if (len == 0 || len >= osz) return false;
+
+    char tmp[64];
+    size_t cl = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
+    memcpy(tmp, p, cl); tmp[cl] = '\0';
+
+    if (tmp[0] == '(' && isdigit((unsigned char)tmp[1])) {
+        const char *rp = strchr(tmp, ')');
+        if (rp) {
+            const char *after = rp + 1;
+            while (*after && (unsigned char)*after <= ' ') after++;
+            if (*after) {
+                memmove(tmp, after, strlen(after) + 1);
+            } else {
+                const char *nm = korra_music_id3v1_genre(atoi(tmp + 1));
+                if (!nm[0]) return false;
+                snprintf(tmp, sizeof(tmp), "%.63s", nm);
+            }
+        }
+    } else if (isdigit((unsigned char)tmp[0])) {
+        bool all_d = true;
+        for (const char *q = tmp; *q; q++) {
+            if (!isdigit((unsigned char)*q)) { all_d = false; break; }
+        }
+        if (all_d) {
+            const char *nm = korra_music_id3v1_genre(atoi(tmp));
+            if (!nm[0]) return false;
+            snprintf(tmp, sizeof(tmp), "%.63s", nm);
+        }
+    }
+
+    if (!tmp[0] || strcasecmp(tmp, "other") == 0 || strcasecmp(tmp, "unknown") == 0 ||
+        strcasecmp(tmp, "none") == 0 || strcasecmp(tmp, "misc") == 0 ||
+        strcasecmp(tmp, "genre") == 0 || strcasecmp(tmp, "music") == 0 ||
+        strcasecmp(tmp, "unknown genre") == 0) {
+        return false;
+    }
+    if (tmp[0] >= 'a' && tmp[0] <= 'z') tmp[0] = (char)(tmp[0] - ('a' - 'A'));
+    snprintf(out, osz, "%.*s", (int)(osz - 1), tmp);
+    return true;
+}
+
+static void korra_radio_append_tok(char *dst, size_t dsz, const char *tok) {
+    if (!dst || !dsz || !tok || !tok[0]) return;
+    if (dst[0]) {
+        /* Case-insensitive dedup against already appended semicolon tokens */
+        const char *p = dst;
+        while (*p) {
+            while (*p == ' ' || *p == ';') p++;
+            const char *e = p;
+            while (*e && *e != ';') e++;
+            size_t l = (size_t)(e - p);
+            while (l > 0 && (unsigned char)p[l - 1] <= ' ') l--;
+            if (l == strlen(tok) && strncasecmp(p, tok, l) == 0) return;
+            if (!*e) break;
+            p = e + 1;
+        }
+        size_t dl = strlen(dst), tl = strlen(tok);
+        if (dl + 2 + tl + 1 >= dsz) return;
+        dst[dl++] = ';'; dst[dl++] = ' ';
+        memcpy(dst + dl, tok, tl + 1);
+    } else {
+        snprintf(dst, dsz, "%s", tok);
+    }
+}
+
+/* Merge local track tags + album-first enriched metadata (decoded & cleaned) */
 static void korra_radio_eff_styles(const korra_track_t *t, const radio_meta_rec_t *rm, char *out, size_t osz) {
     if (!osz) return;
     out[0] = '\0';
-    if (t->genre[0] && rm && rm->styles[0])
-        snprintf(out, osz, "%s; %s", t->genre, rm->styles);
-    else if (t->genre[0])
-        snprintf(out, osz, "%s", t->genre);
-    else if (rm && rm->styles[0])
-        snprintf(out, osz, "%s", rm->styles);
+    const char *srcs[2] = { t->genre, rm ? rm->styles : NULL };
+    for (int s = 0; s < 2; s++) {
+        if (!srcs[s] || !srcs[s][0]) continue;
+        char toks[12][48];
+        size_t nt = korra_radio_split_tokens(srcs[s], toks, 12);
+        for (size_t k = 0; k < nt; k++) {
+            char norm[64];
+            if (korra_radio_norm_style_tok(toks[k], norm, sizeof(norm)))
+                korra_radio_append_tok(out, osz, norm);
+        }
+    }
 }
 
 static void korra_radio_eff_moods(const korra_track_t *t, const radio_meta_rec_t *rm, char *out, size_t osz) {
     if (!osz) return;
     out[0] = '\0';
-    if (t->mood[0] && rm && rm->moods[0])
-        snprintf(out, osz, "%s; %s", t->mood, rm->moods);
-    else if (t->mood[0])
-        snprintf(out, osz, "%s", t->mood);
-    else if (rm && rm->moods[0])
-        snprintf(out, osz, "%s", rm->moods);
+    const char *srcs[2] = { t->mood, rm ? rm->moods : NULL };
+    for (int s = 0; s < 2; s++) {
+        if (!srcs[s] || !srcs[s][0]) continue;
+        char toks[10][48];
+        size_t nt = korra_radio_split_tokens(srcs[s], toks, 10);
+        for (size_t k = 0; k < nt; k++) {
+            if (!korra_radio_is_valid_mood_tag(toks[k])) continue;
+            if (toks[k][0] >= 'a' && toks[k][0] <= 'z') toks[k][0] = (char)(toks[k][0] - ('a' - 'A'));
+            korra_radio_append_tok(out, osz, toks[k]);
+        }
+    }
 }
 
 static uint16_t korra_radio_eff_bpm(const korra_track_t *t, const radio_meta_rec_t *rm) {
@@ -419,12 +529,11 @@ static const korra_mood_def_t *korra_radio_find_mood(const char *seed) {
     return NULL;
 }
 
-/* ---- Genre & Mood listing (merges local tags + album-first radio-meta.tsv) ---- */
+/* ---- Genre & Mood listing (alphabetical styles, strictly validated moods) ---- */
 
-static int cmp_radio_genre_desc(const void *a, const void *b) {
+static int cmp_radio_genre_alpha(const void *a, const void *b) {
     const korra_radio_genre_info_t *ga = (const korra_radio_genre_info_t *)a;
     const korra_radio_genre_info_t *gb = (const korra_radio_genre_info_t *)b;
-    if (gb->song_count != ga->song_count) return (gb->song_count > ga->song_count) ? 1 : -1;
     return strcasecmp(ga->name, gb->name);
 }
 
@@ -488,7 +597,7 @@ static size_t korra_radio_list_genres(const korra_track_t *tracks, size_t n,
     korra_radio_genre_info_t *tmp = malloc(cnt * sizeof(korra_radio_genre_info_t));
     if (tmp) {
         for (size_t i = 0; i < cnt; i++) tmp[i] = slots[i].info;
-        if (cnt > 1) qsort(tmp, cnt, sizeof(korra_radio_genre_info_t), cmp_radio_genre_desc);
+        if (cnt > 1) qsort(tmp, cnt, sizeof(korra_radio_genre_info_t), cmp_radio_genre_alpha);
         memcpy(out, tmp, out_n * sizeof(korra_radio_genre_info_t));
         free(tmp);
     } else {
@@ -525,7 +634,7 @@ static size_t korra_radio_list_moods(const korra_track_t *tracks, size_t n,
                 bool dup_self = false;
                 for (size_t prev = 0; prev < k; prev++)
                     if (strcasecmp(toks[prev], toks[k]) == 0) { dup_self = true; break; }
-                if (dup_self || korra_radio_find_mood(toks[k])) continue;
+                if (dup_self || korra_radio_find_mood(toks[k]) || !korra_radio_is_valid_mood_tag(toks[k])) continue;
                 size_t hit = ncustom;
                 for (size_t j = 0; j < ncustom; j++) {
                     if (strcasecmp(custom[j].name, toks[k]) == 0) { hit = j; break; }
@@ -542,7 +651,7 @@ static size_t korra_radio_list_moods(const korra_track_t *tracks, size_t n,
 
     size_t w = 0;
     for (size_t m = 0; m < KORRA_BUILTIN_MOODS && w < max_out; m++) {
-        if (counts[m] == 0) continue;
+        if (!k_korra_moods[m].in_mood_list || counts[m] == 0) continue;
         memset(&out[w], 0, sizeof(out[w]));
         snprintf(out[w].slug, sizeof(out[w].slug), "%s", k_korra_moods[m].slug);
         snprintf(out[w].label, sizeof(out[w].label), "%s", k_korra_moods[m].label);
@@ -630,7 +739,7 @@ static size_t korra_radio_sequence(radio_cand_t *cands, size_t ncands,
     return out_n;
 }
 
-/* ---- Plex-Style Homonym-Safe Artist Radio (Album-First + Coherence Gate) ---- */
+/* ---- Homonym-Safe Artist Radio (Album-First + Coherence Gate) ---- */
 
 #define RADIO_ART_MAX_TOKS 14
 #define RADIO_ART_MAX_EXT  24
@@ -996,7 +1105,7 @@ static size_t korra_radio_artist(const korra_track_t *tracks, size_t n,
         if (have_bpm)                      { score += 0.10 * bpm_sim;   wsum += 0.10; }
         if (wsum > 0.0) score /= wsum;
 
-        /* 4. External similarity graph (ListenBrainz MBID + Deezer Related + Last.fm track.getSimilar)
+        /* 4. External similarity graph (ListenBrainz MBID + Deezer Related)
          *    guarded by the TAG-COHERENCE GATE! */
         bool ext_fwd = !is_homonym_other && korra_radio_has_ext_sim(sp, bp->name_h);
         bool ext_rev = !is_homonym_other && korra_radio_has_ext_sim(bp, sp->name_h);
@@ -1111,7 +1220,7 @@ static size_t korra_radio_artist(const korra_track_t *tracks, size_t n,
     return out_n;
 }
 
-/* ---- Plex-Style Style/Genre Radio & Mood Radio (Album-First!) ---- */
+/* ---- Style/Genre Radio & Mood Radio (Album-First!) ---- */
 
 static size_t korra_radio_mood(const korra_track_t *tracks, size_t n,
                                const char *mood_seed,

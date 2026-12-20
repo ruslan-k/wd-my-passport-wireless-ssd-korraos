@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 End-to-end automated test suite for KorraOS OpenSubsonic 1.16.1 REST API
-and Plex-style Offline Radio Engine (Artist Radio, Style/Era Radio, Mood Radio).
+and Offline Radio Engine (Artist Radio, Style/Era Radio, Mood Radio).
 """
 
 import base64
@@ -44,7 +44,8 @@ def id3v24_apic_frame(mime: str, img: bytes) -> bytes:
 
 def make_mp3(path: str, title: str, artist: str, album: str, year: str,
              track_no: int, genre: str, mood: str = "", bpm: int = 0,
-             album_artist: str = "", cover_jpg: bytes = None, seed: int = 0x55) -> bytes:
+             album_artist: str = "", cover_jpg: bytes = None, seed: int = 0x55,
+             tit1: str = "", txxx_style: str = "") -> bytes:
     frames = [
         id3v24_text_frame("TIT2", title),
         id3v24_text_frame("TPE1", artist),
@@ -57,6 +58,11 @@ def make_mp3(path: str, title: str, artist: str, album: str, year: str,
         frames.append(id3v24_text_frame("TPE2", album_artist))
     if mood:
         frames.append(id3v24_text_frame("TMOO", mood))
+    if tit1:
+        frames.append(id3v24_text_frame("TIT1", tit1))
+    if txxx_style:
+        payload = b"\x03STYLE\x00" + txxx_style.encode("utf-8")
+        frames.append(b"TXXX" + encode_syncsafe(len(payload)) + b"\x00\x00" + payload)
     if bpm > 0:
         frames.append(id3v24_text_frame("TBPM", str(bpm)))
     if cover_jpg:
@@ -210,22 +216,26 @@ def main():
         )
 
         # Cluster B: Industrial / Heavy Metal / Workout (~1994-1998, 152-160 BPM)
+        # Also include numeric ID3v1/Winamp genres ((138)=Black Metal, 9=Metal, Other=dropped)
+        # and dirty TIT1/TXXX:STYLE tags to prove Mood Radio stays 100% mood-only!
         make_mp3(
             os.path.join(music_dir, "Nine Inch Nails", "1994 - Downward Spiral", "01 - March.mp3"),
             "March of the Pigs", "Nine Inch Nails", "Downward Spiral", "1994", 1,
-            "Industrial; Metal", mood="Dark; Aggressive", bpm=158,
+            "Industrial; 9; Other", mood="Dark; Aggressive; Stoner Rock", bpm=158,
             album_artist="Nine Inch Nails", seed=0x31,
+            tit1="26. October 2021", txxx_style="Doom Metal",
         )
         make_mp3(
             os.path.join(music_dir, "Nine Inch Nails", "1994 - Downward Spiral", "02 - Closer.mp3"),
             "Closer", "Nine Inch Nails", "Downward Spiral", "1994", 2,
-            "Industrial; Metal", mood="Dark; Energetic", bpm=152,
+            "Industrial; Metal", mood="Dark; Energetic; Stoner Rock", bpm=152,
             album_artist="Nine Inch Nails", seed=0x32,
+            tit1="Altare Productions Lp002", txxx_style="Doom Metal",
         )
         make_mp3(
             os.path.join(music_dir, "Rammstein", "1997 - Sehnsucht", "01 - Du Hast.mp3"),
             "Du Hast", "Rammstein", "Sehnsucht", "1997", 1,
-            "Industrial; Metal", mood="Workout; Energetic", bpm=160,
+            "Industrial; (138); 9", mood="Workout; Energetic", bpm=160,
             album_artist="Rammstein", seed=0x41,
         )
 
@@ -248,7 +258,7 @@ def main():
         make_mp3(
             os.path.join(slsk_dir, "Soulseek Inbox Artist", "2023 - Unsorted Inbox", "01 - Inbox Track.mp3"),
             "Inbox Track", "Soulseek Inbox Artist", "Unsorted Inbox", "2023", 1,
-            "Vaporwave; Synthwave", mood="InboxMood", bpm=110,
+            "Vaporwave; Synthwave", mood="Haunting", bpm=110,
             album_artist="Soulseek Inbox Artist", cover_jpg=FAKE_JPG, seed=0x77,
         )
 
@@ -408,7 +418,7 @@ def main():
             assert sub_get(port, "deletePlaylist", {**ap, "id": slsk_pl["id"]})["status"] == "ok"
             print("  [PASS] T2: Artists/Albums/Songs/Search3, Range Stream, Cover Art & Soulseek exclusion")
 
-            # ---- T3: Plex-Style Artist Radio, Style Radio & Mood Radio ----
+            # ---- T3: Offline Artist Radio, Style Radio & Mood Radio ----
             info = sub_get(port, "getArtistInfo2", {**ap, "id": boc_id, "count": "10"})["artistInfo2"]
             sim_names = [a["name"] for a in info["similarArtist"]]
             assert "Tycho" in sim_names[:2] and "Carbon Based Lifeforms" in sim_names[:2], (
@@ -426,11 +436,15 @@ def main():
                 )
 
             genres = sub_get(port, "getGenres", ap)["genres"]["genre"]
+            g_names = [g["value"] for g in genres]
+            assert g_names == sorted(g_names, key=str.lower), f"getGenres not alphabetical: {g_names}"
             g_map = {g["value"]: g["songCount"] for g in genres}
             assert g_map.get("Ambient", 0) == 7 and g_map.get("Industrial", 0) == 3 and g_map.get("Jazz", 0) == 2
+            assert g_map.get("Metal", 0) == 3 and g_map.get("Black Metal", 0) == 1 and g_map.get("Doom Metal", 0) == 2, f"ID3v1/STYLE decode failed: {g_map}"
+            assert "Other" not in g_map and "9" not in g_map and "(138)" not in g_map, f"dirty genre leaked: {g_map}"
             assert "Vaporwave" not in g_map and "Synthwave" not in g_map, f"Soulseek genre leaked: {g_map}"
             assert not sub_get(port, "getSongsByGenre", {**ap, "genre": "Vaporwave", "count": "10"})["songsByGenre"]["song"]
-            assert not sub_get(port, "getRandomSongs", {**ap, "genre": "Mood:inboxmood", "size": "10"})["randomSongs"]["song"]
+            assert not sub_get(port, "getRandomSongs", {**ap, "genre": "Mood:haunting", "size": "10"})["randomSongs"]["song"]
 
             by_g = sub_get(port, "getSongsByGenre", {**ap, "genre": "Industrial", "count": "10"})["songsByGenre"]["song"]
             assert len(by_g) == 3 and all("Industrial" in s["genre"] for s in by_g)
@@ -451,11 +465,18 @@ def main():
             era_songs = sub_get(port, "getRandomSongs", {**ap, "fromYear": "1950", "toYear": "1970", "size": "10"})["randomSongs"]["song"]
             assert len(era_songs) == 2 and all(s["artist"] == "Miles Davis" for s in era_songs)
 
-            # Web UI /api/music/radio/options & /api/music/radio (Music-only!)
+            # Web UI /api/music/radio/options & /api/music/radio (Music-only, alphabetical styles, mood-only!)
             st, _, ropt = req_json(port, "GET", "/api/music/radio/options", headers=auth_h)
             assert st == 200 and ropt["ok"]
+            assert "has_lastfm_key" not in ropt
+            opt_genres = [g["name"] for g in ropt["genres"]]
+            assert opt_genres == sorted(opt_genres, key=str.lower), f"radio options genres not alphabetical: {opt_genres}"
             mood_slugs = {m["slug"] for m in ropt["moods"]}
-            assert "chill" in mood_slugs and "nocturnal" in mood_slugs and "inboxmood" not in mood_slugs
+            mood_labels = {m["label"].lower() for m in ropt["moods"]}
+            assert "chill" in mood_slugs and "nocturnal" in mood_slugs and "haunting" not in mood_slugs
+            assert "acoustic" not in mood_slugs and "retro" not in mood_slugs, f"non-mood preset in Mood Radio: {mood_slugs}"
+            for bad_mood in ("stoner rock", "doom metal", "26. october 2021", "altare productions lp002"):
+                assert bad_mood not in mood_labels, f"style/junk leaked into Mood Radio: {mood_labels}"
             assert all(a["name"] != "Soulseek Inbox Artist" for a in ropt["artists"])
             assert all(g["name"] != "Vaporwave" for g in ropt["genres"])
             st, _, slsk_rad = req_json(port, "GET", f"/api/music/radio?mode=artist&seed={slsk_track['id']}&limit=10", headers=auth_h)
@@ -464,7 +485,7 @@ def main():
             assert st == 200 and ar_rad["ok"] and len(ar_rad["tracks"]) >= 5 and len(ar_rad["similar_artists"]) >= 2
             assert ar_rad["similar_artists"][0]["name"] in ("Tycho", "Carbon Based Lifeforms")
             assert all(t["root"] == 0 for t in ar_rad["tracks"])
-            print("  [PASS] T3: Plex-style Artist/Style/Mood Radio (built-in + custom TMOO + Music-only)")
+            print("  [PASS] T3: Artist/Style/Mood Radio (alphabetical styles, ID3v1 decode, mood-only & Music-only)")
 
             # ---- T4: Virtual Mood Playlists, User .m3u8 Playlists, Starred Sync & Scrobble ----
             pls = sub_get(port, "getPlaylists", ap)["playlists"]["playlist"]
@@ -748,38 +769,6 @@ def test_homonym_enricher():
                     }]})
                 return self._send_json({"album": None})
 
-            # ---- Last.fm album.getTopTags / track.getSimilar (with deliberate noise tags!) ----
-            if u.path == "/lfm/2.0/":
-                m = qs.get("method", [""])[0]
-                ar = qs.get("artist", [""])[0].lower()
-                al = qs.get("album", [""])[0].lower()
-                tr = qs.get("track", [""])[0].lower()
-                if m == "album.getTopTags":
-                    if ar == "celeste" and "assassine" in al:
-                        return self._send_json({"toptags": {"tag": [
-                            {"name": "blackened hardcore", "count": 100},
-                            {"name": "aggressive", "count": 80},
-                            {"name": "seen live", "count": 95},          # MUST BE FILTERED
-                            {"name": "favorites", "count": 90},          # MUST BE FILTERED
-                            {"name": "2022", "count": 85},               # MUST BE FILTERED
-                            {"name": "under 2000 listeners", "count": 50},  # MUST BE FILTERED
-                            {"name": "low-noise-tag", "count": 5},       # count < 15 -> MUST BE FILTERED
-                        ]}})
-                    if ar == "celeste" and "not your muse" in al:
-                        return self._send_json({"toptags": {"tag": [
-                            {"name": "neo-soul", "count": 100},
-                            {"name": "upbeat", "count": 65},
-                            {"name": "seen live", "count": 99},
-                        ]}})
-                    return self._send_json({"toptags": {"tag": []}})
-                if m == "track.getSimilar":
-                    if ar == "celeste" and "torrents" in tr:
-                        return self._send_json({"similartracks": {"track": [{"artist": {"name": "Amenra"}}]}})
-                    if ar == "celeste" and "flame" in tr:
-                        return self._send_json({"similartracks": {"track": [{"artist": {"name": "Lianne La Havas"}}]}})
-                    return self._send_json({"similartracks": {"track": []}})
-                return self._send_json({})
-
             # ---- Discogs release styles ----
             if u.path == "/discogs/database/search":
                 ar = qs.get("artist", [""])[0]
@@ -864,11 +853,11 @@ def test_homonym_enricher():
                 assert st == 200 and js.get("ok")
                 auth_h = {"Cookie": hdrs["set-cookie"].split(";")[0]}
 
-                # Save ONLY free Discogs token (NO Last.fm Pro key! Proves 100% free keyless pipeline!)
+                # Save optional free Discogs token (100% free pipeline!)
                 st, _, cfg_js = req_json(port, "POST", "/api/music/config",
                                          {"discogs_token": "dc_secret_888"},
                                          headers=auth_h)
-                assert st == 200 and cfg_js["has_discogs_token"] is True and cfg_js["has_lastfm_key"] is False
+                assert st == 200 and cfg_js["has_discogs_token"] is True and "has_lastfm_key" not in cfg_js
                 assert "dc_secret_888" not in json.dumps(cfg_js)
 
                 # Scan 13 untagged tracks (12 Music across 6 albums + 1 Soulseek album)
@@ -889,7 +878,6 @@ def test_homonym_enricher():
                         break
                     time.sleep(0.1)
                 assert est["total"] == 6 and est["done"] == 6 and est["enriched"] == 6 and est["cached_albums"] == 6, f"enrich status: {est}"
-                assert "/lfm/2.0/" not in req_log, "Last.fm should not be called when no Pro key is configured!"
                 assert "/bandcamp/api/mobile/24/tralbum_details" in req_log
                 assert "/tadb/searchalbum.php" in req_log
                 assert "/lb-api/1/metadata/artist/" in req_log  # Amenra MB-503 -> TheAudioDB MBID -> LB keyless tags fallback!

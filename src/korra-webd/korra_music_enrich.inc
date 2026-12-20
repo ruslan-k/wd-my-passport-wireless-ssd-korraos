@@ -5,7 +5,7 @@
  *
  * Strictly anchors every lookup to (Artist + Album + Year + Sample Tracklist)
  * across 100% free keyless sources (Deezer, MusicBrainz, ListenBrainz, Bandcamp,
- * TheAudioDB) plus optional Discogs (free token) / Last.fm (Pro/legacy key).
+ * TheAudioDB) plus optional Discogs (free personal token).
  * Scoped strictly to Music root (root_idx == 0), never Downloads/Soulseek.
  * Persists results keyed by `folder_id` in cache_dir/radio-meta.tsv so
  * homonymous artists (e.g. Celeste [Black Metal/Sludge] vs Celeste [Soul/Pop],
@@ -1074,108 +1074,7 @@ static void enr_fetch_theaudiodb(const enrich_album_t *al, enrich_row_t *row,
     }
 }
 
-/* ---- Source 3: Last.fm Album/Track Tags & Track-Anchored Similar Artists (optional API key) ---- */
-
-static size_t enr_harvest_lfm_tags(const char *raw, size_t rlen, enrich_row_t *row, const char *artist_name) {
-    const char *tp = strstr(raw, "\"tag\"");
-    if (!tp || tp >= raw + rlen) return 0;
-    const char *arr = strchr(tp + 5, '[');
-    const char *aend = arr ? enr_find_array_end(arr) : NULL;
-    if (!arr || !aend) return 0;
-    size_t got = 0;
-    const char *p = arr + 1;
-    while (p < aend && got < 14) {
-        while (p < aend && *p != '{') p++;
-        if (p >= aend) break;
-        const char *end = find_matching_brace(p);
-        if (!end || end > aend) break;
-        char tname[64] = "";
-        int cnt = 100;
-        j_int_in(p, end, "count", &cnt);
-        if (cnt >= 15 && j_str_in(p, end, "name", tname, sizeof(tname)) && tname[0]) {
-            if (!enr_is_noise_tag(tname, artist_name)) {
-                enr_add_tag(row, tname, artist_name);
-                got++;
-            }
-        }
-        p = end + 1;
-    }
-    return got;
-}
-
-static void enr_fetch_lastfm(const enrich_album_t *al, enrich_row_t *row,
-                             const char *lfm_key, const char *api_base) {
-    if (!lfm_key || !lfm_key[0]) return;
-    bool is_mock = (api_base && api_base[0]);
-    const char *base = is_mock ? api_base : "https://ws.audioscrobbler.com";
-    char ear[256], eal[320], ekey[128], url[1200], err[128] = "";
-    url_encode_s(al->artist, ear, sizeof(ear));
-    url_encode_s(al->album, eal, sizeof(eal));
-    url_encode_s(lfm_key, ekey, sizeof(ekey));
-
-    /* 1. album.getTopTags (homonym-safe!) */
-    snprintf(url, sizeof(url), "%s%s/2.0/?method=album.getTopTags&artist=%s&album=%s&api_key=%s&autocorrect=0&format=json",
-             base, is_mock ? "/lfm" : "", ear, eal, ekey);
-    size_t rlen = 0, got = 0;
-    uint8_t *raw = http_get_raw(url, NULL, 128 * 1024, &rlen, NULL, 0, err, sizeof(err));
-    if (raw) {
-        got = enr_harvest_lfm_tags((const char *)raw, rlen, row, al->artist);
-        free(raw);
-    }
-
-    /* 2. Fallback to track.getTopTags if album had < 2 usable tags */
-    if (got < 2 && al->ntrack_samples > 0) {
-        char etr[256];
-        url_encode_s(al->tracks[0], etr, sizeof(etr));
-        snprintf(url, sizeof(url), "%s%s/2.0/?method=track.getTopTags&artist=%s&track=%s&api_key=%s&autocorrect=0&format=json",
-                 base, is_mock ? "/lfm" : "", ear, etr, ekey);
-        raw = http_get_raw(url, NULL, 128 * 1024, &rlen, NULL, 0, err, sizeof(err));
-        if (raw) {
-            got += enr_harvest_lfm_tags((const char *)raw, rlen, row, al->artist);
-            free(raw);
-        }
-    }
-
-    /* 3. track.getSimilar for up to 2 sample tracks (NEVER raw artist.getSimilar!) */
-    size_t sim_got = 0;
-    size_t nprobe = al->ntrack_samples < 2 ? al->ntrack_samples : 2;
-    for (size_t k = 0; k < nprobe; k++) {
-        char etr[256];
-        url_encode_s(al->tracks[k], etr, sizeof(etr));
-        snprintf(url, sizeof(url), "%s%s/2.0/?method=track.getSimilar&artist=%s&track=%s&limit=10&api_key=%s&autocorrect=0&format=json",
-                 base, is_mock ? "/lfm" : "", ear, etr, ekey);
-        raw = http_get_raw(url, NULL, 128 * 1024, &rlen, NULL, 0, err, sizeof(err));
-        if (!raw) continue;
-        const char *tp = strstr((const char *)raw, "\"track\"");
-        const char *arr = tp ? strchr(tp + 7, '[') : NULL;
-        const char *aend = arr ? enr_find_array_end(arr) : NULL;
-        if (arr && aend) {
-            const char *p = arr + 1;
-            while (p < aend) {
-                while (p < aend && *p != '{') p++;
-                if (p >= aend) break;
-                const char *end = find_matching_brace(p);
-                if (!end || end > aend) break;
-                const char *ao = strstr(p, "\"artist\"");
-                const char *ab = (ao && ao < end) ? strchr(ao, '{') : NULL;
-                const char *ae = (ab && ab < end) ? find_matching_brace(ab) : NULL;
-                if (ab && ae && ae < end) {
-                    char sname[96] = "";
-                    if (j_str_in(ab, ae, "name", sname, sizeof(sname)) && sname[0]) {
-                        enr_add_similar(row->similar, sizeof(row->similar), sname, al->artist);
-                        sim_got++;
-                    }
-                }
-                p = end + 1;
-            }
-        }
-        free(raw);
-    }
-
-    if (got > 0 || sim_got > 0) enr_append_csv_src(row->sources, sizeof(row->sources), "lfm");
-}
-
-/* ---- Source 4: Discogs Release Styles (optional token, reuses Music -> Settings token) ---- */
+/* ---- Source 5: Discogs Release Styles (optional free personal token) ---- */
 
 static void enr_harvest_str_array(const char *obj_s, const char *obj_e, const char *field_name,
                                   enrich_row_t *row, const char *artist_name, size_t *added) {
@@ -1259,9 +1158,8 @@ static void enr_fetch_discogs(const enrich_album_t *al, enrich_row_t *row,
 
 /* ---- Main Entry Point (called in forked worker) ---- */
 
-bool korra_music_radio_enrich(const char *cache_dir, const char *lastfm_api_key,
-                              const char *discogs_token, bool force,
-                              const char *api_base_override) {
+bool korra_music_radio_enrich(const char *cache_dir, const char *discogs_token,
+                              bool force, const char *api_base_override) {
     if (!cache_dir || !cache_dir[0]) return false;
     char tsv_path[620], stop_path[620];
     snprintf(tsv_path, sizeof(tsv_path), "%.560s/radio-meta.tsv", cache_dir);
@@ -1363,7 +1261,6 @@ bool korra_music_radio_enrich(const char *cache_dir, const char *lastfm_api_key,
         enr_fetch_bandcamp(al, &rec, api_base_override);
         enr_fetch_theaudiodb(al, &rec, api_base_override, acache, &ac_cnt);
         enr_fetch_discogs(al, &rec, discogs_token, api_base_override);
-        enr_fetch_lastfm(al, &rec, lastfm_api_key, api_base_override);
 
         /* Set fallback artist_label to primary style when MB disambiguation wasn't provided */
         if (!rec.artist_label[0] && rec.styles[0]) {

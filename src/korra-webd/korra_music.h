@@ -154,12 +154,14 @@ size_t korra_music_lookup(const char *source, const char *mode, const char *quer
 uint8_t *korra_music_fetch_url(const char *url, size_t max_bytes, size_t *out_len, char *mime_out, size_t msz);
 
 /* Album-first disambiguated Radio metadata enricher (Deezer Album + MusicBrainz MBID +
-   ListenBrainz Similar Artists + optional Last.fm album/track tags + optional Discogs styles).
+   ListenBrainz Similar Artists & MBID tags + Bandcamp + TheAudioDB + optional Discogs styles).
    Writes cache_dir/radio-meta.tsv incrementally without modifying audio files.
    api_base_override is optional (NULL for live APIs; mock HTTP base URL for tests). */
-bool korra_music_radio_enrich(const char *cache_dir, const char *lastfm_api_key,
-                              const char *discogs_token, bool force,
-                              const char *api_base_override);
+bool korra_music_radio_enrich(const char *cache_dir, const char *discogs_token,
+                              bool force, const char *api_base_override);
+
+/* Decode standard ID3v1 / Winamp extended genre index (0..191), or "" if unknown */
+const char *korra_music_id3v1_genre(int idx);
 
 /* Return MIME type for audio format */
 const char *korra_music_mime(const char *fmt);
