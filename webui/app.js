@@ -163,6 +163,10 @@
       btn_radio_start: '▶ Start Radio', btn_radio_reroll: '↻ New Mix',
       music_sub_title: 'OpenSubsonic API (DAPs, GabagoolOS, Symfonium, Feishin)',
       music_sub_hint: 'Stream and pin your music library offline via OpenSubsonic 1.16.1 (/rest/*) with scoped App Passwords (System → Security → App Passwords → OpenSubsonic).',
+      music_enrich_hdr: 'Album-First Radio Metadata (Homonym-Safe)',
+      music_enrich_hint: 'Fetches per-album styles, moods, BPM & similar artists (Deezer · MusicBrainz · ListenBrainz · Last.fm · Discogs) into local offline cache without modifying audio files.',
+      btn_radio_enrich: 'Enrich Metadata', btn_radio_enrich_force: 'Re-enrich All',
+      music_lastfm_lbl: 'Last.fm API Key (optional, 0600, excluded from backups — album/track styles & moods for Radio)',
       btn_back: '← Back', btn_play_folder: '▶ Play Folder', btn_tag_album: '✎ Tag / Rename Album',
       music_col_dur: 'Time', music_col_album: 'Album / Folder', music_src_all: 'All (Music + Soulseek)',
       music_lookup_title: 'Online Metadata Lookup (Bandcamp · Deezer · iTunes · MusicBrainz · FreeDB · Discogs)',
@@ -359,6 +363,10 @@
       btn_radio_start: '▶ Включить радио', btn_radio_reroll: '↻ Новый микс',
       music_sub_title: 'OpenSubsonic API (DAP, GabagoolOS, Symfonium, Feishin)',
       music_sub_hint: 'Стриминг и офлайн-кэш библиотеки через OpenSubsonic 1.16.1 (/rest/*) с отдельным паролем приложения (Система → Безопасность → Пароли приложений → OpenSubsonic).',
+      music_enrich_hdr: 'Обогащение метаданных радио по альбомам (защита от однофамильцев)',
+      music_enrich_hint: 'Собирает стили, настроения, BPM и похожих артистов строго по альбомам (Deezer · MusicBrainz · ListenBrainz · Last.fm · Discogs) в локальный офлайн-кэш без изменения аудиофайлов.',
+      btn_radio_enrich: 'Обогатить метаданные', btn_radio_enrich_force: 'Обновить всё',
+      music_lastfm_lbl: 'Ключ Last.fm API (опционально, 0600, не попадает в бэкап — теги альбомов и треков для Радио)',
       btn_back: '← Назад', btn_play_folder: '▶ Играть папку', btn_tag_album: '✎ Теги / Переименовать альбом',
       music_col_dur: 'Время', music_col_album: 'Альбом / Папка', music_src_all: 'Все (Music + Soulseek)',
       music_lookup_title: 'Подбор тегов онлайн (Bandcamp · Deezer · iTunes · MusicBrainz · FreeDB · Discogs)',
@@ -6416,8 +6424,8 @@
     $('btn-music-now-tag').onclick = () => openMusicTagEditor({ type: 'track', track: t });
     if ($('btn-music-now-radio')) {
       const seedAr = t.album_artist || t.artist || '';
-      $('btn-music-now-radio').classList.toggle('hidden', !seedAr);
-      $('btn-music-now-radio').onclick = () => startMusicRadio('artist', seedAr, `${tr('Artist Radio', 'Радио артиста')}: ${seedAr}`, true);
+      $('btn-music-now-radio').classList.toggle('hidden', !t.id && !seedAr);
+      $('btn-music-now-radio').onclick = () => startMusicRadio('artist', t.id || seedAr, `${tr('Artist Radio', 'Радио артиста')}: ${seedAr || t.title}`, true);
     }
     updateShuffleButtons();
     document.querySelectorAll('#music-fld-tracks tr, #music-trk-body tr, #music-radio-tracks tr').forEach((trEl) => {
@@ -6663,6 +6671,11 @@
     $('mc-discogs').placeholder = st.has_discogs_token
       ? tr('Discogs token (saved — leave blank to keep)', 'Токен Discogs (сохранён — оставьте пустым)')
       : tr('Optional Discogs token', 'Опциональный токен Discogs');
+    if ($('mc-lastfm')) {
+      $('mc-lastfm').placeholder = st.has_lastfm_key
+        ? tr('Last.fm API key (saved — leave blank to keep)', 'Ключ Last.fm API (сохранён — оставьте пустым)')
+        : tr('Optional Last.fm API key', 'Опциональный ключ Last.fm API');
+    }
     updateFmtExample();
     if (st.scanning) {
       setTimeout(() => {
@@ -6756,16 +6769,72 @@
     $('btn-music-fld-tag').onclick = () => openMusicTagEditor({ type: 'folder', folder: f, sample: tracks[0] });
     if ($('btn-music-fld-radio')) {
       const ar = f.artist || (tracks[0] && (tracks[0].album_artist || tracks[0].artist)) || '';
-      $('btn-music-fld-radio').classList.toggle('hidden', !ar);
-      $('btn-music-fld-radio').onclick = () => startMusicRadio('artist', ar, `${tr('Artist Radio', 'Радио артиста')}: ${ar}`, true);
+      $('btn-music-fld-radio').classList.toggle('hidden', !f.folder_id && !ar);
+      $('btn-music-fld-radio').onclick = () => startMusicRadio('artist', f.folder_id ? `al-${f.folder_id}` : ar, `${tr('Artist Radio', 'Радио артиста')}: ${ar || f.title}`, true);
     }
   }
+
+  let musicEnrichTimer = null;
+  async function pollMusicRadioEnrich() {
+    const st = await api('/api/music/radio/enrich/status');
+    if (!st || !st.ok) return;
+    const active = !!(st.active || st.running);
+    const prog = $('music-enrich-prog');
+    const bar = $('music-enrich-bar');
+    const cur = $('music-enrich-cur');
+    if ($('btn-radio-enrich')) $('btn-radio-enrich').disabled = active;
+    if ($('btn-radio-enrich-force')) $('btn-radio-enrich-force').disabled = active;
+    if ($('btn-radio-enrich-stop')) $('btn-radio-enrich-stop').classList.toggle('hidden', !active);
+    if (st.total > 0 && $('music-enrich-pill')) {
+      $('music-enrich-pill').textContent = `${st.cached_albums || st.enriched || 0} / ${st.total}`;
+    }
+    if (prog && bar && cur) {
+      prog.classList.toggle('hidden', !active && !st.reason);
+      const pct = st.total > 0 ? Math.min(100, Math.round(((st.done || 0) / st.total) * 100)) : 0;
+      bar.style.width = `${active ? pct : 100}%`;
+      if (active) {
+        cur.textContent = `${st.done || 0}/${st.total || 0} · ${st.current || '...'}`;
+      } else if (st.reason) {
+        const rmap = {
+          completed: tr('Done', 'Готово'),
+          stopped: tr('Stopped', 'Остановлено'),
+          paused_battery: tr('Paused on battery (saved progress)', 'Пауза на батарее (прогресс сохранён)'),
+          empty_library: tr('Library is empty', 'Библиотека пуста'),
+        };
+        cur.textContent = `${rmap[st.reason] || st.reason} · +${st.enriched || 0} ${tr('enriched', 'обогащено')}, ${st.skipped || 0} ${tr('cached', 'в кэше')}`;
+      }
+    }
+    if (active) {
+      clearTimeout(musicEnrichTimer);
+      musicEnrichTimer = setTimeout(pollMusicRadioEnrich, 1200);
+    } else if (musicEnrichTimer) {
+      clearTimeout(musicEnrichTimer);
+      musicEnrichTimer = null;
+      loadMusicRadioOptions(true);
+    }
+  }
+  async function startMusicRadioEnrich(force) {
+    const r = await api('/api/music/radio/enrich', { method: 'POST', body: JSON.stringify({ force: !!force }) });
+    if (r && r.ok) {
+      musicEnrichTimer = setTimeout(pollMusicRadioEnrich, 400);
+      pollMusicRadioEnrich();
+    }
+  }
+  if ($('btn-radio-enrich')) $('btn-radio-enrich').onclick = () => startMusicRadioEnrich(false);
+  if ($('btn-radio-enrich-force')) $('btn-radio-enrich-force').onclick = () => startMusicRadioEnrich(true);
+  if ($('btn-radio-enrich-stop')) $('btn-radio-enrich-stop').onclick = async () => {
+    await api('/api/music/radio/enrich/stop', { method: 'POST', body: '{}' });
+  };
 
   async function loadMusicRadioOptions(force) {
     if (musicRadioLoaded && !force) return;
     const r = await api('/api/music/radio/options');
     if (!r || !r.ok) return;
     musicRadioLoaded = true;
+    if ($('music-enrich-pill')) {
+      $('music-enrich-pill').textContent = `${r.enriched_albums || 0} / ${r.total_albums || 0}`;
+    }
+    if (r.enriching) pollMusicRadioEnrich();
     const moodBox = $('music-radio-moods');
     if (moodBox) {
       moodBox.textContent = '';
@@ -7366,6 +7435,7 @@
       file_fmt: $('mc-file-fmt').value.trim(),
     };
     if ($('mc-discogs').value.trim()) payload.discogs_token = $('mc-discogs').value.trim();
+    if ($('mc-lastfm') && $('mc-lastfm').value.trim()) payload.lastfm_api_key = $('mc-lastfm').value.trim();
     const r = await api('/api/music/config', { method: 'POST', body: JSON.stringify(payload) });
     $('music-cfg-msg').textContent = r && r.ok
       ? tr('Saved.', 'Сохранено.')
@@ -7377,6 +7447,7 @@
       localStorage.setItem('korra_mr_dir_fmt', payload.dir_fmt);
       localStorage.setItem('korra_mr_file_fmt', payload.file_fmt);
       $('mc-discogs').value = '';
+      if ($('mc-lastfm')) $('mc-lastfm').value = '';
       refreshMusicStatus();
     }
   };

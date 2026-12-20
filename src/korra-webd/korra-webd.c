@@ -7183,9 +7183,11 @@ typedef struct {
     char dir_fmt[192];
     char file_fmt[128];
     char discogs_token[192];
+    char lastfm_api_key[128];
 } web_music_cfg_t;
 
 static pid_t g_music_scan_pid = -1;
+static pid_t g_music_enrich_pid = -1;
 static bool  g_music_rescan_pending = false;
 static time_t g_music_rescan_at = 0;
 static bool  g_music_rewatch = false;
@@ -7374,6 +7376,7 @@ static void web_music_cfg_load(web_music_cfg_t *c) {
         else if (strcmp(k, "MUSIC_DIR_FMT") == 0)                 snprintf(c->dir_fmt, sizeof(c->dir_fmt), "%.191s", v);
         else if (strcmp(k, "MUSIC_FILE_FMT") == 0 && v[0])        snprintf(c->file_fmt, sizeof(c->file_fmt), "%.127s", v);
         else if (strcmp(k, "MUSIC_DISCOGS_TOKEN") == 0)           snprintf(c->discogs_token, sizeof(c->discogs_token), "%.191s", v);
+        else if (strcmp(k, "MUSIC_LASTFM_KEY") == 0)              snprintf(c->lastfm_api_key, sizeof(c->lastfm_api_key), "%.127s", v);
     }
     fclose(f);
 }
@@ -7475,12 +7478,13 @@ static void handle_music_status(int fd) {
     json_escape(c.file_fmt, eff, sizeof(eff));
     snprintf(out, sizeof(out),
         "{\"ok\":true,\"scanning\":%s,\"music_dir\":\"%s\",\"slsk_dir\":\"%s\","
-        "\"dir_fmt\":\"%s\",\"file_fmt\":\"%s\",\"has_discogs_token\":%s,"
+        "\"dir_fmt\":\"%s\",\"file_fmt\":\"%s\",\"has_discogs_token\":%s,\"has_lastfm_key\":%s,"
         "\"total_tracks\":%u,\"total_folders\":%u,\"total_bytes\":%llu,"
         "\"total_duration\":%llu,\"built_at\":%lld,"
         "\"fmt_mp3\":%u,\"fmt_flac\":%u,\"fmt_other\":%u}",
         music_is_scanning() ? "true" : "false", em, es, edf, eff,
         c.discogs_token[0] ? "true" : "false",
+        c.lastfm_api_key[0] ? "true" : "false",
         st.total_tracks, st.total_folders, (unsigned long long)st.total_bytes,
         (unsigned long long)st.total_duration_s, (long long)st.built_at,
         st.fmt_mp3, st.fmt_flac, st.fmt_other);
@@ -7496,13 +7500,16 @@ static bool web_music_cfg_save(const web_music_cfg_t *c) {
     int cfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (cfd < 0) return false;
 
-    char buf[1600];
+    char buf[1920];
     int blen = snprintf(buf, sizeof(buf),
-        "MUSIC_DIR=%s\nMUSIC_SLSK_DIR=%s\nMUSIC_DIR_FMT=%s\nMUSIC_FILE_FMT=%s\n%s%s%s",
+        "MUSIC_DIR=%s\nMUSIC_SLSK_DIR=%s\nMUSIC_DIR_FMT=%s\nMUSIC_FILE_FMT=%s\n%s%s%s%s%s%s",
         c->music_dir, c->slsk_dir, c->dir_fmt, c->file_fmt,
         c->discogs_token[0] ? "MUSIC_DISCOGS_TOKEN=" : "",
         c->discogs_token[0] ? c->discogs_token : "",
-        c->discogs_token[0] ? "\n" : "");
+        c->discogs_token[0] ? "\n" : "",
+        c->lastfm_api_key[0] ? "MUSIC_LASTFM_KEY=" : "",
+        c->lastfm_api_key[0] ? c->lastfm_api_key : "",
+        c->lastfm_api_key[0] ? "\n" : "");
     bool wok = (blen > 0 && write_all(cfd, buf, (size_t)blen) == blen);
     secure_zero(buf, sizeof(buf));
     (void)fsync(cfd); close(cfd);
@@ -7529,6 +7536,10 @@ static void handle_music_config(int fd, const char *body) {
     if (json_get_str(body, "discogs_token", tmp_s, sizeof(tmp_s)) && tmp_s[0]) {
         if (!slsk_str_safe(tmp_s, false)) { send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_token\"}"); return; }
         snprintf(c.discogs_token, sizeof(c.discogs_token), "%.191s", tmp_s);
+    }
+    if (json_get_str(body, "lastfm_api_key", tmp_s, sizeof(tmp_s)) && tmp_s[0]) {
+        if (!slsk_str_safe(tmp_s, false)) { send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_token\"}"); return; }
+        snprintf(c.lastfm_api_key, sizeof(c.lastfm_api_key), "%.127s", tmp_s);
     }
 
     if (!debrid_dest_allowed(c.music_dir) || !debrid_dest_allowed(c.slsk_dir) ||
@@ -13677,6 +13688,12 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_music_radio_options(cfd);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/radio") == 0) {
         handle_music_radio(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/radio/enrich/status") == 0) {
+        handle_music_radio_enrich_status(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/radio/enrich") == 0) {
+        handle_music_radio_enrich_start(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/radio/enrich/stop") == 0) {
+        handle_music_radio_enrich_stop(cfd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/star") == 0) {
         handle_music_star(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/cover") == 0) {

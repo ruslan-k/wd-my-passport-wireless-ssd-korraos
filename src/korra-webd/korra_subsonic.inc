@@ -503,15 +503,20 @@ static void sub_sb_song(abs_sb_t *sb, const korra_track_t *t) {
     if (t->track_no > 0) abs_sb_printf(sb, ",\"track\":%u", (unsigned)t->track_no);
     if (t->disc_no > 0)  abs_sb_printf(sb, ",\"discNumber\":%u", (unsigned)t->disc_no);
     if (t->year[0] && atoi(t->year) > 0) abs_sb_printf(sb, ",\"year\":%d", atoi(t->year));
-    if (t->genre[0]) { abs_sb_puts(sb, ",\"genre\":"); abs_sb_jstr(sb, t->genre); }
-    if (t->mood[0]) {
+    const radio_meta_rec_t *rm = korra_radio_meta_get(t->folder_id);
+    char eff_s[340], eff_m[240];
+    korra_radio_eff_styles(t, rm, eff_s, sizeof(eff_s));
+    korra_radio_eff_moods(t, rm, eff_m, sizeof(eff_m));
+    uint16_t eff_bpm = korra_radio_eff_bpm(t, rm);
+    if (eff_s[0]) { abs_sb_puts(sb, ",\"genre\":"); abs_sb_jstr(sb, eff_s); }
+    if (eff_m[0]) {
         abs_sb_puts(sb, ",\"moods\":[");
-        char mtoks[4][48];
-        size_t nm = korra_radio_split_tokens(t->mood, mtoks, 4);
+        char mtoks[8][48];
+        size_t nm = korra_radio_split_tokens(eff_m, mtoks, 8);
         for (size_t k = 0; k < nm; k++) { if (k) abs_sb_puts(sb, ","); abs_sb_jstr(sb, mtoks[k]); }
         abs_sb_puts(sb, "]");
     }
-    if (t->bpm > 0) abs_sb_printf(sb, ",\"bpm\":%u", (unsigned)t->bpm);
+    if (eff_bpm > 0) abs_sb_printf(sb, ",\"bpm\":%u", (unsigned)eff_bpm);
     if (t->cover_ext[0]) { abs_sb_puts(sb, ",\"coverArt\":"); abs_sb_jstr(sb, t->cover_id); }
     abs_sb_printf(sb, ",\"size\":%llu,\"contentType\":", (unsigned long long)t->size);
     abs_sb_jstr(sb, korra_music_mime(t->fmt));
@@ -696,7 +701,8 @@ static size_t sub_collect_albums(const korra_track_t *tracks, size_t n,
                      t->album[0] ? t->album : (leaf ? leaf + 1 : (t->folder[0] ? t->folder : "Unknown Album")));
             snprintf(al->artist, sizeof(al->artist), "%s", aname);
             snprintf(al->artist_id, sizeof(al->artist_id), "%s", aid);
-            if (t->genre[0]) snprintf(al->genre, sizeof(al->genre), "%s", t->genre);
+            const radio_meta_rec_t *rm = korra_radio_meta_get(t->folder_id);
+            korra_radio_eff_styles(t, rm, al->genre, sizeof(al->genre));
             if (t->year[0]) al->year = atoi(t->year);
             al->starred_ts = sub_star_ts('a', al->id);
         }
@@ -1029,6 +1035,7 @@ static void handle_subsonic(int fd, const char *method, const char *target,
     /* Zero-copy read-only mmap view of music.idx */
     size_t ntracks = 0;
     const korra_track_t *tracks = korra_music_mmap_tracks(cache_dir, &ntracks);
+    korra_radio_meta_load();
 
     /* ---- getArtists / getIndexes ---- */
     if (strcmp(op, "getArtists") == 0 || strcmp(op, "getIndexes") == 0) {
@@ -1700,24 +1707,177 @@ static void handle_subsonic(int fd, const char *method, const char *target,
     sub_send_err(fd, 0, "Unsupported Subsonic method");
 }
 
-/* ---- KorraOS Web UI Radio & Starred API (/api/music/radio*, /api/music/star) ---- */
+/* ---- KorraOS Web UI Radio, Album-First Enricher & Starred API ---- */
+
+static bool music_is_enriching(void) {
+    if (g_music_enrich_pid <= 0) return false;
+    int st = 0;
+    pid_t r = waitpid(g_music_enrich_pid, &st, WNOHANG);
+    if (r == g_music_enrich_pid || (r < 0 && errno == ECHILD)) {
+        g_music_enrich_pid = -1;
+        return false;
+    }
+    return true;
+}
+
+static void handle_music_radio_enrich_status(int fd) {
+    bool running = music_is_enriching();
+    char cache_dir[540], path[600];
+    web_music_cache_dir(cache_dir, sizeof(cache_dir));
+    snprintf(path, sizeof(path), "%.540s/radio-enrich.status", cache_dir);
+
+    korra_radio_meta_load();
+    size_t enriched_cached = 0;
+    for (size_t i = 0; i < g_radio_meta.len; i++)
+        if (g_radio_meta.items[i].sources[0]) enriched_cached++;
+
+    char buf[1024] = "";
+    int rfd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (rfd >= 0) {
+        ssize_t n = read(rfd, buf, sizeof(buf) - 1);
+        if (n > 0) buf[n] = '\0';
+        close(rfd);
+    }
+    if (buf[0] == '{') {
+        char out[1280];
+        char *br = strrchr(buf, '}');
+        if (br) *br = '\0';
+        snprintf(out, sizeof(out), "%s,\"ok\":true,\"active\":%s,\"cached_albums\":%zu}",
+                 buf, running ? "true" : "false", enriched_cached);
+        send_json(fd, 200, "OK", out);
+        return;
+    }
+    char out[256];
+    snprintf(out, sizeof(out),
+             "{\"ok\":true,\"running\":%s,\"active\":%s,\"done\":0,\"total\":0,\"enriched\":0,"
+             "\"skipped\":0,\"errors\":0,\"current\":\"\",\"reason\":\"\",\"cached_albums\":%zu}",
+             running ? "true" : "false", running ? "true" : "false", enriched_cached);
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_music_radio_enrich_start(int fd, const char *body) {
+    if (music_is_enriching()) {
+        send_json(fd, 200, "OK", "{\"ok\":true,\"running\":true,\"already_running\":true}");
+        return;
+    }
+    bool force = false;
+    (void)book_json_get_bool(body, "force", &force);
+    web_music_cfg_t c;
+    web_music_cfg_load(&c);
+    char cache_dir[540];
+    web_music_cache_dir(cache_dir, sizeof(cache_dir));
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        close_extra_fds();
+        bool ok = korra_music_radio_enrich(cache_dir, c.lastfm_api_key, c.discogs_token,
+                                           force, g_music_api_base[0] ? g_music_api_base : NULL);
+        _exit(ok ? 0 : 1);
+    } else if (pid > 0) {
+        g_music_enrich_pid = pid;
+        send_json(fd, 200, "OK", "{\"ok\":true,\"running\":true}");
+    } else {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"fork_failed\"}");
+    }
+}
+
+static void handle_music_radio_enrich_stop(int fd) {
+    char cache_dir[540], stop_path[600];
+    web_music_cache_dir(cache_dir, sizeof(cache_dir));
+    snprintf(stop_path, sizeof(stop_path), "%.540s/.enrich-stop", cache_dir);
+    int sfd = open(stop_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (sfd >= 0) close(sfd);
+    send_json(fd, 200, "OK", "{\"ok\":true,\"stopping\":true}");
+}
+
+typedef struct {
+    uint64_t prof_h;
+    uint64_t name_h;
+    char     id[20];
+    char     name[128];
+    char     label[48];
+    uint32_t album_count;
+    uint64_t last_folder_h;
+} radio_opt_artist_t;
+
+static int cmp_radio_opt_artist(const void *a, const void *b) {
+    const radio_opt_artist_t *xa = (const radio_opt_artist_t *)a;
+    const radio_opt_artist_t *xb = (const radio_opt_artist_t *)b;
+    int c = strcasecmp(xa->name, xb->name);
+    if (c != 0) return c;
+    return strcasecmp(xa->label, xb->label);
+}
 
 static void handle_music_radio_options(int fd) {
     char cache_dir[540];
     web_music_cache_dir(cache_dir, sizeof(cache_dir));
     size_t ntracks = 0;
     const korra_track_t *tracks = korra_music_mmap_tracks(cache_dir, &ntracks);
+    korra_radio_meta_load();
 
     korra_radio_mood_info_t moods[32];
     size_t nm = korra_radio_list_moods(tracks, ntracks, moods, 32);
     korra_radio_genre_info_t *genres = calloc(120, sizeof(*genres));
     size_t ng = genres ? korra_radio_list_genres(tracks, ntracks, genres, 120) : 0;
-    sub_artist_agg_t *arts = NULL;
-    size_t na = sub_collect_artists(tracks, ntracks, &arts);
+
+    size_t acap = 128, na = 0, total_albums = 0, enriched_albums = 0;
+    radio_opt_artist_t *arts = calloc(acap, sizeof(*arts));
+    uint64_t last_global_fh = 0;
+    for (size_t i = 0; i < ntracks && arts; i++) {
+        const radio_meta_rec_t *rm = korra_radio_meta_get(tracks[i].folder_id);
+        uint64_t fh = korra_music_fnv1a(tracks[i].folder_id, strlen(tracks[i].folder_id));
+        if (fh != last_global_fh) {
+            last_global_fh = fh;
+            total_albums++;
+            if (rm && rm->sources[0]) enriched_albums++;
+        }
+        const char *aname = korra_radio_track_artist(&tracks[i]);
+        char anorm[140], rid[20];
+        korra_radio_norm_lower(aname, anorm, sizeof(anorm));
+        uint64_t nh = korra_music_fnv1a(anorm, strlen(anorm));
+        if (!nh) nh = 1;
+        uint64_t ph = korra_radio_track_prof_key(&tracks[i], rm, NULL, rid);
+
+        size_t hit = na;
+        for (size_t j = 0; j < na; j++) {
+            if (arts[j].prof_h == ph) { hit = j; break; }
+        }
+        if (hit == na) {
+            if (na >= acap) {
+                size_t nc = acap * 2;
+                radio_opt_artist_t *nr = realloc(arts, nc * sizeof(*arts));
+                if (!nr) continue;
+                arts = nr; acap = nc;
+            }
+            memset(&arts[na], 0, sizeof(arts[na]));
+            arts[na].prof_h = ph;
+            arts[na].name_h = nh;
+            snprintf(arts[na].id, sizeof(arts[na].id), "%s", rid);
+            snprintf(arts[na].name, sizeof(arts[na].name), "%.127s", aname);
+            if (rm && rm->artist_label[0])
+                snprintf(arts[na].label, sizeof(arts[na].label), "%.47s", rm->artist_label);
+            arts[na].album_count = 1;
+            arts[na].last_folder_h = fh;
+            na++;
+        } else if (arts[hit].last_folder_h != fh) {
+            arts[hit].album_count++;
+            arts[hit].last_folder_h = fh;
+            if (!arts[hit].label[0] && rm && rm->artist_label[0])
+                snprintf(arts[hit].label, sizeof(arts[hit].label), "%.47s", rm->artist_label);
+        }
+    }
+    if (na > 1) qsort(arts, na, sizeof(*arts), cmp_radio_opt_artist);
+
+    web_music_cfg_t mcfg;
+    web_music_cfg_load(&mcfg);
 
     abs_sb_t sb;
     abs_sb_init(&sb, 8192);
-    abs_sb_puts(&sb, "{\"ok\":true,\"moods\":[");
+    abs_sb_printf(&sb, "{\"ok\":true,\"enriched_albums\":%zu,\"total_albums\":%zu,\"enriching\":%s,"
+                       "\"has_lastfm_key\":%s,\"has_discogs_token\":%s,\"moods\":[",
+                  enriched_albums, total_albums, music_is_enriching() ? "true" : "false",
+                  mcfg.lastfm_api_key[0] ? "true" : "false",
+                  mcfg.discogs_token[0] ? "true" : "false");
     for (size_t i = 0; i < nm; i++) {
         if (i) abs_sb_puts(&sb, ",");
         abs_sb_puts(&sb, "{\"slug\":"); abs_sb_jstr(&sb, moods[i].slug);
@@ -1733,11 +1893,18 @@ static void handle_music_radio_options(int fd) {
                       (unsigned)genres[i].song_count, (unsigned)genres[i].album_count);
     }
     abs_sb_puts(&sb, "],\"artists\":[");
-    size_t max_a = na < 300 ? na : 300;
+    size_t max_a = na < 400 ? na : 400;
     for (size_t i = 0; i < max_a; i++) {
+        bool dup = (i > 0 && arts[i - 1].name_h == arts[i].name_h) ||
+                   (i + 1 < na && arts[i + 1].name_h == arts[i].name_h);
+        char disp[180];
+        if (dup && arts[i].label[0])
+            snprintf(disp, sizeof(disp), "%.120s (%.47s)", arts[i].name, arts[i].label);
+        else
+            snprintf(disp, sizeof(disp), "%.127s", arts[i].name);
         if (i) abs_sb_puts(&sb, ",");
         abs_sb_puts(&sb, "{\"id\":"); abs_sb_jstr(&sb, arts[i].id);
-        abs_sb_puts(&sb, ",\"name\":"); abs_sb_jstr(&sb, arts[i].name);
+        abs_sb_puts(&sb, ",\"name\":"); abs_sb_jstr(&sb, disp);
         abs_sb_printf(&sb, ",\"albums\":%u}", (unsigned)arts[i].album_count);
     }
     abs_sb_puts(&sb, "]}");

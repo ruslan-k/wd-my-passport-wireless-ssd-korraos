@@ -976,6 +976,25 @@
 
       <div id="music-pane-radio" class="subpanel">
         <div class="card" style="margin-bottom:12px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+            <div>
+              <div class="card-h" style="margin:0" data-i18n="music_enrich_hdr">Album-First Radio Metadata</div>
+              <div id="music-enrich-meta" class="muted" style="font-size:12px" data-i18n="music_enrich_hint">Enriches styles, moods &amp; similar artists per album (Deezer · MusicBrainz · ListenBrainz · Last.fm · Discogs) without modifying audio files.</div>
+            </div>
+            <div class="actions" style="margin:0;gap:6px;flex-wrap:wrap">
+              <span id="music-enrich-pill" class="pill mono">0 / 0</span>
+              <button id="btn-radio-enrich" type="button" class="btn sm primary" data-i18n="btn_radio_enrich">Enrich Metadata</button>
+              <button id="btn-radio-enrich-force" type="button" class="btn sm ghost" data-i18n="btn_radio_enrich_force">Re-enrich All</button>
+              <button id="btn-radio-enrich-stop" type="button" class="btn sm danger hidden" data-i18n="btn_cancel">Cancel</button>
+            </div>
+          </div>
+          <div id="music-enrich-prog" class="hidden" style="margin-top:6px">
+            <div class="bar"><div id="music-enrich-bar" class="fill accent" style="width:0%"></div></div>
+            <div id="music-enrich-cur" class="muted mono" style="font-size:11.5px;margin-top:4px"></div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:12px">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
             <div class="card-h" style="margin:0" data-i18n="music_radio_mood_hdr">Mood Radio</div>
             <div class="actions" style="margin:0;gap:6px">
@@ -1108,6 +1127,7 @@
           </div>
           <div id="mc-fmt-example" class="mono muted" style="background:var(--panel-2);padding:8px 10px;border-radius:8px"></div>
           <label class="field"><span data-i18n="music_discogs_lbl">Discogs Personal Access Token (optional, 0600, excluded from backups)</span><input id="mc-discogs" type="password" autocomplete="off" placeholder="Optional Discogs token"></label>
+          <label class="field"><span data-i18n="music_lastfm_lbl">Last.fm API Key (optional, 0600, excluded from backups — album/track styles &amp; moods for Radio)</span><input id="mc-lastfm" type="password" autocomplete="off" placeholder="Optional Last.fm API key"></label>
           <div class="actions">
             <button type="submit" class="btn primary sm" data-i18n="btn_slsk_save">Save &amp; Apply</button>
             <span id="music-cfg-msg" class="muted"></span>

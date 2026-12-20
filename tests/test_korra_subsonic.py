@@ -6,12 +6,14 @@ and Plex-style Offline Radio Engine (Artist Radio, Style/Era Radio, Mood Radio).
 
 import base64
 import http.client
+import http.server
 import json
 import os
 import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.parse
 
@@ -465,13 +467,389 @@ def main():
             r_rev = sub_get(port, "ping", ap)
             assert r_rev["status"] == "failed" and r_rev["error"]["code"] == 40
             print("  [PASS] T4: Virtual Mood playlists, .m3u8 CRUD, Starred sync, Scrobble & token revocation")
-            print("ALL OPENSUBSONIC & RADIO TESTS PASSED (4/4)!")
         finally:
             proc.terminate()
             try:
                 proc.wait(timeout=5)
             except Exception:
                 proc.kill()
+
+    test_homonym_enricher()
+    print("ALL OPENSUBSONIC & RADIO TESTS PASSED (5/5)!")
+
+
+def test_homonym_enricher():
+    """T5: Album-First Enricher + Homonym Separation (Celeste Metal vs Pop, Whitehorse Sludge vs Folk)."""
+    mock_port = free_port()
+    req_log = []
+
+    class MockMetaHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send_json(self, obj, code=200):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            u = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(u.query)
+            req_log.append(u.path)
+
+            # ---- Deezer Album Search / Details / Related / Track BPM ----
+            if u.path == "/deezer/search/album":
+                q = (qs.get("q", [""])[0]).lower()
+                if "celeste" in q and "assassine" in q:
+                    return self._send_json({"data": [
+                        {"id": 267847462, "title": "Assassine(s)", "nb_tracks": 2,
+                         "artist": {"id": 9470236, "name": "Celeste"}},
+                    ]})
+                if "celeste" in q and "not your muse" in q:
+                    return self._send_json({"data": [
+                        {"id": 203344, "title": "Not Your Muse (Deluxe)", "nb_tracks": 2,
+                         "artist": {"id": 361250, "name": "Celeste"}},
+                    ]})
+                if "whitehorse" in q and "raised into darkness" in q:
+                    return self._send_json({"data": [
+                        {"id": 888010, "title": "Raised into Darkness", "nb_tracks": 2,
+                         "artist": {"id": 888001, "name": "Whitehorse"}},
+                    ]})
+                if "whitehorse" in q and "leave no bridge" in q:
+                    return self._send_json({"data": [
+                        {"id": 155850, "title": "Leave No Bridge Unburned", "nb_tracks": 2,
+                         "artist": {"id": 155853, "name": "Whitehorse"}},
+                    ]})
+                if "amenra" in q:
+                    return self._send_json({"data": [
+                        {"id": 777010, "title": "Mass VI", "nb_tracks": 2,
+                         "artist": {"id": 777001, "name": "Amenra"}},
+                    ]})
+                if "lianne la havas" in q:
+                    return self._send_json({"data": [
+                        {"id": 666010, "title": "Blood", "nb_tracks": 2,
+                         "artist": {"id": 666001, "name": "Lianne La Havas"}},
+                    ]})
+                return self._send_json({"data": []})
+
+            if u.path.startswith("/deezer/album/"):
+                aid = u.path.rsplit("/", 1)[-1]
+                albums = {
+                    "267847462": ("2022-01-28", ["Metal"], [{"id": 1001, "title": "Des torrents de coups"}]),
+                    "203344":    ("2021-01-29", ["Soul", "Pop"], [{"id": 1002, "title": "Stop This Flame"}]),
+                    "888010":    ("2014-05-01", ["Metal"], [{"id": 1003, "title": "Fire to Light the Way"}]),
+                    "155850":    ("2015-02-17", ["Folk", "Country"], [{"id": 1004, "title": "Baby What's Wrong"}]),
+                    "777010":    ("2017-10-20", ["Metal"], [{"id": 1005, "title": "Children of the Eye"}]),
+                    "666010":    ("2015-07-31", ["Soul"], [{"id": 1006, "title": "Unstoppable"}]),
+                }
+                if aid in albums:
+                    rd, gs, trs = albums[aid]
+                    return self._send_json({
+                        "release_date": rd,
+                        "genres": {"data": [{"name": g} for g in gs]},
+                        "tracks": {"data": trs},
+                    })
+                return self._send_json({}, 404)
+
+            if u.path.startswith("/deezer/track/"):
+                tid = u.path.rsplit("/", 1)[-1]
+                bpms = {"1001": 152, "1002": 96, "1003": 144, "1004": 108, "1005": 140, "1006": 94}
+                return self._send_json({"bpm": bpms.get(tid, 0)})
+
+            if u.path.startswith("/deezer/artist/") and u.path.endswith("/related"):
+                ar_id = u.path.split("/")[3]
+                rels = {
+                    # Deliberately include "Whitehorse" in Metal Celeste's related list
+                    # to verify Tag-Coherence Gate links ONLY Whitehorse (Sludge) and BLOCKS Whitehorse (Folk/Country)!
+                    "9470236": ["Amenra", "Whitehorse", "Regarde Les Hommes Tomber"],
+                    "361250":  ["Lianne La Havas", "Joy Crookes", "Arlo Parks"],
+                    "888001":  ["Celeste", "Amenra", "Neurosis"],
+                    "155853":  ["The Tallest Man on Earth", "Shakey Graves"],
+                    "777001":  ["Celeste", "Whitehorse", "Cult of Luna"],
+                    "666001":  ["Celeste", "Michael Kiwanuka"],
+                }
+                return self._send_json({"data": [{"name": x} for x in rels.get(ar_id, [])]})
+
+            # ---- MusicBrainz release-group & MBID artist ----
+            if u.path == "/mb/ws/2/release-group/":
+                q = (qs.get("query", [""])[0]).lower()
+                if "celeste" in q and "assassine" in q:
+                    return self._send_json({"release-groups": [{
+                        "id": "rg-cel-metal", "title": "Assassine(s)", "first-release-date": "2022",
+                        "artist-credit": [{"artist": {"id": "11111111-1111-1111-1111-111111111111", "name": "Celeste", "disambiguation": "French post-metal band"}}],
+                        "tags": [{"name": "black metal", "count": 5}, {"name": "sludge metal", "count": 4}, {"name": "dark", "count": 3}],
+                    }]})
+                if "celeste" in q and "not your muse" in q:
+                    return self._send_json({"release-groups": [{
+                        "id": "rg-cel-soul", "title": "Not Your Muse", "first-release-date": "2021",
+                        "artist-credit": [{"artist": {"id": "22222222-2222-2222-2222-222222222222", "name": "Celeste", "disambiguation": "British soul singer"}}],
+                        "tags": [{"name": "soul", "count": 6}, {"name": "pop", "count": 4}, {"name": "chill", "count": 2}],
+                    }]})
+                if "whitehorse" in q and "raised into darkness" in q:
+                    return self._send_json({"release-groups": [{
+                        "id": "rg-wh-sludge", "title": "Raised into Darkness", "first-release-date": "2014",
+                        "artist-credit": [{"artist": {"id": "33333333-3333-3333-3333-333333333333", "name": "Whitehorse", "disambiguation": "Australian sludge band"}}],
+                        "tags": [{"name": "sludge metal", "count": 5}, {"name": "doom metal", "count": 4}, {"name": "dark", "count": 3}],
+                    }]})
+                if "whitehorse" in q and "leave no bridge" in q:
+                    return self._send_json({"release-groups": [{
+                        "id": "rg-wh-folk", "title": "Leave No Bridge Unburned", "first-release-date": "2015",
+                        "artist-credit": [{"artist": {"id": "44444444-4444-4444-4444-444444444444", "name": "Whitehorse", "disambiguation": "Canadian folk duo"}}],
+                        "tags": [{"name": "indie folk", "count": 5}, {"name": "alt-country", "count": 4}],
+                    }]})
+                if "amenra" in q:
+                    return self._send_json({"release-groups": [{
+                        "id": "rg-am", "title": "Mass VI", "first-release-date": "2017",
+                        "artist-credit": [{"artist": {"id": "55555555-5555-5555-5555-555555555555", "name": "Amenra", "disambiguation": "Belgian post-metal"}}],
+                        "tags": [{"name": "post-metal", "count": 8}, {"name": "sludge metal", "count": 6}, {"name": "dark", "count": 4}],
+                    }]})
+                if "lianne la havas" in q:
+                    return self._send_json({"release-groups": [{
+                        "id": "rg-lh", "title": "Blood", "first-release-date": "2015",
+                        "artist-credit": [{"artist": {"id": "66666666-6666-6666-6666-666666666666", "name": "Lianne La Havas", "disambiguation": "British singer"}}],
+                        "tags": [{"name": "neo-soul", "count": 7}, {"name": "soul", "count": 6}, {"name": "chill", "count": 3}],
+                    }]})
+                return self._send_json({"release-groups": []})
+
+            if u.path.startswith("/mb/ws/2/artist/"):
+                mbid = u.path.rsplit("/", 1)[-1]
+                mt = {
+                    "11111111-1111-1111-1111-111111111111": ([{"name": "post-metal", "count": 5}], [{"name": "blackened hardcore", "count": 4}]),
+                    "22222222-2222-2222-2222-222222222222": ([{"name": "neo-soul", "count": 5}], [{"name": "r&b", "count": 4}]),
+                    "33333333-3333-3333-3333-333333333333": ([{"name": "sludge metal", "count": 4}], [{"name": "noise", "count": 3}]),
+                    "44444444-4444-4444-4444-444444444444": ([{"name": "country", "count": 4}], [{"name": "americana", "count": 3}]),
+                    "55555555-5555-5555-5555-555555555555": ([{"name": "sludge metal", "count": 6}], [{"name": "doom metal", "count": 5}]),
+                    "66666666-6666-6666-6666-666666666666": ([{"name": "soul", "count": 6}], [{"name": "r&b", "count": 5}]),
+                }
+                g, t = mt.get(mbid, ([], []))
+                return self._send_json({"genres": g, "tags": t})
+
+            # ---- ListenBrainz Similar Artists keyed strictly by artist_mbid ----
+            if u.path == "/lb/similar-artists/json":
+                mbid = qs.get("artist_mbids", [""])[0]
+                lbs = {
+                    "11111111-1111-1111-1111-111111111111": [{"name": "Amenra", "score": 900}, {"name": "Whitehorse", "score": 700}],
+                    "22222222-2222-2222-2222-222222222222": [{"name": "Lianne La Havas", "score": 950}],
+                }
+                return self._send_json(lbs.get(mbid, []))
+
+            # ---- Last.fm album.getTopTags / track.getSimilar (with deliberate noise tags!) ----
+            if u.path == "/lfm/2.0/":
+                m = qs.get("method", [""])[0]
+                ar = qs.get("artist", [""])[0].lower()
+                al = qs.get("album", [""])[0].lower()
+                tr = qs.get("track", [""])[0].lower()
+                if m == "album.getTopTags":
+                    if ar == "celeste" and "assassine" in al:
+                        return self._send_json({"toptags": {"tag": [
+                            {"name": "blackened hardcore", "count": 100},
+                            {"name": "aggressive", "count": 80},
+                            {"name": "seen live", "count": 95},          # MUST BE FILTERED
+                            {"name": "favorites", "count": 90},          # MUST BE FILTERED
+                            {"name": "2022", "count": 85},               # MUST BE FILTERED
+                            {"name": "under 2000 listeners", "count": 50},  # MUST BE FILTERED
+                            {"name": "low-noise-tag", "count": 5},       # count < 15 -> MUST BE FILTERED
+                        ]}})
+                    if ar == "celeste" and "not your muse" in al:
+                        return self._send_json({"toptags": {"tag": [
+                            {"name": "neo-soul", "count": 100},
+                            {"name": "upbeat", "count": 65},
+                            {"name": "seen live", "count": 99},
+                        ]}})
+                    return self._send_json({"toptags": {"tag": []}})
+                if m == "track.getSimilar":
+                    if ar == "celeste" and "torrents" in tr:
+                        return self._send_json({"similartracks": {"track": [{"artist": {"name": "Amenra"}}]}})
+                    if ar == "celeste" and "flame" in tr:
+                        return self._send_json({"similartracks": {"track": [{"artist": {"name": "Lianne La Havas"}}]}})
+                    return self._send_json({"similartracks": {"track": []}})
+                return self._send_json({})
+
+            # ---- Discogs release styles ----
+            if u.path == "/discogs/database/search":
+                ar = qs.get("artist", [""])[0]
+                rt = qs.get("release_title", [""])[0]
+                if ar.lower() == "celeste" and "assassine" in rt.lower():
+                    return self._send_json({"results": [{"title": "Celeste - Assassine(s)", "year": "2022", "style": ["Sludge Metal", "Black Metal"], "genre": ["Rock"]}]})
+                if ar.lower() == "whitehorse" and "leave" in rt.lower():
+                    return self._send_json({"results": [{"title": "Whitehorse - Leave No Bridge Unburned", "year": "2015", "style": ["Alt-Country", "Indie Folk"], "genre": ["Folk, World, & Country"]}]})
+                return self._send_json({"results": []})
+
+            self.send_response(404)
+            self.end_headers()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", mock_port), MockMetaHandler)
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+
+    port = free_port()
+    try:
+        with tempfile.TemporaryDirectory(prefix="korra_homonym_test_") as td:
+            cfg_dir = os.path.join(td, "cfg")
+            data_dir = os.path.join(td, "data")
+            music_dir = os.path.join(data_dir, "Music")
+            slsk_dir = os.path.join(data_dir, "Downloads", "Soulseek")
+            os.makedirs(cfg_dir)
+            os.makedirs(music_dir)
+            os.makedirs(slsk_dir)
+
+            # ALL 6 ALBUMS HAVE EMPTY GENRE / MOOD / BPM TAGS!
+            # Only Artist, Album, Year, Title are present — testing pure Album-First Enrichment!
+            p_cel_m = os.path.join(music_dir, "Celeste-FR", "2022 - Assassine(s)", "01 - Des torrents de coups.mp3")
+            make_mp3(p_cel_m, "Des torrents de coups", "Celeste", "Assassine(s)", "2022", 1, "", album_artist="Celeste", seed=0x51)
+            make_mp3(os.path.join(music_dir, "Celeste-FR", "2022 - Assassine(s)", "02 - De sorte.mp3"),
+                     "De sorte que plus jamais", "Celeste", "Assassine(s)", "2022", 2, "", album_artist="Celeste", seed=0x52)
+
+            p_cel_p = os.path.join(music_dir, "Celeste-UK", "2021 - Not Your Muse", "01 - Stop This Flame.mp3")
+            make_mp3(p_cel_p, "Stop This Flame", "Celeste", "Not Your Muse", "2021", 1, "", album_artist="Celeste", seed=0x53)
+            make_mp3(os.path.join(music_dir, "Celeste-UK", "2021 - Not Your Muse", "02 - Strange.mp3"),
+                     "Strange", "Celeste", "Not Your Muse", "2021", 2, "", album_artist="Celeste", seed=0x54)
+
+            make_mp3(os.path.join(music_dir, "Whitehorse-AU", "2014 - Raised into Darkness", "01 - Fire.mp3"),
+                     "Fire to Light the Way", "Whitehorse", "Raised into Darkness", "2014", 1, "", album_artist="Whitehorse", seed=0x55)
+            make_mp3(os.path.join(music_dir, "Whitehorse-AU", "2014 - Raised into Darkness", "02 - Salt.mp3"),
+                     "Salt in the Wound", "Whitehorse", "Raised into Darkness", "2014", 2, "", album_artist="Whitehorse", seed=0x56)
+
+            make_mp3(os.path.join(music_dir, "Whitehorse-CA", "2015 - Leave No Bridge Unburned", "01 - Baby.mp3"),
+                     "Baby What's Wrong", "Whitehorse", "Leave No Bridge Unburned", "2015", 1, "", album_artist="Whitehorse", seed=0x57)
+            make_mp3(os.path.join(music_dir, "Whitehorse-CA", "2015 - Leave No Bridge Unburned", "02 - Sweet.mp3"),
+                     "Sweet Disaster", "Whitehorse", "Leave No Bridge Unburned", "2015", 2, "", album_artist="Whitehorse", seed=0x58)
+
+            make_mp3(os.path.join(music_dir, "Amenra", "2017 - Mass VI", "01 - Children.mp3"),
+                     "Children of the Eye", "Amenra", "Mass VI", "2017", 1, "", album_artist="Amenra", seed=0x59)
+            make_mp3(os.path.join(music_dir, "Amenra", "2017 - Mass VI", "02 - Edelkroone.mp3"),
+                     "Edelkroone", "Amenra", "Mass VI", "2017", 2, "", album_artist="Amenra", seed=0x5A)
+
+            make_mp3(os.path.join(music_dir, "Lianne La Havas", "2015 - Blood", "01 - Unstoppable.mp3"),
+                     "Unstoppable", "Lianne La Havas", "Blood", "2015", 1, "", album_artist="Lianne La Havas", seed=0x5B)
+            make_mp3(os.path.join(music_dir, "Lianne La Havas", "2015 - Blood", "02 - Green.mp3"),
+                     "Green & Gold", "Lianne La Havas", "Blood", "2015", 2, "", album_artist="Lianne La Havas", seed=0x5C)
+
+            mtime_before = os.stat(p_cel_m).st_mtime_ns
+
+            proc = subprocess.Popen(
+                [WEBD, "--port", str(port), "--tls-port", "0", "--webroot", WEBUI,
+                 "--cfg-dir", cfg_dir, "--data-root", data_dir,
+                 "--music-api-base", f"http://127.0.0.1:{mock_port}"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            try:
+                for _ in range(50):
+                    try:
+                        if req(port, "GET", "/api/auth/status")[0] == 200:
+                            break
+                    except Exception:
+                        time.sleep(0.1)
+
+                st, hdrs, js = req_json(port, "POST", "/api/auth/login", {"password": "korra"})
+                assert st == 200 and js.get("ok")
+                auth_h = {"Cookie": hdrs["set-cookie"].split(";")[0]}
+
+                # Save optional Last.fm API key + Discogs token (0600, never leaked)
+                st, _, cfg_js = req_json(port, "POST", "/api/music/config",
+                                         {"lastfm_api_key": "lfm_secret_999", "discogs_token": "dc_secret_888"},
+                                         headers=auth_h)
+                assert st == 200 and cfg_js["has_lastfm_key"] is True and cfg_js["has_discogs_token"] is True
+                assert "lfm_secret_999" not in json.dumps(cfg_js)
+
+                # Scan 12 untagged tracks across 6 albums
+                req_json(port, "POST", "/api/music/rescan", headers=auth_h)
+                for _ in range(60):
+                    _, _, stjs = req_json(port, "GET", "/api/music/status", headers=auth_h)
+                    if not stjs.get("scanning") and stjs.get("total_tracks", 0) == 12:
+                        break
+                    time.sleep(0.1)
+                assert stjs["total_tracks"] == 12
+
+                # Run Album-First Radio Metadata Enricher!
+                st, _, ej = req_json(port, "POST", "/api/music/radio/enrich", {}, headers=auth_h)
+                assert st == 200 and ej["ok"]
+                for _ in range(80):
+                    _, _, est = req_json(port, "GET", "/api/music/radio/enrich/status", headers=auth_h)
+                    if not est.get("active") and not est.get("running") and est.get("done", 0) == 6:
+                        break
+                    time.sleep(0.1)
+                assert est["done"] == 6 and est["enriched"] == 6 and est["cached_albums"] == 6, f"enrich status: {est}"
+                # Audio files MUST NEVER be modified!
+                assert os.stat(p_cel_m).st_mtime_ns == mtime_before
+
+                # Incremental second run must skip all 6 cached albums (0 new API calls!)
+                calls_before = len(req_log)
+                req_json(port, "POST", "/api/music/radio/enrich", {}, headers=auth_h)
+                for _ in range(60):
+                    _, _, est2 = req_json(port, "GET", "/api/music/radio/enrich/status", headers=auth_h)
+                    if not est2.get("active") and not est2.get("running") and est2.get("skipped", 0) == 6:
+                        break
+                    time.sleep(0.05)
+                assert est2["skipped"] == 6 and len(req_log) == calls_before, f"incremental re-fetched! {est2}"
+
+                # Check homonym splitting in /api/music/radio/options & Last.fm noise filtering!
+                _, _, ropt = req_json(port, "GET", "/api/music/radio/options", headers=auth_h)
+                assert ropt["enriched_albums"] == 6 and ropt["total_albums"] == 6
+                cel_opts = [a for a in ropt["artists"] if a["name"].startswith("Celeste")]
+                wh_opts = [a for a in ropt["artists"] if a["name"].startswith("Whitehorse")]
+                assert len(cel_opts) == 2 and cel_opts[0]["id"] != cel_opts[1]["id"], f"Celeste not split: {cel_opts}"
+                assert len(wh_opts) == 2 and wh_opts[0]["id"] != wh_opts[1]["id"], f"Whitehorse not split: {wh_opts}"
+                genre_names_low = {g["name"].lower() for g in ropt["genres"]}
+                assert "seen live" not in genre_names_low and "favorites" not in genre_names_low
+                assert "2022" not in genre_names_low and "low-noise-tag" not in genre_names_low
+                assert "sludge metal" in genre_names_low and "neo-soul" in genre_names_low and "indie folk" in genre_names_low
+
+                # Create subsonic token & test song/album-anchored Artist Radio against homonyms!
+                _, _, stok = req_json(port, "POST", "/api/system/app-passwords",
+                                      {"label": "M6 Homonym", "scope": "subsonic"}, headers=auth_h)
+                ap = {"apiKey": stok["password"]}
+                all_songs = sub_get(port, "search3", {**ap, "query": "", "songCount": "50"})["searchResult3"]["song"]
+                by_title = {s["title"]: s for s in all_songs}
+                cel_metal_song = by_title["Des torrents de coups"]
+                cel_pop_song = by_title["Stop This Flame"]
+                assert cel_metal_song["bpm"] == 152 and cel_pop_song["bpm"] == 96
+
+                # 1. Artist Radio seeded from Celeste — Assassine(s) (song ID & album ID)
+                for seed_id in (cel_metal_song["id"], cel_metal_song["albumId"]):
+                    m_rad = sub_get(port, "getSimilarSongs2", {**ap, "id": seed_id, "count": "20"})["similarSongs2"]["song"]
+                    m_albums = {s["album"] for s in m_rad}
+                    assert "Assassine(s)" in m_albums and "Mass VI" in m_albums and "Raised into Darkness" in m_albums, (
+                        f"Expected metal cluster for {seed_id}, got {m_albums}"
+                    )
+                    assert "Not Your Muse" not in m_albums, f"Celeste (Pop) leaked into Celeste (Metal) radio! {m_albums}"
+                    assert "Leave No Bridge Unburned" not in m_albums, f"Whitehorse (Folk) bypassed Tag-Coherence Gate! {m_albums}"
+                    assert "Blood" not in m_albums, f"Lianne La Havas leaked into Metal radio! {m_albums}"
+
+                # 2. Artist Radio seeded from Celeste — Not Your Muse (Pop/Soul)
+                p_rad = sub_get(port, "getSimilarSongs2", {**ap, "id": cel_pop_song["id"], "count": "20"})["similarSongs2"]["song"]
+                p_albums = {s["album"] for s in p_rad}
+                assert "Not Your Muse" in p_albums and "Blood" in p_albums, f"Expected soul cluster, got {p_albums}"
+                assert "Assassine(s)" not in p_albums and "Mass VI" not in p_albums and "Raised into Darkness" not in p_albums, (
+                    f"Metal leaked into Celeste (Pop) radio! {p_albums}"
+                )
+
+                # 3. Style Radio separation on homonymous albums
+                sludge_rad = sub_get(port, "getRandomSongs", {**ap, "genre": "Sludge Metal", "size": "20"})["randomSongs"]["song"]
+                sludge_als = {s["album"] for s in sludge_rad}
+                assert sludge_als == {"Assassine(s)", "Raised into Darkness", "Mass VI"}, f"Sludge Radio leaked: {sludge_als}"
+
+                folk_rad = sub_get(port, "getRandomSongs", {**ap, "genre": "Indie Folk", "size": "20"})["randomSongs"]["song"]
+                folk_als = {s["album"] for s in folk_rad}
+                assert folk_als == {"Leave No Bridge Unburned"}, f"Indie Folk Radio leaked: {folk_als}"
+
+                soul_rad = sub_get(port, "getRandomSongs", {**ap, "genre": "Soul", "size": "20"})["randomSongs"]["song"]
+                soul_als = {s["album"] for s in soul_rad}
+                assert soul_als == {"Not Your Muse", "Blood"}, f"Soul Radio leaked: {soul_als}"
+
+                print("  [PASS] T5: Album-First Enricher, Homonym Split (Celeste & Whitehorse) & Tag-Coherence Gate")
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    proc.kill()
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 if __name__ == "__main__":

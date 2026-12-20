@@ -3235,3 +3235,5 @@ size_t korra_music_lookup(const char *source, const char *mode, const char *quer
     for (size_t i = 0; i < ret; i++) out[i] = pool[i].m;
     return ret;
 }
+
+#include "korra_music_enrich.inc"
