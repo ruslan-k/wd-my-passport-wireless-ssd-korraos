@@ -635,6 +635,73 @@ static void close_extra_fds(void) {
     for (int fd = 3; fd < (int)maxfd; fd++) close(fd);
 }
 
+static int run_exec_capture_timeout(char *const argv[], char *out, size_t osz, int timeout_ms) {
+    int pfd[2];
+    if (pipe(pfd) < 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
+    if (pid == 0) {
+        (void)setsid();
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) { dup2(devnull, STDERR_FILENO); close(devnull); }
+        close(pfd[1]);
+        close_extra_fds();
+        execv(argv[0], argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    int fl = fcntl(pfd[0], F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+    int64_t deadline = mono_now_ms() + (int64_t)timeout_ms;
+    size_t total = 0;
+    bool timed_out = false;
+    while (total + 1 < osz) {
+        int64_t rem = deadline - mono_now_ms();
+        if (rem <= 0) { timed_out = true; break; }
+        struct pollfd p = { .fd = pfd[0], .events = POLLIN };
+        int pr = poll(&p, 1, (int)(rem > 500 ? 500 : rem));
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue;
+        ssize_t n = read(pfd[0], out + total, osz - 1 - total);
+        if (n > 0) {
+            total += (size_t)n;
+        } else if (n == 0) {
+            break;
+        } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            break;
+        }
+    }
+    out[total] = '\0';
+    close(pfd[0]);
+    if (timed_out) {
+        (void)kill(-pid, SIGTERM);
+        for (int i = 0; i < 5; i++) {
+            int st = 0;
+            pid_t r = waitpid(pid, &st, WNOHANG);
+            if (r == pid || (r < 0 && errno == ECHILD)) return -2;
+            usleep(20000);
+        }
+        (void)kill(-pid, SIGKILL);
+        (void)waitpid(pid, NULL, WNOHANG);
+        return -2;
+    }
+    int status = 0;
+    for (int i = 0; i < 20; i++) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        if (r < 0 && errno == ECHILD) return 0;
+        usleep(10000);
+    }
+    (void)kill(-pid, SIGKILL);
+    (void)waitpid(pid, NULL, WNOHANG);
+    return -2;
+}
+
 /* Safe execve helper capturing stdout (never invokes /bin/sh) */
 static int run_exec_capture(char *const argv[], char *out, size_t osz) {
     int pfd[2];
@@ -1074,6 +1141,15 @@ static void handle_change_password(int fd, const char *hdrs, const char *body) {
 static void handle_exec_json(int fd, char *const argv[], const char *fallback) {
     char out[16384];
     if (access(argv[0], X_OK) == 0 && run_exec_capture(argv, out, sizeof(out)) == 0 && out[0] == '{') {
+        send_json(fd, 200, "OK", out);
+        return;
+    }
+    send_json(fd, 200, "OK", fallback);
+}
+
+static void handle_exec_json_timeout(int fd, char *const argv[], const char *fallback, int timeout_ms) {
+    char out[16384];
+    if (access(argv[0], X_OK) == 0 && run_exec_capture_timeout(argv, out, sizeof(out), timeout_ms) == 0 && out[0] == '{') {
         send_json(fd, 200, "OK", out);
         return;
     }
@@ -13352,9 +13428,10 @@ static void handle_sd_status(int fd) {
         return;
     }
     char *argv[] = { "/usr/sbin/korra-import", "sd-status", NULL };
-    handle_exec_json(fd, argv,
+    handle_exec_json_timeout(fd, argv,
         "{\"ok\":true,\"present\":false,\"mounted\":false,\"importing\":false,"
-        "\"device\":\"\",\"label\":\"\",\"mount\":\"/mnt/sd\",\"size_bytes\":0,\"used_bytes\":0,\"avail_bytes\":0}");
+        "\"device\":\"\",\"label\":\"\",\"mount\":\"/mnt/sd\",\"size_bytes\":0,\"used_bytes\":0,\"avail_bytes\":0}",
+        5000);
 }
 
 static void handle_sd_mount(int fd) {
@@ -13364,8 +13441,9 @@ static void handle_sd_mount(int fd) {
         return;
     }
     char *argv[] = { "/usr/sbin/korra-import", "sd-mount", NULL };
-    handle_exec_json(fd, argv,
-        "{\"ok\":false,\"error\":\"sd_mount_unavailable\",\"present\":false,\"mounted\":false,\"importing\":false}");
+    handle_exec_json_timeout(fd, argv,
+        "{\"ok\":false,\"error\":\"sd_timeout\",\"present\":true,\"mounted\":false,\"importing\":false}",
+        15000);
 }
 
 static void handle_sd_unmount(int fd) {
@@ -13376,8 +13454,9 @@ static void handle_sd_unmount(int fd) {
         return;
     }
     char *argv[] = { "/usr/sbin/korra-import", "sd-unmount", NULL };
-    handle_exec_json(fd, argv,
-        "{\"ok\":false,\"error\":\"sd_unmount_unavailable\",\"present\":false,\"mounted\":false,\"importing\":false}");
+    handle_exec_json_timeout(fd, argv,
+        "{\"ok\":false,\"error\":\"sd_timeout\",\"present\":true,\"mounted\":false,\"importing\":false}",
+        10000);
 }
 
 /* ---- Smart Disk Usage Analyzer API ---- */

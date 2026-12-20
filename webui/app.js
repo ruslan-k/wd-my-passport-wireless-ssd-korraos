@@ -1282,7 +1282,13 @@
         };
       }
       if (!r || !r.ok || !sdState.mounted) {
-        alert(tr('Could not mount SD card: ', 'Не удалось подключить SD-карту: ') + ((r && r.error) || 'mount_failed'));
+        const err = (r && r.error) || 'mount_failed';
+        const msg = err === 'sd_io_error'
+          ? tr('SD card read error (incompatible or unreadable card on RTD1195 SD controller).', 'Ошибка чтения SD-карты (карта несовместима или не читается контроллером SD).')
+          : err === 'sd_timeout'
+            ? tr('SD card timed out while mounting. Try re-inserting or another card.', 'Таймаут при монтировании SD-карты. Попробуйте перевставить карту или проверить другую.')
+            : tr('Could not mount SD card: ', 'Не удалось подключить SD-карту: ') + err;
+        alert(msg);
         return false;
       }
       return true;

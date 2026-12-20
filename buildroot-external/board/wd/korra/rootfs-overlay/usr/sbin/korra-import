@@ -48,9 +48,9 @@ clear_sd_photos_cache() {
 
 sd_label() {
     dev="$1"
-    importing="${2:-false}"
+    allow_blkid="${2:-false}"
     lbl=""
-    if [ "$importing" != "true" ]; then
+    if [ "$allow_blkid" = "true" ]; then
         lbl="$(blkid "$dev" 2>/dev/null | sed -n 's/.*LABEL="\([^"]*\)".*/\1/p' | tr -cd 'A-Za-z0-9._-' || true)"
     fi
     if [ -z "$lbl" ]; then
@@ -73,7 +73,10 @@ sd_status_json() {
     importing="false"
     sd_is_importing && importing="true"
     label=""
-    [ -n "$dev" ] && label="$(sd_label "$dev" "$importing")"
+    # Avoid SD I/O (blkid) when unmounted or actively importing — sysfs name is instant & safe
+    allow_blkid="false"
+    [ "$mounted" = "true" ] && [ "$importing" != "true" ] && allow_blkid="true"
+    [ -n "$dev" ] && label="$(sd_label "$dev" "$allow_blkid")"
     size_bytes="0"; used_bytes="0"; avail_bytes="0"
     if [ "$mounted" = "true" ]; then
         df_line="$(df -k "$SD_MNT" 2>/dev/null | awk 'NF>=5 {t=$(NF-4); u=$(NF-3); a=$(NF-2)} END {if (t ~ /^[0-9]+$/) printf "%.0f %.0f %.0f", t*1024, u*1024, a*1024}')"
@@ -105,9 +108,13 @@ do_sd_mount() {
         return 0
     fi
     mkdir -p "$SD_MNT"
-    if ! mount_ro_source "$dev" "$SD_MNT"; then
+    mrc=0
+    mount_ro_source "$dev" "$SD_MNT" || mrc=$?
+    if [ "$mrc" -ne 0 ]; then
         lbl="$(sd_label "$dev" "false")"
-        printf '{"ok":false,"error":"mount_failed","present":true,"mounted":false,"importing":false,"device":"%s","label":"%s","mount":"%s","size_bytes":0,"used_bytes":0,"avail_bytes":0}\n' "$dev" "$lbl" "$SD_MNT"
+        err="mount_failed"
+        [ "$mrc" -eq 2 ] && err="sd_io_error"
+        printf '{"ok":false,"error":"%s","present":true,"mounted":false,"importing":false,"device":"%s","label":"%s","mount":"%s","size_bytes":0,"used_bytes":0,"avail_bytes":0}\n' "$err" "$dev" "$lbl" "$SD_MNT"
         return 0
     fi
     clear_sd_photos_cache
@@ -118,7 +125,7 @@ do_sd_unmount() {
     if sd_is_importing; then
         dev="$(find_sd_dev || true)"
         lbl=""
-        [ -n "$dev" ] && lbl="$(sd_label "$dev" "true")"
+        [ -n "$dev" ] && lbl="$(sd_label "$dev" "false")"
         printf '{"ok":false,"error":"import_running","present":true,"mounted":true,"importing":true,"device":"%s","label":"%s","mount":"%s","size_bytes":0,"used_bytes":0,"avail_bytes":0}\n' "$dev" "$lbl" "$SD_MNT"
         return 0
     fi
@@ -164,13 +171,34 @@ mount_ro_source() {
     dev="$1"
     mnt="$2"
     tune_sd_queue "$dev"
-    if mount -o ro "$dev" "$mnt" 2>/dev/null; then
-        return 0
+    # Verify basic block readability first so we never hand an I/O-erroring SD card to ufsd.ko
+    if ! dd if="$dev" of=/dev/null bs=512 count=1 2>/dev/null; then
+        return 2
     fi
-    # Linux 3.10.24-rtk-nas uses vendor ufsd.ko for exFAT / NTFS / HFS+ (loaded lazily on demand)
-    if ensure_ufsd; then
-        mount -t ufsd -o ro,nls=utf8 "$dev" "$mnt" 2>/dev/null && return 0
-    fi
+    fstype="$(blkid "$dev" 2>/dev/null | sed -n 's/.*TYPE="\([^"]*\)".*/\1/p' | head -n 1 || true)"
+    case "$fstype" in
+        vfat|msdos)
+            mount -t vfat -o ro,iocharset=utf8 "$dev" "$mnt" 2>/dev/null && return 0
+            mount -t vfat -o ro "$dev" "$mnt" 2>/dev/null && return 0
+            ;;
+        exfat|ntfs|hfsplus|hfs)
+            if ensure_ufsd; then
+                mount -t ufsd -o ro,nls=utf8 "$dev" "$mnt" 2>/dev/null && return 0
+            fi
+            ;;
+        ext4|ext3|ext2)
+            mount -t "$fstype" -o ro,noload "$dev" "$mnt" 2>/dev/null && return 0
+            mount -t "$fstype" -o ro "$dev" "$mnt" 2>/dev/null && return 0
+            ;;
+        *)
+            mount -t vfat -o ro,iocharset=utf8 "$dev" "$mnt" 2>/dev/null && return 0
+            mount -t ext4 -o ro,noload "$dev" "$mnt" 2>/dev/null && return 0
+            # Linux 3.10.24-rtk-nas uses vendor ufsd.ko for exFAT / NTFS / HFS+ (loaded lazily on demand)
+            if ensure_ufsd; then
+                mount -t ufsd -o ro,nls=utf8 "$dev" "$mnt" 2>/dev/null && return 0
+            fi
+            ;;
+    esac
     return 1
 }
 
