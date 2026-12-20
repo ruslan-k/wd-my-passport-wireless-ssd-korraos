@@ -168,4 +168,16 @@ const char *korra_music_id3v1_genre(int idx);
 /* Return MIME type for audio format */
 const char *korra_music_mime(const char *fmt);
 
+/* ListenBrainz API v1 native GnuTLS/HTTP client
+   (uses https://api.listenbrainz.org, or <api_base_override>/lb-api in tests). */
+bool korra_lb_validate_token(const char *api_base_override, const char *token,
+                             char *user_out, size_t usz, char *err_out, size_t esz);
+
+/* POST JSON payload to /1/submit-listens.
+   Returns HTTP status code (200 on success, 400/401/429/5xx on server response),
+   or -1 on network/DNS/TLS error. */
+int korra_lb_submit_json(const char *api_base_override, const char *token,
+                         const char *json_body, size_t body_len,
+                         char *err_out, size_t esz);
+
 #endif

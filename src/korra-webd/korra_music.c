@@ -2156,10 +2156,15 @@ static void url_encode_s(const char *in, char *out, size_t osz) {
     if (osz) out[w] = '\0';
 }
 
-static uint8_t *http_get_raw(const char *url, const char *extra_hdr, size_t max_bytes,
-                             size_t *out_len, char *ctype_out, size_t csz, char *err, size_t esz) {
-    *out_len = 0;
+static uint8_t *http_req_raw(const char *method, const char *url, const char *extra_hdr,
+                             const uint8_t *req_body, size_t req_body_len,
+                             size_t max_bytes, size_t *out_len, int *http_code_out,
+                             char *ctype_out, size_t csz, char *err, size_t esz) {
+    if (out_len) *out_len = 0;
+    if (http_code_out) *http_code_out = 0;
     if (ctype_out && csz) ctype_out[0] = '\0';
+    bool is_get = (!method || strcmp(method, "GET") == 0);
+    const char *meth = is_get ? "GET" : method;
     char cur[1024];
     snprintf(cur, sizeof(cur), "%s", url);
 
@@ -2257,21 +2262,25 @@ static uint8_t *http_get_raw(const char *url, const char *extra_hdr, size_t max_
         if ((is_https && port == 443) || (!is_https && port == 80)) snprintf(host_hdr, sizeof(host_hdr), "%s", host);
         else snprintf(host_hdr, sizeof(host_hdr), "%s:%u", host, port);
 
-        char req[1600];
+        char cl_hdr[64] = "";
+        if (!is_get || req_body_len > 0)
+            snprintf(cl_hdr, sizeof(cl_hdr), "Content-Length: %zu\r\n", req_body_len);
+
+        char req[2048];
         int rlen = snprintf(req, sizeof(req),
-            "GET %s HTTP/1.1\r\n"
+            "%s %s HTTP/1.1\r\n"
             "Host: %s\r\n"
             "User-Agent: KorraOS-Music/1.0 (https://github.com/ruslan-k/wd-my-passport-wireless-ssd-korraos)\r\n"
             "Accept: application/json, */*\r\n"
             "Accept-Encoding: identity\r\n"
             "Connection: close\r\n"
-            "%s\r\n", path, host_hdr, extra_hdr ? extra_hdr : "");
-        bool wok = true;
+            "%s%s\r\n", meth, path, host_hdr, cl_hdr, extra_hdr ? extra_hdr : "");
+        bool wok = (rlen > 0 && (size_t)rlen < sizeof(req));
         size_t sent = 0;
 #ifdef KORRA_TLS
         time_t t0 = time(NULL);
 #endif
-        while (sent < (size_t)rlen) {
+        while (wok && sent < (size_t)rlen) {
             ssize_t w;
 #ifdef KORRA_TLS
             if (is_https) {
@@ -2282,6 +2291,25 @@ static uint8_t *http_get_raw(const char *url, const char *extra_hdr, size_t max_
                 w = write(fd, req + sent, (size_t)rlen - sent);
             if (w <= 0) { wok = false; break; }
             sent += (size_t)w;
+        }
+        {
+            volatile unsigned char *vp = (volatile unsigned char *)req;
+            for (size_t zi = 0; zi < sizeof(req); zi++) vp[zi] = 0;
+        }
+        if (wok && req_body && req_body_len > 0) {
+            size_t bsent = 0;
+            while (bsent < req_body_len) {
+                ssize_t w;
+#ifdef KORRA_TLS
+                if (is_https) {
+                    w = gnutls_record_send(tls, req_body + bsent, req_body_len - bsent);
+                    if ((w == GNUTLS_E_INTERRUPTED || w == GNUTLS_E_AGAIN) && time(NULL) - t0 < 15) continue;
+                } else
+#endif
+                    w = write(fd, req_body + bsent, req_body_len - bsent);
+                if (w <= 0) { wok = false; break; }
+                bsent += (size_t)w;
+            }
         }
 
         size_t cap = 16384, got = 0, hard = max_bytes + 16384;
@@ -2323,8 +2351,9 @@ static uint8_t *http_get_raw(const char *url, const char *extra_hdr, size_t max_
         *sep = '\0';
         const char *rh = (const char *)raw;
         int code = 0; (void)sscanf(rh, "HTTP/%*d.%*d %d", &code);
+        if (http_code_out) *http_code_out = code;
 
-        if ((code == 301 || code == 302 || code == 303 || code == 307 || code == 308)) {
+        if (is_get && (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)) {
             const char *lp = strcasestr(rh, "\r\nLocation:");
             if (lp) {
                 lp += 11; while (*lp == ' ' || *lp == '\t') lp++;
@@ -2385,17 +2414,22 @@ static uint8_t *http_get_raw(const char *url, const char *extra_hdr, size_t max_
                 if (pos + 2 <= blen && bp[pos] == '\r' && bp[pos+1] == '\n') pos += 2;
             }
             out[w] = '\0';
-            *out_len = w;
+            if (out_len) *out_len = w;
         } else {
             memcpy(out, bp, blen);
             out[blen] = '\0';
-            *out_len = blen;
+            if (out_len) *out_len = blen;
         }
         free(raw);
         return out;
     }
     snprintf(err, esz, "too_many_redirects");
     return NULL;
+}
+
+static uint8_t *http_get_raw(const char *url, const char *extra_hdr, size_t max_bytes,
+                             size_t *out_len, char *ctype_out, size_t csz, char *err, size_t esz) {
+    return http_req_raw("GET", url, extra_hdr, NULL, 0, max_bytes, out_len, NULL, ctype_out, csz, err, esz);
 }
 
 uint8_t *korra_music_fetch_url(const char *url, size_t max_bytes, size_t *out_len, char *mime_out, size_t msz) {
@@ -3270,6 +3304,105 @@ size_t korra_music_lookup(const char *source, const char *mode, const char *quer
     size_t ret = pcnt < max_out ? pcnt : max_out;
     for (size_t i = 0; i < ret; i++) out[i] = pool[i].m;
     return ret;
+}
+
+/* ---- ListenBrainz API v1 Native Scrobbling Client ---- */
+
+static void lb_zero_mem(void *p, size_t n) {
+    volatile unsigned char *v = (volatile unsigned char *)p;
+    while (n--) *v++ = 0;
+}
+
+static bool lb_json_bool_true(const char *js, const char *key) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(js, pat);
+    if (!p) return false;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != ':') return false;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    return strncmp(p, "true", 4) == 0;
+}
+
+bool korra_lb_validate_token(const char *api_base_override, const char *token,
+                             char *user_out, size_t usz, char *err_out, size_t esz) {
+    if (user_out && usz) user_out[0] = '\0';
+    if (err_out && esz) err_out[0] = '\0';
+    if (!token || !token[0]) {
+        if (err_out && esz) snprintf(err_out, esz, "empty_token");
+        return false;
+    }
+    char url[640], hdr[320];
+    if (api_base_override && api_base_override[0])
+        snprintf(url, sizeof(url), "%.500s/lb-api/1/validate-token", api_base_override);
+    else
+        snprintf(url, sizeof(url), "https://api.listenbrainz.org/1/validate-token");
+    snprintf(hdr, sizeof(hdr), "Authorization: Token %.191s\r\n", token);
+
+    size_t rlen = 0;
+    int code = 0;
+    char lerr[96] = "";
+    uint8_t *raw = http_req_raw("GET", url, hdr, NULL, 0, 16384, &rlen, &code, NULL, 0, lerr, sizeof(lerr));
+    lb_zero_mem(hdr, sizeof(hdr));
+    if (!raw) {
+        if (code == 401 || code == 403) {
+            if (err_out && esz) snprintf(err_out, esz, "invalid_token");
+        } else if (err_out && esz) {
+            snprintf(err_out, esz, "%s", lerr[0] ? lerr : "network_error");
+        }
+        return false;
+    }
+    const char *js = (const char *)raw;
+    const char *end = js + rlen;
+    bool valid = lb_json_bool_true(js, "valid");
+    char uname[96] = "";
+    if (valid) (void)j_str_in(js, end, "user_name", uname, sizeof(uname));
+    free(raw);
+    if (!valid || !uname[0]) {
+        if (err_out && esz) snprintf(err_out, esz, "invalid_token");
+        return false;
+    }
+    if (user_out && usz) snprintf(user_out, usz, "%s", uname);
+    return true;
+}
+
+int korra_lb_submit_json(const char *api_base_override, const char *token,
+                         const char *json_body, size_t body_len,
+                         char *err_out, size_t esz) {
+    if (err_out && esz) err_out[0] = '\0';
+    if (!token || !token[0] || !json_body || body_len == 0) {
+        if (err_out && esz) snprintf(err_out, esz, "invalid_args");
+        return -1;
+    }
+    char url[640], hdr[384];
+    if (api_base_override && api_base_override[0])
+        snprintf(url, sizeof(url), "%.500s/lb-api/1/submit-listens", api_base_override);
+    else
+        snprintf(url, sizeof(url), "https://api.listenbrainz.org/1/submit-listens");
+    snprintf(hdr, sizeof(hdr),
+             "Authorization: Token %.191s\r\n"
+             "Content-Type: application/json\r\n", token);
+
+    size_t rlen = 0;
+    int code = 0;
+    char lerr[96] = "";
+    uint8_t *raw = http_req_raw("POST", url, hdr, (const uint8_t *)json_body, body_len,
+                                16384, &rlen, &code, NULL, 0, lerr, sizeof(lerr));
+    lb_zero_mem(hdr, sizeof(hdr));
+    free(raw);
+    if (code > 0) {
+        if (code < 200 || code >= 300) {
+            if (err_out && esz) {
+                if (code == 401 || code == 403) snprintf(err_out, esz, "invalid_token");
+                else snprintf(err_out, esz, "http_%d", code);
+            }
+        }
+        return code;
+    }
+    if (err_out && esz) snprintf(err_out, esz, "%s", lerr[0] ? lerr : "network_error");
+    return -1;
 }
 
 #include "korra_music_enrich.inc"

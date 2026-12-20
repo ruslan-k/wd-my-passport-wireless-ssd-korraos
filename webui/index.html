@@ -1139,6 +1139,26 @@
           <p class="muted" data-i18n="music_sub_hint">Streams and pins your primary Music folder (excluding Downloads/Soulseek) via OpenSubsonic 1.16.1 (/rest/*) with scoped App Passwords (System → Security → App Passwords → OpenSubsonic).</p>
           <div id="music-sub-url" class="mono muted" style="background:var(--panel-2);padding:8px 10px;border-radius:8px"></div>
         </div>
+        <form id="music-lb-form" class="card" style="margin-top:12px">
+          <div class="card-h" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <span data-i18n="music_lb_title">ListenBrainz Scrobbling (Last.fm Bridge)</span>
+            <span id="mlb-status-pill" class="pill">Not configured</span>
+          </div>
+          <p class="muted" data-i18n="music_lb_hint">Scrobbles tracks from your primary Music folder only (never Downloads/Soulseek) with an offline queue. Link Last.fm inside your ListenBrainz settings to mirror listens to Last.fm automatically.</p>
+          <label class="field">
+            <span data-i18n="music_lb_token_lbl">ListenBrainz User Token (0600, excluded from backups — listenbrainz.org/settings/)</span>
+            <input id="mlb-token" type="password" autocomplete="off" placeholder="Paste ListenBrainz user token">
+          </label>
+          <label class="row"><input id="mlb-enabled" type="checkbox"> <span data-i18n="music_lb_enable_lbl">Enable ListenBrainz scrobbling (Music folder only)</span></label>
+          <label class="row"><input id="mlb-subsonic-fwd" type="checkbox"> <span data-i18n="music_lb_subfwd_lbl">Also forward OpenSubsonic scrobbles (leave off if your DAP scrobbles directly)</span></label>
+          <div class="actions" style="margin-top:8px">
+            <button type="submit" class="btn primary sm" data-i18n="btn_lb_save">Save &amp; Test</button>
+            <button id="btn-mlb-flush" type="button" class="btn sm" data-i18n="btn_lb_flush">Flush Queue</button>
+            <button id="btn-mlb-clear" type="button" class="btn sm danger" data-i18n="btn_lb_clear">Clear Token</button>
+            <span id="mlb-stats" class="muted"></span>
+          </div>
+          <div id="mlb-msg" class="muted" style="margin-top:4px"></div>
+        </form>
       </div>
     </section>
 

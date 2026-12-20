@@ -560,7 +560,8 @@ def main():
                 proc.kill()
 
     test_homonym_enricher()
-    print("ALL OPENSUBSONIC & RADIO TESTS PASSED (5/5)!")
+    test_listenbrainz_scrobbling()
+    print("ALL OPENSUBSONIC, RADIO & LISTENBRAINZ TESTS PASSED (6/6)!")
 
 
 def test_homonym_enricher():
@@ -1040,6 +1041,257 @@ def test_homonym_enricher():
                 assert not os.path.exists(want_file)
 
                 print("  [PASS] T5: Album-First Enricher, Homonym Split, Tag-Coherence Gate & Auto-Resume")
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    proc.kill()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_listenbrainz_scrobbling():
+    """T6: ListenBrainz scrobbling (Music root ONLY, Downloads/Soulseek excluded, offline queue & batch flush)."""
+    mock_port = free_port()
+    state = {"fail_503": False, "submits": [], "lock": threading.Lock()}
+    valid_tok = "lb-test-secret-token-12345"
+
+    class MockLBHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send_json(self, obj, code=200):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            u = urllib.parse.urlparse(self.path)
+            if u.path == "/lb-api/1/validate-token":
+                auth = self.headers.get("Authorization", "")
+                if auth == f"Token {valid_tok}":
+                    return self._send_json({"code": 200, "message": "Token valid.", "valid": True, "user_name": "ruslan_lb"})
+                return self._send_json({"code": 200, "message": "Token invalid.", "valid": False})
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            u = urllib.parse.urlparse(self.path)
+            cl = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(cl) if cl > 0 else b""
+            if u.path == "/lb-api/1/submit-listens":
+                auth = self.headers.get("Authorization", "")
+                if auth != f"Token {valid_tok}":
+                    return self._send_json({"code": 401, "error": "unauthorized"}, 401)
+                with state["lock"]:
+                    if state["fail_503"]:
+                        return self._send_json({"code": 503, "error": "busy"}, 503)
+                    js = json.loads(raw.decode("utf-8"))
+                    state["submits"].append(js)
+                return self._send_json({"status": "ok"})
+            self.send_response(404)
+            self.end_headers()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", mock_port), MockLBHandler)
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+
+    port = free_port()
+    try:
+        with tempfile.TemporaryDirectory(prefix="korra_lb_test_") as td:
+            cfg_dir = os.path.join(td, "cfg")
+            data_dir = os.path.join(td, "data")
+            music_dir = os.path.join(data_dir, "Music")
+            slsk_dir = os.path.join(data_dir, "Downloads", "Soulseek")
+            os.makedirs(cfg_dir)
+            os.makedirs(music_dir)
+            os.makedirs(slsk_dir)
+
+            make_flac(
+                os.path.join(music_dir, "Neurosis", "1996 - Through Silver in Blood", "01 - Aeon.flac"),
+                "Aeon", "Neurosis", "Through Silver in Blood", "1996", 1, "Sludge Metal",
+                album_artist="Neurosis",
+            )
+            make_flac(
+                os.path.join(music_dir, "Napalm Death", "1987 - Scum", "01 - You Suffer.flac"),
+                "You Suffer", "Napalm Death", "Scum", "1987", 1, "Grindcore",
+                album_artist="Napalm Death",
+            )
+            make_flac(
+                os.path.join(music_dir, "Bathory", "2001 - Destroyer", "01 - Destroyer of Worlds.flac"),
+                "Destroyer of Worlds", "Bathory", "Destroyer", "2001", 1, "Black Metal",
+                album_artist="Bathory",
+            )
+            make_flac(
+                os.path.join(slsk_dir, "Unsorted Band", "2024 - Inbox", "01 - Do Not Scrobble.flac"),
+                "Do Not Scrobble", "Unsorted Band", "Inbox", "2024", 1, "Noise",
+                album_artist="Unsorted Band",
+            )
+
+            proc = subprocess.Popen(
+                [WEBD, "--port", str(port), "--tls-port", "0", "--webroot", WEBUI,
+                 "--cfg-dir", cfg_dir, "--data-root", data_dir,
+                 "--music-api-base", f"http://127.0.0.1:{mock_port}"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            try:
+                for _ in range(50):
+                    try:
+                        if req(port, "GET", "/api/auth/status")[0] == 200:
+                            break
+                    except Exception:
+                        time.sleep(0.1)
+
+                st, hdrs, js = req_json(port, "POST", "/api/auth/login", {"password": "korra"})
+                assert st == 200 and js.get("ok")
+                auth_h = {"Cookie": hdrs["set-cookie"].split(";")[0]}
+
+                req_json(port, "POST", "/api/music/rescan", headers=auth_h)
+                for _ in range(60):
+                    _, _, stjs = req_json(port, "GET", "/api/music/status", headers=auth_h)
+                    if not stjs.get("scanning") and stjs.get("total_tracks", 0) == 4:
+                        break
+                    time.sleep(0.1)
+                assert stjs["total_tracks"] == 4
+
+                _, _, m_tr = req_json(port, "GET", "/api/music/tracks?root=0&limit=20", headers=auth_h)
+                _, _, s_tr = req_json(port, "GET", "/api/music/tracks?root=1&limit=20", headers=auth_h)
+                by_title = {t["title"]: t for t in m_tr["tracks"]}
+                t_aeon = by_title["Aeon"]
+                t_suffer = by_title["You Suffer"]
+                t_bath = by_title["Destroyer of Worlds"]
+                t_slsk = s_tr["tracks"][0]
+                assert t_slsk["root"] == 1 and t_slsk["title"] == "Do Not Scrobble"
+
+                # 1. Initial status
+                st, _, lst = req_json(port, "GET", "/api/music/scrobble/status", headers=auth_h)
+                assert st == 200 and lst["ok"] and not lst["has_token"] and not lst["enabled"] and lst["queued"] == 0
+
+                # 2. Invalid token rejected and not saved
+                st, _, bad = req_json(port, "POST", "/api/music/scrobble/config",
+                                      {"token": "wrong-token-99999"}, headers=auth_h)
+                assert st == 400 and not bad["ok"] and bad["error"] == "invalid_token"
+
+                # 3. Valid token verified & saved, NEVER leaked in JSON
+                st, _, cfg_r = req_json(port, "POST", "/api/music/scrobble/config",
+                                        {"token": valid_tok}, headers=auth_h)
+                assert st == 200 and cfg_r["ok"] and cfg_r["has_token"] and cfg_r["enabled"]
+                assert cfg_r["user"] == "ruslan_lb" and cfg_r["subsonic_fwd"] is False
+                assert valid_tok not in json.dumps(cfg_r)
+
+                # 4. playing_now for Music track
+                st, _, pn = req_json(port, "POST", "/api/music/scrobble",
+                                     {"id": t_aeon["id"], "submission": False}, headers=auth_h)
+                assert st == 200 and pn["ok"] and pn["mode"] == "playing_now" and not pn["ignored"]
+                for _ in range(40):
+                    with state["lock"]:
+                        if len(state["submits"]) >= 1:
+                            break
+                    time.sleep(0.05)
+                with state["lock"]:
+                    assert len(state["submits"]) == 1
+                    p0 = state["submits"][0]
+                    assert p0["listen_type"] == "playing_now"
+                    assert "listened_at" not in p0["payload"][0]
+                    tm0 = p0["payload"][0]["track_metadata"]
+                    assert tm0["artist_name"] == "Neurosis" and tm0["track_name"] == "Aeon"
+                    assert tm0["release_name"] == "Through Silver in Blood"
+                    assert tm0["additional_info"]["duration_ms"] == 180000
+
+                # 5. single scrobble for Music track
+                ts1 = int(time.time()) - 120
+                st, _, sc1 = req_json(port, "POST", "/api/music/scrobble",
+                                      {"id": t_aeon["id"], "submission": True, "ts": ts1}, headers=auth_h)
+                assert st == 200 and sc1["ok"] and sc1["mode"] == "scrobble" and not sc1["ignored"]
+                for _ in range(40):
+                    _, _, lst = req_json(port, "GET", "/api/music/scrobble/status", headers=auth_h)
+                    if lst["sent"] == 1 and lst["queued"] == 0 and not lst["flushing"]:
+                        break
+                    time.sleep(0.05)
+                assert lst["sent"] == 1 and lst["queued"] == 0 and lst["error"] == "", f"unexpected status: {lst}"
+                with state["lock"]:
+                    p1 = state["submits"][-1]
+                    assert p1["listen_type"] == "single" and p1["payload"][0]["listened_at"] == ts1
+
+                # 6. STRICT exclusion of Downloads/Soulseek (playing_now AND submission!)
+                cnt_before = len(state["submits"])
+                for subm in (False, True):
+                    st, _, ig = req_json(port, "POST", "/api/music/scrobble",
+                                         {"id": t_slsk["id"], "submission": subm, "ts": int(time.time())}, headers=auth_h)
+                    assert st == 200 and ig["ok"] and ig["ignored"] is True and ig["reason"] == "excluded_root"
+                time.sleep(0.2)
+                with state["lock"]:
+                    assert len(state["submits"]) == cnt_before, "Soulseek track leaked to ListenBrainz!"
+
+                # 7. Offline outage (503) -> persistent queue -> recovery batch "import" flush!
+                with state["lock"]:
+                    state["fail_503"] = True
+                ts2 = int(time.time()) - 60
+                ts3 = int(time.time()) - 30
+                req_json(port, "POST", "/api/music/scrobble", {"id": t_suffer["id"], "submission": True, "ts": ts2}, headers=auth_h)
+                for _ in range(40):
+                    _, _, lst = req_json(port, "GET", "/api/music/scrobble/status", headers=auth_h)
+                    if not lst["flushing"] and lst["error"] == "http_503":
+                        break
+                    time.sleep(0.05)
+                assert lst["queued"] == 1 and lst["error"] == "http_503", f"expected queued 503: {lst}"
+
+                req_json(port, "POST", "/api/music/scrobble", {"id": t_bath["id"], "submission": True, "ts": ts3}, headers=auth_h)
+                _, _, lst = req_json(port, "GET", "/api/music/scrobble/status", headers=auth_h)
+                assert lst["queued"] == 2, f"expected 2 queued offline listens: {lst}"
+
+                # Recover ListenBrainz & flush -> single batch "import" with both listens!
+                with state["lock"]:
+                    state["fail_503"] = False
+                req_json(port, "POST", "/api/music/scrobble/flush", {}, headers=auth_h)
+                for _ in range(40):
+                    _, _, lst = req_json(port, "GET", "/api/music/scrobble/status", headers=auth_h)
+                    if lst["sent"] == 3 and lst["queued"] == 0 and not lst["flushing"]:
+                        break
+                    time.sleep(0.05)
+                assert lst["sent"] == 3 and lst["queued"] == 0 and lst["error"] == "", f"flush failed: {lst}"
+                with state["lock"]:
+                    p_imp = state["submits"][-1]
+                    assert p_imp["listen_type"] == "import" and len(p_imp["payload"]) == 2
+                    names = [x["track_metadata"]["track_name"] for x in p_imp["payload"]]
+                    assert names == ["You Suffer", "Destroyer of Worlds"]
+
+                # 8. OpenSubsonic scrobble forwarding (default OFF -> ON; Soulseek STILL excluded)
+                _, _, stok = req_json(port, "POST", "/api/system/app-passwords",
+                                      {"label": "M6 LB", "scope": "subsonic"}, headers=auth_h)
+                ap = {"apiKey": stok["password"]}
+                cnt_before = len(state["submits"])
+                sub_get(port, "scrobble", {**ap, "id": t_aeon["id"], "submission": "true", "time": str((int(time.time()) - 10) * 1000)})
+                time.sleep(0.2)
+                with state["lock"]:
+                    assert len(state["submits"]) == cnt_before, "Subsonic scrobble forwarded while subsonic_fwd=false!"
+
+                st, _, cfg_fwd = req_json(port, "POST", "/api/music/scrobble/config",
+                                          {"subsonic_fwd": True}, headers=auth_h)
+                assert st == 200 and cfg_fwd["subsonic_fwd"] is True
+                sub_get(port, "scrobble", {**ap, "id": t_slsk["id"], "submission": "true"})
+                sub_get(port, "scrobble", {**ap, "id": t_aeon["id"], "submission": "true", "time": str((int(time.time()) - 5) * 1000)})
+                for _ in range(40):
+                    _, _, lst = req_json(port, "GET", "/api/music/scrobble/status", headers=auth_h)
+                    if lst["sent"] == 4 and lst["queued"] == 0 and not lst["flushing"]:
+                        break
+                    time.sleep(0.05)
+                assert lst["sent"] == 4 and lst["queued"] == 0
+                with state["lock"]:
+                    assert all(x["track_metadata"]["artist_name"] != "Unsorted Band"
+                               for s in state["submits"] for x in s["payload"])
+
+                # 9. Clear token
+                st, _, clr = req_json(port, "POST", "/api/music/scrobble/config",
+                                      {"clear_token": True}, headers=auth_h)
+                assert st == 200 and not clr["has_token"] and not clr["enabled"] and clr["user"] == ""
+
+                print("  [PASS] T6: ListenBrainz scrobbling (Music-only, Soulseek exclusion, offline batch queue, Subsonic fwd)")
             finally:
                 proc.terminate()
                 try:

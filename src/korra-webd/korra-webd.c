@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/klog.h>
 #include <sys/sendfile.h>
@@ -7183,6 +7184,10 @@ typedef struct {
     char dir_fmt[192];
     char file_fmt[128];
     char discogs_token[192];
+    char lb_token[192];
+    char lb_user[96];
+    bool lb_enabled;
+    bool lb_subsonic_fwd;
 } web_music_cfg_t;
 
 static pid_t g_music_scan_pid = -1;
@@ -7375,6 +7380,10 @@ static void web_music_cfg_load(web_music_cfg_t *c) {
         else if (strcmp(k, "MUSIC_DIR_FMT") == 0)                 snprintf(c->dir_fmt, sizeof(c->dir_fmt), "%.191s", v);
         else if (strcmp(k, "MUSIC_FILE_FMT") == 0 && v[0])        snprintf(c->file_fmt, sizeof(c->file_fmt), "%.127s", v);
         else if (strcmp(k, "MUSIC_DISCOGS_TOKEN") == 0)           snprintf(c->discogs_token, sizeof(c->discogs_token), "%.191s", v);
+        else if (strcmp(k, "MUSIC_LB_TOKEN") == 0)                snprintf(c->lb_token, sizeof(c->lb_token), "%.191s", v);
+        else if (strcmp(k, "MUSIC_LB_USER") == 0)                 snprintf(c->lb_user, sizeof(c->lb_user), "%.95s", v);
+        else if (strcmp(k, "MUSIC_LB_ENABLED") == 0)              c->lb_enabled = (strcmp(v, "1") == 0 || strcasecmp(v, "true") == 0);
+        else if (strcmp(k, "MUSIC_LB_SUBSONIC_FWD") == 0)         c->lb_subsonic_fwd = (strcmp(v, "1") == 0 || strcasecmp(v, "true") == 0);
     }
     fclose(f);
 }
@@ -7497,14 +7506,26 @@ static bool web_music_cfg_save(const web_music_cfg_t *c) {
     int cfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (cfd < 0) return false;
 
-    char buf[1920];
+    char buf[3072];
     int blen = snprintf(buf, sizeof(buf),
-        "MUSIC_DIR=%s\nMUSIC_SLSK_DIR=%s\nMUSIC_DIR_FMT=%s\nMUSIC_FILE_FMT=%s\n%s%s%s",
+        "MUSIC_DIR=%s\nMUSIC_SLSK_DIR=%s\nMUSIC_DIR_FMT=%s\nMUSIC_FILE_FMT=%s\n"
+        "%s%s%s"
+        "MUSIC_LB_ENABLED=%d\nMUSIC_LB_SUBSONIC_FWD=%d\n"
+        "%s%s%s"
+        "%s%s%s",
         c->music_dir, c->slsk_dir, c->dir_fmt, c->file_fmt,
         c->discogs_token[0] ? "MUSIC_DISCOGS_TOKEN=" : "",
         c->discogs_token[0] ? c->discogs_token : "",
-        c->discogs_token[0] ? "\n" : "");
-    bool wok = (blen > 0 && write_all(cfd, buf, (size_t)blen) == blen);
+        c->discogs_token[0] ? "\n" : "",
+        c->lb_enabled ? 1 : 0,
+        c->lb_subsonic_fwd ? 1 : 0,
+        c->lb_user[0] ? "MUSIC_LB_USER=" : "",
+        c->lb_user[0] ? c->lb_user : "",
+        c->lb_user[0] ? "\n" : "",
+        c->lb_token[0] ? "MUSIC_LB_TOKEN=" : "",
+        c->lb_token[0] ? c->lb_token : "",
+        c->lb_token[0] ? "\n" : "");
+    bool wok = (blen > 0 && (size_t)blen < sizeof(buf) && write_all(cfd, buf, (size_t)blen) == blen);
     secure_zero(buf, sizeof(buf));
     (void)fsync(cfd); close(cfd);
     if (!wok || rename(tmp, path) != 0) { unlink(tmp); return false; }
@@ -13686,6 +13707,14 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_music_radio_enrich_stop(cfd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/star") == 0) {
         handle_music_star(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/scrobble/status") == 0) {
+        handle_music_scrobble_status(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/scrobble/config") == 0) {
+        handle_music_scrobble_config(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/scrobble/flush") == 0) {
+        handle_music_scrobble_flush(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/scrobble") == 0) {
+        handle_music_scrobble_submit(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/cover") == 0) {
         handle_music_cover(cfd, qs);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/cover-proxy") == 0) {
@@ -14140,6 +14169,7 @@ int main(int argc, char **argv) {
         }
         music_watch_init();
         music_enrich_init_resume();
+        music_lb_init();
     }
     net_hist_init();
 
@@ -14149,6 +14179,7 @@ int main(int argc, char **argv) {
         (void)books_is_scanning();
         (void)music_is_scanning();
         music_enrich_maybe_resume();
+        music_lb_poll();
         knowledge_dl_reap();
         photos_scan_reap();
         (void)abs_indexing();
@@ -14222,6 +14253,11 @@ int main(int argc, char **argv) {
         }
         if (g_music_enrich_resume_at > 0) {
             time_t rem = g_music_enrich_resume_at - time(NULL);
+            int dms = (rem <= 0) ? 50 : (int)(rem * 1000);
+            if (poll_ms < 0 || dms < poll_ms) poll_ms = dms;
+        }
+        if (g_lb_retry_at > 0) {
+            time_t rem = g_lb_retry_at - time(NULL);
             int dms = (rem <= 0) ? 50 : (int)(rem * 1000);
             if (poll_ms < 0 || dms < poll_ms) poll_ms = dms;
         }
