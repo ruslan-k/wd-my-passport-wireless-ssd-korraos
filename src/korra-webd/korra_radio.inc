@@ -51,22 +51,22 @@ typedef struct {
 
 static const korra_mood_def_t k_korra_moods[] = {
     { "chill", "Chill",
-      "chill|ambient|downtempo|lo-fi|lofi|trip-hop|triphop|chillout|lounge|bossa|dream pop|dreampop|shoegaze|new age|dub|balearic|chillwave|easy listening|relax|calm|mellow|soothing|peaceful",
+      "chill|ambient|downtempo|lo-fi|lofi|trip-hop|triphop|chillout|lounge|bossa|dream pop|dreampop|shoegaze|new age|dub|balearic|chillwave|easy listening|relax|calm|mellow|soothing|peaceful|laid-back|tranquil|trippy",
       55, 105, 0, 0 },
     { "energetic", "Energetic",
-      "energetic|rock|punk|metal|drum and bass|drum & bass|dnb|techno|house|edm|electro|dance|hardcore|ska|funk|disco|power|up-tempo|breakbeat|big beat|trance|rave|fierce|driving|aggressive|brutal|intense",
+      "energetic|rock|punk|metal|drum and bass|drum & bass|dnb|techno|house|edm|electro|dance|hardcore|ska|funk|disco|power|up-tempo|breakbeat|big beat|trance|rave|fierce|driving|aggressive|brutal|intense|explosive|fiery|cathartic",
       122, 220, 0, 0 },
     { "focus", "Focus",
       "focus|study|instrumental|classical|piano|ambient|soundtrack|score|minimal|post-rock|post rock|neoclassical|idm|baroque|chamber|modern classical|drone|meditative|hypnotic|atmospheric",
       0, 0, 0, 0 },
     { "melancholic", "Melancholic",
-      "melanchol|sad|shoegaze|slowcore|emo|goth|darkwave|blues|post-punk|post punk|grunge|doom|folk|singer-songwriter|ballad|dream pop|chamber pop|wistful|somber|bittersweet|depressive|gloomy|bleak",
+      "melanchol|sad|shoegaze|slowcore|emo|goth|darkwave|blues|post-punk|post punk|grunge|doom|folk|singer-songwriter|ballad|dream pop|chamber pop|wistful|somber|bittersweet|depressive|gloomy|bleak|poignant|reflective|yearning",
       0, 0, 0, 0 },
     { "dark", "Dark",
-      "dark|industrial|ebm|witch house|black metal|sludge|doom|post-metal|blackened|goth|darkwave|noise|dark ambient|trip-hop|synthwave|coldwave|minimal wave|brooding|ominous|intense|sinister|haunting|eerie|bleak",
+      "dark|industrial|ebm|witch house|black metal|sludge|doom|post-metal|blackened|goth|darkwave|noise|dark ambient|trip-hop|synthwave|coldwave|minimal wave|brooding|ominous|intense|sinister|haunting|eerie|bleak|creepy|confrontational|grim|menacing",
       0, 0, 0, 0 },
     { "upbeat", "Upbeat",
-      "upbeat|happy|joy|summer|pop|funk|disco|soul|reggae|ska|indie pop|synthpop|nu-disco|motown|swing|tropical|afrobeat|groove|party|feel-good|bright|sunny|uplifting",
+      "upbeat|happy|joy|summer|pop|funk|disco|soul|reggae|ska|indie pop|synthpop|nu-disco|motown|swing|tropical|afrobeat|groove|party|feel-good|bright|sunny|uplifting|good natured|cheerful|playful|lively",
       105, 145, 0, 0 },
     { "late-night", "Late Night",
       "late night|nocturn|jazz|trip-hop|downtempo|deep house|r&b|rnb|neo-soul|lo-fi|lofi|ambient|synthwave|chillwave|acid jazz|smooth|velvet|midnight|vaporwave|dub techno|intimate|sensual|lush",
@@ -441,6 +441,7 @@ static size_t korra_radio_list_genres(const korra_track_t *tracks, size_t n,
     if (!slots) return 0;
 
     for (size_t i = 0; i < n; i++) {
+        if (tracks[i].root_idx != 0) continue;
         const radio_meta_rec_t *rm = korra_radio_meta_get(tracks[i].folder_id);
         char eff_s[340];
         korra_radio_eff_styles(&tracks[i], rm, eff_s, sizeof(eff_s));
@@ -509,6 +510,7 @@ static size_t korra_radio_list_moods(const korra_track_t *tracks, size_t n,
     size_t ncustom = 0;
 
     for (size_t i = 0; i < n; i++) {
+        if (tracks[i].root_idx != 0) continue;
         const radio_meta_rec_t *rm = korra_radio_meta_get(tracks[i].folder_id);
         for (size_t m = 0; m < KORRA_BUILTIN_MOODS; m++) {
             if (korra_radio_mood_score_def(&tracks[i], rm, &k_korra_moods[m]) >= 0.45)
@@ -716,6 +718,7 @@ static size_t korra_radio_artist(const korra_track_t *tracks, size_t n,
     } else if (strncmp(seed, "al-", 3) == 0 && strlen(seed) == 19) {
         const char *fid = seed + 3;
         for (size_t i = 0; i < n; i++) {
+            if (tracks[i].root_idx != 0) continue;
             if (strcmp(tracks[i].folder_id, fid) == 0) {
                 const radio_meta_rec_t *rm = korra_radio_meta_get(tracks[i].folder_id);
                 korra_radio_track_prof_key(&tracks[i], rm, NULL, seed_rk);
@@ -726,6 +729,7 @@ static size_t korra_radio_artist(const korra_track_t *tracks, size_t n,
         }
     } else if (strlen(seed) == 16) {
         for (size_t i = 0; i < n; i++) {
+            if (tracks[i].root_idx != 0) continue;
             if (strcmp(tracks[i].id, seed) == 0) {
                 const radio_meta_rec_t *rm = korra_radio_meta_get(tracks[i].folder_id);
                 korra_radio_track_prof_key(&tracks[i], rm, NULL, seed_rk);
@@ -763,6 +767,7 @@ static size_t korra_radio_artist(const korra_track_t *tracks, size_t n,
     size_t n_seed_folders = 0;
 
     for (size_t i = 0; i < n; i++) {
+        if (tracks[i].root_idx != 0) { track_aidx[i] = UINT32_MAX; continue; }
         const radio_meta_rec_t *rm = korra_radio_meta_get(tracks[i].folder_id);
         const char *aname = korra_radio_track_artist(&tracks[i]);
         char anorm[140], rid[20];
@@ -796,7 +801,7 @@ static size_t korra_radio_artist(const korra_track_t *tracks, size_t n,
             if (prof_n >= prof_cap) {
                 size_t ncap = prof_cap * 2;
                 radio_artist_prof_t *np = realloc(profs, ncap * sizeof(radio_artist_prof_t));
-                if (!np) { track_aidx[i] = 0; continue; }
+                if (!np) { track_aidx[i] = UINT32_MAX; continue; }
                 profs = np; prof_cap = ncap;
             }
             pidx = (int32_t)prof_n++;
@@ -908,6 +913,7 @@ static size_t korra_radio_artist(const korra_track_t *tracks, size_t n,
 
     /* Detect shared-folder collaborations ONLY (not substring artist match, which would link homonyms!) */
     for (size_t i = 0; i < n; i++) {
+        if (tracks[i].root_idx != 0) continue;
         uint32_t ai = track_aidx[i];
         if (ai == seed_idx || ai >= prof_n) continue;
         if (profs[ai].collab_with_seed) continue;
@@ -1051,6 +1057,7 @@ static size_t korra_radio_artist(const korra_track_t *tracks, size_t n,
             int64_t now_ts = (int64_t)time(NULL);
             double neighbor_mass = 0.0;
             for (size_t i = 0; i < n; i++) {
+                if (tracks[i].root_idx != 0) continue;
                 uint32_t ai = track_aidx[i];
                 if (ai == seed_idx || ai >= prof_n) continue;
                 double sim = profs[ai].sim;
@@ -1062,6 +1069,7 @@ static size_t korra_radio_artist(const korra_track_t *tracks, size_t n,
             if (seed_per_track < 0.05) seed_per_track = 0.05;
 
             for (size_t i = 0; i < n; i++) {
+                if (tracks[i].root_idx != 0) continue;
                 uint32_t ai = track_aidx[i];
                 if (ai >= prof_n) continue;
                 double w = 0.0;
@@ -1123,6 +1131,7 @@ static size_t korra_radio_mood(const korra_track_t *tracks, size_t n,
     int64_t now_ts = (int64_t)time(NULL);
 
     for (size_t i = 0; i < n; i++) {
+        if (tracks[i].root_idx != 0) continue;
         const radio_meta_rec_t *rm = korra_radio_meta_get(tracks[i].folder_id);
         double sc = md ? korra_radio_mood_score_def(&tracks[i], rm, md) : 0.0;
         if (!md) {
@@ -1170,6 +1179,7 @@ static size_t korra_radio_style(const korra_track_t *tracks, size_t n,
     bool has_genre = (genre_seed && genre_seed[0]);
 
     for (size_t i = 0; i < n; i++) {
+        if (tracks[i].root_idx != 0) continue;
         if (from_year > 0 || to_year > 0) {
             int yr = tracks[i].year[0] ? atoi(tracks[i].year) : 0;
             if (from_year > 0 && (yr == 0 || yr < from_year)) continue;

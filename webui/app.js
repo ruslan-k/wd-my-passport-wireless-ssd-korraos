@@ -158,15 +158,15 @@
       btn_move_to: 'Move to folder', fm_move_lbl: 'Target Folder',
       music_nothing: 'Select a track or shuffle your library', btn_music_edit_tags: 'Edit Tags', btn_music_artist_radio: 'Artist Radio',
       music_tab_folders: 'Albums & Folders', music_tab_tracks: 'All Tracks', music_tab_radio: 'Radio', music_tab_tags: 'Tag Editor & Rename',
-      music_radio_mood_hdr: 'Mood Radio', music_radio_mix: 'Library Mix', music_radio_hint: 'Offline Plex-style stations built from Genre/Style, Mood tags (TMOO/MOOD), Era, BPM & artist diversity.',
+      music_radio_mood_hdr: 'Mood Radio', music_radio_mix: 'Library Mix', music_radio_hint: 'Offline Plex-style stations built from your Music folder using Genre/Style, Mood tags (TMOO/MOOD), Era, BPM & artist diversity.',
       music_radio_artist_hdr: 'Artist Radio', music_radio_similar: 'Similar Artists', music_radio_style_hdr: 'Style / Genre & Era Radio',
       btn_radio_start: '▶ Start Radio', btn_radio_reroll: '↻ New Mix',
       music_sub_title: 'OpenSubsonic API (DAPs, GabagoolOS, Symfonium, Feishin)',
-      music_sub_hint: 'Stream and pin your music library offline via OpenSubsonic 1.16.1 (/rest/*) with scoped App Passwords (System → Security → App Passwords → OpenSubsonic).',
+      music_sub_hint: 'Streams and pins your primary Music folder (excluding Downloads/Soulseek) via OpenSubsonic 1.16.1 (/rest/*) with scoped App Passwords (System → Security → App Passwords → OpenSubsonic).',
       music_enrich_hdr: 'Album-First Radio Metadata (Homonym-Safe)',
-      music_enrich_hint: 'Fetches per-album styles, moods, BPM & similar artists (Deezer · MusicBrainz · ListenBrainz · Last.fm · Discogs) into local offline cache without modifying audio files.',
+      music_enrich_hint: 'Enriches Music-folder albums with styles, moods, BPM & similar artists using free keyless sources (Deezer · MusicBrainz · ListenBrainz · Bandcamp · TheAudioDB) plus optional Discogs — without modifying audio files.',
       btn_radio_enrich: 'Enrich Metadata', btn_radio_enrich_force: 'Re-enrich All',
-      music_lastfm_lbl: 'Last.fm API Key (optional, 0600, excluded from backups — album/track styles & moods for Radio)',
+      music_lastfm_lbl: 'Last.fm API Key (optional, requires Last.fm Pro — free sources work without a key)',
       btn_back: '← Back', btn_play_folder: '▶ Play Folder', btn_tag_album: '✎ Tag / Rename Album',
       music_col_dur: 'Time', music_col_album: 'Album / Folder', music_src_all: 'All (Music + Soulseek)',
       music_lookup_title: 'Online Metadata Lookup (Bandcamp · Deezer · iTunes · MusicBrainz · FreeDB · Discogs)',
@@ -182,7 +182,7 @@
       music_cfg_title: 'Music Library Folders & Rename Format',
       music_cfg_hint: 'Hidden files and folders (.*) are always excluded. Placeholders: {artist}, {album_artist}, {album}, {title}, {year}, {track}, {track:02d}, {disc}, {genre}.',
       music_dir_lbl: 'Primary Music Folder', music_slsk_lbl: 'Soulseek Downloads Folder',
-      music_discogs_lbl: 'Discogs Personal Access Token (optional, 0600, excluded from backups)',
+      music_discogs_lbl: 'Discogs Personal Access Token (free, optional, 0600, excluded from backups)',
       books_cfg_title: 'OPDS 1.2 Catalog & KOReader Sync', books_dir_lbl: 'Books Folder',
       books_opds_lbl: 'Enable OPDS-PSE (/opds) and Komga API',
       books_ks_lbl: 'Enable KOReader Progress Sync Server (/koreader)',
@@ -358,15 +358,15 @@
       btn_move_to: 'Переместить в папку', fm_move_lbl: 'Целевая папка',
       music_nothing: 'Выберите трек или включите шафл по библиотеке', btn_music_edit_tags: 'Теги', btn_music_artist_radio: 'Радио артиста',
       music_tab_folders: 'Папки и альбомы', music_tab_tracks: 'Все треки', music_tab_radio: 'Радио', music_tab_tags: 'Теги и переименование',
-      music_radio_mood_hdr: 'Радио по настроению (Mood Radio)', music_radio_mix: 'Микс библиотеки', music_radio_hint: 'Офлайн-станции в стиле Plex по жанрам, стилям, тегам настроения (TMOO/MOOD), эпохе, BPM и разнообразию артистов.',
+      music_radio_mood_hdr: 'Радио по настроению (Mood Radio)', music_radio_mix: 'Микс библиотеки', music_radio_hint: 'Офлайн-станции в стиле Plex по папке Music: жанры, стили, теги настроения (TMOO/MOOD), эпоха, BPM и разнообразие артистов.',
       music_radio_artist_hdr: 'Радио артиста (Artist Radio)', music_radio_similar: 'Похожие исполнители', music_radio_style_hdr: 'Радио по стилю / жанру и эпохе',
       btn_radio_start: '▶ Включить радио', btn_radio_reroll: '↻ Новый микс',
       music_sub_title: 'OpenSubsonic API (DAP, GabagoolOS, Symfonium, Feishin)',
-      music_sub_hint: 'Стриминг и офлайн-кэш библиотеки через OpenSubsonic 1.16.1 (/rest/*) с отдельным паролем приложения (Система → Безопасность → Пароли приложений → OpenSubsonic).',
+      music_sub_hint: 'Стриминг и офлайн-кэш основной папки Music (без Downloads/Soulseek) через OpenSubsonic 1.16.1 (/rest/*) с отдельным паролем приложения (Система → Безопасность → Пароли приложений → OpenSubsonic).',
       music_enrich_hdr: 'Обогащение метаданных радио по альбомам (защита от однофамильцев)',
-      music_enrich_hint: 'Собирает стили, настроения, BPM и похожих артистов строго по альбомам (Deezer · MusicBrainz · ListenBrainz · Last.fm · Discogs) в локальный офлайн-кэш без изменения аудиофайлов.',
+      music_enrich_hint: 'Собирает стили, настроения, BPM и похожих артистов для папки Music из бесплатных источников без ключа (Deezer · MusicBrainz · ListenBrainz · Bandcamp · TheAudioDB) и опционально Discogs — аудиофайлы не изменяются.',
       btn_radio_enrich: 'Обогатить метаданные', btn_radio_enrich_force: 'Обновить всё',
-      music_lastfm_lbl: 'Ключ Last.fm API (опционально, 0600, не попадает в бэкап — теги альбомов и треков для Радио)',
+      music_lastfm_lbl: 'Ключ Last.fm API (опционально, нужен Last.fm Pro — бесплатные источники работают без ключа)',
       btn_back: '← Назад', btn_play_folder: '▶ Играть папку', btn_tag_album: '✎ Теги / Переименовать альбом',
       music_col_dur: 'Время', music_col_album: 'Альбом / Папка', music_src_all: 'Все (Music + Soulseek)',
       music_lookup_title: 'Подбор тегов онлайн (Bandcamp · Deezer · iTunes · MusicBrainz · FreeDB · Discogs)',
@@ -382,7 +382,7 @@
       music_cfg_title: 'Папки музыкальной библиотеки и шаблон имён',
       music_cfg_hint: 'Скрытые файлы и папки (.*) всегда исключаются. Плейсхолдеры: {artist}, {album_artist}, {album}, {title}, {year}, {track}, {track:02d}, {disc}, {genre}.',
       music_dir_lbl: 'Основная папка музыки', music_slsk_lbl: 'Папка загрузок Soulseek',
-      music_discogs_lbl: 'Персональный токен Discogs (опционально, права 0600, не попадает в бэкап)',
+      music_discogs_lbl: 'Персональный токен Discogs (бесплатный, опционально, права 0600, не попадает в бэкап)',
       books_cfg_title: 'Каталог OPDS 1.2 и синхронизация KOReader', books_dir_lbl: 'Папка с книгами',
       books_opds_lbl: 'Включить OPDS-PSE (/opds) и Komga API',
       books_ks_lbl: 'Включить сервер синхронизации KOReader (/koreader)',
@@ -6424,7 +6424,8 @@
     $('btn-music-now-tag').onclick = () => openMusicTagEditor({ type: 'track', track: t });
     if ($('btn-music-now-radio')) {
       const seedAr = t.album_artist || t.artist || '';
-      $('btn-music-now-radio').classList.toggle('hidden', !t.id && !seedAr);
+      const isMusicRoot = (t.root === undefined || t.root === 0);
+      $('btn-music-now-radio').classList.toggle('hidden', !isMusicRoot || (!t.id && !seedAr));
       $('btn-music-now-radio').onclick = () => startMusicRadio('artist', t.id || seedAr, `${tr('Artist Radio', 'Радио артиста')}: ${seedAr || t.title}`, true);
     }
     updateShuffleButtons();
@@ -6769,7 +6770,8 @@
     $('btn-music-fld-tag').onclick = () => openMusicTagEditor({ type: 'folder', folder: f, sample: tracks[0] });
     if ($('btn-music-fld-radio')) {
       const ar = f.artist || (tracks[0] && (tracks[0].album_artist || tracks[0].artist)) || '';
-      $('btn-music-fld-radio').classList.toggle('hidden', !f.folder_id && !ar);
+      const isMusicRoot = (f.root === undefined || f.root === 0);
+      $('btn-music-fld-radio').classList.toggle('hidden', !isMusicRoot || (!f.folder_id && !ar));
       $('btn-music-fld-radio').onclick = () => startMusicRadio('artist', f.folder_id ? `al-${f.folder_id}` : ar, `${tr('Artist Radio', 'Радио артиста')}: ${ar || f.title}`, true);
     }
   }

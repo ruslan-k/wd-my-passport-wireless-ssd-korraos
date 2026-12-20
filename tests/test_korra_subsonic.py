@@ -229,18 +229,27 @@ def main():
             album_artist="Rammstein", seed=0x41,
         )
 
-        # Cluster C: Jazz / Custom Mood Tag ("Nocturnal") + Soulseek root
+        # Cluster C: Jazz / Custom Mood Tag ("Nocturnal") inside Music root
         make_flac(
-            os.path.join(slsk_dir, "Miles Davis", "1959 - Kind of Blue", "01 - So What.flac"),
+            os.path.join(music_dir, "Miles Davis", "1959 - Kind of Blue", "01 - So What.flac"),
             "So What", "Miles Davis", "Kind of Blue", "1959", 1,
             "Jazz; Acoustic", mood="Nocturnal; Chill", bpm=96,
             album_artist="Miles Davis",
         )
         make_flac(
-            os.path.join(slsk_dir, "Miles Davis", "1959 - Kind of Blue", "02 - Blue in Green.flac"),
+            os.path.join(music_dir, "Miles Davis", "1959 - Kind of Blue", "02 - Blue in Green.flac"),
             "Blue in Green", "Miles Davis", "Kind of Blue", "1959", 2,
             "Jazz; Acoustic", mood="Nocturnal; Melancholic", bpm=72,
             album_artist="Miles Davis",
+        )
+
+        # Downloads/Soulseek inbox track (MUST be indexed by Web UI Music tab,
+        # but strictly EXCLUDED from OpenSubsonic, Radio & Album-First Enricher!)
+        make_mp3(
+            os.path.join(slsk_dir, "Soulseek Inbox Artist", "2023 - Unsorted Inbox", "01 - Inbox Track.mp3"),
+            "Inbox Track", "Soulseek Inbox Artist", "Unsorted Inbox", "2023", 1,
+            "Vaporwave; Synthwave", mood="InboxMood", bpm=110,
+            album_artist="Soulseek Inbox Artist", cover_jpg=FAKE_JPG, seed=0x77,
         )
 
         proc = subprocess.Popen(
@@ -271,10 +280,16 @@ def main():
             assert st == 200 and js.get("ok"), f"rescan failed: {st} {js}"
             for _ in range(60):
                 st, _, stjs = req_json(port, "GET", "/api/music/status", headers=auth_h)
-                if not stjs.get("scanning") and stjs.get("total_tracks", 0) >= 12:
+                if not stjs.get("scanning") and stjs.get("total_tracks", 0) >= 13:
                     break
                 time.sleep(0.1)
-            assert stjs["total_tracks"] == 12, f"expected 12 tracks, got {stjs}"
+            assert stjs["total_tracks"] == 13, f"expected 13 tracks (12 Music + 1 Soulseek), got {stjs}"
+
+            # Confirm Web UI /api/music/tracks still sees the Soulseek inbox track (for tagging & moving)
+            st, _, slsk_tr = req_json(port, "GET", "/api/music/tracks?root=1&limit=20", headers=auth_h)
+            assert st == 200 and len(slsk_tr["tracks"]) == 1
+            slsk_track = slsk_tr["tracks"][0]
+            assert slsk_track["artist"] == "Soulseek Inbox Artist" and slsk_track["root"] == 1
 
             # ---- T1: OpenSubsonic Discovery, Scoped Auth, Code 41 Negotiation & Revocation ----
             ext = sub_get(port, "getOpenSubsonicExtensions")
@@ -372,7 +387,26 @@ def main():
             # Cover Art (embedded JPEG)
             st, ch, cdata = req(port, "GET", f"/rest/getCoverArt?id={reach_song['coverArt']}&apiKey={sub_pass}")
             assert st == 200 and cdata == FAKE_JPG and "image/jpeg" in ch.get("content-type", "")
-            print("  [PASS] T2: Artists/Albums/Songs/Search3, 200/206/416 Range Stream & Cover Art")
+
+            # Strict Music-only isolation: Downloads/Soulseek MUST NEVER appear in OpenSubsonic!
+            assert "Soulseek Inbox Artist" not in by_name
+            sr_slsk = sub_get(port, "search3", {**ap, "query": "Inbox"})["searchResult3"]
+            assert not sr_slsk["artist"] and not sr_slsk["album"] and not sr_slsk["song"], f"Soulseek leaked in search3: {sr_slsk}"
+            als_all = sub_get(port, "getAlbumList2", {**ap, "type": "alphabeticalByName", "size": "50"})["albumList2"]["album"]
+            assert all(a["name"] != "Unsorted Inbox" for a in als_all), f"Soulseek leaked in albumList2: {als_all}"
+            r_slsk_song = sub_get(port, "getSong", {**ap, "id": slsk_track["id"]})
+            assert r_slsk_song["status"] == "failed" and r_slsk_song["error"]["code"] == 70
+            r_slsk_al = sub_get(port, "getAlbum", {**ap, "id": f"al-{slsk_track['folder_id']}"})
+            assert r_slsk_al["status"] == "failed" and r_slsk_al["error"]["code"] == 70
+            r_slsk_st = sub_get(port, "stream", {**ap, "id": slsk_track["id"]})
+            assert r_slsk_st["status"] == "failed" and r_slsk_st["error"]["code"] == 70
+            for cov_id in (slsk_track["cover_id"], slsk_track["id"], f"al-{slsk_track['folder_id']}"):
+                st_c, _, _ = req(port, "GET", f"/rest/getCoverArt?id={cov_id}&apiKey={sub_pass}")
+                assert st_c == 404, f"Soulseek cover leaked for {cov_id}: HTTP {st_c}"
+            slsk_pl = sub_get(port, "createPlaylist", {**ap, "name": "SlskReject", "songId": slsk_track["id"]})["playlist"]
+            assert slsk_pl["songCount"] == 0
+            assert sub_get(port, "deletePlaylist", {**ap, "id": slsk_pl["id"]})["status"] == "ok"
+            print("  [PASS] T2: Artists/Albums/Songs/Search3, Range Stream, Cover Art & Soulseek exclusion")
 
             # ---- T3: Plex-Style Artist Radio, Style Radio & Mood Radio ----
             info = sub_get(port, "getArtistInfo2", {**ap, "id": boc_id, "count": "10"})["artistInfo2"]
@@ -394,6 +428,9 @@ def main():
             genres = sub_get(port, "getGenres", ap)["genres"]["genre"]
             g_map = {g["value"]: g["songCount"] for g in genres}
             assert g_map.get("Ambient", 0) == 7 and g_map.get("Industrial", 0) == 3 and g_map.get("Jazz", 0) == 2
+            assert "Vaporwave" not in g_map and "Synthwave" not in g_map, f"Soulseek genre leaked: {g_map}"
+            assert not sub_get(port, "getSongsByGenre", {**ap, "genre": "Vaporwave", "count": "10"})["songsByGenre"]["song"]
+            assert not sub_get(port, "getRandomSongs", {**ap, "genre": "Mood:inboxmood", "size": "10"})["randomSongs"]["song"]
 
             by_g = sub_get(port, "getSongsByGenre", {**ap, "genre": "Industrial", "count": "10"})["songsByGenre"]["song"]
             assert len(by_g) == 3 and all("Industrial" in s["genre"] for s in by_g)
@@ -414,15 +451,20 @@ def main():
             era_songs = sub_get(port, "getRandomSongs", {**ap, "fromYear": "1950", "toYear": "1970", "size": "10"})["randomSongs"]["song"]
             assert len(era_songs) == 2 and all(s["artist"] == "Miles Davis" for s in era_songs)
 
-            # Web UI /api/music/radio/options & /api/music/radio
+            # Web UI /api/music/radio/options & /api/music/radio (Music-only!)
             st, _, ropt = req_json(port, "GET", "/api/music/radio/options", headers=auth_h)
             assert st == 200 and ropt["ok"]
             mood_slugs = {m["slug"] for m in ropt["moods"]}
-            assert "chill" in mood_slugs and "nocturnal" in mood_slugs
+            assert "chill" in mood_slugs and "nocturnal" in mood_slugs and "inboxmood" not in mood_slugs
+            assert all(a["name"] != "Soulseek Inbox Artist" for a in ropt["artists"])
+            assert all(g["name"] != "Vaporwave" for g in ropt["genres"])
+            st, _, slsk_rad = req_json(port, "GET", f"/api/music/radio?mode=artist&seed={slsk_track['id']}&limit=10", headers=auth_h)
+            assert st == 200 and slsk_rad["ok"] and len(slsk_rad["tracks"]) == 0
             st, _, ar_rad = req_json(port, "GET", f"/api/music/radio?mode=artist&seed={boc_id}&limit=10", headers=auth_h)
             assert st == 200 and ar_rad["ok"] and len(ar_rad["tracks"]) >= 5 and len(ar_rad["similar_artists"]) >= 2
             assert ar_rad["similar_artists"][0]["name"] in ("Tycho", "Carbon Based Lifeforms")
-            print("  [PASS] T3: Plex-style Artist Radio, Style/Era Radio & Mood Radio (built-in + custom TMOO)")
+            assert all(t["root"] == 0 for t in ar_rad["tracks"])
+            print("  [PASS] T3: Plex-style Artist/Style/Mood Radio (built-in + custom TMOO + Music-only)")
 
             # ---- T4: Virtual Mood Playlists, User .m3u8 Playlists, Starred Sync & Scrobble ----
             pls = sub_get(port, "getPlaylists", ap)["playlists"]["playlist"]
@@ -601,11 +643,8 @@ def test_homonym_enricher():
                         "tags": [{"name": "indie folk", "count": 5}, {"name": "alt-country", "count": 4}],
                     }]})
                 if "amenra" in q:
-                    return self._send_json({"release-groups": [{
-                        "id": "rg-am", "title": "Mass VI", "first-release-date": "2017",
-                        "artist-credit": [{"artist": {"id": "55555555-5555-5555-5555-555555555555", "name": "Amenra", "disambiguation": "Belgian post-metal"}}],
-                        "tags": [{"name": "post-metal", "count": 8}, {"name": "sludge metal", "count": 6}, {"name": "dark", "count": 4}],
-                    }]})
+                    # Simulate MusicBrainz 503 outage on Amenra to verify TheAudioDB MBID + ListenBrainz keyless fallback!
+                    return self._send_json({"error": "busy"}, 503)
                 if "lianne la havas" in q:
                     return self._send_json({"release-groups": [{
                         "id": "rg-lh", "title": "Blood", "first-release-date": "2015",
@@ -627,14 +666,87 @@ def test_homonym_enricher():
                 g, t = mt.get(mbid, ([], []))
                 return self._send_json({"genres": g, "tags": t})
 
-            # ---- ListenBrainz Similar Artists keyed strictly by artist_mbid ----
+            # ---- ListenBrainz Similar Artists + Keyless Artist Metadata Tags Fallback ----
+            if u.path == "/lb-api/1/metadata/artist/":
+                mbid = qs.get("artist_mbids", [""])[0]
+                if mbid == "55555555-5555-5555-5555-555555555555":
+                    return self._send_json([{
+                        "artist_mbid": mbid, "name": "Amenra",
+                        "tag": {"artist": [
+                            {"tag": "post-metal", "count": 12},
+                            {"tag": "sludge metal", "count": 10},
+                            {"tag": "dark", "count": 5},
+                        ]},
+                    }])
+                return self._send_json([])
+
             if u.path == "/lb/similar-artists/json":
                 mbid = qs.get("artist_mbids", [""])[0]
                 lbs = {
                     "11111111-1111-1111-1111-111111111111": [{"name": "Amenra", "score": 900}, {"name": "Whitehorse", "score": 700}],
                     "22222222-2222-2222-2222-222222222222": [{"name": "Lianne La Havas", "score": 950}],
+                    "55555555-5555-5555-5555-555555555555": [{"name": "Celeste", "score": 880}, {"name": "Whitehorse", "score": 710}],
                 }
                 return self._send_json(lbs.get(mbid, []))
+
+            # ---- Bandcamp Free Keyless Album Search + tralbum_details (with isloc & noise tags!) ----
+            if u.path == "/bandcamp/api/fuzzysearch/2/app_autocomplete":
+                q = (qs.get("q", [""])[0]).lower()
+                if "celeste" in q and "assassine" in q:
+                    return self._send_json({"results": [
+                        {"type": "a", "band_name": "CELESTE", "name": "Assassine(s)", "band_id": 3245, "id": 2444},
+                    ]})
+                if "whitehorse" in q and "raised into darkness" in q:
+                    return self._send_json({"results": [
+                        {"type": "a", "band_name": "Whitehorse", "name": "Raised Into Darkness", "band_id": 1805, "id": 3391},
+                    ]})
+                if "whitehorse" in q and "leave no bridge" in q:
+                    return self._send_json({"results": [
+                        {"type": "a", "band_name": "Whitehorse", "name": "Leave No Bridge Unburned", "band_id": 1691, "id": 2591},
+                    ]})
+                return self._send_json({"results": []})
+
+            if u.path == "/bandcamp/api/mobile/24/tralbum_details":
+                aid = qs.get("tralbum_id", [""])[0]
+                bc_albums = {
+                    "2444": (1643328000, [{"title": "Des torrents de coups"}], [
+                        {"name": "Blackened Hardcore", "isloc": False},
+                        {"name": "Aggressive", "isloc": False},
+                        {"name": "Lyon", "isloc": True, "geoname": {"name": "Lyon"}},
+                        {"name": "cassette", "isloc": False},
+                    ]),
+                    "3391": (1400112000, [{"title": "Fire to Light the Way"}], [
+                        {"name": "Sludge Metal", "isloc": False},
+                        {"name": "Grindcore", "isloc": False},
+                        {"name": "Melbourne", "isloc": True, "geoname": {"name": "Melbourne"}},
+                    ]),
+                    "2591": (1424131200, [{"title": "Baby What's Wrong"}], [
+                        {"name": "Indie Folk", "isloc": False},
+                        {"name": "Toronto", "isloc": True, "geoname": {"name": "Toronto"}},
+                    ]),
+                }
+                if aid in bc_albums:
+                    rd, trs, tgs = bc_albums[aid]
+                    return self._send_json({"release_date": rd, "tracks": trs, "tags": tgs})
+                return self._send_json({}, 404)
+
+            # ---- TheAudioDB Free Public Key Album Genre/Style/Mood + MBID Fallback ----
+            if u.path == "/tadb/searchalbum.php":
+                ar = (qs.get("s", [""])[0]).lower()
+                al = (qs.get("a", [""])[0]).lower()
+                if ar == "celeste" and "not your muse" in al:
+                    return self._send_json({"album": [{
+                        "strArtist": "Celeste", "strAlbum": "Not Your Muse", "intYearReleased": "2021",
+                        "strGenre": "Soul", "strStyle": "Rock/Pop", "strMood": "Dreamy",
+                        "strMusicBrainzArtistID": "22222222-2222-2222-2222-222222222222",
+                    }]})
+                if ar == "amenra" and "mass vi" in al:
+                    return self._send_json({"album": [{
+                        "strArtist": "Amenra", "strAlbum": "Mass VI", "intYearReleased": "2017",
+                        "strGenre": "Post-Metal", "strStyle": "Metal", "strMood": "Confrontational",
+                        "strMusicBrainzArtistID": "55555555-5555-5555-5555-555555555555",
+                    }]})
+                return self._send_json({"album": None})
 
             # ---- Last.fm album.getTopTags / track.getSimilar (with deliberate noise tags!) ----
             if u.path == "/lfm/2.0/":
@@ -728,6 +840,10 @@ def test_homonym_enricher():
             make_mp3(os.path.join(music_dir, "Lianne La Havas", "2015 - Blood", "02 - Green.mp3"),
                      "Green & Gold", "Lianne La Havas", "Blood", "2015", 2, "", album_artist="Lianne La Havas", seed=0x5C)
 
+            # Soulseek album MUST be ignored by the Radio Metadata Enricher!
+            make_mp3(os.path.join(slsk_dir, "Soulseek Only", "2022 - Never Enrich", "01 - Skip Me.mp3"),
+                     "Skip Me", "Soulseek Only", "Never Enrich", "2022", 1, "", album_artist="Soulseek Only", seed=0x5D)
+
             mtime_before = os.stat(p_cel_m).st_mtime_ns
 
             proc = subprocess.Popen(
@@ -748,23 +864,23 @@ def test_homonym_enricher():
                 assert st == 200 and js.get("ok")
                 auth_h = {"Cookie": hdrs["set-cookie"].split(";")[0]}
 
-                # Save optional Last.fm API key + Discogs token (0600, never leaked)
+                # Save ONLY free Discogs token (NO Last.fm Pro key! Proves 100% free keyless pipeline!)
                 st, _, cfg_js = req_json(port, "POST", "/api/music/config",
-                                         {"lastfm_api_key": "lfm_secret_999", "discogs_token": "dc_secret_888"},
+                                         {"discogs_token": "dc_secret_888"},
                                          headers=auth_h)
-                assert st == 200 and cfg_js["has_lastfm_key"] is True and cfg_js["has_discogs_token"] is True
-                assert "lfm_secret_999" not in json.dumps(cfg_js)
+                assert st == 200 and cfg_js["has_discogs_token"] is True and cfg_js["has_lastfm_key"] is False
+                assert "dc_secret_888" not in json.dumps(cfg_js)
 
-                # Scan 12 untagged tracks across 6 albums
+                # Scan 13 untagged tracks (12 Music across 6 albums + 1 Soulseek album)
                 req_json(port, "POST", "/api/music/rescan", headers=auth_h)
                 for _ in range(60):
                     _, _, stjs = req_json(port, "GET", "/api/music/status", headers=auth_h)
-                    if not stjs.get("scanning") and stjs.get("total_tracks", 0) == 12:
+                    if not stjs.get("scanning") and stjs.get("total_tracks", 0) == 13:
                         break
                     time.sleep(0.1)
-                assert stjs["total_tracks"] == 12
+                assert stjs["total_tracks"] == 13
 
-                # Run Album-First Radio Metadata Enricher!
+                # Run Album-First Radio Metadata Enricher! Must process ONLY the 6 Music albums (skip Soulseek!)
                 st, _, ej = req_json(port, "POST", "/api/music/radio/enrich", {}, headers=auth_h)
                 assert st == 200 and ej["ok"]
                 for _ in range(80):
@@ -772,7 +888,11 @@ def test_homonym_enricher():
                     if not est.get("active") and not est.get("running") and est.get("done", 0) == 6:
                         break
                     time.sleep(0.1)
-                assert est["done"] == 6 and est["enriched"] == 6 and est["cached_albums"] == 6, f"enrich status: {est}"
+                assert est["total"] == 6 and est["done"] == 6 and est["enriched"] == 6 and est["cached_albums"] == 6, f"enrich status: {est}"
+                assert "/lfm/2.0/" not in req_log, "Last.fm should not be called when no Pro key is configured!"
+                assert "/bandcamp/api/mobile/24/tralbum_details" in req_log
+                assert "/tadb/searchalbum.php" in req_log
+                assert "/lb-api/1/metadata/artist/" in req_log  # Amenra MB-503 -> TheAudioDB MBID -> LB keyless tags fallback!
                 # Audio files MUST NEVER be modified!
                 assert os.stat(p_cel_m).st_mtime_ns == mtime_before
 
@@ -786,17 +906,22 @@ def test_homonym_enricher():
                     time.sleep(0.05)
                 assert est2["skipped"] == 6 and len(req_log) == calls_before, f"incremental re-fetched! {est2}"
 
-                # Check homonym splitting in /api/music/radio/options & Last.fm noise filtering!
+                # Check homonym splitting in /api/music/radio/options & Bandcamp/TheAudioDB tag filtering!
                 _, _, ropt = req_json(port, "GET", "/api/music/radio/options", headers=auth_h)
                 assert ropt["enriched_albums"] == 6 and ropt["total_albums"] == 6
                 cel_opts = [a for a in ropt["artists"] if a["name"].startswith("Celeste")]
                 wh_opts = [a for a in ropt["artists"] if a["name"].startswith("Whitehorse")]
                 assert len(cel_opts) == 2 and cel_opts[0]["id"] != cel_opts[1]["id"], f"Celeste not split: {cel_opts}"
                 assert len(wh_opts) == 2 and wh_opts[0]["id"] != wh_opts[1]["id"], f"Whitehorse not split: {wh_opts}"
+                assert all(a["name"] != "Soulseek Only" for a in ropt["artists"])
                 genre_names_low = {g["name"].lower() for g in ropt["genres"]}
-                assert "seen live" not in genre_names_low and "favorites" not in genre_names_low
-                assert "2022" not in genre_names_low and "low-noise-tag" not in genre_names_low
+                assert "lyon" not in genre_names_low and "melbourne" not in genre_names_low and "cassette" not in genre_names_low
+                assert "rock/pop" not in genre_names_low
                 assert "sludge metal" in genre_names_low and "neo-soul" in genre_names_low and "indie folk" in genre_names_low
+                assert "grindcore" in genre_names_low and "blackened hardcore" in genre_names_low
+                assert "post-metal" in genre_names_low  # from TheAudioDB + ListenBrainz fallback when MB returned 503!
+                mood_slugs = {m["slug"] for m in ropt["moods"]}
+                assert "chill" in mood_slugs and "dark" in mood_slugs
 
                 # Create subsonic token & test song/album-anchored Artist Radio against homonyms!
                 _, _, stok = req_json(port, "POST", "/api/system/app-passwords",
@@ -807,6 +932,8 @@ def test_homonym_enricher():
                 cel_metal_song = by_title["Des torrents de coups"]
                 cel_pop_song = by_title["Stop This Flame"]
                 assert cel_metal_song["bpm"] == 152 and cel_pop_song["bpm"] == 96
+                assert "Dreamy" in cel_pop_song.get("moods", []), f"TheAudioDB mood missing: {cel_pop_song}"
+                assert "Confrontational" in by_title["Children of the Eye"].get("moods", [])
 
                 # 1. Artist Radio seeded from Celeste — Assassine(s) (song ID & album ID)
                 for seed_id in (cel_metal_song["id"], cel_metal_song["albumId"]):

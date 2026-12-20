@@ -4,7 +4,10 @@
  * j_int_in, find_matching_brace, korra_music_mmap_tracks).
  *
  * Strictly anchors every lookup to (Artist + Album + Year + Sample Tracklist)
- * and persists results keyed by `folder_id` in cache_dir/radio-meta.tsv so
+ * across 100% free keyless sources (Deezer, MusicBrainz, ListenBrainz, Bandcamp,
+ * TheAudioDB) plus optional Discogs (free token) / Last.fm (Pro/legacy key).
+ * Scoped strictly to Music root (root_idx == 0), never Downloads/Soulseek.
+ * Persists results keyed by `folder_id` in cache_dir/radio-meta.tsv so
  * homonymous artists (e.g. Celeste [Black Metal/Sludge] vs Celeste [Soul/Pop],
  * Whitehorse [Sludge/Doom] vs Whitehorse [Indie Folk/Country]) NEVER cross-contaminate.
  * Never modifies audio files. Runs inside a short-lived forked child process.
@@ -165,6 +168,8 @@ static bool enr_is_noise_tag(const char *tag, const char *artist_name) {
         "great", "cool", "beautiful", "epic", "masterpiece", "genius", "classic",
         "male vocalists", "female vocalists", "all", "misc", "other", "music",
         "album", "albums", "vinyl", "cd", "flac", "mp3", "download", "wishlist",
+        "cassette", "lp", "ep", "demo", "single", "digital", "self-released", "diy",
+        "records", "tapes", "shitpost", "meme",
         "to listen", "listen", "heard", "recommended", "top", "1001 albums",
         "grammy", "mercury prize", "soundtrack to my life", "guilty pleasure",
         "british", "american", "french", "german", "swedish", "norwegian", "finnish",
@@ -221,6 +226,15 @@ static void enr_add_tag(enrich_row_t *row, const char *raw_tag, const char *arti
     } else {
         append_tag_token(row->styles, sizeof(row->styles), clean);
     }
+}
+
+static void enr_add_mood(enrich_row_t *row, const char *raw_mood, const char *artist_name) {
+    char clean[64];
+    snprintf(clean, sizeof(clean), "%.63s", raw_mood ? raw_mood : "");
+    enr_clean_field(clean);
+    if (enr_is_noise_tag(clean, artist_name)) return;
+    if (clean[0] >= 'a' && clean[0] <= 'z') clean[0] = (char)(clean[0] - ('a' - 'A'));
+    append_tag_token(row->moods, sizeof(row->moods), clean);
 }
 
 static void enr_add_similar(char *dst, size_t dsz, const char *cand_name, const char *self_artist) {
@@ -556,16 +570,17 @@ static uint8_t *enr_mb_get(const char *url, bool is_mock, size_t *out_len) {
     return NULL;
 }
 
-static void enr_harvest_mb_tags(const char *obj_s, const char *obj_e, const char *field_name,
-                                enrich_row_t *row, enrich_artist_cache_t *slot, const char *artist_name) {
+static size_t enr_harvest_mb_tags(const char *obj_s, const char *obj_e, const char *field_name,
+                                  enrich_row_t *row, enrich_artist_cache_t *slot, const char *artist_name) {
     char pat[32];
     snprintf(pat, sizeof(pat), "\"%s\"", field_name);
     const char *tp = strstr(obj_s, pat);
-    if (!tp || tp >= obj_e) return;
+    if (!tp || tp >= obj_e) return 0;
     const char *arr = strchr(tp + strlen(pat), '[');
-    if (!arr || arr >= obj_e) return;
+    if (!arr || arr >= obj_e) return 0;
     const char *aend = enr_find_array_end(arr);
-    if (!aend || aend > obj_e) return;
+    if (!aend || aend > obj_e) return 0;
+    size_t got = 0;
     const char *p = arr + 1;
     while (p < aend) {
         while (p < aend && *p != '{') p++;
@@ -577,6 +592,7 @@ static void enr_harvest_mb_tags(const char *obj_s, const char *obj_e, const char
         j_int_in(p, end, "count", &cnt);
         if (cnt >= 1 && j_str_in(p, end, "name", tname, sizeof(tname)) && tname[0]) {
             enr_add_tag(row, tname, artist_name);
+            got++;
             if (slot) {
                 char clean[64];
                 snprintf(clean, sizeof(clean), "%.63s", tname);
@@ -589,6 +605,130 @@ static void enr_harvest_mb_tags(const char *obj_s, const char *obj_e, const char
             }
         }
         p = end + 1;
+    }
+    return got;
+}
+
+static void enr_apply_acache_to_row(const enrich_artist_cache_t *hit, enrich_row_t *row,
+                                    const char *artist_name) {
+    char copy[512];
+    if (hit->styles[0]) {
+        snprintf(copy, sizeof(copy), "%s", hit->styles);
+        for (char *p = copy; *p; ) {
+            char *sc = strchr(p, ';'); if (sc) *sc = '\0';
+            append_tag_token(row->styles, sizeof(row->styles), p);
+            if (!sc) break;
+            p = sc + 1;
+        }
+    }
+    if (hit->moods[0]) {
+        snprintf(copy, sizeof(copy), "%s", hit->moods);
+        for (char *p = copy; *p; ) {
+            char *sc = strchr(p, ';'); if (sc) *sc = '\0';
+            append_tag_token(row->moods, sizeof(row->moods), p);
+            if (!sc) break;
+            p = sc + 1;
+        }
+    }
+    if (hit->similar[0]) {
+        snprintf(copy, sizeof(copy), "%s", hit->similar);
+        for (char *p = copy; *p; ) {
+            char *sc = strchr(p, ';'); if (sc) *sc = '\0';
+            enr_add_similar(row->similar, sizeof(row->similar), p, artist_name);
+            if (!sc) break;
+            p = sc + 1;
+        }
+        enr_append_csv_src(row->sources, sizeof(row->sources), "lb");
+    }
+}
+
+/* Keyless ListenBrainz metadata (MBID artist tags fallback + MBID Similar Artists) */
+static void enr_fetch_lb_for_mbid(const char *mbid, const char *artist_name,
+                                  enrich_row_t *row, enrich_artist_cache_t *slot,
+                                  const char *api_base, bool need_tags) {
+    bool is_mock = (api_base && api_base[0]);
+    char url[1200], err[128] = "";
+    size_t rlen = 0;
+
+    if (need_tags) {
+        const char *lba_base = is_mock ? api_base : "https://api.listenbrainz.org";
+        snprintf(url, sizeof(url), "%s%s/1/metadata/artist/?artist_mbids=%.39s&inc=tag",
+                 lba_base, is_mock ? "/lb-api" : "", mbid);
+        uint8_t *traw = http_get_raw(url, NULL, 128 * 1024, &rlen, NULL, 0, err, sizeof(err));
+        if (traw) {
+            const char *s = (const char *)traw, *se = s + rlen;
+            const char *tp = strstr(s, "\"tag\"");
+            const char *ap = (tp && tp < se) ? strstr(tp + 5, "\"artist\"") : strstr(s, "\"artist\"");
+            const char *arr = NULL;
+            if (ap && ap < se) {
+                const char *col = strchr(ap + 8, ':');
+                if (col && col < se) {
+                    col++;
+                    while (col < se && (*col == ' ' || *col == '\t' || *col == '\r' || *col == '\n')) col++;
+                    if (col < se && *col == '[') arr = col;
+                }
+            }
+            const char *aend = (arr && arr < se) ? enr_find_array_end(arr) : NULL;
+            size_t got = 0;
+            if (arr && aend && aend <= se) {
+                const char *p = arr + 1;
+                while (p < aend && got < 14) {
+                    while (p < aend && *p != '{') p++;
+                    if (p >= aend) break;
+                    const char *end = find_matching_brace(p);
+                    if (!end || end > aend) break;
+                    char tname[64] = "";
+                    int cnt = 1;
+                    j_int_in(p, end, "count", &cnt);
+                    if (cnt >= 1 && j_str_in(p, end, "tag", tname, sizeof(tname)) && tname[0]) {
+                        enr_add_tag(row, tname, artist_name);
+                        got++;
+                        if (slot) {
+                            char clean[64];
+                            snprintf(clean, sizeof(clean), "%.63s", tname);
+                            enr_clean_field(clean);
+                            if (!enr_is_noise_tag(clean, artist_name)) {
+                                if (clean[0] >= 'a' && clean[0] <= 'z') clean[0] = (char)(clean[0] - ('a' - 'A'));
+                                if (enr_is_mood_tag(clean)) append_tag_token(slot->moods, sizeof(slot->moods), clean);
+                                else append_tag_token(slot->styles, sizeof(slot->styles), clean);
+                            }
+                        }
+                    }
+                    p = end + 1;
+                }
+            }
+            if (got > 0) enr_append_csv_src(row->sources, sizeof(row->sources), "lb");
+            free(traw);
+        }
+    }
+
+    const char *lb_base = is_mock ? api_base : "https://labs.api.listenbrainz.org";
+    snprintf(url, sizeof(url),
+             "%s%s/similar-artists/json?artist_mbids=%.39s&algorithm=session_based_days_9000_session_300_contribution_5_threshold_15_limit_50_skip_30",
+             lb_base, is_mock ? "/lb" : "", mbid);
+    uint8_t *lraw = http_get_raw(url, NULL, 128 * 1024, &rlen, NULL, 0, err, sizeof(err));
+    if (lraw) {
+        const char *p = strchr((const char *)lraw, '[');
+        const char *lend = p ? enr_find_array_end(p) : NULL;
+        size_t added = 0;
+        if (p && lend) {
+            p++;
+            while (p < lend && added < 16) {
+                while (p < lend && *p != '{') p++;
+                if (p >= lend) break;
+                const char *end = find_matching_brace(p);
+                if (!end || end > lend) break;
+                char sname[96] = "";
+                if (j_str_in(p, end, "name", sname, sizeof(sname)) && sname[0]) {
+                    enr_add_similar(row->similar, sizeof(row->similar), sname, artist_name);
+                    if (slot) enr_add_similar(slot->similar, sizeof(slot->similar), sname, artist_name);
+                    added++;
+                }
+                p = end + 1;
+            }
+        }
+        if (added > 0) enr_append_csv_src(row->sources, sizeof(row->sources), "lb");
+        free(lraw);
     }
 }
 
@@ -675,38 +815,10 @@ static void enr_fetch_mb_and_lb(const enrich_album_t *al, enrich_row_t *row,
     }
     enr_append_csv_src(row->sources, sizeof(row->sources), "mb");
 
-    /* Check artist MBID cache before querying MB artist tags + ListenBrainz Similar Artists */
+    /* Check artist MBID cache before querying MB artist tags + ListenBrainz */
     enrich_artist_cache_t *hit = enr_acache_find(acache, *ac_cnt, mb_key);
     if (hit) {
-        char copy[512];
-        if (hit->styles[0]) {
-            snprintf(copy, sizeof(copy), "%s", hit->styles);
-            for (char *p = copy; *p; ) {
-                char *sc = strchr(p, ';'); if (sc) *sc = '\0';
-                append_tag_token(row->styles, sizeof(row->styles), p);
-                if (!sc) break;
-                p = sc + 1;
-            }
-        }
-        if (hit->moods[0]) {
-            snprintf(copy, sizeof(copy), "%s", hit->moods);
-            for (char *p = copy; *p; ) {
-                char *sc = strchr(p, ';'); if (sc) *sc = '\0';
-                append_tag_token(row->moods, sizeof(row->moods), p);
-                if (!sc) break;
-                p = sc + 1;
-            }
-        }
-        if (hit->similar[0]) {
-            snprintf(copy, sizeof(copy), "%s", hit->similar);
-            for (char *p = copy; *p; ) {
-                char *sc = strchr(p, ';'); if (sc) *sc = '\0';
-                enr_add_similar(row->similar, sizeof(row->similar), p, al->artist);
-                if (!sc) break;
-                p = sc + 1;
-            }
-            enr_append_csv_src(row->sources, sizeof(row->sources), "lb");
-        }
+        enr_apply_acache_to_row(hit, row, al->artist);
         return;
     }
 
@@ -714,44 +826,251 @@ static void enr_fetch_mb_and_lb(const enrich_album_t *al, enrich_row_t *row,
     if (slot) { memset(slot, 0, sizeof(*slot)); snprintf(slot->key, sizeof(slot->key), "%s", mb_key); }
 
     /* MBID-anchored artist tags & genres (100% homonym-safe) */
+    size_t mb_tags_got = 0;
     snprintf(url, sizeof(url), "%s%s/ws/2/artist/%s?inc=tags+genres&fmt=json",
              mb_base, is_mock ? "/mb" : "", best_ar_mbid);
     uint8_t *araw = enr_mb_get(url, is_mock, &rlen);
     if (araw) {
-        enr_harvest_mb_tags((const char *)araw, (const char *)araw + rlen, "genres", row, slot, al->artist);
-        enr_harvest_mb_tags((const char *)araw, (const char *)araw + rlen, "tags", row, slot, al->artist);
+        mb_tags_got += enr_harvest_mb_tags((const char *)araw, (const char *)araw + rlen, "genres", row, slot, al->artist);
+        mb_tags_got += enr_harvest_mb_tags((const char *)araw, (const char *)araw + rlen, "tags", row, slot, al->artist);
         free(araw);
     }
 
-    /* ListenBrainz Similar Artists keyed strictly by artist_mbid (free, no key, zero homonym bleed!) */
-    const char *lb_base = is_mock ? api_base : "https://labs.api.listenbrainz.org";
-    snprintf(url, sizeof(url),
-             "%s%s/similar-artists/json?artist_mbids=%s&algorithm=session_based_days_9000_session_300_contribution_5_threshold_15_limit_50_skip_30",
-             lb_base, is_mock ? "/lb" : "", best_ar_mbid);
-    char err[128] = "";
-    uint8_t *lraw = http_get_raw(url, NULL, 128 * 1024, &rlen, NULL, 0, err, sizeof(err));
-    if (lraw) {
-        const char *p = strchr((const char *)lraw, '[');
-        const char *lend = p ? enr_find_array_end(p) : NULL;
-        size_t added = 0;
-        if (p && lend) {
-            p++;
-            while (p < lend && added < 16) {
-                while (p < lend && *p != '{') p++;
-                if (p >= lend) break;
-                const char *end = find_matching_brace(p);
-                if (!end || end > lend) break;
-                char sname[96] = "";
-                if (j_str_in(p, end, "name", sname, sizeof(sname)) && sname[0]) {
-                    enr_add_similar(row->similar, sizeof(row->similar), sname, al->artist);
-                    if (slot) enr_add_similar(slot->similar, sizeof(slot->similar), sname, al->artist);
-                    added++;
+    /* ListenBrainz MBID Similar Artists + keyless MBID tag fallback if MB returned 0 tags / 503 */
+    enr_fetch_lb_for_mbid(best_ar_mbid, al->artist, row, slot, api_base, mb_tags_got == 0);
+}
+
+/* ---- Source 3: Bandcamp Album Tags (100% free, keyless, album + tracklist verified!) ---- */
+
+static void enr_fetch_bandcamp(const enrich_album_t *al, enrich_row_t *row, const char *api_base) {
+    bool is_mock = (api_base && api_base[0]);
+    const char *base = is_mock ? api_base : "https://bandcamp.com";
+    char q_raw[320], q_enc[640], url[1024], err[128] = "";
+    snprintf(q_raw, sizeof(q_raw), "%s %s", al->artist, al->album);
+    url_encode_s(q_raw, q_enc, sizeof(q_enc));
+    snprintf(url, sizeof(url), "%s%s/api/fuzzysearch/2/app_autocomplete?q=%.600s",
+             base, is_mock ? "/bandcamp" : "", q_enc);
+
+    size_t rlen = 0;
+    uint8_t *raw = http_get_raw(url, NULL, 256 * 1024, &rlen, NULL, 0, err, sizeof(err));
+    if (!raw) return;
+
+    long long best_bid = 0, best_aid = 0;
+    double best_score = 0.0;
+    const char *rp = strstr((const char *)raw, "\"results\"");
+    if (rp) rp = strchr(rp, '[');
+    const char *rend = rp ? enr_find_array_end(rp) : NULL;
+    if (rp && rend) {
+        const char *p = rp + 1;
+        while (p < rend) {
+            while (p < rend && *p != '{') p++;
+            if (p >= rend) break;
+            const char *end = find_matching_brace(p);
+            if (!end || end > rend) break;
+
+            char rtype[8] = "", bname[128] = "", aname[160] = "";
+            j_str_in(p, end, "type", rtype, sizeof(rtype));
+            if (rtype[0] == 'a') {
+                j_str_in(p, end, "band_name", bname, sizeof(bname));
+                j_str_in(p, end, "name", aname, sizeof(aname));
+                long long bid = 0, aid = 0;
+                const char *kp;
+                if ((kp = strstr(p, "\"band_id\"")) && kp < end && (kp = strchr(kp, ':'))) bid = strtoll(kp + 1, NULL, 10);
+                if ((kp = strstr(p, "\"id\"")) && kp < end && (kp = strchr(kp, ':'))) aid = strtoll(kp + 1, NULL, 10);
+                if (bid > 0 && aid > 0 && enr_artist_matches(al->artist, bname)) {
+                    double sc = enr_title_sim(al->album, aname);
+                    if (sc >= 0.65 && sc > best_score) {
+                        best_score = sc;
+                        best_bid = bid;
+                        best_aid = aid;
+                    }
                 }
-                p = end + 1;
+            }
+            p = end + 1;
+        }
+    }
+    free(raw);
+    if (best_bid <= 0 || best_aid <= 0) return;
+
+    snprintf(url, sizeof(url), "%s%s/api/mobile/24/tralbum_details?band_id=%lld&tralbum_type=a&tralbum_id=%lld",
+             base, is_mock ? "/bandcamp" : "", best_bid, best_aid);
+    uint8_t *draw = http_get_raw(url, NULL, 256 * 1024, &rlen, NULL, 0, err, sizeof(err));
+    if (!draw) return;
+
+    const char *ds = (const char *)draw, *dend = ds + rlen;
+    int bc_yr = 0, loc_yr = atoi(al->year);
+    const char *rdp = strstr(ds, "\"release_date\"");
+    if (rdp && rdp < dend) {
+        const char *col = strchr(rdp, ':');
+        if (col) {
+            long long ts = strtoll(col + 1, NULL, 10);
+            if (ts > 0 && ts < 4102444800LL) {
+                time_t tt = (time_t)ts;
+                struct tm gtm;
+                if (gmtime_r(&tt, &gtm)) bc_yr = gtm.tm_year + 1900;
             }
         }
-        if (added > 0) enr_append_csv_src(row->sources, sizeof(row->sources), "lb");
-        free(lraw);
+    }
+
+    size_t track_hits = 0;
+    const char *trp = strstr(ds, "\"tracks\"");
+    const char *tra = (trp && trp < dend) ? strchr(trp + 8, '[') : NULL;
+    const char *tre = (tra && tra < dend) ? enr_find_array_end(tra) : NULL;
+    if (tra && tre && tre <= dend) {
+        const char *p = tra + 1;
+        while (p < tre) {
+            while (p < tre && *p != '{') p++;
+            if (p >= tre) break;
+            const char *end = find_matching_brace(p);
+            if (!end || end > tre) break;
+            char tname[160] = "";
+            if (j_str_in(p, end, "title", tname, sizeof(tname)) && tname[0]) {
+                for (size_t k = 0; k < al->ntrack_samples; k++) {
+                    if (enr_title_sim(al->tracks[k], tname) >= 0.70) { track_hits++; break; }
+                }
+            }
+            p = end + 1;
+        }
+    }
+
+    /* Require tracklist hit OR strong title + year match (blocks homonyms & troll uploads) */
+    bool verified = (track_hits > 0) || (best_score >= 0.85 && (loc_yr <= 0 || bc_yr <= 0 || abs(loc_yr - bc_yr) <= 3));
+    if (!verified) { free(draw); return; }
+
+    size_t added = 0;
+    const char *tgp = strstr(ds, "\"tags\"");
+    const char *tga = (tgp && tgp < dend) ? strchr(tgp + 6, '[') : NULL;
+    const char *tge = (tga && tga < dend) ? enr_find_array_end(tga) : NULL;
+    if (tga && tge && tge <= dend) {
+        const char *p = tga + 1;
+        while (p < tge && added < 14) {
+            while (p < tge && *p != '{') p++;
+            if (p >= tge) break;
+            const char *end = find_matching_brace(p);
+            if (!end || end > tge) break;
+            bool is_loc = false;
+            const char *lp = strstr(p, "\"isloc\"");
+            if (lp && lp < end) {
+                lp += 7;
+                while (lp < end && (*lp == ' ' || *lp == '\t' || *lp == ':')) lp++;
+                if (lp + 4 <= end && strncmp(lp, "true", 4) == 0) is_loc = true;
+            }
+            if (!is_loc) {
+                char tname[64] = "";
+                if (j_str_in(p, end, "name", tname, sizeof(tname)) && tname[0]) {
+                    if (!enr_is_noise_tag(tname, al->artist)) {
+                        enr_add_tag(row, tname, al->artist);
+                        added++;
+                    }
+                }
+            }
+            p = end + 1;
+        }
+    }
+    free(draw);
+
+    if (!row->artist_key[0]) snprintf(row->artist_key, sizeof(row->artist_key), "bc:%lld", best_bid);
+    if (added > 0) enr_append_csv_src(row->sources, sizeof(row->sources), "bc");
+}
+
+/* ---- Source 4: TheAudioDB Album Genre, Style, Mood & MBID Fallback (100% free public key 123) ---- */
+
+static void enr_fetch_theaudiodb(const enrich_album_t *al, enrich_row_t *row,
+                                 const char *api_base,
+                                 enrich_artist_cache_t *acache, size_t *ac_cnt) {
+    bool is_mock = (api_base && api_base[0]);
+    if (!is_mock) {
+        struct timespec ts = { 0, 350000000L }; /* Polite pacing under TheAudioDB 2 req/s free limit */
+        nanosleep(&ts, NULL);
+    }
+    const char *base = is_mock ? api_base : "https://www.theaudiodb.com";
+    char ear[256], eal[320], url[1200], err[128] = "";
+    url_encode_s(al->artist, ear, sizeof(ear));
+    url_encode_s(al->album, eal, sizeof(eal));
+    snprintf(url, sizeof(url), "%s%s/searchalbum.php?s=%.240s&a=%.300s",
+             base, is_mock ? "/tadb" : "/api/v1/json/123", ear, eal);
+
+    size_t rlen = 0;
+    uint8_t *raw = http_get_raw(url, NULL, 128 * 1024, &rlen, NULL, 0, err, sizeof(err));
+    if (!raw) return;
+
+    const char *s = (const char *)raw, *se = s + rlen;
+    const char *ap = strstr(s, "\"album\"");
+    const char *arr = NULL;
+    if (ap && ap < se) {
+        const char *col = strchr(ap + 7, ':');
+        if (col && col < se) {
+            col++;
+            while (col < se && (*col == ' ' || *col == '\t' || *col == '\r' || *col == '\n')) col++;
+            if (col < se && *col == '[') arr = col;
+        }
+    }
+    const char *aend = (arr && arr < se) ? enr_find_array_end(arr) : NULL;
+    int loc_yr = atoi(al->year);
+    char discovered_mbid[40] = "";
+    size_t added = 0;
+
+    if (arr && aend && aend <= se) {
+        const char *p = arr + 1;
+        while (p < aend) {
+            while (p < aend && *p != '{') p++;
+            if (p >= aend) break;
+            const char *end = find_matching_brace(p);
+            if (!end || end > aend) break;
+
+            char car[128] = "", cal[160] = "", cyr[16] = "";
+            char cgen[64] = "", csty[64] = "", cmood[64] = "", cmbid[48] = "";
+            j_str_in(p, end, "strArtist", car, sizeof(car));
+            j_str_in(p, end, "strAlbum", cal, sizeof(cal));
+            j_str_in(p, end, "intYearReleased", cyr, sizeof(cyr));
+            j_str_in(p, end, "strGenre", cgen, sizeof(cgen));
+            j_str_in(p, end, "strStyle", csty, sizeof(csty));
+            j_str_in(p, end, "strMood", cmood, sizeof(cmood));
+            j_str_in(p, end, "strMusicBrainzArtistID", cmbid, sizeof(cmbid));
+
+            double sim = enr_title_sim(al->album, cal);
+            bool ok = enr_artist_matches(al->artist, car) && sim >= 0.72;
+            /* Strict MBID homonym guard if MB already resolved this album's artist */
+            if (ok && strncmp(row->artist_key, "mb:", 3) == 0 && cmbid[0] &&
+                strcasecmp(row->artist_key + 3, cmbid) != 0) {
+                ok = false;
+            }
+            int tyr = atoi(cyr);
+            if (ok && sim < 0.90 && loc_yr > 0 && tyr > 0 && abs(loc_yr - tyr) > 4) ok = false;
+
+            if (ok) {
+                if (cgen[0]) { enr_add_tag(row, cgen, al->artist); added++; }
+                if (csty[0] && !(cgen[0] && strcasecmp(csty, "Rock/Pop") == 0)) {
+                    enr_add_tag(row, csty, al->artist);
+                    added++;
+                }
+                if (cmood[0]) { enr_add_mood(row, cmood, al->artist); added++; }
+                if (strlen(cmbid) == 36 && strncmp(row->artist_key, "mb:", 3) != 0)
+                    snprintf(discovered_mbid, sizeof(discovered_mbid), "%.36s", cmbid);
+                break;
+            }
+            p = end + 1;
+        }
+    }
+    free(raw);
+
+    if (added > 0) enr_append_csv_src(row->sources, sizeof(row->sources), "tadb");
+
+    /* If MusicBrainz missed (e.g. 503) but TheAudioDB supplied the exact artist MBID,
+     * upgrade artist_key to mb:<uuid> and unlock ListenBrainz MBID tags + similar artists! */
+    if (discovered_mbid[0]) {
+        char mb_key[48];
+        snprintf(mb_key, sizeof(mb_key), "mb:%.36s", discovered_mbid);
+        snprintf(row->artist_key, sizeof(row->artist_key), "%s", mb_key);
+        enr_append_csv_src(row->sources, sizeof(row->sources), "tadb");
+        enrich_artist_cache_t *hit = enr_acache_find(acache, *ac_cnt, mb_key);
+        if (hit) {
+            enr_apply_acache_to_row(hit, row, al->artist);
+        } else {
+            enrich_artist_cache_t *slot = (*ac_cnt < ENRICH_MAX_CACHE) ? &acache[(*ac_cnt)++] : NULL;
+            if (slot) { memset(slot, 0, sizeof(*slot)); snprintf(slot->key, sizeof(slot->key), "%s", mb_key); }
+            enr_fetch_lb_for_mbid(discovered_mbid, al->artist, row, slot, api_base, true);
+        }
     }
 }
 
@@ -965,10 +1284,11 @@ bool korra_music_radio_enrich(const char *cache_dir, const char *lastfm_api_key,
         return false;
     }
 
-    /* Group tracks by folder_id */
+    /* Group Music-root tracks by folder_id (strictly exclude Downloads/Soulseek root_idx != 0) */
     size_t nalbums = 0;
     for (size_t i = 0; i < ntracks; i++) {
         const korra_track_t *t = &tracks[i];
+        if (t->root_idx != 0) continue;
         enrich_album_t *a = NULL;
         for (size_t j = 0; j < nalbums; j++) {
             if (strcmp(albums[j].folder_id, t->folder_id) == 0) { a = &albums[j]; break; }
@@ -1037,11 +1357,13 @@ bool korra_music_radio_enrich(const char *cache_dir, const char *lastfm_api_key,
         snprintf(rec.folder_id, sizeof(rec.folder_id), "%.16s", al->folder_id);
         rec.updated_at = (int64_t)time(NULL);
 
-        /* Run album-first disambiguated cascade */
+        /* Run album-first disambiguated cascade (free keyless sources first!) */
         enr_fetch_deezer(al, &rec, api_base_override, acache, &ac_cnt);
         enr_fetch_mb_and_lb(al, &rec, api_base_override, acache, &ac_cnt);
-        enr_fetch_lastfm(al, &rec, lastfm_api_key, api_base_override);
+        enr_fetch_bandcamp(al, &rec, api_base_override);
+        enr_fetch_theaudiodb(al, &rec, api_base_override, acache, &ac_cnt);
         enr_fetch_discogs(al, &rec, discogs_token, api_base_override);
+        enr_fetch_lastfm(al, &rec, lastfm_api_key, api_base_override);
 
         /* Set fallback artist_label to primary style when MB disambiguation wasn't provided */
         if (!rec.artist_label[0] && rec.styles[0]) {
