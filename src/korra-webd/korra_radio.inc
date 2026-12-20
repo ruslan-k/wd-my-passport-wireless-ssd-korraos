@@ -1474,11 +1474,13 @@ static size_t korra_radio_mood(const korra_track_t *tracks, size_t n,
         const radio_meta_rec_t *rm = korra_radio_meta_get(tracks[i].folder_id);
         double sc = md ? korra_radio_mood_score_def(&tracks[i], rm, md) : 0.0;
         if (!md) {
-            char eff_s[340], eff_m[240];
+            char eff_s[340], eff_m[240], raw_sp[64];
+            snprintf(raw_sp, sizeof(raw_sp), "%.63s", raw);
+            for (char *p = raw_sp; *p; p++) if (*p == '-') *p = ' ';
             korra_radio_eff_styles(&tracks[i], rm, eff_s, sizeof(eff_s));
             korra_radio_eff_moods(&tracks[i], rm, eff_m, sizeof(eff_m));
-            if (eff_m[0] && korra_radio_str_icontains(eff_m, raw)) sc = 1.0;
-            else if (eff_s[0] && korra_radio_str_icontains(eff_s, raw)) sc = 0.75;
+            if (eff_m[0] && (korra_radio_str_icontains(eff_m, raw) || korra_radio_str_icontains(eff_m, raw_sp))) sc = 1.0;
+            else if (eff_s[0] && (korra_radio_str_icontains(eff_s, raw) || korra_radio_str_icontains(eff_s, raw_sp))) sc = 0.75;
         }
         if (sc < 0.35) continue;
         double w = sc * sc;

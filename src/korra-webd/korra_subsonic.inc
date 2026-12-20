@@ -1134,6 +1134,129 @@ static void handle_subsonic(int fd, const char *method, const char *target,
 
     korra_radio_meta_load();
 
+    /* ---- KorraOS extension: compact album-level Mood/Genre/Similar catalog for offline player radio ---- */
+    if (strcmp(op, "korraRadioCatalog") == 0) {
+        char idx_path[600], meta_path[600];
+        snprintf(idx_path, sizeof(idx_path), "%.540s/music.idx", cache_dir);
+        snprintf(meta_path, sizeof(meta_path), "%.540s/radio-meta.tsv", cache_dir);
+        struct stat ist, mst_s;
+        memset(&ist, 0, sizeof(ist));
+        memset(&mst_s, 0, sizeof(mst_s));
+        (void)stat(idx_path, &ist);
+        (void)stat(meta_path, &mst_s);
+        char ver[32];
+        snprintf(ver, sizeof(ver), "%08llx%08llx",
+                 (unsigned long long)((uint64_t)ist.st_mtime ^ ((uint64_t)mst_s.st_mtime * 2654435761ULL)),
+                 (unsigned long long)((uint64_t)ist.st_size ^ ((uint64_t)mst_s.st_size * 40503ULL)));
+
+        char since_p[48] = "";
+        (void)sub_param(qs, body, "since", since_p, sizeof(since_p));
+        if (since_p[0] && strcmp(since_p, ver) == 0) {
+            char unch[64];
+            int ulen = snprintf(unch, sizeof(unch), "KRC1\tUNCHANGED\t%s\n", ver);
+            send_http(fd, 200, "OK", "text/tab-separated-values; charset=utf-8",
+                      "Cache-Control: no-store\r\n", unch, (size_t)ulen);
+            return;
+        }
+
+        korra_radio_mood_info_t moods[48];
+        size_t nm = korra_radio_list_moods(tracks, ntracks, moods, 48);
+        korra_radio_genre_info_t *genres = calloc(100, sizeof(*genres));
+        size_t ng = genres ? korra_radio_list_genres(tracks, ntracks, genres, 100) : 0;
+
+        /* Count unique Music/ album folders first for header */
+        size_t nal = 0;
+        char last_fid[17] = "";
+        for (size_t i = 0; i < ntracks; i++) {
+            if (tracks[i].root_idx != 0) continue;
+            if (last_fid[0] && strcmp(tracks[i].folder_id, last_fid) == 0) continue;
+            snprintf(last_fid, sizeof(last_fid), "%.16s", tracks[i].folder_id);
+            nal++;
+        }
+
+        abs_sb_t sb;
+        memset(&sb, 0, sizeof(sb));
+        abs_sb_printf(&sb, "KRC1\t%s\t%zu\t%zu\t%zu\n", ver, nm, ng, nal);
+
+        for (size_t i = 0; i < nm && !sb.oom; i++) {
+            abs_sb_printf(&sb, "M\t%s\t%s\t%u\n",
+                          moods[i].slug, moods[i].label, (unsigned)moods[i].track_count);
+        }
+        for (size_t i = 0; i < ng && !sb.oom; i++) {
+            abs_sb_printf(&sb, "G\t%s\t%u\t%u\n",
+                          genres[i].name, (unsigned)genres[i].song_count, (unsigned)genres[i].album_count);
+        }
+        free(genres);
+
+        /* Emit one compact homonym-safe album row per unique folder_id */
+        last_fid[0] = '\0';
+        for (size_t i = 0; i < ntracks && !sb.oom; i++) {
+            if (tracks[i].root_idx != 0) continue;
+            if (last_fid[0] && strcmp(tracks[i].folder_id, last_fid) == 0) continue;
+            snprintf(last_fid, sizeof(last_fid), "%.16s", tracks[i].folder_id);
+
+            const korra_track_t *t = &tracks[i];
+            if (!t->folder[0] || strpbrk(t->folder, "\t\r\n") != NULL) continue;
+            const radio_meta_rec_t *rm = korra_radio_meta_get(t->folder_id);
+
+            char eff_s[340], eff_m[240], eff_s_low[340], eff_m_low[240];
+            korra_radio_eff_styles(t, rm, eff_s, sizeof(eff_s));
+            korra_radio_eff_moods(t, rm, eff_m, sizeof(eff_m));
+            korra_radio_norm_lower(eff_s, eff_s_low, sizeof(eff_s_low));
+            korra_radio_norm_lower(eff_m, eff_m_low, sizeof(eff_m_low));
+
+            int yr = t->year[0] ? atoi(t->year) : 0;
+            uint16_t bpm = korra_radio_eff_bpm(t, rm);
+
+            /* Precompute exact matched mood slugs (built-in + valid custom mood slugs) */
+            char mslugs[256] = "";
+            size_t mlen = 0;
+            for (size_t m = 0; m < KORRA_BUILTIN_MOODS; m++) {
+                if (!k_korra_moods[m].in_mood_list) continue;
+                if (korra_radio_mood_score_pre(eff_s_low, eff_m_low, yr, bpm, &k_korra_moods[m]) >= 0.45) {
+                    int w = snprintf(mslugs + mlen, sizeof(mslugs) - mlen, "%s%s",
+                                     mlen ? "|" : "", k_korra_moods[m].slug);
+                    if (w > 0 && mlen + (size_t)w < sizeof(mslugs)) mlen += (size_t)w;
+                }
+            }
+            if (eff_m[0]) {
+                char toks[8][48];
+                size_t nt = korra_radio_split_tokens(eff_m, toks, 8);
+                for (size_t k = 0; k < nt; k++) {
+                    if (korra_radio_find_mood(toks[k]) || !korra_radio_is_valid_mood_tag(toks[k])) continue;
+                    char sl[48];
+                    korra_radio_norm_lower(toks[k], sl, sizeof(sl));
+                    for (char *q = sl; *q; q++) if (*q == ' ') *q = '-';
+                    if (!sl[0] || strstr(mslugs, sl) != NULL) continue;
+                    int w = snprintf(mslugs + mlen, sizeof(mslugs) - mlen, "%s%s",
+                                     mlen ? "|" : "", sl);
+                    if (w > 0 && mlen + (size_t)w < sizeof(mslugs)) mlen += (size_t)w;
+                }
+            }
+
+            /* Sanitize tabs/newlines out of styles, similar, artist_key */
+            char st_out[256], sim_out[256], akey_out[48];
+            snprintf(st_out, sizeof(st_out), "%.255s", eff_s);
+            snprintf(sim_out, sizeof(sim_out), "%.255s", (rm && rm->similar[0]) ? rm->similar : "");
+            snprintf(akey_out, sizeof(akey_out), "%.47s", (rm && rm->artist_key[0]) ? rm->artist_key : "");
+            for (char *q = st_out; *q; q++) if (*q == '\t' || *q == '\r' || *q == '\n') *q = ' ';
+            for (char *q = sim_out; *q; q++) if (*q == '\t' || *q == '\r' || *q == '\n') *q = ' ';
+            for (char *q = akey_out; *q; q++) if (*q == '\t' || *q == '\r' || *q == '\n') *q = ' ';
+
+            abs_sb_printf(&sb, "A\t%s\t%s\t%s\t%s\t%s\t%d\t%u\n",
+                          t->folder, akey_out, mslugs, st_out, sim_out, yr, (unsigned)bpm);
+        }
+
+        if (sb.oom || !sb.b) {
+            send_http(fd, 500, "Internal Server Error", "text/plain", NULL, "OOM", 3);
+        } else {
+            send_http(fd, 200, "OK", "text/tab-separated-values; charset=utf-8",
+                      "Cache-Control: no-store\r\n", sb.b, sb.len);
+        }
+        free(sb.b);
+        return;
+    }
+
     /* ---- getArtists / getIndexes ---- */
     if (strcmp(op, "getArtists") == 0 || strcmp(op, "getIndexes") == 0) {
         sub_artist_agg_t *arts = NULL;

@@ -483,6 +483,24 @@ def main():
             assert st == 200 and slsk_rad["ok"] and len(slsk_rad["tracks"]) == 0
             st, _, ar_rad = req_json(port, "GET", f"/api/music/radio?mode=artist&seed={boc_id}&limit=10", headers=auth_h)
             assert st == 200 and ar_rad["ok"] and len(ar_rad["tracks"]) >= 5 and len(ar_rad["similar_artists"]) >= 2
+
+            # KorraOS compact radio catalog for offline player sync (/rest/korraRadioCatalog.view)
+            st, _, cat_raw = req(port, "GET", f"/rest/korraRadioCatalog.view?apiKey={sub_pass}")
+            assert st == 200, f"korraRadioCatalog HTTP {st}"
+            cat_lines = cat_raw.decode("utf-8").splitlines()
+            assert cat_lines and cat_lines[0].startswith("KRC1\t"), f"bad KRC1 hdr: {cat_lines[:2]}"
+            krc_hdr = cat_lines[0].split("\t")
+            krc_ver = krc_hdr[1]
+            cat_m = [l.split("\t") for l in cat_lines[1:] if l.startswith("M\t")]
+            cat_g = [l.split("\t") for l in cat_lines[1:] if l.startswith("G\t")]
+            cat_a = [l.split("\t") for l in cat_lines[1:] if l.startswith("A\t")]
+            assert any(m[1] == "chill" for m in cat_m) and any(m[1] == "nocturnal" for m in cat_m), f"missing moods: {cat_m}"
+            assert [g[1] for g in cat_g] == sorted([g[1] for g in cat_g], key=str.lower)
+            assert any(g[1] == "Ambient" for g in cat_g) and all(g[1] != "Vaporwave" for g in cat_g)
+            assert len(cat_a) >= 6 and all("Soulseek" not in a[1] for a in cat_a)
+            # Conditional unchanged check via since=<ver>
+            st, _, cat_unch = req(port, "GET", f"/rest/korraRadioCatalog.view?apiKey={sub_pass}&since={krc_ver}")
+            assert st == 200 and cat_unch.decode("utf-8").strip() == f"KRC1\tUNCHANGED\t{krc_ver}"
             assert ar_rad["similar_artists"][0]["name"] in ("Tycho", "Carbon Based Lifeforms")
             assert all(t["root"] == 0 for t in ar_rad["tracks"])
             print("  [PASS] T3: Artist/Style/Mood Radio (alphabetical styles, ID3v1 decode, mood-only & Music-only)")
