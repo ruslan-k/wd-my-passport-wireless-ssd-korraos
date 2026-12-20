@@ -2117,8 +2117,7 @@ static void handle_music_radio_options(int fd) {
                       (unsigned)genres[i].song_count, (unsigned)genres[i].album_count);
     }
     abs_sb_puts(&sb, "],\"artists\":[");
-    size_t max_a = na < 16384 ? na : 16384;
-    for (size_t i = 0; i < max_a; i++) {
+    for (size_t i = 0; i < na; i++) {
         bool dup = (i > 0 && arts[i - 1].name_h == arts[i].name_h) ||
                    (i + 1 < na && arts[i + 1].name_h == arts[i].name_h);
         char disp[180];
