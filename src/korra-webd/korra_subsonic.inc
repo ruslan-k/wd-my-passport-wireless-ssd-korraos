@@ -2036,6 +2036,8 @@ static void handle_music_radio_options(int fd) {
     size_t ntracks = 0;
     const korra_track_t *tracks = korra_music_mmap_tracks(cache_dir, &ntracks);
     korra_radio_meta_load();
+    radio_homonym_set_t hset;
+    korra_radio_homonyms_build(tracks, ntracks, &hset);
 
     korra_radio_mood_info_t moods[32];
     size_t nm = korra_radio_list_moods(tracks, ntracks, moods, 32);
@@ -2059,7 +2061,7 @@ static void handle_music_radio_options(int fd) {
         korra_radio_norm_lower(aname, anorm, sizeof(anorm));
         uint64_t nh = korra_music_fnv1a(anorm, strlen(anorm));
         if (!nh) nh = 1;
-        uint64_t ph = korra_radio_track_prof_key(&tracks[i], rm, NULL, rid);
+        uint64_t ph = korra_radio_track_prof_key_h(&tracks[i], rm, &hset, NULL, rid);
 
         size_t hit = na;
         for (size_t j = 0; j < na; j++) {
@@ -2085,10 +2087,12 @@ static void handle_music_radio_options(int fd) {
         } else if (arts[hit].last_folder_h != fh) {
             arts[hit].album_count++;
             arts[hit].last_folder_h = fh;
-            if (!arts[hit].label[0] && rm && rm->artist_label[0])
+            if (rm && rm->artist_label[0] &&
+                (!arts[hit].label[0] || strlen(rm->artist_label) > strlen(arts[hit].label)))
                 snprintf(arts[hit].label, sizeof(arts[hit].label), "%.47s", rm->artist_label);
         }
     }
+    korra_radio_homonyms_free(&hset);
     if (na > 1) qsort(arts, na, sizeof(*arts), cmp_radio_opt_artist);
 
     web_music_cfg_t mcfg;

@@ -777,22 +777,109 @@ static int cmp_radio_sim_idx_desc(const void *a, const void *b) {
     return strcasecmp(sa->name, sb->name);
 }
 
-static uint64_t korra_radio_track_prof_key(const korra_track_t *t, const radio_meta_rec_t *rm,
-                                           bool *is_disambig, char radio_id_out[20]) {
-    if (rm && rm->artist_key[0]) {
+typedef struct {
+    uint64_t name_h;
+    uint64_t first_mb_h;
+    bool     is_homonym;
+} radio_homonym_slot_t;
+
+typedef struct {
+    radio_homonym_slot_t *slots;
+    size_t                cap;
+} radio_homonym_set_t;
+
+static void korra_radio_homonyms_free(radio_homonym_set_t *hs) {
+    if (!hs) return;
+    free(hs->slots);
+    hs->slots = NULL;
+    hs->cap = 0;
+}
+
+static bool korra_radio_homonyms_has(const radio_homonym_set_t *hs, uint64_t name_h) {
+    if (!hs || !hs->slots || !hs->cap || !name_h) return false;
+    size_t mask = hs->cap - 1;
+    size_t idx = (size_t)(name_h & mask);
+    while (hs->slots[idx].name_h) {
+        if (hs->slots[idx].name_h == name_h) return hs->slots[idx].is_homonym;
+        idx = (idx + 1) & mask;
+    }
+    return false;
+}
+
+/* Only split an artist name into separate disambiguated profiles when >=2 distinct
+ * MusicBrainz artist UUIDs exist for that normalized name (e.g., Celeste Metal vs Soul,
+ * Whitehorse Sludge vs Folk). Prevents one artist with mixed mb:/dz:/bc:/unenriched
+ * albums from appearing multiple times in Artist Radio. */
+static void korra_radio_homonyms_build(const korra_track_t *tracks, size_t n, radio_homonym_set_t *out) {
+    memset(out, 0, sizeof(*out));
+    size_t cap = 512, used = 0;
+    radio_homonym_slot_t *slots = calloc(cap, sizeof(*slots));
+    if (!slots) return;
+    uint64_t last_fh = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (tracks[i].root_idx != 0) continue;
+        uint64_t fh = korra_music_fnv1a(tracks[i].folder_id, strlen(tracks[i].folder_id));
+        if (fh == last_fh) continue;
+        last_fh = fh;
+        const radio_meta_rec_t *rm = korra_radio_meta_get(tracks[i].folder_id);
+        if (!rm || strncmp(rm->artist_key, "mb:", 3) != 0 || !rm->artist_key[3]) continue;
+        char anorm[140];
+        korra_radio_norm_lower(korra_radio_track_artist(&tracks[i]), anorm, sizeof(anorm));
+        uint64_t nh = korra_music_fnv1a(anorm, strlen(anorm));
+        if (!nh) nh = 1;
+        uint64_t mh = korra_music_fnv1a(rm->artist_key, strlen(rm->artist_key));
+        if (!mh) mh = 1;
+
+        if ((used + 1) * 10 > cap * 6) {
+            size_t ncap = cap * 2;
+            radio_homonym_slot_t *ns = calloc(ncap, sizeof(*ns));
+            if (ns) {
+                for (size_t k = 0; k < cap; k++) {
+                    if (!slots[k].name_h) continue;
+                    size_t s = (size_t)(slots[k].name_h & (ncap - 1));
+                    while (ns[s].name_h) s = (s + 1) & (ncap - 1);
+                    ns[s] = slots[k];
+                }
+                free(slots); slots = ns; cap = ncap;
+            }
+        }
+        size_t s = (size_t)(nh & (cap - 1));
+        while (slots[s].name_h && slots[s].name_h != nh) s = (s + 1) & (cap - 1);
+        if (!slots[s].name_h) {
+            slots[s].name_h = nh;
+            slots[s].first_mb_h = mh;
+            slots[s].is_homonym = false;
+            used++;
+        } else if (slots[s].first_mb_h != mh) {
+            slots[s].is_homonym = true;
+        }
+    }
+    out->slots = slots;
+    out->cap = cap;
+}
+
+static uint64_t korra_radio_track_prof_key_h(const korra_track_t *t, const radio_meta_rec_t *rm,
+                                             const radio_homonym_set_t *hs,
+                                             bool *is_disambig, char radio_id_out[20]) {
+    char norm[140];
+    korra_radio_norm_lower(korra_radio_track_artist(t), norm, sizeof(norm));
+    uint64_t nh = korra_music_fnv1a(norm, strlen(norm));
+    if (!nh) nh = 1;
+    if (hs && korra_radio_homonyms_has(hs, nh) && rm && rm->artist_key[0]) {
         uint64_t h = korra_music_fnv1a(rm->artist_key, strlen(rm->artist_key));
         if (!h) h = 1;
         if (is_disambig) *is_disambig = true;
         if (radio_id_out) snprintf(radio_id_out, 20, "rk-%016llx", (unsigned long long)h);
         return h;
     }
-    char norm[140];
-    korra_radio_norm_lower(korra_radio_track_artist(t), norm, sizeof(norm));
-    uint64_t h = korra_music_fnv1a(norm, strlen(norm));
-    if (!h) h = 1;
     if (is_disambig) *is_disambig = false;
-    if (radio_id_out) snprintf(radio_id_out, 20, "ar-%016llx", (unsigned long long)h);
-    return h;
+    if (radio_id_out) snprintf(radio_id_out, 20, "ar-%016llx", (unsigned long long)nh);
+    return nh;
+}
+
+static uint64_t korra_radio_track_prof_key(const korra_track_t *t, const radio_meta_rec_t *rm,
+                                           bool *is_disambig, char radio_id_out[20]) {
+    return korra_radio_track_prof_key_h(t, rm, NULL, is_disambig, radio_id_out);
 }
 
 static bool korra_radio_has_ext_sim(const radio_artist_prof_t *p, uint64_t target_name_h) {
@@ -811,6 +898,8 @@ static size_t korra_radio_artist(const korra_track_t *tracks, size_t n,
     if (similar_cnt_out) *similar_cnt_out = 0;
     if (!tracks || !n || !seed || !seed[0]) return 0;
     korra_radio_meta_load();
+    radio_homonym_set_t hset;
+    korra_radio_homonyms_build(tracks, n, &hset);
 
     /* Resolve seed:
      *  - "rk-<16hex>": exact disambiguated artist profile (from homonym-split UI / similar artist click)
@@ -830,7 +919,7 @@ static size_t korra_radio_artist(const korra_track_t *tracks, size_t n,
             if (tracks[i].root_idx != 0) continue;
             if (strcmp(tracks[i].folder_id, fid) == 0) {
                 const radio_meta_rec_t *rm = korra_radio_meta_get(tracks[i].folder_id);
-                korra_radio_track_prof_key(&tracks[i], rm, NULL, seed_rk);
+                korra_radio_track_prof_key_h(&tracks[i], rm, &hset, NULL, seed_rk);
                 snprintf(seed_artist, sizeof(seed_artist), "%s", korra_radio_track_artist(&tracks[i]));
                 korra_radio_artist_id(seed_artist, seed_aid);
                 break;
@@ -841,7 +930,7 @@ static size_t korra_radio_artist(const korra_track_t *tracks, size_t n,
             if (tracks[i].root_idx != 0) continue;
             if (strcmp(tracks[i].id, seed) == 0) {
                 const radio_meta_rec_t *rm = korra_radio_meta_get(tracks[i].folder_id);
-                korra_radio_track_prof_key(&tracks[i], rm, NULL, seed_rk);
+                korra_radio_track_prof_key_h(&tracks[i], rm, &hset, NULL, seed_rk);
                 snprintf(seed_artist, sizeof(seed_artist), "%s", korra_radio_track_artist(&tracks[i]));
                 korra_radio_artist_id(seed_artist, seed_aid);
                 break;
@@ -856,19 +945,19 @@ static size_t korra_radio_artist(const korra_track_t *tracks, size_t n,
     /* Pass 1: build disambiguated per-artist sonic profiles */
     size_t prof_cap = 256, prof_n = 0;
     radio_artist_prof_t *profs = calloc(prof_cap, sizeof(radio_artist_prof_t));
-    if (!profs) return 0;
+    if (!profs) { korra_radio_homonyms_free(&hset); return 0; }
 
     size_t df_cap = 1024;
     uint64_t *df_key = calloc(df_cap, sizeof(uint64_t));
     uint32_t *df_val = calloc(df_cap, sizeof(uint32_t));
-    if (!df_key || !df_val) { free(profs); free(df_key); free(df_val); return 0; }
+    if (!df_key || !df_val) { korra_radio_homonyms_free(&hset); free(profs); free(df_key); free(df_val); return 0; }
 
     uint32_t *track_aidx = malloc(n * sizeof(uint32_t));
-    if (!track_aidx) { free(profs); free(df_key); free(df_val); return 0; }
+    if (!track_aidx) { korra_radio_homonyms_free(&hset); free(profs); free(df_key); free(df_val); return 0; }
 
     size_t hcap = 1024;
     int32_t *htab = malloc(hcap * sizeof(int32_t));
-    if (!htab) { free(profs); free(df_key); free(df_val); free(track_aidx); return 0; }
+    if (!htab) { korra_radio_homonyms_free(&hset); free(profs); free(df_key); free(df_val); free(track_aidx); return 0; }
     memset(htab, 0xFF, hcap * sizeof(int32_t));
 
     size_t seed_idx = (size_t)-1;
@@ -884,7 +973,7 @@ static size_t korra_radio_artist(const korra_track_t *tracks, size_t n,
         uint64_t nh = korra_music_fnv1a(anorm, strlen(anorm));
         if (!nh) nh = 1;
         bool is_dis = false;
-        uint64_t ph = korra_radio_track_prof_key(&tracks[i], rm, &is_dis, rid);
+        uint64_t ph = korra_radio_track_prof_key_h(&tracks[i], rm, &hset, &is_dis, rid);
 
         if ((prof_n + 1) * 10 > hcap * 6) {
             size_t nhcap = hcap * 2;
@@ -1016,6 +1105,7 @@ static size_t korra_radio_artist(const korra_track_t *tracks, size_t n,
         }
     }
     if (seed_idx == (size_t)-1) {
+        korra_radio_homonyms_free(&hset);
         free(profs); free(df_key); free(df_val); free(track_aidx); free(htab);
         return 0;
     }
@@ -1211,6 +1301,7 @@ static size_t korra_radio_artist(const korra_track_t *tracks, size_t n,
         }
     }
 
+    korra_radio_homonyms_free(&hset);
     free(sims);
     free(profs);
     free(df_key);
