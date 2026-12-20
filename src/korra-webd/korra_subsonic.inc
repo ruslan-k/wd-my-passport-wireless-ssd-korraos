@@ -1046,6 +1046,89 @@ static void handle_subsonic(int fd, const char *method, const char *target,
     /* Zero-copy read-only mmap view of music.idx */
     size_t ntracks = 0;
     const korra_track_t *tracks = korra_music_mmap_tracks(cache_dir, &ntracks);
+
+    /* ---- korraSyncManifest (KorraOS fast incremental library sync over OpenSubsonic) ---- */
+    if (strcmp(op, "korraSyncManifest") == 0) {
+        char raw_p[384] = "", sub_p[384] = "";
+        (void)sub_param(qs, body, "path", raw_p, sizeof(raw_p));
+        /* Trim leading/trailing spaces and slashes */
+        const char *s = raw_p;
+        while (*s == ' ' || *s == '\t' || *s == '/') s++;
+        size_t slen = strlen(s);
+        while (slen > 0 && (s[slen - 1] == ' ' || s[slen - 1] == '\t' || s[slen - 1] == '/')) slen--;
+        if (slen >= sizeof(sub_p)) { sub_send_err(fd, 10, "Sync path too long"); return; }
+        memcpy(sub_p, s, slen);
+        sub_p[slen] = '\0';
+        /* Reject control chars, backslashes, or dot-dot traversal */
+        for (size_t i = 0; i < slen; i++) {
+            unsigned char c = (unsigned char)sub_p[i];
+            if (c < 0x20 || c == 0x7f || c == '\\') { sub_send_err(fd, 10, "Invalid sync path"); return; }
+            if (sub_p[i] == '.' && sub_p[i + 1] == '.' &&
+                (i == 0 || sub_p[i - 1] == '/') &&
+                (sub_p[i + 2] == '\0' || sub_p[i + 2] == '/')) {
+                sub_send_err(fd, 10, "Invalid sync path");
+                return;
+            }
+        }
+        /* Allow optional leading "Music" or "Music/" to map cleanly to Music root */
+        if (strcasecmp(sub_p, "Music") == 0) {
+            sub_p[0] = '\0';
+            slen = 0;
+        } else if (strncasecmp(sub_p, "Music/", 6) == 0) {
+            memmove(sub_p, sub_p + 6, slen - 5);
+            slen -= 6;
+            while (sub_p[0] == '/') { memmove(sub_p, sub_p + 1, slen); slen--; }
+        }
+
+        uint64_t total_count = 0, total_bytes = 0;
+        for (size_t i = 0; i < ntracks; i++) {
+            if (tracks[i].root_idx != 0) continue;
+            const char *rel = tracks[i].rel_path;
+            if (slen > 0) {
+                if (strncasecmp(rel, sub_p, slen) != 0 || rel[slen] != '/') continue;
+                rel += slen + 1;
+            }
+            if (!rel[0] || strpbrk(rel, "\t\r\n") != NULL || strstr(rel, "..") != NULL) continue;
+            total_count++;
+            total_bytes += tracks[i].size;
+        }
+
+        korra_music_stats_t mst;
+        memset(&mst, 0, sizeof(mst));
+        (void)korra_music_get_stats(cache_dir, &mst);
+
+        abs_sb_t sb;
+        memset(&sb, 0, sizeof(sb));
+        abs_sb_printf(&sb, "KSM1\t%llu\t%llu\t%lld\n",
+                      (unsigned long long)total_count,
+                      (unsigned long long)total_bytes,
+                      (long long)mst.built_at);
+        for (size_t i = 0; i < ntracks && !sb.oom; i++) {
+            if (tracks[i].root_idx != 0) continue;
+            const char *rel = tracks[i].rel_path;
+            if (slen > 0) {
+                if (strncasecmp(rel, sub_p, slen) != 0 || rel[slen] != '/') continue;
+                rel += slen + 1;
+            }
+            if (!rel[0] || strpbrk(rel, "\t\r\n") != NULL || strstr(rel, "..") != NULL) continue;
+            abs_sb_printf(&sb, "%s\t%llu\t%lld\t%s\t%s\t%s\n",
+                          tracks[i].id,
+                          (unsigned long long)tracks[i].size,
+                          (long long)tracks[i].mtime,
+                          tracks[i].cover_id,
+                          tracks[i].cover_ext,
+                          rel);
+        }
+        if (sb.oom || !sb.b) {
+            send_http(fd, 500, "Internal Server Error", "text/plain", NULL, "OOM", 3);
+        } else {
+            send_http(fd, 200, "OK", "text/tab-separated-values; charset=utf-8",
+                      "Cache-Control: no-store\r\n", sb.b, sb.len);
+        }
+        free(sb.b);
+        return;
+    }
+
     korra_radio_meta_load();
 
     /* ---- getArtists / getIndexes ---- */

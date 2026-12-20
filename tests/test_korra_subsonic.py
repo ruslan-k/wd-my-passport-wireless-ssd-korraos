@@ -524,6 +524,28 @@ def main():
             freq = sub_get(port, "getAlbumList2", {**ap, "type": "frequent", "size": "5"})["albumList2"]["album"]
             assert len(freq) >= 1 and freq[0]["id"] == tom_al["id"]
 
+            # korraSyncManifest: fast incremental library sync manifest (Music only, optional path filter)
+            st, _, raw_m = req(port, "GET", f"/rest/korraSyncManifest.view?{urllib.parse.urlencode(ap)}")
+            assert st == 200, f"korraSyncManifest failed: {st} {raw_m[:120]}"
+            mlines = [ln for ln in raw_m.decode("utf-8").splitlines() if ln.strip()]
+            hdr_cols = mlines[0].split("\t")
+            assert hdr_cols[0] == "KSM1" and int(hdr_cols[1]) == len(mlines) - 1 and int(hdr_cols[1]) >= 10
+            m_rels = [ln.split("\t")[5] for ln in mlines[1:]]
+            assert all("Soulseek" not in p and "soulseek" not in p.lower() for p in m_rels), f"Soulseek leaked into sync manifest: {m_rels}"
+            assert any("Boards of Canada" in p for p in m_rels)
+            # Leading "Music" maps cleanly to full Music root
+            st, _, raw_m2 = req(port, "GET", f"/rest/korraSyncManifest.view?{urllib.parse.urlencode({**ap, 'path': '/Music'})}")
+            assert st == 200 and raw_m2 == raw_m
+            # Subfolder filter strips prefix cleanly
+            st, _, raw_sub = req(port, "GET", f"/rest/korraSyncManifest.view?{urllib.parse.urlencode({**ap, 'path': 'Boards of Canada'})}")
+            assert st == 200
+            slines = [ln for ln in raw_sub.decode("utf-8").splitlines() if ln.strip()]
+            assert slines[0].startswith("KSM1\t") and int(slines[0].split("\t")[1]) == len(slines) - 1 and len(slines) >= 3
+            assert all(not ln.split("\t")[5].startswith("Boards of Canada/") for ln in slines[1:])
+            # Traversal rejected
+            bad_m = sub_get(port, "korraSyncManifest", {**ap, "path": "../Downloads"})
+            assert bad_m["status"] == "failed" and bad_m["error"]["code"] == 10
+
             # Revoke subsonic App Password -> immediately rejected!
             st, _, rev = req_json(port, "POST", "/api/system/app-passwords/revoke", {"id": sub_id}, headers=auth_h)
             assert st == 200 and rev["ok"]
