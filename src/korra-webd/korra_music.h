@@ -156,9 +156,11 @@ uint8_t *korra_music_fetch_url(const char *url, size_t max_bytes, size_t *out_le
 /* Album-first disambiguated Radio metadata enricher (Deezer Album + MusicBrainz MBID +
    ListenBrainz Similar Artists & MBID tags + Bandcamp + TheAudioDB + optional Discogs styles).
    Writes cache_dir/radio-meta.tsv incrementally without modifying audio files.
+   force_before_ts == 0: incremental (skip cached & <7d errors);
+   force_before_ts > 0:  re-enrich albums with updated_at < force_before_ts (resumable Re-enrich All).
    api_base_override is optional (NULL for live APIs; mock HTTP base URL for tests). */
 bool korra_music_radio_enrich(const char *cache_dir, const char *discogs_token,
-                              bool force, const char *api_base_override);
+                              int64_t force_before_ts, const char *api_base_override);
 
 /* Decode standard ID3v1 / Winamp extended genre index (0..191), or "" if unknown */
 const char *korra_music_id3v1_genre(int idx);

@@ -6773,27 +6773,36 @@
   async function pollMusicRadioEnrich() {
     const st = await api('/api/music/radio/enrich/status');
     if (!st || !st.ok) return;
-    const active = !!(st.active || st.running);
+    const active = !!st.active;
+    const pending = !!st.pending_resume;
     const prog = $('music-enrich-prog');
     const bar = $('music-enrich-bar');
     const cur = $('music-enrich-cur');
     if ($('btn-radio-enrich')) $('btn-radio-enrich').disabled = active;
     if ($('btn-radio-enrich-force')) $('btn-radio-enrich-force').disabled = active;
-    if ($('btn-radio-enrich-stop')) $('btn-radio-enrich-stop').classList.toggle('hidden', !active);
+    if ($('btn-radio-enrich-stop')) $('btn-radio-enrich-stop').classList.toggle('hidden', !active && !pending);
     if (st.total > 0 && $('music-enrich-pill')) {
       $('music-enrich-pill').textContent = `${st.cached_albums || st.enriched || 0} / ${st.total}`;
     }
     if (prog && bar && cur) {
-      prog.classList.toggle('hidden', !active && !st.reason);
+      prog.classList.toggle('hidden', !active && !pending && !st.reason);
       const pct = st.total > 0 ? Math.min(100, Math.round(((st.done || 0) / st.total) * 100)) : 0;
-      bar.style.width = `${active ? pct : 100}%`;
+      bar.style.width = `${(active || pending) ? pct : 100}%`;
       if (active) {
         cur.textContent = `${st.done || 0}/${st.total || 0} · ${st.current || '...'}`;
+      } else if (pending) {
+        const pmap = {
+          paused_battery: tr('Paused on battery — auto-resumes on USB power', 'Пауза на батарее — возобновится при подключении USB'),
+          paused_offline: tr('Paused offline — auto-resumes when Wi-Fi connects', 'Пауза без сети — возобновится при появлении Wi-Fi'),
+        };
+        const lbl = pmap[st.reason] || tr('Resuming interrupted job automatically...', 'Автоматическое возобновление прерванной задачи...');
+        cur.textContent = `${lbl} (${st.done || 0}/${st.total || 0})`;
       } else if (st.reason) {
         const rmap = {
           completed: tr('Done', 'Готово'),
           stopped: tr('Stopped', 'Остановлено'),
           paused_battery: tr('Paused on battery (saved progress)', 'Пауза на батарее (прогресс сохранён)'),
+          paused_offline: tr('Paused offline (saved progress)', 'Пауза без сети (прогресс сохранён)'),
           empty_library: tr('Library is empty', 'Библиотека пуста'),
         };
         cur.textContent = `${rmap[st.reason] || st.reason} · +${st.enriched || 0} ${tr('enriched', 'обогащено')}, ${st.skipped || 0} ${tr('cached', 'в кэше')}`;
@@ -6802,6 +6811,11 @@
     if (active) {
       clearTimeout(musicEnrichTimer);
       musicEnrichTimer = setTimeout(pollMusicRadioEnrich, 1200);
+    } else if (pending) {
+      clearTimeout(musicEnrichTimer);
+      musicEnrichTimer = setTimeout(() => {
+        if (!document.hidden && $('tab-music').classList.contains('active')) pollMusicRadioEnrich();
+      }, 4000);
     } else if (musicEnrichTimer) {
       clearTimeout(musicEnrichTimer);
       musicEnrichTimer = null;
@@ -6819,6 +6833,7 @@
   if ($('btn-radio-enrich-force')) $('btn-radio-enrich-force').onclick = () => startMusicRadioEnrich(true);
   if ($('btn-radio-enrich-stop')) $('btn-radio-enrich-stop').onclick = async () => {
     await api('/api/music/radio/enrich/stop', { method: 'POST', body: '{}' });
+    pollMusicRadioEnrich();
   };
 
   async function loadMusicRadioOptions(force) {
@@ -6829,7 +6844,7 @@
     if ($('music-enrich-pill')) {
       $('music-enrich-pill').textContent = `${r.enriched_albums || 0} / ${r.total_albums || 0}`;
     }
-    if (r.enriching) pollMusicRadioEnrich();
+    if (r.enriching || r.enrich_pending) pollMusicRadioEnrich();
     const moodBox = $('music-radio-moods');
     if (moodBox) {
       moodBox.textContent = '';

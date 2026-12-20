@@ -14139,6 +14139,7 @@ int main(int argc, char **argv) {
             else music_trigger_scan();
         }
         music_watch_init();
+        music_enrich_init_resume();
     }
     net_hist_init();
 
@@ -14147,6 +14148,7 @@ int main(int argc, char **argv) {
         (void)korra_knowledge_zim_reap_idle(60);
         (void)books_is_scanning();
         (void)music_is_scanning();
+        music_enrich_maybe_resume();
         knowledge_dl_reap();
         photos_scan_reap();
         (void)abs_indexing();
@@ -14215,6 +14217,11 @@ int main(int argc, char **argv) {
         }
         if (g_books_rescan_at > 0) {
             time_t rem = g_books_rescan_at - time(NULL);
+            int dms = (rem <= 0) ? 50 : (int)(rem * 1000);
+            if (poll_ms < 0 || dms < poll_ms) poll_ms = dms;
+        }
+        if (g_music_enrich_resume_at > 0) {
+            time_t rem = g_music_enrich_resume_at - time(NULL);
             int dms = (rem <= 0) ? 50 : (int)(rem * 1000);
             if (poll_ms < 0 || dms < poll_ms) poll_ms = dms;
         }

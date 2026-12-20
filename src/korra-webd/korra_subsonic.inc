@@ -1724,7 +1724,65 @@ static void handle_subsonic(int fd, const char *method, const char *target,
     sub_send_err(fd, 0, "Unsupported Subsonic method");
 }
 
-/* ---- KorraOS Web UI Radio, Album-First Enricher & Starred API ---- */
+/* ---- KorraOS Web UI Radio, Album-First Enricher & Auto-Resume API ---- */
+
+static time_t g_music_enrich_resume_at = 0;
+
+static bool music_enrich_has_route(void) {
+    FILE *f = fopen("/proc/net/route", "r");
+    if (!f) return true;
+    char line[256];
+    bool ok = false;
+    if (fgets(line, sizeof(line), f)) {
+        while (fgets(line, sizeof(line), f)) {
+            char iface[32] = "";
+            unsigned long dest = 1, gw = 0, flags = 0;
+            if (sscanf(line, "%31s %lx %lx %lx", iface, &dest, &gw, &flags) >= 4) {
+                if (dest == 0 && (flags & 0x3UL) == 0x3UL) { ok = true; break; }
+            }
+        }
+    }
+    fclose(f);
+    return ok;
+}
+
+static bool music_enrich_want_read(const char *cache_dir, int64_t *force_before_out) {
+    char path[600];
+    snprintf(path, sizeof(path), "%.540s/.enrich-want", cache_dir);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return false;
+    char buf[96] = "";
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n > 0) buf[n] = '\0';
+    if (force_before_out) {
+        *force_before_out = 0;
+        const char *p = strstr(buf, "force_before_ts=");
+        if (p) *force_before_out = strtoll(p + 16, NULL, 10);
+    }
+    return true;
+}
+
+static void music_enrich_want_write(const char *cache_dir, int64_t force_before_ts) {
+    sub_ensure_cache_dir();
+    char path[600], tmp[620];
+    snprintf(path, sizeof(path), "%.540s/.enrich-want", cache_dir);
+    snprintf(tmp, sizeof(tmp), "%.590s.tmp.%d", path, (int)getpid());
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (fd < 0) return;
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "force_before_ts=%lld\n", (long long)force_before_ts);
+    if (n > 0) (void)write_all(fd, buf, (size_t)n);
+    (void)fsync(fd);
+    close(fd);
+    if (rename(tmp, path) != 0) unlink(tmp);
+}
+
+static void music_enrich_want_clear(const char *cache_dir) {
+    char path[600];
+    snprintf(path, sizeof(path), "%.540s/.enrich-want", cache_dir);
+    unlink(path);
+}
 
 static bool music_is_enriching(void) {
     if (g_music_enrich_pid <= 0) return false;
@@ -1732,9 +1790,70 @@ static bool music_is_enriching(void) {
     pid_t r = waitpid(g_music_enrich_pid, &st, WNOHANG);
     if (r == g_music_enrich_pid || (r < 0 && errno == ECHILD)) {
         g_music_enrich_pid = -1;
+        /* If worker paused/interrupted (marker still on disk), schedule automatic resume */
+        char cache_dir[540];
+        web_music_cache_dir(cache_dir, sizeof(cache_dir));
+        if (music_enrich_want_read(cache_dir, NULL)) {
+            g_music_enrich_resume_at = time(NULL) + (g_music_api_base[0] ? 1 : 20);
+        }
         return false;
     }
     return true;
+}
+
+static bool music_radio_enrich_spawn(const char *cache_dir, int64_t force_before_ts) {
+    web_music_cfg_t c;
+    web_music_cfg_load(&c);
+    char stop_path[600];
+    snprintf(stop_path, sizeof(stop_path), "%.540s/.enrich-stop", cache_dir);
+    unlink(stop_path);
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        close_extra_fds();
+        bool ok = korra_music_radio_enrich(cache_dir, c.discogs_token, force_before_ts,
+                                           g_music_api_base[0] ? g_music_api_base : NULL);
+        _exit(ok ? 0 : 1);
+    } else if (pid > 0) {
+        g_music_enrich_pid = pid;
+        return true;
+    }
+    return false;
+}
+
+static void music_enrich_init_resume(void) {
+    char cache_dir[540];
+    web_music_cache_dir(cache_dir, sizeof(cache_dir));
+    if (music_enrich_want_read(cache_dir, NULL)) {
+        g_music_enrich_resume_at = time(NULL) + (g_music_api_base[0] ? 1 : 15);
+    }
+}
+
+static void music_enrich_maybe_resume(void) {
+    (void)music_is_enriching();
+    if (g_music_enrich_resume_at <= 0) return;
+    time_t now = time(NULL);
+    if (now < g_music_enrich_resume_at) return;
+
+    char cache_dir[540];
+    web_music_cache_dir(cache_dir, sizeof(cache_dir));
+    int64_t force_before_ts = 0;
+    if (!music_enrich_want_read(cache_dir, &force_before_ts)) {
+        g_music_enrich_resume_at = 0;
+        return;
+    }
+    if (music_is_enriching() || music_is_scanning()) {
+        g_music_enrich_resume_at = now + (g_music_api_base[0] ? 1 : 15);
+        return;
+    }
+    if (!g_music_api_base[0] && (access("/run/korra-on-battery", F_OK) == 0 || !music_enrich_has_route())) {
+        g_music_enrich_resume_at = now + 20;
+        return;
+    }
+    g_music_enrich_resume_at = 0;
+    if (!music_radio_enrich_spawn(cache_dir, force_before_ts)) {
+        g_music_enrich_resume_at = now + 30;
+    }
 }
 
 static void handle_music_radio_enrich_status(int fd) {
@@ -1742,6 +1861,7 @@ static void handle_music_radio_enrich_status(int fd) {
     char cache_dir[540], path[600];
     web_music_cache_dir(cache_dir, sizeof(cache_dir));
     snprintf(path, sizeof(path), "%.540s/radio-enrich.status", cache_dir);
+    bool pending = (!running && music_enrich_want_read(cache_dir, NULL));
 
     korra_radio_meta_load();
     size_t enriched_cached = 0;
@@ -1756,19 +1876,19 @@ static void handle_music_radio_enrich_status(int fd) {
         close(rfd);
     }
     if (buf[0] == '{') {
-        char out[1280];
+        char out[1344];
         char *br = strrchr(buf, '}');
         if (br) *br = '\0';
-        snprintf(out, sizeof(out), "%s,\"ok\":true,\"active\":%s,\"cached_albums\":%zu}",
-                 buf, running ? "true" : "false", enriched_cached);
+        snprintf(out, sizeof(out), "%s,\"ok\":true,\"active\":%s,\"pending_resume\":%s,\"cached_albums\":%zu}",
+                 buf, running ? "true" : "false", pending ? "true" : "false", enriched_cached);
         send_json(fd, 200, "OK", out);
         return;
     }
-    char out[256];
+    char out[320];
     snprintf(out, sizeof(out),
-             "{\"ok\":true,\"running\":%s,\"active\":%s,\"done\":0,\"total\":0,\"enriched\":0,"
+             "{\"ok\":true,\"running\":%s,\"active\":%s,\"pending_resume\":%s,\"done\":0,\"total\":0,\"enriched\":0,"
              "\"skipped\":0,\"errors\":0,\"current\":\"\",\"reason\":\"\",\"cached_albums\":%zu}",
-             running ? "true" : "false", running ? "true" : "false", enriched_cached);
+             running ? "true" : "false", running ? "true" : "false", pending ? "true" : "false", enriched_cached);
     send_json(fd, 200, "OK", out);
 }
 
@@ -1779,21 +1899,17 @@ static void handle_music_radio_enrich_start(int fd, const char *body) {
     }
     bool force = false;
     (void)book_json_get_bool(body, "force", &force);
-    web_music_cfg_t c;
-    web_music_cfg_load(&c);
     char cache_dir[540];
     web_music_cache_dir(cache_dir, sizeof(cache_dir));
 
-    pid_t pid = fork();
-    if (pid == 0) {
-        close_extra_fds();
-        bool ok = korra_music_radio_enrich(cache_dir, c.discogs_token,
-                                           force, g_music_api_base[0] ? g_music_api_base : NULL);
-        _exit(ok ? 0 : 1);
-    } else if (pid > 0) {
-        g_music_enrich_pid = pid;
+    int64_t force_before_ts = force ? (int64_t)time(NULL) : 0;
+    music_enrich_want_write(cache_dir, force_before_ts);
+    g_music_enrich_resume_at = 0;
+
+    if (music_radio_enrich_spawn(cache_dir, force_before_ts)) {
         send_json(fd, 200, "OK", "{\"ok\":true,\"running\":true}");
     } else {
+        music_enrich_want_clear(cache_dir);
         send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"fork_failed\"}");
     }
 }
@@ -1801,10 +1917,16 @@ static void handle_music_radio_enrich_start(int fd, const char *body) {
 static void handle_music_radio_enrich_stop(int fd) {
     char cache_dir[540], stop_path[600];
     web_music_cache_dir(cache_dir, sizeof(cache_dir));
+    music_enrich_want_clear(cache_dir);
+    g_music_enrich_resume_at = 0;
     snprintf(stop_path, sizeof(stop_path), "%.540s/.enrich-stop", cache_dir);
-    int sfd = open(stop_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
-    if (sfd >= 0) close(sfd);
-    send_json(fd, 200, "OK", "{\"ok\":true,\"stopping\":true}");
+    if (music_is_enriching()) {
+        int sfd = open(stop_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+        if (sfd >= 0) close(sfd);
+    } else {
+        unlink(stop_path);
+    }
+    send_json(fd, 200, "OK", "{\"ok\":true,\"stopping\":true,\"pending_resume\":false}");
 }
 
 typedef struct {
@@ -1889,11 +2011,13 @@ static void handle_music_radio_options(int fd) {
     web_music_cfg_t mcfg;
     web_music_cfg_load(&mcfg);
 
+    bool enriching = music_is_enriching();
+    bool enrich_pending = (!enriching && music_enrich_want_read(cache_dir, NULL));
     abs_sb_t sb;
     abs_sb_init(&sb, 8192);
-    abs_sb_printf(&sb, "{\"ok\":true,\"enriched_albums\":%zu,\"total_albums\":%zu,\"enriching\":%s,"
+    abs_sb_printf(&sb, "{\"ok\":true,\"enriched_albums\":%zu,\"total_albums\":%zu,\"enriching\":%s,\"enrich_pending\":%s,"
                        "\"has_discogs_token\":%s,\"moods\":[",
-                  enriched_albums, total_albums, music_is_enriching() ? "true" : "false",
+                  enriched_albums, total_albums, enriching ? "true" : "false", enrich_pending ? "true" : "false",
                   mcfg.discogs_token[0] ? "true" : "false");
     for (size_t i = 0; i < nm; i++) {
         if (i) abs_sb_puts(&sb, ",");

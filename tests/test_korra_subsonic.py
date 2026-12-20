@@ -955,7 +955,69 @@ def test_homonym_enricher():
                 soul_als = {s["album"] for s in soul_rad}
                 assert soul_als == {"Not Your Muse", "Blood"}, f"Soul Radio leaked: {soul_als}"
 
-                print("  [PASS] T5: Album-First Enricher, Homonym Split (Celeste & Whitehorse) & Tag-Coherence Gate")
+                # 4. Auto-resume after daemon restart + resumable Re-enrich All (force_before_ts)
+                want_file = os.path.join(data_dir, ".korraos", "music", ".enrich-want")
+                tsv_file = os.path.join(data_dir, ".korraos", "music", "radio-meta.tsv")
+                assert not os.path.exists(want_file), ".enrich-want should be cleared after completion"
+
+                # Stop daemon, age 3 rows in radio-meta.tsv, plant .enrich-want with force_before_ts, restart daemon
+                proc.terminate()
+                proc.wait(timeout=5)
+                now_ts = int(time.time())
+                with open(tsv_file, "r", encoding="utf-8") as tf:
+                    lines = tf.readlines()
+                out_lines = []
+                data_i = 0
+                for ln in lines:
+                    if ln.startswith("#") or not ln.strip():
+                        out_lines.append(ln)
+                        continue
+                    cols = ln.rstrip("\n").split("\t")
+                    cols[-1] = str(1000 if data_i < 3 else now_ts + 120)
+                    out_lines.append("\t".join(cols) + "\n")
+                    data_i += 1
+                with open(tsv_file, "w", encoding="utf-8") as tf:
+                    tf.writelines(out_lines)
+                with open(want_file, "w", encoding="utf-8") as wf:
+                    wf.write(f"force_before_ts={now_ts}\n")
+
+                proc = subprocess.Popen(
+                    [WEBD, "--port", str(port), "--tls-port", "0", "--webroot", WEBUI,
+                     "--cfg-dir", cfg_dir, "--data-root", data_dir,
+                     "--music-api-base", f"http://127.0.0.1:{mock_port}"],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                )
+                for _ in range(50):
+                    try:
+                        if req(port, "GET", "/api/auth/status")[0] == 200:
+                            break
+                    except Exception:
+                        time.sleep(0.1)
+                st, hdrs, js = req_json(port, "POST", "/api/auth/login", {"password": "korra"})
+                assert st == 200 and js.get("ok")
+                auth_h = {"Cookie": hdrs["set-cookie"].split(";")[0]}
+
+                # WITHOUT calling POST /api/music/radio/enrich, daemon MUST auto-resume & finish only the 3 older albums!
+                resumed = None
+                for _ in range(80):
+                    _, _, est_r = req_json(port, "GET", "/api/music/radio/enrich/status", headers=auth_h)
+                    if (not est_r.get("active") and not est_r.get("pending_resume")
+                            and est_r.get("reason") == "completed" and est_r.get("enriched") == 3
+                            and est_r.get("skipped") == 3):
+                        resumed = est_r
+                        break
+                    time.sleep(0.1)
+                assert resumed is not None, f"auto-resume did not complete expected 3/3 split: {est_r}"
+                assert not os.path.exists(want_file), ".enrich-want must be removed after auto-resume completes"
+
+                # Cancel clears pending auto-resume marker cleanly
+                with open(want_file, "w", encoding="utf-8") as wf:
+                    wf.write("force_before_ts=0\n")
+                _, _, stop_js = req_json(port, "POST", "/api/music/radio/enrich/stop", {}, headers=auth_h)
+                assert stop_js["ok"] and stop_js["pending_resume"] is False
+                assert not os.path.exists(want_file)
+
+                print("  [PASS] T5: Album-First Enricher, Homonym Split, Tag-Coherence Gate & Auto-Resume")
             finally:
                 proc.terminate()
                 try:

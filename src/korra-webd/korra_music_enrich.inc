@@ -1156,19 +1156,39 @@ static void enr_fetch_discogs(const enrich_album_t *al, enrich_row_t *row,
     free(raw);
 }
 
+static bool enr_has_default_route(void) {
+    FILE *f = fopen("/proc/net/route", "r");
+    if (!f) return true; /* non-Linux fallback */
+    char line[256];
+    bool ok = false;
+    if (fgets(line, sizeof(line), f)) {
+        while (fgets(line, sizeof(line), f)) {
+            char iface[32] = "";
+            unsigned long dest = 1, gw = 0, flags = 0;
+            if (sscanf(line, "%31s %lx %lx %lx", iface, &dest, &gw, &flags) >= 4) {
+                if (dest == 0 && (flags & 0x3UL) == 0x3UL) { ok = true; break; }
+            }
+        }
+    }
+    fclose(f);
+    return ok;
+}
+
 /* ---- Main Entry Point (called in forked worker) ---- */
 
 bool korra_music_radio_enrich(const char *cache_dir, const char *discogs_token,
-                              bool force, const char *api_base_override) {
+                              int64_t force_before_ts, const char *api_base_override) {
     if (!cache_dir || !cache_dir[0]) return false;
-    char tsv_path[620], stop_path[620];
+    char tsv_path[620], stop_path[620], want_path[620];
     snprintf(tsv_path, sizeof(tsv_path), "%.560s/radio-meta.tsv", cache_dir);
     snprintf(stop_path, sizeof(stop_path), "%.560s/.enrich-stop", cache_dir);
+    snprintf(want_path, sizeof(want_path), "%.560s/.enrich-want", cache_dir);
     unlink(stop_path);
 
     size_t ntracks = 0;
     const korra_track_t *tracks = korra_music_mmap_tracks(cache_dir, &ntracks);
     if (!tracks || ntracks == 0) {
+        unlink(want_path);
         enr_write_status(cache_dir, false, 0, 0, 0, 0, 0, "", "empty_library");
         return true;
     }
@@ -1222,6 +1242,10 @@ bool korra_music_radio_enrich(const char *cache_dir, const char *discogs_token,
             stop_reason = "paused_battery";
             break;
         }
+        if (!api_base_override && !enr_has_default_route()) {
+            stop_reason = "paused_offline";
+            break;
+        }
 
         const enrich_album_t *al = &albums[i];
         char cur_lbl[220];
@@ -1242,11 +1266,19 @@ bool korra_music_radio_enrich(const char *cache_dir, const char *discogs_token,
         for (size_t r = 0; r < nrows; r++) {
             if (strcmp(rows[r].folder_id, al->folder_id) == 0) { existing = &rows[r]; break; }
         }
-        if (existing && !force) {
-            bool has_data = (existing->styles[0] != '\0' || existing->similar[0] != '\0');
-            if (has_data || (now_ts - existing->updated_at) < 7 * 86400) {
-                skipped++; done++;
-                continue;
+        if (existing) {
+            if (force_before_ts > 0) {
+                /* Resumable Re-enrich All: skip albums already refreshed during this force run */
+                if (existing->updated_at >= force_before_ts) {
+                    skipped++; done++;
+                    continue;
+                }
+            } else {
+                bool has_data = (existing->styles[0] != '\0' || existing->similar[0] != '\0');
+                if (has_data || (now_ts - existing->updated_at) < 7 * 86400) {
+                    skipped++; done++;
+                    continue;
+                }
             }
         }
 
@@ -1276,6 +1308,11 @@ bool korra_music_radio_enrich(const char *cache_dir, const char *discogs_token,
             if (existing) *existing = rec;
             else if (nrows < ENRICH_MAX_ALBUMS) rows[nrows++] = rec;
         } else {
+            /* If network dropped mid-album, pause cleanly without poisoning the 7-day negative cache */
+            if (!api_base_override && !enr_has_default_route()) {
+                stop_reason = "paused_offline";
+                break;
+            }
             /* Cache negative timestamp so we don't hammer APIs on every incremental run */
             errors++;
             if (existing) existing->updated_at = rec.updated_at;
@@ -1288,6 +1325,11 @@ bool korra_music_radio_enrich(const char *cache_dir, const char *discogs_token,
 
     (void)enr_save_tsv(tsv_path, rows, nrows);
     unlink(stop_path);
+    /* Clear auto-resume marker ONLY on full completion or explicit user stop;
+     * keep it on paused_battery / paused_offline so korra-webd auto-resumes cleanly! */
+    if (strcmp(stop_reason, "completed") == 0 || strcmp(stop_reason, "stopped") == 0) {
+        unlink(want_path);
+    }
     enr_write_status(cache_dir, false, done, nalbums, enriched, skipped, errors, "", stop_reason);
     free(albums);
     free(rows);
