@@ -327,6 +327,13 @@ form.grid > .field { min-width: 0; }
 .radio-chip:hover { border-color: var(--accent); background: rgba(59,130,246,0.12); }
 .radio-chip.active { border-color: var(--accent); background: rgba(59,130,246,0.2); color: var(--text); font-weight: 600; }
 .radio-chip-cnt { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.radio-artist-ac { position: relative; }
+.radio-artist-ac input { width: 100%; box-sizing: border-box; background: var(--panel-2); border: 1px solid var(--border); color: var(--text); padding: 7px 10px; border-radius: 9px; font: inherit; }
+.radio-artist-ac input:focus { outline: none; border-color: var(--accent); }
+.radio-artist-list { position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 30; max-height: 240px; overflow-y: auto; background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 10px 28px rgba(0,0,0,0.45); padding: 4px; }
+.radio-artist-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; width: 100%; border: 0; background: transparent; color: var(--text); font: inherit; font-size: 13px; text-align: left; padding: 7px 10px; border-radius: 7px; cursor: pointer; }
+.radio-artist-item:hover, .radio-artist-item.active { background: rgba(59,130,246,0.18); }
+.radio-artist-empty { padding: 8px 10px; font-size: 12.5px; color: var(--muted); }
 .music-lookup-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
 .music-lookup-item { display: flex; gap: 10px; align-items: center; padding: 8px 10px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; flex-wrap: wrap; }
 .music-lookup-cov { width: 56px; height: 56px; border-radius: 8px; overflow: hidden; background: var(--panel); border: 1px solid var(--border); display: flex; align-items: center; justify-content: center; flex-shrink: 0; font-size: 24px; }

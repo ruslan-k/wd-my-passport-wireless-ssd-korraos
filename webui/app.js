@@ -158,7 +158,7 @@
       btn_move_to: 'Move to folder', fm_move_lbl: 'Target Folder',
       music_nothing: 'Select a track or shuffle your library', btn_music_edit_tags: 'Edit Tags', btn_music_artist_radio: 'Artist Radio',
       music_tab_folders: 'Albums & Folders', music_tab_tracks: 'All Tracks', music_tab_radio: 'Radio', music_tab_tags: 'Tag Editor & Rename',
-      music_radio_mood_hdr: 'Mood Radio', music_radio_mix: 'Library Mix', music_radio_hint: 'Offline radio stations built from your Music folder using Mood tags, Genre/Style, Era, BPM & artist diversity.',
+      music_radio_mood_hdr: 'Mood Radio', music_radio_mix: 'Library Mix',
       music_radio_artist_hdr: 'Artist Radio', music_radio_similar: 'Similar Artists', music_radio_style_hdr: 'Style / Genre & Era Radio',
       btn_radio_start: '▶ Start Radio', btn_radio_reroll: '↻ New Mix',
       music_sub_title: 'OpenSubsonic API (DAPs, GabagoolOS, Symfonium, Feishin)',
@@ -357,7 +357,7 @@
       btn_move_to: 'Переместить в папку', fm_move_lbl: 'Целевая папка',
       music_nothing: 'Выберите трек или включите шафл по библиотеке', btn_music_edit_tags: 'Теги', btn_music_artist_radio: 'Радио артиста',
       music_tab_folders: 'Папки и альбомы', music_tab_tracks: 'Все треки', music_tab_radio: 'Радио', music_tab_tags: 'Теги и переименование',
-      music_radio_mood_hdr: 'Радио по настроению (Mood Radio)', music_radio_mix: 'Микс библиотеки', music_radio_hint: 'Офлайн-радиостанции по папке Music на основе настроений, жанров, стилей, эпохи, BPM и разнообразия артистов.',
+      music_radio_mood_hdr: 'Радио по настроению (Mood Radio)', music_radio_mix: 'Микс библиотеки',
       music_radio_artist_hdr: 'Радио артиста (Artist Radio)', music_radio_similar: 'Похожие исполнители', music_radio_style_hdr: 'Радио по стилю / жанру и эпохе',
       btn_radio_start: '▶ Включить радио', btn_radio_reroll: '↻ Новый микс',
       music_sub_title: 'OpenSubsonic API (DAP, GabagoolOS, Symfonium, Feishin)',
@@ -6341,6 +6341,10 @@
   let musicFolderHydrated = false;
   let musicRadioState = { mode: '', seed: '', label: '', fromYear: '', toYear: '' };
   let musicRadioLoaded = false;
+  let musicRadioArtists = [];
+  let musicRadioPickedArtist = null;
+  let musicRadioAcMatches = [];
+  let musicRadioAcIdx = -1;
   const mAudio = $('music-audio');
 
   const savedVol = parseInt(localStorage.getItem('korra_music_vol') || '85', 10);
@@ -6871,18 +6875,9 @@
         });
       }
     }
-    const arSel = $('music-radio-artist');
-    if (arSel) {
-      const prev = arSel.value;
-      arSel.textContent = '';
-      (r.artists || []).forEach((a) => {
-        const opt = document.createElement('option');
-        opt.value = a.id;
-        opt.textContent = `${a.name} (${a.albums})`;
-        arSel.appendChild(opt);
-      });
-      if (prev) arSel.value = prev;
-    }
+    musicRadioArtists = (r.artists || []).slice().sort((a, b) => (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' }));
+    const arInput = $('music-radio-artist-q');
+    if (arInput) arInput.placeholder = tr('Search artist…', 'Поиск артиста…');
     const gnSel = $('music-radio-genre');
     if (gnSel) {
       const prev = gnSel.value;
@@ -6924,7 +6919,12 @@
         btn.type = 'button';
         btn.className = 'radio-chip';
         btn.textContent = sa.name;
-        btn.onclick = () => startMusicRadio('artist', sa.id, `${tr('Artist Radio', 'Радио артиста')}: ${sa.name}`, false);
+        btn.onclick = () => {
+          musicRadioPickedArtist = sa;
+          if ($('music-radio-artist-q')) $('music-radio-artist-q').value = sa.name;
+          hideRadioArtistList();
+          startMusicRadio('artist', sa.id, `${tr('Artist Radio', 'Радио артиста')}: ${sa.name}`, false);
+        };
         simBox.appendChild(btn);
       });
     }
@@ -6962,13 +6962,126 @@
       playMusicAt(0);
     }
   }
+  function hideRadioArtistList() {
+    const box = $('music-radio-artist-list');
+    if (box) box.classList.add('hidden');
+    musicRadioAcIdx = -1;
+  }
+  function findRadioArtistMatches(query) {
+    const q = (query || '').trim().toLowerCase();
+    if (!q) return musicRadioArtists.slice(0, 40);
+    const pref = [], sub = [];
+    for (let i = 0; i < musicRadioArtists.length; i++) {
+      const a = musicRadioArtists[i];
+      const lo = (a.name || '').toLowerCase();
+      if (lo.startsWith(q)) pref.push(a);
+      else if (lo.includes(q)) sub.push(a);
+      if (pref.length + sub.length >= 60 && pref.length >= 40) break;
+    }
+    return pref.concat(sub).slice(0, 40);
+  }
+  function pickRadioArtist(a, launch) {
+    if (!a) return;
+    musicRadioPickedArtist = a;
+    const inp = $('music-radio-artist-q');
+    if (inp) inp.value = a.name;
+    hideRadioArtistList();
+    if (launch) startMusicRadio('artist', a.id, `${tr('Artist Radio', 'Радио артиста')}: ${a.name}`, false);
+  }
+  function renderRadioArtistList(query) {
+    const box = $('music-radio-artist-list');
+    if (!box) return;
+    musicRadioAcMatches = findRadioArtistMatches(query);
+    musicRadioAcIdx = musicRadioAcMatches.length ? 0 : -1;
+    box.textContent = '';
+    if (!musicRadioAcMatches.length) {
+      const em = document.createElement('div');
+      em.className = 'radio-artist-empty';
+      em.textContent = tr('No matching artists', 'Артисты не найдены');
+      box.appendChild(em);
+    } else {
+      musicRadioAcMatches.forEach((a, idx) => {
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.className = 'radio-artist-item' + (idx === musicRadioAcIdx ? ' active' : '');
+        const nm = document.createElement('span');
+        nm.textContent = a.name;
+        const cnt = document.createElement('span');
+        cnt.className = 'radio-chip-cnt';
+        cnt.textContent = `${a.albums || 0}`;
+        item.append(nm, cnt);
+        item.onmousedown = (e) => { e.preventDefault(); pickRadioArtist(a, true); };
+        box.appendChild(item);
+      });
+    }
+    box.classList.remove('hidden');
+  }
+  function updateRadioArtistActive() {
+    const box = $('music-radio-artist-list');
+    if (!box) return;
+    const items = box.querySelectorAll('.radio-artist-item');
+    items.forEach((el, i) => {
+      el.classList.toggle('active', i === musicRadioAcIdx);
+      if (i === musicRadioAcIdx) el.scrollIntoView({ block: 'nearest' });
+    });
+  }
+  function resolveTypedRadioArtist() {
+    const inp = $('music-radio-artist-q');
+    const q = (inp ? inp.value : '').trim();
+    if (!q) return null;
+    if (musicRadioPickedArtist && (musicRadioPickedArtist.name || '').toLowerCase() === q.toLowerCase()) {
+      return musicRadioPickedArtist;
+    }
+    const exact = musicRadioArtists.find((a) => (a.name || '').toLowerCase() === q.toLowerCase());
+    if (exact) return exact;
+    const matches = findRadioArtistMatches(q);
+    return matches.length ? matches[0] : null;
+  }
+  const arQ = $('music-radio-artist-q');
+  if (arQ) {
+    arQ.placeholder = tr('Search artist…', 'Поиск артиста…');
+    arQ.addEventListener('focus', () => {
+      if (!musicRadioArtists.length) loadMusicRadioOptions(false).then(() => renderRadioArtistList(arQ.value));
+      else renderRadioArtistList(arQ.value);
+    });
+    arQ.addEventListener('input', () => {
+      musicRadioPickedArtist = null;
+      renderRadioArtistList(arQ.value);
+    });
+    arQ.addEventListener('keydown', (e) => {
+      const box = $('music-radio-artist-list');
+      const open = box && !box.classList.contains('hidden');
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (!open) { renderRadioArtistList(arQ.value); return; }
+        if (musicRadioAcMatches.length) {
+          musicRadioAcIdx = (musicRadioAcIdx + 1) % musicRadioAcMatches.length;
+          updateRadioArtistActive();
+        }
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (open && musicRadioAcMatches.length) {
+          musicRadioAcIdx = (musicRadioAcIdx - 1 + musicRadioAcMatches.length) % musicRadioAcMatches.length;
+          updateRadioArtistActive();
+        }
+      } else if (e.key === 'Escape') {
+        hideRadioArtistList();
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        const target = (open && musicRadioAcIdx >= 0 && musicRadioAcMatches[musicRadioAcIdx]) || resolveTypedRadioArtist();
+        if (target) pickRadioArtist(target, true);
+      }
+    });
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('.radio-artist-ac')) hideRadioArtistList();
+    });
+  }
   if ($('btn-radio-refresh')) $('btn-radio-refresh').onclick = () => loadMusicRadioOptions(true);
   if ($('btn-radio-mix')) $('btn-radio-mix').onclick = () => startMusicRadio('mix', '', tr('Library Mix Radio', 'Микс библиотеки'), false);
   if ($('btn-radio-artist')) $('btn-radio-artist').onclick = () => {
-    const sel = $('music-radio-artist');
-    if (!sel || !sel.value) return;
-    const lbl = sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].textContent.replace(/\s*\(\d+\)$/, '') : sel.value;
-    startMusicRadio('artist', sel.value, `${tr('Artist Radio', 'Радио артиста')}: ${lbl}`, false);
+    const a = resolveTypedRadioArtist();
+    if (!a) { if ($('music-radio-artist-q')) $('music-radio-artist-q').focus(); return; }
+    pickRadioArtist(a, true);
   };
   if ($('btn-radio-style')) $('btn-radio-style').onclick = () => {
     const g = ($('music-radio-genre') && $('music-radio-genre').value) || '';

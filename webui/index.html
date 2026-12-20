@@ -1002,15 +1002,17 @@
               <button id="btn-radio-refresh" type="button" class="btn sm ghost" data-i18n="btn_refresh">Refresh</button>
             </div>
           </div>
-          <p class="muted" style="margin-top:0" data-i18n="music_radio_hint">Offline radio stations built from your Music folder using Mood tags, Genre/Style, Era, BPM &amp; artist diversity.</p>
           <div id="music-radio-moods" class="radio-chips"></div>
         </div>
 
         <div class="grid" style="margin-bottom:12px">
           <div class="card">
             <div class="card-h" data-i18n="music_radio_artist_hdr">Artist Radio</div>
-            <div class="actions" style="gap:8px;flex-wrap:wrap">
-              <select id="music-radio-artist" style="flex:1;min-width:180px;background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px"></select>
+            <div class="actions" style="gap:8px;flex-wrap:wrap;align-items:stretch">
+              <div class="radio-artist-ac" style="flex:1;min-width:180px">
+                <input id="music-radio-artist-q" type="search" autocomplete="off" spellcheck="false" placeholder="Search artist…">
+                <div id="music-radio-artist-list" class="radio-artist-list hidden" role="listbox"></div>
+              </div>
               <button id="btn-radio-artist" type="button" class="btn primary sm" data-i18n="btn_radio_start">▶ Start Radio</button>
             </div>
             <div id="music-radio-similar-wrap" class="hidden" style="margin-top:10px">
