@@ -70,6 +70,7 @@
       card_storage: 'SSD Storage', card_power: 'Battery & Thermal', card_zram: 'ZRAM & Swap',
       card_net: 'Network I/O', card_net_24h: 'Network Speed · 24 h', card_temps_24h: 'Temperatures · 24 h', btn_up: 'Up', btn_mkdir: 'New Folder', btn_upload: 'Upload', fm_show_hidden: 'Hidden', btn_cut: 'Cut', btn_copy: 'Copy', btn_paste: 'Paste', btn_rename: 'Rename', btn_info: 'Info', btn_download: 'Download', btn_delete: 'Delete', btn_open_tab: 'Open',
       fm_t_all: 'All types', fm_t_dir: 'Folders', fm_t_img: 'Photos', fm_t_aud: 'Audio', fm_t_vid: 'Video', fm_t_doc: 'Documents', fm_t_arc: 'Archives',
+      fm_root_ssd: 'SSD', fm_root_sd: 'SD Card', sd_read_only: 'Read-only', btn_sd_mount: 'Mount SD', btn_sd_unmount: '⏏ Unmount SD',
       fm_recursive: 'Subfolders', fm_exit_search: 'Back to folder', fm_drop_hint: 'Drop files here to upload', col_mtime: 'Modified',
       col_name: 'Name', col_size: 'Size', col_actions: 'Actions',
       storage_title: 'Internal SSD & Filesystem', smart_title: 'SMART Health & Endurance',
@@ -275,6 +276,7 @@
       card_storage: 'SSD Накопитель', card_power: 'Батарея и температура', card_zram: 'ZRAM и Swap',
       card_net: 'Сетевой трафик', card_net_24h: 'Скорость сети · 24 ч', card_temps_24h: 'Температуры · 24 ч', btn_up: 'Наверх', btn_mkdir: 'Новая папка', btn_upload: 'Загрузить', fm_show_hidden: 'Скрытые', btn_cut: 'Вырезать', btn_copy: 'Копировать', btn_paste: 'Вставить', btn_rename: 'Переименовать', btn_info: 'Инфо', btn_download: 'Скачать', btn_delete: 'Удалить', btn_open_tab: 'Открыть',
       fm_t_all: 'Все типы', fm_t_dir: 'Папки', fm_t_img: 'Фото', fm_t_aud: 'Аудио', fm_t_vid: 'Видео', fm_t_doc: 'Документы', fm_t_arc: 'Архивы',
+      fm_root_ssd: 'SSD', fm_root_sd: 'SD-карта', sd_read_only: 'Только чтение', btn_sd_mount: 'Подключить SD', btn_sd_unmount: '⏏ Извлечь SD',
       fm_recursive: 'Подпапки', fm_exit_search: 'Назад в папку', fm_drop_hint: 'Перетащите файлы сюда для загрузки', col_mtime: 'Изменён',
       col_name: 'Имя', col_size: 'Размер', col_actions: 'Действия',
       storage_title: 'Внутренний SSD и ФС', smart_title: 'Здоровье SMART и ресурс SSD',
@@ -1163,6 +1165,199 @@
   let fmEditorPath = null;
   let fmSearchTimer = null;
   let fmActiveVidSave = null;
+  let fmRoot = 'ssd'; // 'ssd' | 'sd'
+  let phSource = 'ssd'; // 'ssd' | 'sd'
+  let sdState = { present: false, mounted: false, importing: false, device: '', label: '', size_bytes: 0, used_bytes: 0, avail_bytes: 0 };
+  let sdBusy = false;
+  let sdNotice = '';
+  let sdNoticeTimer = null;
+  function fmRootQs(prefix) { return fmRoot === 'sd' ? `${prefix}root=sd` : ''; }
+
+  function renderSdBars() {
+    const bar = $('fm-sd-bar');
+    if (bar) {
+      const showBar = !!(sdState.present || sdState.mounted || fmRoot === 'sd' || sdNotice);
+      bar.classList.toggle('hidden', !showBar);
+      if ($('fm-root-ssd')) $('fm-root-ssd').classList.toggle('active-toggle', fmRoot === 'ssd');
+      if ($('fm-root-sd')) {
+        $('fm-root-sd').classList.toggle('active-toggle', fmRoot === 'sd');
+        $('fm-root-sd').disabled = sdBusy || (!sdState.present && !sdState.mounted);
+      }
+      if ($('fm-sd-ro')) $('fm-sd-ro').classList.toggle('hidden', fmRoot !== 'sd');
+      if ($('fm-sd-mount')) {
+        $('fm-sd-mount').classList.toggle('hidden', !(sdState.present && !sdState.mounted));
+        $('fm-sd-mount').disabled = sdBusy;
+      }
+      if ($('fm-sd-unmount')) {
+        $('fm-sd-unmount').classList.toggle('hidden', !sdState.mounted);
+        $('fm-sd-unmount').disabled = sdBusy || !!sdState.importing;
+      }
+      if ($('fm-sd-info')) {
+        const lbl = sdState.label || 'SD';
+        if (sdNotice) {
+          $('fm-sd-info').textContent = sdNotice;
+        } else if (sdState.importing) {
+          $('fm-sd-info').textContent = `${lbl} · ${tr('Import running (auto-unmount when done)', 'Идёт импорт (отмонтируется автоматически)')}`;
+        } else if (sdState.mounted) {
+          $('fm-sd-info').textContent = sdState.size_bytes
+            ? `${lbl} · ${fmtBytes(sdState.used_bytes || 0)} / ${fmtBytes(sdState.size_bytes)}`
+            : lbl;
+        } else if (sdState.present) {
+          $('fm-sd-info').textContent = `${lbl}${sdState.size_bytes ? ` · ${fmtBytes(sdState.size_bytes)}` : ''} · ${tr('Not mounted', 'Не смонтирована')}`;
+        } else {
+          $('fm-sd-info').textContent = '';
+        }
+      }
+    }
+    if ($('fm-mkdir')) $('fm-mkdir').classList.toggle('hidden', fmRoot === 'sd');
+    if ($('fm-upload-lbl')) $('fm-upload-lbl').classList.toggle('hidden', fmRoot === 'sd');
+
+    const phWrap = $('ph-src-wrap');
+    if (phWrap) {
+      const showPh = !!(sdState.present || sdState.mounted || phSource === 'sd');
+      phWrap.classList.toggle('hidden', !showPh);
+      if ($('ph-src-ssd')) $('ph-src-ssd').classList.toggle('active-toggle', phSource === 'ssd');
+      if ($('ph-src-sd')) {
+        $('ph-src-sd').classList.toggle('active-toggle', phSource === 'sd');
+        $('ph-src-sd').disabled = sdBusy || (!sdState.present && !sdState.mounted);
+      }
+    }
+    if ($('btn-ph-sd-unmount')) {
+      $('btn-ph-sd-unmount').classList.toggle('hidden', !sdState.mounted);
+      $('btn-ph-sd-unmount').disabled = sdBusy || !!sdState.importing;
+    }
+    if ($('btn-ph-cfg')) $('btn-ph-cfg').classList.toggle('hidden', phSource === 'sd');
+    if (phSource === 'sd' && $('ph-cfg-card')) $('ph-cfg-card').classList.add('hidden');
+  }
+
+  async function refreshSdStatus() {
+    try {
+      const r = await api('/api/sd/status');
+      if (r && r.ok !== undefined) {
+        sdState = {
+          present: !!r.present,
+          mounted: !!r.mounted,
+          importing: !!r.importing,
+          device: r.device || '',
+          label: r.label || '',
+          size_bytes: Number(r.size_bytes || 0),
+          used_bytes: Number(r.used_bytes || 0),
+          avail_bytes: Number(r.avail_bytes || 0),
+        };
+      }
+    } catch (_) {}
+    if (!sdState.mounted && fmRoot === 'sd') {
+      closeFmModal();
+      fmRoot = 'ssd';
+      curPath = '/';
+      fmSelected.clear();
+      exitFmSearch(false);
+      if ($('tab-files') && $('tab-files').classList.contains('active')) loadFiles('/');
+    }
+    if (!sdState.mounted && phSource === 'sd') {
+      if ($('ph-lb')) $('ph-lb').classList.add('hidden');
+      switchPhotosSource('ssd');
+      return;
+    }
+    renderSdBars();
+  }
+
+  async function mountSdCard() {
+    if (sdBusy) return false;
+    sdBusy = true;
+    sdNotice = '';
+    renderSdBars();
+    try {
+      const r = await api('/api/sd/mount', { method: 'POST', body: '{}' });
+      if (r && r.ok !== undefined) {
+        sdState = {
+          present: !!r.present,
+          mounted: !!r.mounted,
+          importing: !!r.importing,
+          device: r.device || '',
+          label: r.label || '',
+          size_bytes: Number(r.size_bytes || 0),
+          used_bytes: Number(r.used_bytes || 0),
+          avail_bytes: Number(r.avail_bytes || 0),
+        };
+      }
+      if (!r || !r.ok || !sdState.mounted) {
+        alert(tr('Could not mount SD card: ', 'Не удалось подключить SD-карту: ') + ((r && r.error) || 'mount_failed'));
+        return false;
+      }
+      return true;
+    } catch (_) {
+      alert(tr('Could not mount SD card.', 'Не удалось подключить SD-карту.'));
+      return false;
+    } finally {
+      sdBusy = false;
+      renderSdBars();
+    }
+  }
+
+  async function unmountSdCard() {
+    if (sdBusy) return;
+    if (sdState.importing) {
+      alert(tr('Import is currently running. The SD card will unmount automatically when import finishes.', 'Сейчас идёт импорт. SD-карта отмонтируется автоматически после его завершения.'));
+      return;
+    }
+    sdBusy = true;
+    renderSdBars();
+    try {
+      const r = await api('/api/sd/unmount', { method: 'POST', body: '{}' });
+      if (r && r.ok && !r.mounted) {
+        sdState = {
+          present: !!r.present,
+          mounted: false,
+          importing: false,
+          device: r.device || '',
+          label: r.label || '',
+          size_bytes: Number(r.size_bytes || 0),
+          used_bytes: 0,
+          avail_bytes: 0,
+        };
+        sdNotice = tr('SD card unmounted — safe to remove.', 'SD-карта отмонтирована — можно безопасно извлечь.');
+        if (sdNoticeTimer) clearTimeout(sdNoticeTimer);
+        sdNoticeTimer = setTimeout(() => { sdNotice = ''; renderSdBars(); }, 8000);
+        if (fmRoot === 'sd') {
+          closeFmModal();
+          fmRoot = 'ssd';
+          curPath = '/';
+          fmSelected.clear();
+          exitFmSearch(false);
+          if ($('tab-files') && $('tab-files').classList.contains('active')) loadFiles('/');
+        }
+        if (phSource === 'sd') {
+          if ($('ph-lb')) $('ph-lb').classList.add('hidden');
+          switchPhotosSource('ssd');
+        }
+      } else {
+        const err = (r && r.error) || 'unmount_failed';
+        alert(err === 'import_running'
+          ? tr('Import is currently running. The SD card will unmount automatically when import finishes.', 'Сейчас идёт импорт. SD-карта отмонтируется автоматически после его завершения.')
+          : `${tr('Could not unmount SD card: ', 'Не удалось отмонтировать SD-карту: ')}${err}`);
+      }
+    } finally {
+      sdBusy = false;
+      renderSdBars();
+    }
+  }
+
+  async function switchFmRoot(nextRoot) {
+    if (nextRoot === 'sd' && !sdState.mounted) {
+      const ok = await mountSdCard();
+      if (!ok) return;
+    }
+    sdNotice = '';
+    fmRoot = nextRoot;
+    curPath = '/';
+    fmOffset = 0;
+    fmSelected.clear();
+    fmClip = null;
+    exitFmSearch(false);
+    renderSdBars();
+    loadFiles('/');
+  }
 
   const FM_IMG_EXT = /\.(jpe?g|png|gif|webp|avif|bmp)$/i;
   const FM_VID_EXT = /\.(mp4|m4v|mkv|webm|mov|ogv|3gp|3g2|avi|m?2?ts|mpe?g)$/i;
@@ -1201,7 +1396,7 @@
     if (!box) return;
     box.textContent = '';
     const rootBtn = document.createElement('button');
-    rootBtn.type = 'button'; rootBtn.className = 'fm-crumb-btn'; rootBtn.textContent = '🏠';
+    rootBtn.type = 'button'; rootBtn.className = 'fm-crumb-btn'; rootBtn.textContent = fmRoot === 'sd' ? '💾 SD' : '🏠';
     rootBtn.title = '/';
     rootBtn.onclick = () => { exitFmSearch(false); loadFiles('/'); };
     box.appendChild(rootBtn);
@@ -1225,9 +1420,10 @@
     const pBtn = $('fm-paste');
     const cBtn = $('fm-paste-cancel');
     if (!bar) return;
+    const isSd = fmRoot === 'sd';
     const selItems = fmRendered.filter((e) => fmSelected.has(fmEntryPath(e)));
     const selCount = selItems.length;
-    const hasClip = !!(fmClip && fmClip.items.length);
+    const hasClip = !isSd && !!(fmClip && fmClip.items.length);
 
     if (selCount === 0 && !hasClip) {
       bar.classList.add('hidden');
@@ -1238,13 +1434,13 @@
       ? `${selCount} ${tr('selected', 'выбрано')}`
       : (fmClip.op === 'copy' ? tr('Clipboard (Copy)', 'Буфер (Копировать)') : tr('Clipboard (Cut)', 'Буфер (Вырезать)'));
     $('fm-sel-clr').classList.toggle('hidden', selCount === 0);
-    $('fm-act-rename').classList.toggle('hidden', selCount !== 1);
-    $('fm-act-move').classList.toggle('hidden', selCount === 0);
-    $('fm-act-copy').classList.toggle('hidden', selCount === 0);
-    $('fm-act-cut').classList.toggle('hidden', selCount === 0);
+    $('fm-act-rename').classList.toggle('hidden', isSd || selCount !== 1);
+    $('fm-act-move').classList.toggle('hidden', isSd || selCount === 0);
+    $('fm-act-copy').classList.toggle('hidden', isSd || selCount === 0);
+    $('fm-act-cut').classList.toggle('hidden', isSd || selCount === 0);
     $('fm-act-info').classList.toggle('hidden', selCount !== 1);
     $('fm-act-dl').classList.toggle('hidden', !(selCount === 1 && selItems[0].type !== 'dir'));
-    $('fm-act-del').classList.toggle('hidden', selCount === 0);
+    $('fm-act-del').classList.toggle('hidden', isSd || selCount === 0);
 
     if (hasClip) {
       const lbl = fmClip.items.length === 1
@@ -1360,11 +1556,11 @@
     $('fm-m-msg').textContent = '';
     ['fm-m-prev', 'fm-m-next', 'fm-m-save', 'fm-m-open'].forEach((id) => $(id).classList.add('hidden'));
     $('fm-m-dl').classList.toggle('hidden', it.type === 'dir');
-    if (it.type !== 'dir') $('fm-m-dl').href = `/api/files/download?path=${encodeURIComponent(it.path)}`;
+    if (it.type !== 'dir') $('fm-m-dl').href = `/api/files/download?path=${encodeURIComponent(it.path)}${fmRootQs('&')}`;
     const body = $('fm-m-body');
     body.textContent = tr('Calculating size & metadata...', 'Подсчёт размера и метаданных...');
     $('fm-modal').classList.remove('hidden');
-    const r = await api(`/api/files/stat?path=${encodeURIComponent(it.path)}`);
+    const r = await api(`/api/files/stat?path=${encodeURIComponent(it.path)}${fmRootQs('&')}`);
     body.textContent = '';
     const kv = document.createElement('div');
     kv.className = 'kv';
@@ -1389,15 +1585,16 @@
 
   async function openFmPreview(e) {
     const path = fmEntryPath(e);
-    if (/\.kdbx$/i.test(e.name)) {
+    const isSd = fmRoot === 'sd';
+    if (!isSd && /\.kdbx$/i.test(e.name)) {
       const btn = document.querySelector('#nav button[data-tab="vault"]');
       if (btn) btn.click();
       if ($('vault-path')) $('vault-path').value = path;
       if ($('vault-pass')) $('vault-pass').focus();
       return;
     }
-    const rawUrl = `/api/files/raw?path=${encodeURIComponent(path)}`;
-    const dlUrl = `/api/files/download?path=${encodeURIComponent(path)}`;
+    const rawUrl = `/api/files/raw?path=${encodeURIComponent(path)}${fmRootQs('&')}`;
+    const dlUrl = `/api/files/download?path=${encodeURIComponent(path)}${fmRootQs('&')}`;
     const isImg = FM_IMG_EXT.test(e.name);
     const isVid = FM_VID_EXT.test(e.name);
     const isAud = FM_AUD_EXT.test(e.name);
@@ -1452,7 +1649,7 @@
         return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}` : `${m}:${String(sec).padStart(2, '0')}`;
       };
       const saveVidPos = (immediate, useKeepalive, forceZero) => {
-        if (!vPath || (!forceZero && vPendingSeek !== null)) return;
+        if (isSd || !vPath || (!forceZero && vPendingSeek !== null)) return;
         const now = Date.now();
         if (!immediate && now - vLastSave < 5000) return;
         const cur = forceZero ? 0 : (isFinite(v.currentTime) ? v.currentTime : 0);
@@ -1509,7 +1706,7 @@
       v.src = rawUrl;
       body.appendChild(v);
 
-      api(`/api/files/video-state?path=${encodeURIComponent(vPath)}`).then((st) => {
+      if (!isSd) api(`/api/files/video-state?path=${encodeURIComponent(vPath)}`).then((st) => {
         let savedPos = (st && st.ok && Number(st.pos) > 3) ? Number(st.pos) : 0;
         if (!savedPos) {
           try {
@@ -1546,9 +1743,15 @@
         ta.className = 'fm-editor';
         ta.value = text;
         ta.spellcheck = false;
+        if (isSd) {
+          ta.readOnly = true;
+          fmEditorPath = null;
+          $('fm-m-msg').textContent = tr('Read-only (SD card)', 'Только чтение (SD-карта)');
+        } else {
+          fmEditorPath = path;
+          $('fm-m-save').classList.remove('hidden');
+        }
         body.appendChild(ta);
-        fmEditorPath = path;
-        $('fm-m-save').classList.remove('hidden');
       } catch (_) {
         body.textContent = tr('Failed to load file.', 'Не удалось загрузить файл.');
       }
@@ -1690,27 +1893,39 @@
         infoBtn.title = tr('Info / Folder size', 'Инфо / Размер папки');
         infoBtn.onclick = () => showFmInfo({ path: full, name: e.name, type: e.type });
 
-        const moveBtn = document.createElement('button');
-        moveBtn.type = 'button'; moveBtn.className = 'btn ghost sm'; moveBtn.textContent = '📁';
-        moveBtn.title = tr('Move to folder', 'Переместить в папку');
-        moveBtn.onclick = () => openFmMoveModal([{ path: full, name: e.name, type: e.type }]);
+        if (fmRoot === 'sd') {
+          acts.append(infoBtn);
+          if (e.type !== 'dir') {
+            const dlBtn = document.createElement('a');
+            dlBtn.className = 'btn ghost sm';
+            dlBtn.textContent = '↓';
+            dlBtn.title = tr('Download', 'Скачать');
+            dlBtn.href = `/api/files/download?path=${encodeURIComponent(full)}&root=sd`;
+            acts.append(dlBtn);
+          }
+        } else {
+          const moveBtn = document.createElement('button');
+          moveBtn.type = 'button'; moveBtn.className = 'btn ghost sm'; moveBtn.textContent = '📁';
+          moveBtn.title = tr('Move to folder', 'Переместить в папку');
+          moveBtn.onclick = () => openFmMoveModal([{ path: full, name: e.name, type: e.type }]);
 
-        const cutBtn = document.createElement('button');
-        cutBtn.type = 'button';
-        cutBtn.className = 'btn ghost sm' + (isCut ? ' active-toggle' : '');
-        cutBtn.textContent = '✂';
-        cutBtn.title = isCut ? tr('Cancel cut', 'Отменить вырезание') : tr('Cut', 'Вырезать');
-        cutBtn.onclick = () => {
-          fmClip = isCut ? null : { op: 'cut', items: [{ path: full, name: e.name, type: e.type }] };
-          renderFilesTable();
-        };
+          const cutBtn = document.createElement('button');
+          cutBtn.type = 'button';
+          cutBtn.className = 'btn ghost sm' + (isCut ? ' active-toggle' : '');
+          cutBtn.textContent = '✂';
+          cutBtn.title = isCut ? tr('Cancel cut', 'Отменить вырезание') : tr('Cut', 'Вырезать');
+          cutBtn.onclick = () => {
+            fmClip = isCut ? null : { op: 'cut', items: [{ path: full, name: e.name, type: e.type }] };
+            renderFilesTable();
+          };
 
-        const del = document.createElement('button');
-        del.type = 'button'; del.className = 'btn ghost sm'; del.textContent = '×';
-        del.title = tr('Delete', 'Удалить');
-        del.onclick = () => deleteFmItems([{ path: full, name: e.name, type: e.type }]);
+          const del = document.createElement('button');
+          del.type = 'button'; del.className = 'btn ghost sm'; del.textContent = '×';
+          del.title = tr('Delete', 'Удалить');
+          del.onclick = () => deleteFmItems([{ path: full, name: e.name, type: e.type }]);
 
-        acts.append(infoBtn, moveBtn, cutBtn, del);
+          acts.append(infoBtn, moveBtn, cutBtn, del);
+        }
         tdA.appendChild(acts);
         trEl.append(tdC, tdN, tdS, tdM, tdA);
         frag.appendChild(trEl);
@@ -1747,7 +1962,7 @@
           img.loading = 'lazy';
           img.decoding = 'async';
           img.alt = '';
-          img.src = `/api/files/thumb?path=${encodeURIComponent(full)}`;
+          img.src = `/api/files/thumb?path=${encodeURIComponent(full)}${fmRootQs('&')}`;
           img.onerror = () => { img.remove(); thumb.textContent = fmIcon(e); };
           thumb.appendChild(img);
         } else {
@@ -1788,8 +2003,11 @@
     fmSelected.clear();
     $('fm-search-banner').classList.remove('hidden');
     $('fm-search-msg').textContent = tr('Searching...', 'Поиск...');
-    const d = await api(`/api/files/search?path=${encodeURIComponent(curPath)}&q=${encodeURIComponent(q)}&type=${encodeURIComponent(ftype)}&hidden=${showHiddenFiles ? 1 : 0}&recursive=${rec}&limit=200`);
-    if (!d || !d.ok) return;
+    const d = await api(`/api/files/search?path=${encodeURIComponent(curPath)}&q=${encodeURIComponent(q)}&type=${encodeURIComponent(ftype)}&hidden=${showHiddenFiles ? 1 : 0}&recursive=${rec}&limit=200${fmRootQs('&')}`);
+    if (!d || !d.ok) {
+      if (d && d.error === 'sd_not_mounted' && fmRoot === 'sd') refreshSdStatus();
+      return;
+    }
     fmLastEntries = d.entries || [];
     $('fm-search-msg').textContent = `${tr('Found', 'Найдено')}: ${d.total || 0}${d.truncated ? '+' : ''} ${tr('in', 'в')} ${curPath}`;
     renderFilesTable();
@@ -1834,9 +2052,12 @@
     fmOffset = typeof offset === 'number' ? Math.max(0, offset) : (samePath ? fmOffset : 0);
     fmSelected.clear();
     fmLastClickedIdx = -1;
-    const fetchPage = () => api(`/api/files/list?path=${encodeURIComponent(curPath)}&offset=${fmOffset}&limit=${FM_PAGE_SIZE}&sort=${encodeURIComponent(fmSortKey)}&dir=${encodeURIComponent(fmSortDir)}&hidden=${showHiddenFiles ? 1 : 0}`);
+    const fetchPage = () => api(`/api/files/list?path=${encodeURIComponent(curPath)}&offset=${fmOffset}&limit=${FM_PAGE_SIZE}&sort=${encodeURIComponent(fmSortKey)}&dir=${encodeURIComponent(fmSortDir)}&hidden=${showHiddenFiles ? 1 : 0}${fmRootQs('&')}`);
     let d = await fetchPage();
-    if (!d || !d.ok) return;
+    if (!d || !d.ok) {
+      if (d && d.error === 'sd_not_mounted' && fmRoot === 'sd') refreshSdStatus();
+      return;
+    }
     fmTotal = d.total || 0;
     if (fmOffset > 0 && fmOffset >= fmTotal) {
       fmOffset = Math.max(0, Math.floor((Math.max(1, fmTotal) - 1) / FM_PAGE_SIZE) * FM_PAGE_SIZE);
@@ -1884,7 +2105,7 @@
       const tab = btn.dataset.tab;
       $(`tab-${tab}`).classList.add('active');
       $('page-title').textContent = btn.textContent;
-      if (tab === 'files') loadFiles(curPath);
+      if (tab === 'files') { refreshSdStatus(); loadFiles(curPath); }
       if (tab === 'sync') {
         refreshSyncStatus(true); refreshSyncLogs();
         startSyncAuto();
@@ -2499,6 +2720,7 @@
   }
   let importPollTimer = null;
   let importKickTicks = 0;
+  let lastImportState = '';
   function stopImportPoll() {
     if (importPollTimer) { clearTimeout(importPollTimer); importPollTimer = null; }
   }
@@ -2507,6 +2729,8 @@
     try {
       const d = await api('/api/import/status');
       const rawSt = (d.state || 'idle').toLowerCase();
+      if (lastImportState === 'running' && rawSt !== 'running') refreshSdStatus();
+      lastImportState = rawSt;
       const st = rawSt.toUpperCase();
       const pct = Math.max(0, Math.min(100, Number(d.percent ?? 0)));
       const tot = Number(d.total || 0);
@@ -7860,7 +8084,11 @@
     localStorage.setItem('korra_show_hidden', showHiddenFiles ? '1' : '0');
     if (fmInSearch) runFmSearch(); else loadFiles(curPath, 0);
   };
-  $('fm-refresh').onclick = () => { if (fmInSearch) runFmSearch(); else loadFiles(curPath); };
+  $('fm-refresh').onclick = () => { refreshSdStatus(); if (fmInSearch) runFmSearch(); else loadFiles(curPath); };
+  if ($('fm-root-ssd')) $('fm-root-ssd').onclick = () => switchFmRoot('ssd');
+  if ($('fm-root-sd')) $('fm-root-sd').onclick = () => switchFmRoot('sd');
+  if ($('fm-sd-mount')) $('fm-sd-mount').onclick = () => mountSdCard();
+  if ($('fm-sd-unmount')) $('fm-sd-unmount').onclick = () => unmountSdCard();
   $('fm-paste').onclick = () => pasteFmInto(curPath);
   $('fm-paste-cancel').onclick = () => { fmClip = null; renderFilesTable(); };
   $('fm-up').onclick = () => {
@@ -8009,7 +8237,7 @@
   };
   $('fm-act-dl').onclick = () => {
     const sel = fmRendered.filter((e) => fmSelected.has(fmEntryPath(e)));
-    if (sel.length === 1 && sel[0].type !== 'dir') window.location = `/api/files/download?path=${encodeURIComponent(fmEntryPath(sel[0]))}`;
+    if (sel.length === 1 && sel[0].type !== 'dir') window.location = `/api/files/download?path=${encodeURIComponent(fmEntryPath(sel[0]))}${fmRootQs('&')}`;
   };
   $('fm-act-del').onclick = () => {
     const items = fmRendered.filter((e) => fmSelected.has(fmEntryPath(e))).map((e) => ({ path: fmEntryPath(e), name: e.name, type: e.type }));
@@ -8029,10 +8257,11 @@
   let fmDragDepth = 0;
   const dz = $('fm-dropzone');
   if (dz) {
-    dz.addEventListener('dragenter', (ev) => { ev.preventDefault(); fmDragDepth++; $('fm-drop-overlay').classList.remove('hidden'); });
-    dz.addEventListener('dragover', (ev) => { ev.preventDefault(); });
+    dz.addEventListener('dragenter', (ev) => { if (fmRoot === 'sd') return; ev.preventDefault(); fmDragDepth++; $('fm-drop-overlay').classList.remove('hidden'); });
+    dz.addEventListener('dragover', (ev) => { if (fmRoot === 'sd') return; ev.preventDefault(); });
     dz.addEventListener('dragleave', () => { fmDragDepth = Math.max(0, fmDragDepth - 1); if (fmDragDepth === 0) $('fm-drop-overlay').classList.add('hidden'); });
     dz.addEventListener('drop', (ev) => {
+      if (fmRoot === 'sd') return;
       ev.preventDefault(); fmDragDepth = 0; $('fm-drop-overlay').classList.add('hidden');
       if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length) uploadFmFiles(ev.dataTransfer.files);
     });
@@ -8056,7 +8285,7 @@
     if (ev.key === '/') { ev.preventDefault(); $('fm-search').focus(); }
     else if (ev.key === 'Backspace') { ev.preventDefault(); $('fm-up').click(); }
     else if (ev.key === 'Escape') { if (fmSelected.size) { fmSelected.clear(); syncFmSelectionDom(); } else if (fmInSearch) exitFmSearch(true); }
-    else if (ev.key === 'Delete' && fmSelected.size) { $('fm-act-del').click(); }
+    else if (ev.key === 'Delete' && fmSelected.size && fmRoot !== 'sd') { $('fm-act-del').click(); }
   });
 
   $('zram-form').onsubmit = async (ev) => {
@@ -12505,16 +12734,44 @@
   let phRotMap = {};
   try { phRotMap = JSON.parse(localStorage.getItem('korra_ph_rot') || '{}') || {}; } catch (_) { phRotMap = {}; }
 
+  function phSrcQs(prefix) { return phSource === 'sd' ? `${prefix}source=sd` : ''; }
+  function phRotKey(id) { return phSource === 'sd' ? `sd:${id}` : String(id); }
+
   function phGetRot(id) {
-    return ((Number(phRotMap[String(id)]) || 0) % 360 + 360) % 360;
+    return ((Number(phRotMap[phRotKey(id)]) || 0) % 360 + 360) % 360;
   }
 
   function phSaveRot(id, deg) {
     const norm = ((deg % 360) + 360) % 360;
-    if (norm === 0) delete phRotMap[String(id)];
-    else phRotMap[String(id)] = norm;
+    const key = phRotKey(id);
+    if (norm === 0) delete phRotMap[key];
+    else phRotMap[key] = norm;
     try { localStorage.setItem('korra_ph_rot', JSON.stringify(phRotMap)); } catch (_) {}
     return norm;
+  }
+
+  async function switchPhotosSource(nextSrc) {
+    if (nextSrc === 'sd' && !sdState.mounted) {
+      const ok = await mountSdCard();
+      if (!ok) return;
+    }
+    phSource = nextSrc;
+    if (phScanTimer) { clearTimeout(phScanTimer); phScanTimer = null; }
+    phFolder = '';
+    phRawOnly = false;
+    if ($('ph-folder-pill')) $('ph-folder-pill').classList.add('hidden');
+    if ($('btn-ph-raw')) {
+      $('btn-ph-raw').setAttribute('aria-pressed', 'false');
+      $('btn-ph-raw').classList.remove('primary');
+      $('btn-ph-raw').classList.add('ghost');
+    }
+    if ($('ph-camera')) $('ph-camera').value = '';
+    if ($('ph-search')) $('ph-search').value = '';
+    if ($('ph-cfg-card')) $('ph-cfg-card').classList.add('hidden');
+    renderSdBars();
+    await refreshPhotosStatus();
+    loadPhotosBuckets();
+    loadPhotosList(true);
   }
 
   function phApplyLbRotation(deg) {
@@ -12556,13 +12813,21 @@
   }
 
   async function refreshPhotosStatus() {
+    const reqSrc = phSource;
     try {
-      const d = await api('/api/photos/status');
-      if (!d || !d.ok) return d;
-      if ($('ph-roots-in') && $('ph-cfg-card').classList.contains('hidden')) {
+      const d = await api(`/api/photos/status${reqSrc === 'sd' ? '?source=sd' : ''}`);
+      if (reqSrc !== phSource || !d || !d.ok) return d;
+      if (reqSrc === 'sd' && d.sd_mounted === false) {
+        sdState.mounted = false;
+        switchPhotosSource('ssd');
+        return d;
+      }
+      if (reqSrc === 'ssd' && $('ph-roots-in') && $('ph-cfg-card').classList.contains('hidden')) {
         $('ph-roots-in').value = d.roots || '';
       }
-      const parts = [`${d.total} ${tr('photos', 'фото')}`];
+      const parts = [];
+      if (reqSrc === 'sd') parts.push(`SD (${tr('RO', 'чтение')})`);
+      parts.push(`${d.total} ${tr('photos', 'фото')}`);
       if (d.raw_count) parts.push(`${d.raw_count} RAW`);
       if (d.gps_count) parts.push(`${d.gps_count} GPS`);
       if (d.scanning) parts.push(tr('scanning…', 'сканирование…'));
@@ -12571,7 +12836,7 @@
         phScanTimer = setTimeout(async () => {
           phScanTimer = null;
           const s = await refreshPhotosStatus();
-          if (s && !s.scanning) { loadPhotosBuckets(); loadPhotosList(true); }
+          if (s && !s.scanning && reqSrc === phSource) { loadPhotosBuckets(); loadPhotosList(true); }
         }, 1800);
       }
       return d;
@@ -12579,9 +12844,11 @@
   }
 
   async function loadPhotosBuckets() {
+    const reqSrc = phSource;
+    const srcQs = reqSrc === 'sd' ? '&source=sd' : '';
     try {
-      const d = await api('/api/photos/buckets');
-      if (!d || !d.ok) return;
+      const d = await api(`/api/photos/buckets${reqSrc === 'sd' ? '?source=sd' : ''}`);
+      if (reqSrc !== phSource || !d || !d.ok) return;
       const sel = $('ph-camera');
       const prevCam = sel.value;
       sel.textContent = '';
@@ -12637,7 +12904,7 @@
         iw.className = 'ph-fcard-img';
         const img = document.createElement('img');
         img.loading = 'lazy';
-        img.src = `/api/photos/thumb?id=${f.cover_id}`;
+        img.src = `/api/photos/thumb?id=${f.cover_id}${srcQs}`;
         img.alt = f.folder;
         iw.appendChild(img);
         const meta = document.createElement('div');
@@ -12653,7 +12920,7 @@
         sub.style.fontSize = '12px';
         sub.textContent = `${f.count} ${tr('photos', 'фото')}${f.raw_count ? ` · ${f.raw_count} RAW` : ''}`;
         foot.appendChild(sub);
-        if (f.folder) {
+        if (f.folder && reqSrc !== 'sd') {
           const delBtn = document.createElement('button');
           delBtn.type = 'button';
           delBtn.className = 'btn ghost sm';
@@ -12706,7 +12973,7 @@
     const img = document.createElement('img');
     img.loading = 'lazy';
     img.decoding = 'async';
-    img.src = `/api/photos/thumb?id=${item.id}`;
+    img.src = `/api/photos/thumb?id=${item.id}${phSrcQs('&')}`;
     img.alt = item.name;
     const deg = phGetRot(item.id);
     if (deg) img.style.transform = `rotate(${deg}deg)`;
@@ -12741,7 +13008,9 @@
         phLastDay = '';
         $('ph-grid').textContent = '';
       }
+      const reqSrc = phSource;
       const params = new URLSearchParams({ limit: '96' });
+      if (reqSrc === 'sd') params.set('source', 'sd');
       if (phCursorTs > 0 && phCursorId > 0) {
         params.set('cursor_ts', String(phCursorTs));
         params.set('cursor_id', String(phCursorId));
@@ -12754,7 +13023,7 @@
 
       const resp = await fetch(`/api/photos/list?${params.toString()}`, { signal: phAbort.signal });
       const d = await resp.json();
-      if (!d || !d.ok) return;
+      if (reqSrc !== phSource || !d || !d.ok) return;
       const list = d.items || [];
       const frag = document.createDocumentFragment();
       list.forEach((it) => {
@@ -12859,8 +13128,9 @@
     $('ph-lb-name').textContent = it.name;
     $('ph-lb-badge').textContent = it.is_raw ? `RAW · ${it.fmt.toUpperCase()}` : it.fmt.toUpperCase();
     $('ph-lb-idx').textContent = `${phLbIdx + 1} / ${phItems.length}`;
-    $('ph-lb-dl').href = `/api/photos/original?id=${it.id}`;
+    $('ph-lb-dl').href = `/api/photos/original?id=${it.id}${phSrcQs('&')}`;
     $('ph-lb-dl').textContent = it.is_raw ? `↓ RAW (${fmtBytes(it.size)})` : `↓ ${fmtBytes(it.size)}`;
+    if ($('ph-lb-del')) $('ph-lb-del').classList.toggle('hidden', phSource === 'sd');
     const kv = $('ph-exif-kv');
     kv.textContent = '';
     const rows = [
@@ -12898,12 +13168,12 @@
       phApplyLbRotation(phGetRot(it.id));
       phDrawHistogramAndZebra(img);
     };
-    img.src = `/api/photos/preview?id=${it.id}`;
+    img.src = `/api/photos/preview?id=${it.id}${phSrcQs('&')}`;
     /* Prefetch neighbor previews in background */
     [idx + 1, idx - 1].forEach((ni) => {
       if (ni >= 0 && ni < phItems.length) {
         const pre = new Image();
-        pre.src = `/api/photos/preview?id=${phItems[ni].id}`;
+        pre.src = `/api/photos/preview?id=${phItems[ni].id}${phSrcQs('&')}`;
       }
     });
   }
@@ -12922,9 +13192,12 @@
         b.onclick = () => switchPhotosSubtab(b.dataset.phTab);
       });
       $('btn-ph-rescan').onclick = async () => {
-        await api('/api/photos/rescan', { method: 'POST', body: '{}' });
+        await api(`/api/photos/rescan${phSrcQs('?')}`, { method: 'POST', body: '{}' });
         refreshPhotosStatus();
       };
+      if ($('ph-src-ssd')) $('ph-src-ssd').onclick = () => switchPhotosSource('ssd');
+      if ($('ph-src-sd')) $('ph-src-sd').onclick = () => switchPhotosSource('sd');
+      if ($('btn-ph-sd-unmount')) $('btn-ph-sd-unmount').onclick = () => unmountSdCard();
       $('btn-ph-cfg').onclick = () => {
         const card = $('ph-cfg-card');
         card.classList.toggle('hidden');
@@ -12982,6 +13255,7 @@
         phDrawHistogramAndZebra($('ph-lb-img'));
       };
       $('ph-lb-del').onclick = async () => {
+        if (phSource === 'sd') return;
         if (phLbIdx < 0 || phLbIdx >= phItems.length) return;
         const it = phItems[phLbIdx];
         if (!confirm(`${tr('Delete photo from disk?', 'Удалить фото с диска?')}\n${it.name}`)) return;
@@ -13018,6 +13292,7 @@
         else if (e.key === 'z' || e.key === 'Z') $('ph-lb-zebra').click();
       });
     }
+    refreshSdStatus();
     refreshPhotosStatus();
     loadPhotosBuckets();
     if (!phItems.length) loadPhotosList(true);

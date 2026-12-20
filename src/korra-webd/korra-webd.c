@@ -107,6 +107,9 @@ static pid_t g_worker_pids[MAX_STREAM_WORKERS];
 static bool g_auth_ever_configured = false;
 static char g_web_root[512]   = "/usr/share/korraos/webui";
 static char g_data_root[512]  = "/mnt/data";
+static char g_sd_root[512]    = "/mnt/sd";
+static bool g_sd_root_override = false;
+static bool g_sd_test_mounted  = true;
 static char g_cfg_dir[512]    = "/config/korraos";
 static char g_hwd_state[512]  = "/run/korra-hwd.json";
 static char g_hwd_sock[104]   = "/run/korra-hwd.sock";
@@ -1861,7 +1864,56 @@ static int fm_list_cmp(const void *pa, const void *pb) {
     return fm_strnatcasecmp(a->name, b->name);
 }
 
+static bool sd_is_mounted(void) {
+    if (g_sd_root_override) {
+        return g_sd_test_mounted && access(g_sd_root, R_OK) == 0;
+    }
+    FILE *f = fopen("/proc/mounts", "r");
+    if (!f) return false;
+    char line[1024];
+    bool mounted = false;
+    size_t mlen = strlen(g_sd_root);
+    while (fgets(line, sizeof(line), f)) {
+        char *sp1 = strchr(line, ' ');
+        if (!sp1) continue;
+        sp1++;
+        if (strncmp(sp1, g_sd_root, mlen) == 0 && sp1[mlen] == ' ') {
+            mounted = true;
+            break;
+        }
+    }
+    fclose(f);
+    return mounted;
+}
+
+static bool qs_is_sd_root(const char *qs) {
+    char r[16] = "";
+    return qs && query_param(qs, "root", r, sizeof(r)) && strcmp(r, "sd") == 0;
+}
+
+static bool body_is_sd_root(const char *body) {
+    char r[16] = "";
+    return body && json_get_str(body, "root", r, sizeof(r)) && strcmp(r, "sd") == 0;
+}
+
+static const char *files_pick_root(int fd, const char *qs, bool *is_sd_out) {
+    if (is_sd_out) *is_sd_out = false;
+    if (qs_is_sd_root(qs)) {
+        if (!sd_is_mounted()) {
+            send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"sd_not_mounted\"}");
+            return NULL;
+        }
+        if (is_sd_out) *is_sd_out = true;
+        return g_sd_root;
+    }
+    return g_data_root;
+}
+
 static void handle_files_list(int fd, const char *qs) {
+    bool is_sd = false;
+    const char *root = files_pick_root(fd, qs, &is_sd);
+    if (!root) return;
+
     char rel[PATH_MAX] = "/", off_s[16] = "0", lim_s[16] = "100";
     char sort_s[16] = "name", dir_s[16] = "asc", hid_s[8] = "1";
     (void)query_param(qs, "path", rel, sizeof(rel));
@@ -1875,7 +1927,7 @@ static void handle_files_list(int fd, const char *qs) {
     bool show_hidden = (hid_s[0] != '0');
 
     char full[PATH_MAX];
-    if (!resolve_jailed_path(g_data_root, rel, full, sizeof(full), false)) {
+    if (!resolve_jailed_path(root, rel, full, sizeof(full), false)) {
         send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
         return;
     }
@@ -1935,7 +1987,8 @@ static void handle_files_list(int fd, const char *qs) {
     }
     char esc_path[PATH_MAX];
     json_escape(rel, esc_path, sizeof(esc_path));
-    size_t len = (size_t)snprintf(buf, cap, "{\"ok\":true,\"path\":\"%s\",\"offset\":%ld,\"limit\":%ld,\"entries\":[", esc_path, offset, limit);
+    size_t len = (size_t)snprintf(buf, cap, "{\"ok\":true,\"root\":\"%s\",\"readonly\":%s,\"path\":\"%s\",\"offset\":%ld,\"limit\":%ld,\"entries\":[",
+        is_sd ? "sd" : "ssd", is_sd ? "true" : "false", esc_path, offset, limit);
 
     size_t off = (size_t)offset;
     if (off > count) off = count;
@@ -1967,13 +2020,15 @@ static void handle_files_list(int fd, const char *qs) {
 }
 
 static void handle_files_download(int fd, const char *qs) {
+    const char *root = files_pick_root(fd, qs, NULL);
+    if (!root) return;
     char rel[PATH_MAX] = "";
     if (!query_param(qs, "path", rel, sizeof(rel))) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_path\"}");
         return;
     }
     char full[PATH_MAX];
-    if (!resolve_jailed_path(g_data_root, rel, full, sizeof(full), false)) {
+    if (!resolve_jailed_path(root, rel, full, sizeof(full), false)) {
         send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
         return;
     }
@@ -2191,6 +2246,11 @@ static int vault_temp(const char *full, char tmp[PATH_MAX]) {
 }
 
 static void handle_files_upload(int fd, const char *qs, const uint8_t *initial, size_t init_len, int64_t content_len) {
+    if (qs_is_sd_root(qs)) {
+        g_client_conn.keep_alive = false;
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"read_only_root\"}");
+        return;
+    }
     char rel[PATH_MAX] = "";
     if (!query_param(qs, "path", rel, sizeof(rel)) || content_len < 0) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_path_or_length\"}");
@@ -2510,13 +2570,15 @@ static const char *safe_preview_mime(const char *path) {
 }
 
 static void handle_files_raw(int fd, const char *qs, const char *hdrs) {
+    const char *root = files_pick_root(fd, qs, NULL);
+    if (!root) return;
     char rel[PATH_MAX] = "";
     if (!query_param(qs, "path", rel, sizeof(rel))) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_path\"}");
         return;
     }
     char full[PATH_MAX];
-    if (!resolve_jailed_path(g_data_root, rel, full, sizeof(full), false)) {
+    if (!resolve_jailed_path(root, rel, full, sizeof(full), false)) {
         send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
         return;
     }
@@ -2641,13 +2703,16 @@ static void handle_files_raw(int fd, const char *qs, const char *hdrs) {
 static bool header_contains_ci(const char *hdrs, const char *name, const char *needle);
 
 static void handle_files_thumb(int fd, const char *qs, const char *hdrs) {
+    bool is_sd = false;
+    const char *root = files_pick_root(fd, qs, &is_sd);
+    if (!root) return;
     char rel[PATH_MAX] = "";
     if (!query_param(qs, "path", rel, sizeof(rel))) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_path\"}");
         return;
     }
     char full[PATH_MAX];
-    if (!resolve_jailed_path(g_data_root, rel, full, sizeof(full), false)) {
+    if (!resolve_jailed_path(root, rel, full, sizeof(full), false)) {
         send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
         return;
     }
@@ -2668,8 +2733,8 @@ static void handle_files_thumb(int fd, const char *qs, const char *hdrs) {
         return;
     }
     char etag[64];
-    snprintf(etag, sizeof(etag), "\"th-%llx-%llx\"",
-             (unsigned long long)st.st_mtime, (unsigned long long)st.st_size);
+    snprintf(etag, sizeof(etag), "\"th-%s%llx-%llx\"",
+             is_sd ? "sd-" : "", (unsigned long long)st.st_mtime, (unsigned long long)st.st_size);
     if (header_contains_ci(hdrs, "If-None-Match", etag)) {
         close(ffd);
         char extra[192];
@@ -2722,6 +2787,11 @@ static void handle_files_thumb(int fd, const char *qs, const char *hdrs) {
 }
 
 static void handle_files_write(int fd, const char *qs, const uint8_t *initial, size_t init_len, int64_t content_len) {
+    if (qs_is_sd_root(qs)) {
+        g_client_conn.keep_alive = false;
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"read_only_root\"}");
+        return;
+    }
     char rel[PATH_MAX] = "";
     if (!query_param(qs, "path", rel, sizeof(rel)) || content_len < 0) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_path_or_length\"}");
@@ -2894,6 +2964,8 @@ static void search_walk(search_ctx_t *sc, const char *abs_dir, const char *rel_d
 }
 
 static void handle_files_search(int fd, const char *qs) {
+    const char *root = files_pick_root(fd, qs, NULL);
+    if (!root) return;
     char rel[PATH_MAX] = "/", q[128] = "", ftype[16] = "all", hid_s[8] = "0", rec_s[8] = "1", lim_s[16] = "200";
     (void)query_param(qs, "path", rel, sizeof(rel));
     (void)query_param(qs, "q", q, sizeof(q));
@@ -2904,7 +2976,7 @@ static void handle_files_search(int fd, const char *qs) {
     if (!rel[0]) strcpy(rel, "/");
 
     char full[PATH_MAX];
-    if (!resolve_jailed_path(g_data_root, rel, full, sizeof(full), false)) {
+    if (!resolve_jailed_path(root, rel, full, sizeof(full), false)) {
         send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
         return;
     }
@@ -2970,13 +3042,15 @@ static void dir_usage_walk(du_ctx_t *du, const char *abs_dir, int depth) {
 }
 
 static void handle_files_stat(int fd, const char *qs) {
+    const char *root = files_pick_root(fd, qs, NULL);
+    if (!root) return;
     char rel[PATH_MAX] = "";
     if (!query_param(qs, "path", rel, sizeof(rel))) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_path\"}");
         return;
     }
     char full[PATH_MAX];
-    if (!resolve_jailed_path(g_data_root, rel, full, sizeof(full), false)) {
+    if (!resolve_jailed_path(root, rel, full, sizeof(full), false)) {
         send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
         return;
     }
@@ -13248,6 +13322,64 @@ static void handle_knowledge_delete(int fd, const char *body) {
 /* ---- Photos & Zero-Copy Camera RAW API ---- */
 #include "korra_photos.inc"
 
+static void handle_sd_status_override(int fd) {
+    bool mounted = sd_is_mounted();
+    uint64_t total = 0, used = 0, avail = 0;
+    if (mounted) {
+        struct statvfs sv;
+        if (statvfs(g_sd_root, &sv) == 0) {
+            uint64_t fr = sv.f_frsize ? (uint64_t)sv.f_frsize : (uint64_t)sv.f_bsize;
+            total = (uint64_t)sv.f_blocks * fr;
+            avail = (uint64_t)sv.f_bavail * fr;
+            uint64_t bfree = (uint64_t)sv.f_bfree * fr;
+            used = total >= bfree ? (total - bfree) : 0;
+        }
+    }
+    char emnt[1040], out[1536];
+    json_escape(g_sd_root, emnt, sizeof(emnt));
+    snprintf(out, sizeof(out),
+        "{\"ok\":true,\"present\":true,\"mounted\":%s,\"importing\":false,"
+        "\"device\":\"/dev/mmcblk0p1\",\"label\":\"SDCARD\",\"mount\":\"%s\","
+        "\"size_bytes\":%llu,\"used_bytes\":%llu,\"avail_bytes\":%llu}",
+        mounted ? "true" : "false", emnt,
+        (unsigned long long)total, (unsigned long long)used, (unsigned long long)avail);
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_sd_status(int fd) {
+    if (g_sd_root_override) {
+        handle_sd_status_override(fd);
+        return;
+    }
+    char *argv[] = { "/usr/sbin/korra-import", "sd-status", NULL };
+    handle_exec_json(fd, argv,
+        "{\"ok\":true,\"present\":false,\"mounted\":false,\"importing\":false,"
+        "\"device\":\"\",\"label\":\"\",\"mount\":\"/mnt/sd\",\"size_bytes\":0,\"used_bytes\":0,\"avail_bytes\":0}");
+}
+
+static void handle_sd_mount(int fd) {
+    if (g_sd_root_override) {
+        g_sd_test_mounted = true;
+        handle_sd_status_override(fd);
+        return;
+    }
+    char *argv[] = { "/usr/sbin/korra-import", "sd-mount", NULL };
+    handle_exec_json(fd, argv,
+        "{\"ok\":false,\"error\":\"sd_mount_unavailable\",\"present\":false,\"mounted\":false,\"importing\":false}");
+}
+
+static void handle_sd_unmount(int fd) {
+    sd_photos_stop_and_purge();
+    if (g_sd_root_override) {
+        g_sd_test_mounted = false;
+        handle_sd_status_override(fd);
+        return;
+    }
+    char *argv[] = { "/usr/sbin/korra-import", "sd-unmount", NULL };
+    handle_exec_json(fd, argv,
+        "{\"ok\":false,\"error\":\"sd_unmount_unavailable\",\"present\":false,\"mounted\":false,\"importing\":false}");
+}
+
 /* ---- Smart Disk Usage Analyzer API ---- */
 #include "korra_diskusage.inc"
 
@@ -13832,7 +13964,14 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         } else {
             send_json(cfd, 200, "OK", "{\"state\":\"idle\",\"copied\":0,\"skipped\":0,\"failed\":0,\"percent\":0}");
         }
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/sd/status") == 0) {
+        handle_sd_status(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/sd/mount") == 0) {
+        handle_sd_mount(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/sd/unmount") == 0) {
+        handle_sd_unmount(cfd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/import/start") == 0) {
+        sd_photos_stop_and_purge();
         if (access("/usr/sbin/korra-import", X_OK) == 0) {
             pid_t p1 = fork();
             if (p1 == 0) {
@@ -13866,13 +14005,29 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/files/download") == 0) {
         handle_files_download(cfd, qs);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/files/mkdir") == 0) {
-        handle_files_mkdir(cfd, body);
+        if (qs_is_sd_root(qs) || body_is_sd_root(body)) {
+            send_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"read_only_root\"}");
+        } else {
+            handle_files_mkdir(cfd, body);
+        }
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/files/delete") == 0) {
-        handle_files_delete(cfd, body);
+        if (qs_is_sd_root(qs) || body_is_sd_root(body)) {
+            send_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"read_only_root\"}");
+        } else {
+            handle_files_delete(cfd, body);
+        }
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/files/move") == 0) {
-        handle_files_move(cfd, body);
+        if (qs_is_sd_root(qs) || body_is_sd_root(body)) {
+            send_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"read_only_root\"}");
+        } else {
+            handle_files_move(cfd, body);
+        }
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/files/copy") == 0) {
-        handle_files_copy(cfd, body);
+        if (qs_is_sd_root(qs) || body_is_sd_root(body)) {
+            send_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"read_only_root\"}");
+        } else {
+            handle_files_copy(cfd, body);
+        }
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/memory/status") == 0) {
         handle_memory_status(cfd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/memory/apply") == 0) {
@@ -14080,6 +14235,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--tls-port") == 0 && i + 1 < argc) tls_port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--web-root") == 0 && i + 1 < argc) snprintf(g_web_root, sizeof(g_web_root), "%s", argv[++i]);
         else if (strcmp(argv[i], "--data-root") == 0 && i + 1 < argc) snprintf(g_data_root, sizeof(g_data_root), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--sd-root") == 0 && i + 1 < argc) { snprintf(g_sd_root, sizeof(g_sd_root), "%s", argv[++i]); g_sd_root_override = true; }
         else if (strcmp(argv[i], "--cfg-dir") == 0 && i + 1 < argc) snprintf(g_cfg_dir, sizeof(g_cfg_dir), "%s", argv[++i]);
         else if (strcmp(argv[i], "--hwd-state") == 0 && i + 1 < argc) snprintf(g_hwd_state, sizeof(g_hwd_state), "%s", argv[++i]);
         else if (strcmp(argv[i], "--debrid-sock") == 0 && i + 1 < argc) snprintf(g_debrid_sock, sizeof(g_debrid_sock), "%s", argv[++i]);

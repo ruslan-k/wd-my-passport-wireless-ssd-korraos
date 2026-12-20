@@ -233,11 +233,14 @@ def main():
     try:
         cfg_dir = os.path.join(tmp, "cfg")
         data_dir = os.path.join(tmp, "data")
+        sd_dir = os.path.join(tmp, "sd")
         ph_dir = os.path.join(data_dir, "Photos", "Trip_2026")
         imp_dir = os.path.join(data_dir, "Imports", "SD_01")
+        sd_dcim = os.path.join(sd_dir, "DCIM", "100_FUJI")
         os.makedirs(cfg_dir, exist_ok=True)
         os.makedirs(ph_dir, exist_ok=True)
         os.makedirs(imp_dir, exist_ok=True)
+        os.makedirs(sd_dcim, exist_ok=True)
 
         # 1. JPEG with full EXIF, GPS (Tbilisi 41.715, 44.827) & IFD1 thumb
         jpg_thumb = make_jpeg(160, 120, sof_marker=0xC0, pad_len=2000)
@@ -285,10 +288,18 @@ def main():
         open(os.path.join(ph_dir, "shot_07.webp"), "wb").write(build_webp_vp8x(1024, 768))
         os.symlink("/etc/passwd", os.path.join(ph_dir, "evil_link.jpg"))
 
+        # 7. SD card fixtures: Fujifilm .RAF + JPEG + text file + AppleDouble junk (must be skipped!)
+        sd_raf_exif = build_tiff_exif(make=b"FUJIFILM\x00", model=b"X-T5\x00", dt=b"2026:12:20 12:00:00\x00", iso=250)
+        sd_raf_prev = make_jpeg(2048, 1365, sof_marker=0xC0, pad_len=6400, app1_exif=sd_raf_exif)
+        sd_raf_bytes = build_raf(sd_raf_prev)
+        open(os.path.join(sd_dcim, "DSCF9001.RAF"), "wb").write(sd_raf_bytes)
+        open(os.path.join(sd_dcim, "._DSCF9001.RAF"), "wb").write(b"APPLEDOUBLE")
+        open(os.path.join(sd_dir, "README.txt"), "wb").write(b"Hello from SD card\n")
+
         port = find_free_port()
         proc = subprocess.Popen(
             [WEBD_BIN, "--port", str(port), "--web-root", WEBUI_DIR,
-             "--cfg-dir", cfg_dir, "--data-root", data_dir],
+             "--cfg-dir", cfg_dir, "--data-root", data_dir, "--sd-root", sd_dir],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
         for _ in range(50):
@@ -426,6 +437,81 @@ def main():
         assert not os.path.exists(root_png) and os.path.isdir(os.path.join(data_dir, "Photos"))
         assert os.path.isdir(ph_dir) and os.path.exists(os.path.join(ph_dir, "DSC00001.JPG"))
         print("  [PASS] Folder delete (jailed guard, subfolder removal & safe root-dir cleanup)")
+
+        # 8. SD Card browsing in Files + Photos (strictly read-only!) + Unmount / Remount
+        assert req(port, "GET", "/api/sd/status")[0] == 401
+        st, _, raw = req(port, "GET", "/api/sd/status", headers=auth)
+        assert st == 200
+        sdst = json.loads(raw)
+        assert sdst["ok"] and sdst["present"] and sdst["mounted"], sdst
+
+        # Files listing, search, stat, raw, download on root=sd
+        st, _, raw = req(port, "GET", "/api/files/list?path=/&root=sd", headers=auth)
+        assert st == 200
+        fl = json.loads(raw)
+        assert fl["ok"] and fl["root"] == "sd" and fl["readonly"] is True
+        names = {e["name"] for e in fl["entries"]}
+        assert "DCIM" in names and "README.txt" in names, names
+
+        st, _, raw = req(port, "GET", "/api/files/raw?path=/README.txt&root=sd", headers=auth)
+        assert st == 200 and raw == b"Hello from SD card\n"
+        st, _, raw = req(port, "GET", "/api/files/download?path=/README.txt&root=sd", headers=auth)
+        assert st == 200 and raw == b"Hello from SD card\n"
+        st, _, raw = req(port, "GET", "/api/files/stat?path=/DCIM/100_FUJI/DSCF9001.RAF&root=sd", headers=auth)
+        assert st == 200 and json.loads(raw)["size"] == len(sd_raf_bytes)
+        st, _, raw = req(port, "GET", "/api/files/search?path=/&q=DSCF9001&root=sd", headers=auth)
+        assert st == 200 and len(json.loads(raw)["entries"]) == 1
+        # Traversal guard on root=sd
+        assert req(port, "GET", "/api/files/raw?path=/../data/Photos/Trip_2026/DSC00001.JPG&root=sd", headers=auth)[0] == 403
+
+        # Mutating Files endpoints MUST reject root=sd with 403!
+        assert req(port, "POST", "/api/files/mkdir?root=sd", {"path": "/evil"}, headers=auth)[0] == 403
+        assert req(port, "POST", "/api/files/mkdir", {"path": "/evil", "root": "sd"}, headers=auth)[0] == 403
+        assert req(port, "POST", "/api/files/delete?root=sd", {"path": "/README.txt"}, headers=auth)[0] == 403
+        assert req(port, "POST", "/api/files/move", {"from": "/README.txt", "to": "/X.txt", "root": "sd"}, headers=auth)[0] == 403
+        assert req(port, "POST", "/api/files/copy?root=sd", {"from": "/README.txt", "to": "/Y.txt"}, headers=auth)[0] == 403
+        assert req(port, "POST", "/api/files/upload?path=/x.txt&root=sd", b"abc", headers=auth)[0] == 403
+        assert req(port, "POST", "/api/files/write?path=/README.txt&root=sd", b"overwrite", headers=auth)[0] == 403
+        assert open(os.path.join(sd_dir, "README.txt"), "rb").read() == b"Hello from SD card\n"
+
+        # Photos on source=sd: scan, list, buckets, RAW preview + original download, read-only guard
+        st, _, raw = req(port, "POST", "/api/photos/rescan?source=sd&sync=1", {}, headers=auth)
+        assert st == 200, (st, raw)
+        psd = json.loads(raw)
+        assert psd["ok"] and psd["source"] == "sd" and psd["readonly"] is True and psd["total"] == 1 and psd["raw_count"] == 1, psd
+
+        st, _, raw = req(port, "GET", "/api/photos/list?source=sd", headers=auth)
+        sd_items = json.loads(raw)["items"]
+        assert len(sd_items) == 1 and sd_items[0]["name"] == "DSCF9001.RAF" and sd_items[0]["folder"] == "DCIM/100_FUJI", sd_items
+        sd_id = sd_items[0]["id"]
+
+        st, rh, prev = req(port, "GET", f"/api/photos/preview?source=sd&id={sd_id}", headers=auth)
+        assert st == 200 and prev == sd_raf_prev and rh["content-type"] == "image/jpeg"
+        st, rh, orig = req(port, "GET", f"/api/photos/original?source=sd&id={sd_id}", headers=auth)
+        assert st == 200 and orig == sd_raf_bytes
+        st, _, raw = req(port, "GET", "/api/photos/buckets?source=sd", headers=auth)
+        assert st == 200 and len(json.loads(raw)["folders"]) == 1
+
+        # Mutating Photos endpoints MUST reject source=sd with 403!
+        assert req(port, "POST", "/api/photos/delete?source=sd", {"id": sd_id}, headers=auth)[0] == 403
+        assert req(port, "POST", "/api/photos/delete", {"id": sd_id, "source": "sd"}, headers=auth)[0] == 403
+        assert req(port, "POST", "/api/photos/rate?source=sd", {"id": sd_id, "rating": 5}, headers=auth)[0] == 403
+        assert req(port, "POST", "/api/photos/delete-folder?source=sd", {"folder": "DCIM/100_FUJI"}, headers=auth)[0] == 403
+        assert os.path.exists(os.path.join(sd_dcim, "DSCF9001.RAF"))
+
+        # Unmount SD -> purges SD DB, Files root=sd returns 409, Photos source=sd reports sd_mounted=false
+        st, _, raw = req(port, "POST", "/api/sd/unmount", {}, headers=auth)
+        assert st == 200 and json.loads(raw)["mounted"] is False
+        assert not os.path.exists(os.path.join(data_dir, ".korraos", "photos", "sd-photos.sqlite"))
+        assert req(port, "GET", "/api/files/list?path=/&root=sd", headers=auth)[0] == 409
+        st, _, raw = req(port, "GET", "/api/photos/status?source=sd", headers=auth)
+        assert st == 200 and json.loads(raw)["sd_mounted"] is False
+
+        # Remount SD -> works again cleanly
+        st, _, raw = req(port, "POST", "/api/sd/mount", {}, headers=auth)
+        assert st == 200 and json.loads(raw)["mounted"] is True
+        assert req(port, "GET", "/api/files/list?path=/&root=sd", headers=auth)[0] == 200
+        print("  [PASS] SD Card Files & Photos (read-only isolation, RAW preview, unmount/remount)")
 
         print("ALL PHOTOS & ZERO-COPY RAW TESTS PASSED!")
         return 0

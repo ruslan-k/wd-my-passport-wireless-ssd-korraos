@@ -11,9 +11,61 @@ typedef struct {
 } web_photos_cfg_t;
 
 static pid_t g_photos_scan_pid = -1;
+static pid_t g_sd_photos_scan_pid = -1;
+static dev_t g_sd_photos_dev = 0;
 
 static void web_photos_db_path(char *out, size_t osz) {
     snprintf(out, osz, "%s/.korraos/photos/photos.sqlite", g_data_root);
+}
+
+static void web_photos_sd_db_path(char *out, size_t osz) {
+    if (g_sd_root_override) {
+        snprintf(out, osz, "%s/.korraos/photos/sd-photos.sqlite", g_data_root);
+    } else {
+        snprintf(out, osz, "/run/korra-sd-photos.sqlite");
+    }
+}
+
+static bool photos_is_sd_source(const char *qs) {
+    char src[16] = "";
+    return qs && query_param(qs, "source", src, sizeof(src)) && strcmp(src, "sd") == 0;
+}
+
+static bool photos_body_is_sd(const char *body) {
+    char src[16] = "";
+    return body && json_get_str(body, "source", src, sizeof(src)) && strcmp(src, "sd") == 0;
+}
+
+static void sd_photos_unlink_db(void) {
+    char db_path[640], aux[660];
+    web_photos_sd_db_path(db_path, sizeof(db_path));
+    unlink(db_path);
+    snprintf(aux, sizeof(aux), "%s-wal", db_path);
+    unlink(aux);
+    snprintf(aux, sizeof(aux), "%s-shm", db_path);
+    unlink(aux);
+    g_sd_photos_dev = 0;
+}
+
+static void sd_photos_stop_and_purge(void) {
+    if (g_sd_photos_scan_pid > 0) {
+        kill(g_sd_photos_scan_pid, SIGTERM);
+        for (int i = 0; i < 20; i++) {
+            int st = 0;
+            pid_t r = waitpid(g_sd_photos_scan_pid, &st, WNOHANG);
+            if (r == g_sd_photos_scan_pid || (r < 0 && errno == ECHILD)) {
+                g_sd_photos_scan_pid = -1;
+                break;
+            }
+            usleep(10000);
+        }
+        if (g_sd_photos_scan_pid > 0) {
+            kill(g_sd_photos_scan_pid, SIGKILL);
+            (void)waitpid(g_sd_photos_scan_pid, NULL, 0);
+            g_sd_photos_scan_pid = -1;
+        }
+    }
+    sd_photos_unlink_db();
 }
 
 static void web_photos_cfg_load(web_photos_cfg_t *c) {
@@ -60,10 +112,46 @@ static bool web_photos_cfg_save(const web_photos_cfg_t *c) {
 static void photos_scan_reap(void) {
     if (g_photos_scan_pid > 0) {
         int st = 0;
-        if (waitpid(g_photos_scan_pid, &st, WNOHANG) == g_photos_scan_pid) {
+        pid_t r = waitpid(g_photos_scan_pid, &st, WNOHANG);
+        if (r == g_photos_scan_pid || (r < 0 && errno == ECHILD)) {
             g_photos_scan_pid = -1;
         }
     }
+    if (g_sd_photos_scan_pid > 0) {
+        int st = 0;
+        pid_t r = waitpid(g_sd_photos_scan_pid, &st, WNOHANG);
+        if (r == g_sd_photos_scan_pid || (r < 0 && errno == ECHILD)) {
+            g_sd_photos_scan_pid = -1;
+        }
+    }
+}
+
+static bool sd_photos_start_scan(bool sync_now) {
+    photos_scan_reap();
+    if (!sd_is_mounted()) return false;
+    if (g_sd_photos_scan_pid > 0) return true;
+    struct stat mst;
+    if (stat(g_sd_root, &mst) == 0) g_sd_photos_dev = mst.st_dev;
+    char db_path[640];
+    web_photos_sd_db_path(db_path, sizeof(db_path));
+
+    if (sync_now) {
+        return korra_photos_scan_db(db_path, g_sd_root, g_sd_root, NULL);
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGCHLD, SIG_DFL);
+        close_worker_inherited_fds();
+        if (nice(10) < 0) { /* best-effort lower priority */ }
+        korra_photos_scan_db(db_path, g_sd_root, g_sd_root, NULL);
+        _exit(0);
+    }
+    g_sd_photos_scan_pid = pid;
+    return true;
 }
 
 static bool photos_start_scan(bool sync_now) {
@@ -107,20 +195,60 @@ static const char *photo_fmt_mime(const char *fmt) {
     return "application/octet-stream";
 }
 
-static bool photo_resolve_jailed(const char *rel_path, char *full_out, size_t fsz) {
-    if (!rel_path || !rel_path[0] || rel_path[0] == '/' || strstr(rel_path, "..") != NULL) return false;
-    int n = snprintf(full_out, fsz, "%s/%s", g_data_root, rel_path);
+static bool photo_resolve_jailed_root(const char *root_dir, const char *rel_path, char *full_out, size_t fsz) {
+    if (!root_dir || !root_dir[0] || !rel_path || !rel_path[0] || rel_path[0] == '/' || strstr(rel_path, "..") != NULL) return false;
+    int n = snprintf(full_out, fsz, "%s/%s", root_dir, rel_path);
     if (n <= 0 || (size_t)n >= fsz) return false;
     char rp_root[PATH_MAX], rp_file[PATH_MAX];
-    if (!realpath(g_data_root, rp_root) || !realpath(full_out, rp_file)) return false;
+    if (!realpath(root_dir, rp_root) || !realpath(full_out, rp_file)) return false;
     size_t rl = strlen(rp_root);
     if (strncmp(rp_file, rp_root, rl) != 0 || rp_file[rl] != '/') return false;
     snprintf(full_out, fsz, "%s", rp_file);
     return true;
 }
 
-static void handle_photos_status(int fd) {
+static bool photo_resolve_jailed(const char *rel_path, char *full_out, size_t fsz) {
+    return photo_resolve_jailed_root(g_data_root, rel_path, full_out, fsz);
+}
+
+static void handle_photos_status(int fd, const char *qs) {
     photos_scan_reap();
+    if (photos_is_sd_source(qs)) {
+        if (!sd_is_mounted()) {
+            sd_photos_unlink_db();
+            send_json(fd, 200, "OK",
+                "{\"ok\":true,\"source\":\"sd\",\"readonly\":true,\"sd_mounted\":false,"
+                "\"scanning\":false,\"roots\":\"\",\"auto_xmp\":false,"
+                "\"total\":0,\"raw_count\":0,\"gps_count\":0,\"starred_count\":0,"
+                "\"rejected_count\":0,\"total_bytes\":0}");
+            return;
+        }
+        char db_path[640];
+        web_photos_sd_db_path(db_path, sizeof(db_path));
+        struct stat mst;
+        if (stat(g_sd_root, &mst) == 0 && g_sd_photos_dev != 0 && mst.st_dev != g_sd_photos_dev && g_sd_photos_scan_pid <= 0) {
+            sd_photos_unlink_db();
+        }
+        if (g_sd_photos_scan_pid <= 0 && access(db_path, F_OK) != 0) {
+            sd_photos_start_scan(false);
+        }
+        korra_photos_stats_t st;
+        (void)korra_photos_get_stats(db_path, &st);
+        char er[1040];
+        json_escape(g_sd_root, er, sizeof(er));
+        char out[1536];
+        snprintf(out, sizeof(out),
+            "{\"ok\":true,\"source\":\"sd\",\"readonly\":true,\"sd_mounted\":true,\"scanning\":%s,"
+            "\"roots\":\"%s\",\"auto_xmp\":false,"
+            "\"total\":%" PRId64 ",\"raw_count\":%" PRId64 ",\"gps_count\":%" PRId64 ","
+            "\"starred_count\":%" PRId64 ",\"rejected_count\":%" PRId64 ",\"total_bytes\":%llu}",
+            g_sd_photos_scan_pid > 0 ? "true" : "false",
+            er, st.total, st.raw_count, st.gps_count, st.starred_count, st.rejected_count,
+            (unsigned long long)st.total_bytes);
+        send_json(fd, 200, "OK", out);
+        return;
+    }
+
     web_photos_cfg_t cfg;
     web_photos_cfg_load(&cfg);
     char db_path[640];
@@ -138,7 +266,7 @@ static void handle_photos_status(int fd) {
     json_escape(cfg.roots, er, sizeof(er));
     char out[1536];
     snprintf(out, sizeof(out),
-        "{\"ok\":true,\"scanning\":%s,\"roots\":\"%s\",\"auto_xmp\":%s,"
+        "{\"ok\":true,\"source\":\"ssd\",\"readonly\":false,\"scanning\":%s,\"roots\":\"%s\",\"auto_xmp\":%s,"
         "\"total\":%" PRId64 ",\"raw_count\":%" PRId64 ",\"gps_count\":%" PRId64 ","
         "\"starred_count\":%" PRId64 ",\"rejected_count\":%" PRId64 ",\"total_bytes\":%llu}",
         g_photos_scan_pid > 0 ? "true" : "false",
@@ -166,22 +294,42 @@ static void handle_photos_config(int fd, const char *body) {
         return;
     }
     photos_start_scan(false);
-    handle_photos_status(fd);
+    handle_photos_status(fd, NULL);
 }
 
 static void handle_photos_rescan(int fd, const char *qs) {
     char sync_s[8] = "";
     bool sync_now = (query_param(qs, "sync", sync_s, sizeof(sync_s)) && strcmp(sync_s, "1") == 0);
+    if (photos_is_sd_source(qs)) {
+        if (!sd_is_mounted()) {
+            send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"sd_not_mounted\"}");
+            return;
+        }
+        if (!sd_photos_start_scan(sync_now)) {
+            send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"scan_failed\"}");
+            return;
+        }
+        handle_photos_status(fd, qs);
+        return;
+    }
     if (!photos_start_scan(sync_now)) {
         send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"scan_failed\"}");
         return;
     }
-    handle_photos_status(fd);
+    handle_photos_status(fd, qs);
 }
 
 static void handle_photos_list(int fd, const char *qs) {
     char db_path[640];
-    web_photos_db_path(db_path, sizeof(db_path));
+    if (photos_is_sd_source(qs)) {
+        if (!sd_is_mounted()) {
+            send_json(fd, 200, "OK", "{\"ok\":true,\"items\":[],\"has_more\":false,\"next_cursor_ts\":0,\"next_cursor_id\":0}");
+            return;
+        }
+        web_photos_sd_db_path(db_path, sizeof(db_path));
+    } else {
+        web_photos_db_path(db_path, sizeof(db_path));
+    }
 
     char s_cts[32] = "", s_cid[32] = "", s_lim[16] = "", folder[384] = "", s_raw[8] = "", s_rat[16] = "", cam[96] = "", q[128] = "";
     int64_t cursor_ts = query_param(qs, "cursor_ts", s_cts, sizeof(s_cts)) ? strtoll(s_cts, NULL, 10) : 0;
@@ -204,18 +352,34 @@ static void handle_photos_list(int fd, const char *qs) {
     free(json);
 }
 
-static void handle_photos_buckets(int fd) {
+static void handle_photos_buckets(int fd, const char *qs) {
     char db_path[640];
-    web_photos_db_path(db_path, sizeof(db_path));
+    if (photos_is_sd_source(qs)) {
+        if (!sd_is_mounted()) {
+            send_json(fd, 200, "OK", "{\"ok\":true,\"months\":[],\"folders\":[],\"cameras\":[]}");
+            return;
+        }
+        web_photos_sd_db_path(db_path, sizeof(db_path));
+    } else {
+        web_photos_db_path(db_path, sizeof(db_path));
+    }
     char *json = korra_photos_buckets_json(db_path);
     if (!json) { send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
     send_json(fd, 200, "OK", json);
     free(json);
 }
 
-static void handle_photos_geo(int fd) {
+static void handle_photos_geo(int fd, const char *qs) {
     char db_path[640];
-    web_photos_db_path(db_path, sizeof(db_path));
+    if (photos_is_sd_source(qs)) {
+        if (!sd_is_mounted()) {
+            send_json(fd, 200, "OK", "{\"ok\":true,\"points\":[]}");
+            return;
+        }
+        web_photos_sd_db_path(db_path, sizeof(db_path));
+    } else {
+        web_photos_db_path(db_path, sizeof(db_path));
+    }
     char *json = korra_photos_geo_json(db_path, 5000);
     if (!json) { send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
     send_json(fd, 200, "OK", json);
@@ -224,6 +388,11 @@ static void handle_photos_geo(int fd) {
 
 static void handle_photos_media(int fd, const char *qs, const char *hdrs, int kind) {
     /* kind: 0 = thumb, 1 = preview, 2 = original download */
+    bool is_sd = photos_is_sd_source(qs);
+    if (is_sd && !sd_is_mounted()) {
+        send_http(fd, 404, "Not Found", "text/plain", NULL, "SD Not Mounted\n", 15);
+        return;
+    }
     char s_id[32] = "";
     if (!query_param(qs, "id", s_id, sizeof(s_id))) {
         send_http(fd, 400, "Bad Request", "text/plain", NULL, "missing id\n", 11);
@@ -231,7 +400,8 @@ static void handle_photos_media(int fd, const char *qs, const char *hdrs, int ki
     }
     int64_t id = strtoll(s_id, NULL, 10);
     char db_path[640];
-    web_photos_db_path(db_path, sizeof(db_path));
+    if (is_sd) web_photos_sd_db_path(db_path, sizeof(db_path));
+    else web_photos_db_path(db_path, sizeof(db_path));
 
     korra_photo_row_t row;
     if (!korra_photos_get_by_id(db_path, id, &row)) {
@@ -240,7 +410,7 @@ static void handle_photos_media(int fd, const char *qs, const char *hdrs, int ki
     }
 
     char full[PATH_MAX];
-    if (!photo_resolve_jailed(row.rel_path, full, sizeof(full))) {
+    if (!photo_resolve_jailed_root(is_sd ? g_sd_root : g_data_root, row.rel_path, full, sizeof(full))) {
         send_http(fd, 403, "Forbidden", "text/plain", NULL, "Forbidden\n", 10);
         return;
     }
@@ -326,8 +496,8 @@ static void handle_photos_media(int fd, const char *qs, const char *hdrs, int ki
 
     /* ETag / 304 for fast thumbnail & preview caching */
     char etag[96];
-    snprintf(etag, sizeof(etag), "\"ph-%d-%" PRId64 "-%lld-%" PRIu64 "\"",
-             kind, row.id, (long long)sb.st_mtime, slice_len);
+    snprintf(etag, sizeof(etag), "\"ph-%s%d-%" PRId64 "-%lld-%" PRIu64 "\"",
+             is_sd ? "sd-" : "", kind, row.id, (long long)sb.st_mtime, slice_len);
     const char *inm = strcasestr(hdrs, "\r\nIf-None-Match:");
     if (inm) {
         inm += 16;
@@ -572,17 +742,21 @@ static bool photos_dispatch(int cfd, const char *method, const char *target,
     }
     touch_web_activity();
     if (strcmp(method, "GET") == 0 && strcmp(target, "/api/photos/status") == 0) {
-        handle_photos_status(cfd);
+        handle_photos_status(cfd, qs);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/photos/config") == 0) {
+        if (photos_is_sd_source(qs) || photos_body_is_sd(body)) {
+            send_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"read_only_source\"}");
+            return true;
+        }
         handle_photos_config(cfd, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/photos/rescan") == 0) {
         handle_photos_rescan(cfd, qs);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/photos/list") == 0) {
         handle_photos_list(cfd, qs);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/photos/buckets") == 0) {
-        handle_photos_buckets(cfd);
+        handle_photos_buckets(cfd, qs);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/photos/geo") == 0) {
-        handle_photos_geo(cfd);
+        handle_photos_geo(cfd, qs);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/photos/thumb") == 0) {
         handle_photos_media(cfd, qs, hdrs, 0);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/photos/preview") == 0) {
@@ -590,10 +764,22 @@ static bool photos_dispatch(int cfd, const char *method, const char *target,
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/photos/original") == 0) {
         handle_photos_media(cfd, qs, hdrs, 2);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/photos/rate") == 0) {
+        if (photos_is_sd_source(qs) || photos_body_is_sd(body)) {
+            send_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"read_only_source\"}");
+            return true;
+        }
         handle_photos_rate(cfd, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/photos/delete") == 0) {
+        if (photos_is_sd_source(qs) || photos_body_is_sd(body)) {
+            send_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"read_only_source\"}");
+            return true;
+        }
         handle_photos_delete(cfd, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/photos/delete-folder") == 0) {
+        if (photos_is_sd_source(qs) || photos_body_is_sd(body)) {
+            send_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"read_only_source\"}");
+            return true;
+        }
         handle_photos_delete_folder(cfd, body);
     } else {
         send_json(cfd, 404, "Not Found", "{\"ok\":false,\"error\":\"unknown_endpoint\"}");

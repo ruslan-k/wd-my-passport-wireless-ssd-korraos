@@ -152,6 +152,21 @@
     </section>
 
     <section id="tab-files" class="tab">
+      <div id="fm-sd-bar" class="fm-banner hidden">
+        <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
+          <div class="fm-seg">
+            <button id="fm-root-ssd" type="button" class="btn sm ghost active-toggle" data-i18n="fm_root_ssd">SSD</button>
+            <button id="fm-root-sd" type="button" class="btn sm ghost" data-i18n="fm_root_sd">SD Card</button>
+          </div>
+          <span id="fm-sd-info" class="muted" style="font-size:12px"></span>
+          <span id="fm-sd-ro" class="pill hidden" data-i18n="sd_read_only">Read-only</span>
+        </div>
+        <div class="actions" style="margin:0;gap:6px">
+          <button id="fm-sd-mount" type="button" class="btn sm hidden" data-i18n="btn_sd_mount">Mount SD</button>
+          <button id="fm-sd-unmount" type="button" class="btn sm danger hidden" data-i18n="btn_sd_unmount">⏏ Unmount SD</button>
+        </div>
+      </div>
+
       <div class="fm-topbar">
         <div class="fm-nav-left">
           <button id="fm-up" type="button" class="btn sm ghost" title="Up (Backspace)">↑</button>
@@ -188,7 +203,7 @@
           </label>
           <button id="fm-refresh" type="button" class="btn sm ghost" title="Refresh">↻</button>
           <button id="fm-mkdir" type="button" class="btn sm" data-i18n="btn_mkdir">New Folder</button>
-          <label class="btn primary sm" style="cursor:pointer">
+          <label id="fm-upload-lbl" class="btn primary sm" style="cursor:pointer">
             <span data-i18n="btn_upload">Upload</span>
             <input id="fm-upload" type="file" multiple hidden>
           </label>
@@ -1885,7 +1900,12 @@
           <button type="button" class="subtab active" data-ph-tab="timeline" data-i18n="ph_tab_timeline">Timeline</button>
           <button type="button" class="subtab" data-ph-tab="folders" data-i18n="ph_tab_folders">Folders</button>
         </div>
-        <div class="actions" style="margin:0;gap:6px">
+        <div class="actions" style="margin:0;gap:6px;align-items:center">
+          <div id="ph-src-wrap" class="fm-seg hidden">
+            <button id="ph-src-ssd" type="button" class="btn sm ghost active-toggle" data-i18n="fm_root_ssd">SSD</button>
+            <button id="ph-src-sd" type="button" class="btn sm ghost" data-i18n="fm_root_sd">SD Card</button>
+          </div>
+          <button id="btn-ph-sd-unmount" type="button" class="btn sm danger hidden" data-i18n="btn_sd_unmount">⏏ Unmount SD</button>
           <button id="btn-ph-rescan" type="button" class="btn sm" data-i18n="ph_rescan">Rescan</button>
           <button id="btn-ph-cfg" type="button" class="btn sm ghost" title="Photos settings">⚙</button>
         </div>

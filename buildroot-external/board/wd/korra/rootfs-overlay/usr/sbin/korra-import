@@ -10,6 +10,8 @@ CFG_DIR="${KORRA_CFG_DIR:-/config/korraos}"
 STATUS_FILE="/run/korra-import.json"
 LOCK_FILE="/run/korra-import.lock"
 HWD_SOCK="/run/korra-hwd.sock"
+SD_MNT="/mnt/sd"
+SD_PHOTOS_DB="/run/korra-sd-photos.sqlite"
 
 send_led_progress() {
     pct="$1"
@@ -25,6 +27,106 @@ write_status() {
 EOF
     chmod 0644 "${STATUS_FILE}.tmp" 2>/dev/null || true
     mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
+}
+
+find_sd_dev() {
+    for dev in /dev/mmcblk0p1 /dev/mmcblk0p2 /dev/mmcblk0; do
+        [ -b "$dev" ] || continue
+        echo "$dev"
+        return 0
+    done
+    return 1
+}
+
+sd_is_importing() {
+    [ -f "$LOCK_FILE" ] && kill -0 "$(cat "$LOCK_FILE" 2>/dev/null)" 2>/dev/null
+}
+
+clear_sd_photos_cache() {
+    rm -f "${SD_PHOTOS_DB}" "${SD_PHOTOS_DB}-wal" "${SD_PHOTOS_DB}-shm" 2>/dev/null || true
+}
+
+sd_label() {
+    dev="$1"
+    importing="${2:-false}"
+    lbl=""
+    if [ "$importing" != "true" ]; then
+        lbl="$(blkid "$dev" 2>/dev/null | sed -n 's/.*LABEL="\([^"]*\)".*/\1/p' | tr -cd 'A-Za-z0-9._-' || true)"
+    fi
+    if [ -z "$lbl" ]; then
+        base="${dev#/dev/}"
+        base="${base%%p[0-9]*}"
+        if [ -r "/sys/block/${base}/device/name" ]; then
+            lbl="$(tr -cd 'A-Za-z0-9._-' < "/sys/block/${base}/device/name" 2>/dev/null || true)"
+        fi
+    fi
+    [ -z "$lbl" ] && lbl="$(basename "$dev")"
+    printf '%s' "$lbl"
+}
+
+sd_status_json() {
+    dev="$(find_sd_dev || true)"
+    present="false"
+    [ -n "$dev" ] && present="true"
+    mounted="false"
+    mountpoint -q "$SD_MNT" 2>/dev/null && mounted="true"
+    importing="false"
+    sd_is_importing && importing="true"
+    label=""
+    [ -n "$dev" ] && label="$(sd_label "$dev" "$importing")"
+    size_bytes="0"; used_bytes="0"; avail_bytes="0"
+    if [ "$mounted" = "true" ]; then
+        df_line="$(df -k "$SD_MNT" 2>/dev/null | awk 'NF>=5 {t=$(NF-4); u=$(NF-3); a=$(NF-2)} END {if (t ~ /^[0-9]+$/) printf "%.0f %.0f %.0f", t*1024, u*1024, a*1024}')"
+        if [ -n "$df_line" ]; then
+            read -r size_bytes used_bytes avail_bytes <<EOF
+$df_line
+EOF
+        fi
+    elif [ -n "$dev" ]; then
+        base="${dev#/dev/}"
+        base="${base%%p[0-9]*}"
+        if [ -r "/sys/block/${base}/size" ]; then
+            size_bytes="$(awk 'NR==1 && $1 ~ /^[0-9]+$/ {printf "%.0f", $1*512}' "/sys/block/${base}/size" 2>/dev/null || echo 0)"
+            [ -n "$size_bytes" ] || size_bytes="0"
+        fi
+    fi
+    printf '{"ok":true,"present":%s,"mounted":%s,"importing":%s,"device":"%s","label":"%s","mount":"%s","size_bytes":%s,"used_bytes":%s,"avail_bytes":%s}\n' \
+        "$present" "$mounted" "$importing" "$dev" "$label" "$SD_MNT" "$size_bytes" "$used_bytes" "$avail_bytes"
+}
+
+do_sd_mount() {
+    if mountpoint -q "$SD_MNT" 2>/dev/null; then
+        sd_status_json
+        return 0
+    fi
+    dev="$(find_sd_dev || true)"
+    if [ -z "$dev" ]; then
+        printf '{"ok":false,"error":"no_sd_card","present":false,"mounted":false,"importing":false,"device":"","label":"","mount":"%s","size_bytes":0,"used_bytes":0,"avail_bytes":0}\n' "$SD_MNT"
+        return 0
+    fi
+    mkdir -p "$SD_MNT"
+    if ! mount_ro_source "$dev" "$SD_MNT"; then
+        lbl="$(sd_label "$dev" "false")"
+        printf '{"ok":false,"error":"mount_failed","present":true,"mounted":false,"importing":false,"device":"%s","label":"%s","mount":"%s","size_bytes":0,"used_bytes":0,"avail_bytes":0}\n' "$dev" "$lbl" "$SD_MNT"
+        return 0
+    fi
+    clear_sd_photos_cache
+    sd_status_json
+}
+
+do_sd_unmount() {
+    if sd_is_importing; then
+        dev="$(find_sd_dev || true)"
+        lbl=""
+        [ -n "$dev" ] && lbl="$(sd_label "$dev" "true")"
+        printf '{"ok":false,"error":"import_running","present":true,"mounted":true,"importing":true,"device":"%s","label":"%s","mount":"%s","size_bytes":0,"used_bytes":0,"avail_bytes":0}\n' "$dev" "$lbl" "$SD_MNT"
+        return 0
+    fi
+    clear_sd_photos_cache
+    if mountpoint -q "$SD_MNT" 2>/dev/null; then
+        umount "$SD_MNT" 2>/dev/null || umount -l "$SD_MNT" 2>/dev/null || true
+    fi
+    sd_status_json
 }
 
 find_import_source() {
@@ -114,7 +216,7 @@ do_import() {
     fi
     echo $$ > "$LOCK_FILE"
     MNT=""
-    DID_MOUNT=0
+    SHOULD_UNMOUNT=0
     FLIST=""
     CUR_TMP=""
     RC_FILE="/run/korra-import-rc.$$"
@@ -122,7 +224,8 @@ do_import() {
         [ -n "$CUR_TMP" ] && rm -f "$CUR_TMP" 2>/dev/null || true
         [ -n "$FLIST" ] && rm -f "$FLIST" 2>/dev/null || true
         rm -f "$RC_FILE" 2>/dev/null || true
-        if [ "$DID_MOUNT" = "1" ] && [ -n "$MNT" ]; then
+        if [ "$SHOULD_UNMOUNT" = "1" ] && [ -n "$MNT" ]; then
+            [ "$MNT" = "$SD_MNT" ] && clear_sd_photos_cache
             umount "$MNT" 2>/dev/null || umount -l "$MNT" 2>/dev/null || true
         fi
         rm -f "$LOCK_FILE"
@@ -147,7 +250,7 @@ do_import() {
         exit 1
     fi
 
-    MNT="/mnt/sd"
+    MNT="$SD_MNT"
     case "$SRC_DEV" in /dev/sd*) MNT="/mnt/usb" ;; esac
     mkdir -p "$MNT"
     if ! mountpoint -q "$MNT" 2>/dev/null; then
@@ -156,8 +259,12 @@ do_import() {
             send_led_progress 124
             exit 1
         fi
-        DID_MOUNT=1
+    else
+        tune_sd_queue "$SRC_DEV"
     fi
+    # Always auto-unmount the card once import completes (even if pre-mounted for browsing)
+    SHOULD_UNMOUNT=1
+    [ "$MNT" = "$SD_MNT" ] && clear_sd_photos_cache
 
     LABEL="$(blkid "$SRC_DEV" 2>/dev/null | sed -n 's/.*LABEL="\([^"]*\)".*/\1/p' | tr -cd 'A-Za-z0-9._-' || true)"
     [ -z "$LABEL" ] && LABEL="$(basename "$SRC_DEV")"
@@ -188,7 +295,7 @@ do_import() {
             attempt=$((attempt + 1))
             src_sz="$(file_size "$f")"
             if [ "$src_sz" = "-1" ]; then
-                if [ "$DID_MOUNT" = "1" ] && [ "$attempt" -eq 1 ] && [ "$REMOUNTS" -lt 12 ]; then
+                if [ "$SHOULD_UNMOUNT" = "1" ] && [ "$attempt" -eq 1 ] && [ "$REMOUNTS" -lt 12 ]; then
                     REMOUNTS=$((REMOUNTS + 1))
                     echo "[korra-import] Read/stat failure on ${rel}; remounting ${SRC_DEV} (attempt ${REMOUNTS})..." >&2
                     if remount_source "$SRC_DEV" "$MNT"; then
@@ -208,7 +315,7 @@ do_import() {
                         file_skipped=1
                         break
                     fi
-                    if [ -z "$h1" ] && [ "$DID_MOUNT" = "1" ] && [ "$attempt" -eq 1 ] && [ "$REMOUNTS" -lt 12 ]; then
+                    if [ -z "$h1" ] && [ "$SHOULD_UNMOUNT" = "1" ] && [ "$attempt" -eq 1 ] && [ "$REMOUNTS" -lt 12 ]; then
                         REMOUNTS=$((REMOUNTS + 1))
                         if remount_source "$SRC_DEV" "$MNT"; then
                             continue
@@ -243,7 +350,7 @@ do_import() {
 
             rm -f "$tmp"
             CUR_TMP=""
-            if [ "$DID_MOUNT" = "1" ] && [ "$attempt" -eq 1 ] && [ "$REMOUNTS" -lt 12 ]; then
+            if [ "$SHOULD_UNMOUNT" = "1" ] && [ "$attempt" -eq 1 ] && [ "$REMOUNTS" -lt 12 ]; then
                 REMOUNTS=$((REMOUNTS + 1))
                 echo "[korra-import] Copy failed on ${rel} (rc=${tee_rc} dst=${dst_sz} src=${src_sz}); remounting ${SRC_DEV} (${REMOUNTS}/12)..." >&2
                 if remount_source "$SRC_DEV" "$MNT"; then
@@ -280,7 +387,11 @@ do_import() {
     rm -f "$FLIST"
 
     sync
-    [ "$DID_MOUNT" = "1" ] && umount "$MNT" 2>/dev/null || true
+    if [ "$SHOULD_UNMOUNT" = "1" ] && [ -n "$MNT" ]; then
+        [ "$MNT" = "$SD_MNT" ] && clear_sd_photos_cache
+        umount "$MNT" 2>/dev/null || umount -l "$MNT" 2>/dev/null || true
+        SHOULD_UNMOUNT=0
+    fi
     write_status "done" "$SRC_DEV" "$DEST" "$COPIED" "$SKIPPED" "$FAILED" 100 "$TOTAL"
     touch /run/korra-photos-dirty 2>/dev/null || true
     send_led_progress 125
@@ -292,11 +403,20 @@ case "${1:-status}" in
   status)
     [ -f "$STATUS_FILE" ] && cat "$STATUS_FILE" || echo '{"state":"idle","copied":0,"skipped":0,"failed":0,"percent":0}'
     ;;
+  sd-status)
+    sd_status_json
+    ;;
+  sd-mount)
+    do_sd_mount
+    ;;
+  sd-unmount)
+    do_sd_unmount
+    ;;
   --button|start)
     do_import "${2:-}"
     ;;
   *)
-    echo "Usage: $0 {status|start [dev]|--button}" >&2
+    echo "Usage: $0 {status|sd-status|sd-mount|sd-unmount|start [dev]|--button}" >&2
     exit 1
     ;;
 esac
