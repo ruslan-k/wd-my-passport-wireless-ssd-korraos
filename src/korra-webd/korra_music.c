@@ -998,8 +998,10 @@ static void scan_dir_rec(uint8_t root_idx, const char *root_dir, const char *rel
     while ((de = readdir(d)) != NULL) {
         if (is_skipped_entry(de->d_name)) continue;
         char full[PATH_MAX], rel[512];
-        if (rel_dir[0]) snprintf(rel, sizeof(rel), "%.380s/%.128s", rel_dir, de->d_name);
-        else snprintf(rel, sizeof(rel), "%.510s", de->d_name);
+        int rn = rel_dir[0]
+            ? snprintf(rel, sizeof(rel), "%s/%s", rel_dir, de->d_name)
+            : snprintf(rel, sizeof(rel), "%s", de->d_name);
+        if (rn <= 0 || (size_t)rn >= sizeof(rel)) continue;
 
         struct stat st;
         if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 || S_ISLNK(st.st_mode)) continue;
