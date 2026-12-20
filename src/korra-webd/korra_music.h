@@ -180,4 +180,27 @@ int korra_lb_submit_json(const char *api_base_override, const char *token,
                          const char *json_body, size_t body_len,
                          char *err_out, size_t esz);
 
+/* Last.fm API 2.0 native GnuTLS/HTTP client
+   (uses https://ws.audioscrobbler.com/2.0/, or <api_base_override>/lfm-api/2.0/ in tests). */
+typedef struct {
+    int64_t  timestamp;
+    uint32_t dur_s;
+    uint16_t track_no;
+    char     artist[128];
+    char     title[192];
+    char     album[160];
+} korra_lfm_item_t;
+
+bool korra_lfm_get_token(const char *api_base_override, const char *api_key, const char *api_secret,
+                         char *token_out, size_t tsz, char *err_out, size_t esz);
+bool korra_lfm_get_session(const char *api_base_override, const char *api_key, const char *api_secret,
+                           const char *token, char *sk_out, size_t ssz, char *user_out, size_t usz,
+                           char *err_out, size_t esz);
+/* Returns 0 on success, 2 on permanent auth error (invalid key/session/sig), 1 on transient/network error. */
+int korra_lfm_now_playing(const char *api_base_override, const char *api_key, const char *api_secret,
+                          const char *sk, const korra_lfm_item_t *item, char *err_out, size_t esz);
+int korra_lfm_scrobble_batch(const char *api_base_override, const char *api_key, const char *api_secret,
+                             const char *sk, const korra_lfm_item_t *items, size_t count,
+                             char *err_out, size_t esz);
+
 #endif

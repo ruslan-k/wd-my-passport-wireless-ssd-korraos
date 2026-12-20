@@ -163,6 +163,15 @@
       btn_radio_start: '▶ Start Radio', btn_radio_reroll: '↻ New Mix',
       music_sub_title: 'OpenSubsonic API (DAPs, GabagoolOS, Symfonium, Feishin)',
       music_sub_hint: 'Streams and pins your primary Music folder (excluding Downloads/Soulseek) via OpenSubsonic 1.16.1 (/rest/*) with scoped App Passwords (System → Security → App Passwords → OpenSubsonic).',
+      music_lfm_title: 'Last.fm Scrobbling',
+      music_lfm_hint: 'Scrobbles tracks from your primary Music folder only (never Downloads/Soulseek) directly to Last.fm with an offline queue. Uses official session authorization — your Last.fm password is never stored.',
+      music_lfm_key_lbl: 'Last.fm API Key (0600, excluded from backups)',
+      music_lfm_sec_lbl: 'Last.fm Shared Secret (0600, excluded from backups)',
+      music_lfm_auth_step: 'Step 1: open Last.fm and click "Yes, allow access". Step 2: return here and click "Complete Connection".',
+      btn_lfm_open: '1. Approve on Last.fm ↗', btn_lfm_finish: '2. Complete Connection',
+      music_lfm_enable_lbl: 'Enable Last.fm scrobbling (Music folder only)',
+      music_lfm_subfwd_lbl: 'Also forward OpenSubsonic scrobbles (e.g. FiiO M6 / Symfonium)',
+      btn_lfm_auth: 'Authorize on Last.fm', btn_lfm_save: 'Save Settings', btn_lfm_clear: 'Disconnect',
       music_lb_title: 'ListenBrainz Scrobbling',
       music_lb_hint: 'Scrobbles tracks from your primary Music folder only (never Downloads/Soulseek) directly to ListenBrainz with an offline queue.',
       music_lb_token_lbl: 'ListenBrainz User Token (0600, excluded from backups — listenbrainz.org/settings/)',
@@ -368,6 +377,15 @@
       btn_radio_start: '▶ Включить радио', btn_radio_reroll: '↻ Новый микс',
       music_sub_title: 'OpenSubsonic API (DAP, GabagoolOS, Symfonium, Feishin)',
       music_sub_hint: 'Стриминг и офлайн-кэш основной папки Music (без Downloads/Soulseek) через OpenSubsonic 1.16.1 (/rest/*) с отдельным паролем приложения (Система → Безопасность → Пароли приложений → OpenSubsonic).',
+      music_lfm_title: 'Скробблинг Last.fm',
+      music_lfm_hint: 'Скробблит только треки из основной папки Music (без Downloads/Soulseek) напрямую в Last.fm с офлайн-очередью. Используется официальная сессия — пароль Last.fm нигде не хранится.',
+      music_lfm_key_lbl: 'API Key Last.fm (0600, не попадает в бэкап)',
+      music_lfm_sec_lbl: 'Shared Secret Last.fm (0600, не попадает в бэкап)',
+      music_lfm_auth_step: 'Шаг 1: откройте Last.fm и нажмите «Yes, allow access». Шаг 2: вернитесь сюда и нажмите «Завершить подключение».',
+      btn_lfm_open: '1. Разрешить на Last.fm ↗', btn_lfm_finish: '2. Завершить подключение',
+      music_lfm_enable_lbl: 'Включить скробблинг Last.fm (только папка Music)',
+      music_lfm_subfwd_lbl: 'Также пересылать скробблы OpenSubsonic (например, с FiiO M6 / Symfonium)',
+      btn_lfm_auth: 'Авторизовать Last.fm', btn_lfm_save: 'Сохранить настройки', btn_lfm_clear: 'Отключить',
       music_lb_title: 'Скробблинг ListenBrainz',
       music_lb_hint: 'Скробблит только треки из основной папки Music (без Downloads/Soulseek) напрямую в ListenBrainz с офлайн-очередью.',
       music_lb_token_lbl: 'Токен пользователя ListenBrainz (0600, не попадает в бэкап — listenbrainz.org/settings/)',
@@ -6421,6 +6439,7 @@
     if (name === 'radio') loadMusicRadioOptions(false);
     if (name === 'settings') {
       refreshMusicStatus();
+      refreshMusicLfmStatus();
       refreshMusicScrobbleStatus();
       if ($('music-sub-url')) $('music-sub-url').textContent = `${location.origin}  (OpenSubsonic 1.16.1 · /rest/ping)`;
     }
@@ -7638,6 +7657,128 @@
       refreshMusicStatus();
     }
   };
+
+  let musicLfmPendingTok = '';
+  function renderMusicLfmStatus(st) {
+    if (!st || !st.ok || !$('mlfm-status-pill')) return;
+    const pill = $('mlfm-status-pill');
+    if (st.has_session && st.enabled) {
+      pill.textContent = st.user
+        ? `${tr('Connected', 'Подключено')}: ${st.user}`
+        : tr('Enabled', 'Включено');
+      pill.className = 'pill ok';
+    } else if (st.has_session) {
+      pill.textContent = st.user
+        ? `${tr('Paused', 'Пауза')}: ${st.user}`
+        : tr('Paused', 'Пауза');
+      pill.className = 'pill warn';
+    } else if (st.has_key && st.has_secret) {
+      pill.textContent = tr('Awaiting authorization', 'Ожидает авторизации');
+      pill.className = 'pill warn';
+    } else {
+      pill.textContent = tr('Not configured', 'Не настроено');
+      pill.className = 'pill';
+    }
+    $('mlfm-enabled').checked = !!st.enabled;
+    $('mlfm-subsonic-fwd').checked = !!st.subsonic_fwd;
+    $('mlfm-key').placeholder = st.has_key
+      ? tr('API Key saved — leave blank to keep', 'API Key сохранён — оставьте пустым')
+      : tr('Paste Last.fm API key', 'Вставьте API Key Last.fm');
+    $('mlfm-secret').placeholder = st.has_secret
+      ? tr('Shared Secret saved — leave blank to keep', 'Shared Secret сохранён — оставьте пустым')
+      : tr('Paste Last.fm Shared Secret', 'Вставьте Shared Secret Last.fm');
+    const parts = [
+      `${tr('Queued', 'В очереди')}: ${st.queued || 0}`,
+      `${tr('Sent', 'Отправлено')}: ${st.sent || 0}`,
+    ];
+    if (st.flushing) parts.push(tr('Syncing…', 'Отправка…'));
+    if (st.error) parts.push(`${tr('Error', 'Ошибка')}: ${st.error}`);
+    $('mlfm-stats').textContent = parts.join(' · ');
+    $('btn-mlfm-flush').disabled = !st.has_session || !st.enabled || !(st.queued > 0);
+    $('btn-mlfm-clear').disabled = !st.has_key && !st.has_secret && !st.has_session;
+  }
+
+  async function refreshMusicLfmStatus() {
+    if (!$('music-lfm-form')) return;
+    try {
+      const st = await api('/api/music/lastfm/status');
+      renderMusicLfmStatus(st);
+    } catch (_) {}
+  }
+
+  if ($('music-lfm-form')) {
+    $('btn-mlfm-auth').onclick = async () => {
+      const payload = {};
+      const k = $('mlfm-key').value.trim();
+      const s = $('mlfm-secret').value.trim();
+      if (k) payload.api_key = k;
+      if (s) payload.api_secret = s;
+      $('mlfm-msg').textContent = tr('Requesting Last.fm token…', 'Запрос токена у Last.fm…');
+      const r = await api('/api/music/lastfm/auth-start', { method: 'POST', body: JSON.stringify(payload) });
+      if (r && r.ok && r.token && r.auth_url) {
+        musicLfmPendingTok = r.token;
+        $('mlfm-key').value = '';
+        $('mlfm-secret').value = '';
+        $('mlfm-auth-link').href = r.auth_url;
+        $('mlfm-auth-box').classList.remove('hidden');
+        $('mlfm-msg').textContent = tr('Approve access on Last.fm, then click "Complete Connection".', 'Разрешите доступ на Last.fm, затем нажмите «Завершить подключение».');
+        refreshMusicLfmStatus();
+      } else {
+        $('mlfm-msg').textContent = `${tr('Error', 'Ошибка')}: ${(r && r.error) || 'auth_failed'}`;
+      }
+    };
+    $('btn-mlfm-finish').onclick = async () => {
+      if (!musicLfmPendingTok) return;
+      $('mlfm-msg').textContent = tr('Completing Last.fm session…', 'Завершение авторизации Last.fm…');
+      const r = await api('/api/music/lastfm/auth-finish', { method: 'POST', body: JSON.stringify({ token: musicLfmPendingTok }) });
+      if (r && r.ok) {
+        musicLfmPendingTok = '';
+        $('mlfm-auth-box').classList.add('hidden');
+        renderMusicLfmStatus(r);
+        $('mlfm-msg').textContent = `${tr('Connected as', 'Подключено как')} ${r.user || 'Last.fm'}.`;
+      } else {
+        $('mlfm-msg').textContent = `${tr('Error', 'Ошибка')}: ${(r && r.error) || 'auth_failed'}`;
+      }
+    };
+    $('music-lfm-form').onsubmit = async (ev) => {
+      ev.preventDefault();
+      const r = await api('/api/music/lastfm/config', {
+        method: 'POST',
+        body: JSON.stringify({
+          enabled: $('mlfm-enabled').checked,
+          subsonic_fwd: $('mlfm-subsonic-fwd').checked,
+        }),
+      });
+      if (r && r.ok) {
+        renderMusicLfmStatus(r);
+        $('mlfm-msg').textContent = tr('Saved.', 'Сохранено.');
+      } else {
+        $('mlfm-msg').textContent = `${tr('Error', 'Ошибка')}: ${(r && r.error) || 'save_failed'}`;
+      }
+    };
+    $('btn-mlfm-flush').onclick = async () => {
+      $('mlfm-msg').textContent = tr('Flushing queue…', 'Отправка очереди…');
+      const r = await api('/api/music/lastfm/flush', { method: 'POST', body: '{}' });
+      if (r && r.ok) {
+        renderMusicLfmStatus(r);
+        setTimeout(() => {
+          refreshMusicLfmStatus();
+          $('mlfm-msg').textContent = '';
+        }, 1200);
+      }
+    };
+    $('btn-mlfm-clear').onclick = async () => {
+      musicLfmPendingTok = '';
+      $('mlfm-auth-box').classList.add('hidden');
+      const r = await api('/api/music/lastfm/config', { method: 'POST', body: JSON.stringify({ clear: true }) });
+      if (r && r.ok) {
+        $('mlfm-key').value = '';
+        $('mlfm-secret').value = '';
+        renderMusicLfmStatus(r);
+        $('mlfm-msg').textContent = tr('Disconnected.', 'Отключено.');
+      }
+    };
+  }
 
   let musicLbHasToken = false;
   function renderMusicScrobbleStatus(st) {
