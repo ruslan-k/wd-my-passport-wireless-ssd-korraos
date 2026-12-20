@@ -1,0 +1,1844 @@
+/* korra_subsonic.inc — OpenSubsonic 1.16.1 REST API + Plex-style Radio endpoints.
+ *
+ * Included into korra-webd.c right after korra_radio.inc.
+ * - Zero permanent RAM overhead: reads korra_music_mmap_tracks() zero-copy.
+ * - Auth strictly via revocable scoped "subsonic" App Passwords (OpenSubsonic
+ *   apiKeyAuthentication, HTTPS/LAN plaintext/enc:hex p=, or Basic). Never stores
+ *   plaintext secrets on SSD; returns Subsonic code 41 for legacy MD5 tokens so
+ *   OpenSubsonic clients (e.g. fiio-m6-gabagoolOS) negotiate apiKey automatically.
+ * - Persistent starred.tsv, scrobbles.tsv and .m3u8 playlists in .korraos/music/.
+ */
+
+#define SUB_API_VERSION    "1.16.1"
+#define SUB_SERVER_TYPE    "KorraOS"
+#define SUB_SERVER_VERSION "1.5.0"
+
+#define SUB_MAX_STARRED    4096
+#define SUB_MAX_SCROBBLES  8192
+#define SUB_MAX_PLAYLISTS  128
+
+/* ---- Persistent Starred & Scrobble State ---- */
+
+typedef struct {
+    char    kind;       /* 's' = song, 'a' = album, 'r' = artist */
+    char    id[24];
+    int64_t ts;
+} sub_star_rec_t;
+
+typedef struct {
+    char     id[17];
+    uint32_t count;
+    int64_t  last_played;
+} sub_scrob_rec_t;
+
+typedef struct {
+    sub_star_rec_t *items;
+    size_t          len;
+    size_t          cap;
+    ino_t           ino;
+    time_t          mtime;
+    off_t           sz;
+    bool            loaded;
+} sub_star_store_t;
+
+typedef struct {
+    sub_scrob_rec_t *items;
+    size_t           len;
+    size_t           cap;
+    ino_t            ino;
+    time_t           mtime;
+    off_t            sz;
+    bool             loaded;
+} sub_scrob_store_t;
+
+static sub_star_store_t  g_sub_stars  = {0};
+static sub_scrob_store_t g_sub_scrobs = {0};
+
+static void sub_state_path(const char *name, char *out, size_t osz) {
+    char cdir[540];
+    web_music_cache_dir(cdir, sizeof(cdir));
+    snprintf(out, osz, "%s/%s", cdir, name);
+}
+
+static void sub_ensure_cache_dir(void) {
+    char base[540], mdir[560];
+    snprintf(base, sizeof(base), "%.480s/.korraos", g_data_root);
+    mkdir(base, 0755);
+    snprintf(mdir, sizeof(mdir), "%s/music", base);
+    mkdir(mdir, 0755);
+}
+
+static void sub_stars_load(void) {
+    char path[600];
+    sub_state_path("starred.tsv", path, sizeof(path));
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        g_sub_stars.len = 0; g_sub_stars.ino = 0; g_sub_stars.mtime = 0; g_sub_stars.sz = 0;
+        g_sub_stars.loaded = true;
+        return;
+    }
+    if (g_sub_stars.loaded && g_sub_stars.ino == st.st_ino &&
+        g_sub_stars.mtime == st.st_mtime && g_sub_stars.sz == st.st_size) return;
+
+    g_sub_stars.len = 0;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) { g_sub_stars.loaded = true; return; }
+    FILE *f = fdopen(fd, "r");
+    if (!f) { close(fd); g_sub_stars.loaded = true; return; }
+    char line[128];
+    while (g_sub_stars.len < SUB_MAX_STARRED && fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (!line[0] || line[0] == '#') continue;
+        char k = line[0];
+        if ((k != 's' && k != 'a' && k != 'r') || line[1] != '\t') continue;
+        char *id = line + 2;
+        char *tab = strchr(id, '\t');
+        int64_t ts = 0;
+        if (tab) { *tab = '\0'; ts = strtoll(tab + 1, NULL, 10); }
+        if (!id[0] || strlen(id) >= 24) continue;
+        if (g_sub_stars.len >= g_sub_stars.cap) {
+            size_t nc = g_sub_stars.cap ? g_sub_stars.cap * 2 : 64;
+            if (nc > SUB_MAX_STARRED) nc = SUB_MAX_STARRED;
+            sub_star_rec_t *ni = realloc(g_sub_stars.items, nc * sizeof(sub_star_rec_t));
+            if (!ni) break;
+            g_sub_stars.items = ni; g_sub_stars.cap = nc;
+        }
+        g_sub_stars.items[g_sub_stars.len].kind = k;
+        snprintf(g_sub_stars.items[g_sub_stars.len].id, 24, "%.23s", id);
+        g_sub_stars.items[g_sub_stars.len].ts = ts;
+        g_sub_stars.len++;
+    }
+    fclose(f);
+    g_sub_stars.ino = st.st_ino; g_sub_stars.mtime = st.st_mtime; g_sub_stars.sz = st.st_size;
+    g_sub_stars.loaded = true;
+}
+
+static bool sub_stars_save(void) {
+    sub_ensure_cache_dir();
+    char path[600], tmp[620];
+    sub_state_path("starred.tsv", path, sizeof(path));
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid());
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    bool ok = true;
+    for (size_t i = 0; i < g_sub_stars.len && ok; i++) {
+        char line[96];
+        int n = snprintf(line, sizeof(line), "%c\t%s\t%lld\n",
+                         g_sub_stars.items[i].kind, g_sub_stars.items[i].id,
+                         (long long)g_sub_stars.items[i].ts);
+        if (n <= 0 || write_all(fd, line, (size_t)n) != n) ok = false;
+    }
+    (void)fsync(fd);
+    close(fd);
+    if (!ok || rename(tmp, path) != 0) { unlink(tmp); return false; }
+    chmod(path, 0600);
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        g_sub_stars.ino = st.st_ino; g_sub_stars.mtime = st.st_mtime; g_sub_stars.sz = st.st_size;
+    }
+    return true;
+}
+
+static int64_t sub_star_ts(char kind, const char *id) {
+    if (!id || !id[0]) return 0;
+    sub_stars_load();
+    for (size_t i = 0; i < g_sub_stars.len; i++) {
+        if (g_sub_stars.items[i].kind == kind && strcmp(g_sub_stars.items[i].id, id) == 0)
+            return g_sub_stars.items[i].ts ? g_sub_stars.items[i].ts : 1;
+    }
+    return 0;
+}
+
+static bool sub_is_song_starred(const char *track_id) {
+    return sub_star_ts('s', track_id) > 0;
+}
+
+static void sub_star_set(char kind, const char *id, bool on) {
+    if (!id || !id[0] || strlen(id) >= 24) return;
+    sub_stars_load();
+    for (size_t i = 0; i < g_sub_stars.len; i++) {
+        if (g_sub_stars.items[i].kind == kind && strcmp(g_sub_stars.items[i].id, id) == 0) {
+            if (!on) {
+                g_sub_stars.items[i] = g_sub_stars.items[--g_sub_stars.len];
+            } else {
+                g_sub_stars.items[i].ts = (int64_t)time(NULL);
+            }
+            sub_stars_save();
+            return;
+        }
+    }
+    if (!on || g_sub_stars.len >= SUB_MAX_STARRED) return;
+    if (g_sub_stars.len >= g_sub_stars.cap) {
+        size_t nc = g_sub_stars.cap ? g_sub_stars.cap * 2 : 64;
+        if (nc > SUB_MAX_STARRED) nc = SUB_MAX_STARRED;
+        sub_star_rec_t *ni = realloc(g_sub_stars.items, nc * sizeof(sub_star_rec_t));
+        if (!ni) return;
+        g_sub_stars.items = ni; g_sub_stars.cap = nc;
+    }
+    g_sub_stars.items[g_sub_stars.len].kind = kind;
+    snprintf(g_sub_stars.items[g_sub_stars.len].id, 24, "%s", id);
+    g_sub_stars.items[g_sub_stars.len].ts = (int64_t)time(NULL);
+    g_sub_stars.len++;
+    sub_stars_save();
+}
+
+static void sub_scrobs_load(void) {
+    char path[600];
+    sub_state_path("scrobbles.tsv", path, sizeof(path));
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        g_sub_scrobs.len = 0; g_sub_scrobs.ino = 0; g_sub_scrobs.mtime = 0; g_sub_scrobs.sz = 0;
+        g_sub_scrobs.loaded = true;
+        return;
+    }
+    if (g_sub_scrobs.loaded && g_sub_scrobs.ino == st.st_ino &&
+        g_sub_scrobs.mtime == st.st_mtime && g_sub_scrobs.sz == st.st_size) return;
+
+    g_sub_scrobs.len = 0;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) { g_sub_scrobs.loaded = true; return; }
+    FILE *f = fdopen(fd, "r");
+    if (!f) { close(fd); g_sub_scrobs.loaded = true; return; }
+    char line[128];
+    while (g_sub_scrobs.len < SUB_MAX_SCROBBLES && fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        char *t1 = strchr(line, '\t');
+        if (!t1) continue;
+        *t1++ = '\0';
+        char *t2 = strchr(t1, '\t');
+        if (!t2) continue;
+        *t2++ = '\0';
+        if (strlen(line) != 16) continue;
+        if (g_sub_scrobs.len >= g_sub_scrobs.cap) {
+            size_t nc = g_sub_scrobs.cap ? g_sub_scrobs.cap * 2 : 128;
+            if (nc > SUB_MAX_SCROBBLES) nc = SUB_MAX_SCROBBLES;
+            sub_scrob_rec_t *ni = realloc(g_sub_scrobs.items, nc * sizeof(sub_scrob_rec_t));
+            if (!ni) break;
+            g_sub_scrobs.items = ni; g_sub_scrobs.cap = nc;
+        }
+        snprintf(g_sub_scrobs.items[g_sub_scrobs.len].id, 17, "%.16s", line);
+        g_sub_scrobs.items[g_sub_scrobs.len].count = (uint32_t)strtoul(t1, NULL, 10);
+        g_sub_scrobs.items[g_sub_scrobs.len].last_played = strtoll(t2, NULL, 10);
+        g_sub_scrobs.len++;
+    }
+    fclose(f);
+    g_sub_scrobs.ino = st.st_ino; g_sub_scrobs.mtime = st.st_mtime; g_sub_scrobs.sz = st.st_size;
+    g_sub_scrobs.loaded = true;
+}
+
+static bool sub_scrobs_save(void) {
+    sub_ensure_cache_dir();
+    char path[600], tmp[620];
+    sub_state_path("scrobbles.tsv", path, sizeof(path));
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid());
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    bool ok = true;
+    for (size_t i = 0; i < g_sub_scrobs.len && ok; i++) {
+        char line[96];
+        int n = snprintf(line, sizeof(line), "%s\t%u\t%lld\n",
+                         g_sub_scrobs.items[i].id, g_sub_scrobs.items[i].count,
+                         (long long)g_sub_scrobs.items[i].last_played);
+        if (n <= 0 || write_all(fd, line, (size_t)n) != n) ok = false;
+    }
+    (void)fsync(fd);
+    close(fd);
+    if (!ok || rename(tmp, path) != 0) { unlink(tmp); return false; }
+    chmod(path, 0600);
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        g_sub_scrobs.ino = st.st_ino; g_sub_scrobs.mtime = st.st_mtime; g_sub_scrobs.sz = st.st_size;
+    }
+    return true;
+}
+
+static uint32_t sub_scrob_count(const char *track_id) {
+    if (!track_id || strlen(track_id) != 16) return 0;
+    sub_scrobs_load();
+    for (size_t i = 0; i < g_sub_scrobs.len; i++)
+        if (strcmp(g_sub_scrobs.items[i].id, track_id) == 0) return g_sub_scrobs.items[i].count;
+    return 0;
+}
+
+static int64_t sub_scrob_last_played(const char *track_id) {
+    if (!track_id || strlen(track_id) != 16) return 0;
+    sub_scrobs_load();
+    for (size_t i = 0; i < g_sub_scrobs.len; i++)
+        if (strcmp(g_sub_scrobs.items[i].id, track_id) == 0) return g_sub_scrobs.items[i].last_played;
+    return 0;
+}
+
+static void sub_scrob_record(const char *track_id, int64_t when) {
+    if (!track_id || strlen(track_id) != 16) return;
+    if (when <= 0) when = (int64_t)time(NULL);
+    /* Subsonic time parameter is often in milliseconds */
+    if (when > 100000000000LL) when /= 1000;
+    sub_scrobs_load();
+    for (size_t i = 0; i < g_sub_scrobs.len; i++) {
+        if (strcmp(g_sub_scrobs.items[i].id, track_id) == 0) {
+            g_sub_scrobs.items[i].count++;
+            if (when > g_sub_scrobs.items[i].last_played) g_sub_scrobs.items[i].last_played = when;
+            sub_scrobs_save();
+            return;
+        }
+    }
+    if (g_sub_scrobs.len >= SUB_MAX_SCROBBLES) return;
+    if (g_sub_scrobs.len >= g_sub_scrobs.cap) {
+        size_t nc = g_sub_scrobs.cap ? g_sub_scrobs.cap * 2 : 128;
+        if (nc > SUB_MAX_SCROBBLES) nc = SUB_MAX_SCROBBLES;
+        sub_scrob_rec_t *ni = realloc(g_sub_scrobs.items, nc * sizeof(sub_scrob_rec_t));
+        if (!ni) return;
+        g_sub_scrobs.items = ni; g_sub_scrobs.cap = nc;
+    }
+    snprintf(g_sub_scrobs.items[g_sub_scrobs.len].id, 17, "%s", track_id);
+    g_sub_scrobs.items[g_sub_scrobs.len].count = 1;
+    g_sub_scrobs.items[g_sub_scrobs.len].last_played = when;
+    g_sub_scrobs.len++;
+    sub_scrobs_save();
+}
+
+/* ---- Query/Form parameter extraction ---- */
+
+static bool sub_param(const char *qs, const char *body, const char *key, char *out, size_t osz) {
+    if (qs && qs[0] && query_param(qs, key, out, osz)) return true;
+    if (body && body[0] && query_param(body, key, out, osz)) return true;
+    return false;
+}
+
+/* Iterate all occurrences of repeated parameter `key` in qs + body (e.g. star?id=a&id=b) */
+static size_t sub_param_all(const char *qs, const char *body, const char *key,
+                            char out[][64], size_t max_out) {
+    const char *srcs[2] = { qs, body };
+    size_t klen = strlen(key), cnt = 0;
+    for (int s = 0; s < 2 && cnt < max_out; s++) {
+        const char *p = srcs[s];
+        if (!p) continue;
+        while (*p && cnt < max_out) {
+            const char *amp = strchr(p, '&');
+            size_t slen = amp ? (size_t)(amp - p) : strlen(p);
+            if (slen > klen && strncmp(p, key, klen) == 0 && p[klen] == '=') {
+                char seg[256];
+                size_t cl = slen < sizeof(seg) - 1 ? slen : sizeof(seg) - 1;
+                memcpy(seg, p, cl); seg[cl] = '\0';
+                if (query_param(seg, key, out[cnt], 64) && out[cnt][0]) cnt++;
+            }
+            if (!amp) break;
+            p = amp + 1;
+        }
+    }
+    return cnt;
+}
+
+static bool sub_hex_decode(const char *hex, char *out, size_t osz) {
+    size_t n = strlen(hex);
+    if (!n || (n & 1) || n / 2 >= osz) return false;
+    for (size_t i = 0; i < n; i += 2) {
+        int hi = isdigit((unsigned char)hex[i]) ? hex[i] - '0' :
+                 (tolower((unsigned char)hex[i]) >= 'a' && tolower((unsigned char)hex[i]) <= 'f') ? tolower((unsigned char)hex[i]) - 'a' + 10 : -1;
+        int lo = isdigit((unsigned char)hex[i+1]) ? hex[i+1] - '0' :
+                 (tolower((unsigned char)hex[i+1]) >= 'a' && tolower((unsigned char)hex[i+1]) <= 'f') ? tolower((unsigned char)hex[i+1]) - 'a' + 10 : -1;
+        if (hi < 0 || lo < 0) return false;
+        out[i / 2] = (char)((hi << 4) | lo);
+    }
+    out[n / 2] = '\0';
+    return true;
+}
+
+/* ---- OpenSubsonic Authentication (scoped "subsonic" App Passwords only) ---- */
+
+static bool sub_verify_apikey_or_pw(const char *user, const char *secret, bool is_apikey,
+                                    uint32_t peer_ip, char user_out[48], bool *rate_limited) {
+    if (rate_limited) *rate_limited = false;
+    if (!secret || !secret[0]) return false;
+
+    time_t now = time(NULL);
+    login_rate_t *lr = get_login_slot(peer_ip);
+    if (lr->locked_until > now) {
+        if (rate_limited) *rate_limited = true;
+        return false;
+    }
+
+    /* Support "korra-<id>:<secret>" in apiKey as well as raw "<secret>" */
+    char parsed_user[48] = "";
+    char parsed_pw[160] = "";
+    if (is_apikey && strncmp(secret, "korra-", 6) == 0) {
+        const char *colon = strchr(secret, ':');
+        if (colon && colon > secret + 6 && colon[1]) {
+            size_t ul = (size_t)(colon - secret);
+            if (ul >= sizeof(parsed_user)) ul = sizeof(parsed_user) - 1;
+            memcpy(parsed_user, secret, ul); parsed_user[ul] = '\0';
+            snprintf(parsed_pw, sizeof(parsed_pw), "%s", colon + 1);
+        }
+    }
+    if (!parsed_pw[0]) {
+        if (user && user[0]) snprintf(parsed_user, sizeof(parsed_user), "%.47s", user);
+        snprintf(parsed_pw, sizeof(parsed_pw), "%.159s", secret);
+    }
+
+    /* Fast keyed SHA-256 auth cache (invalidated automatically when app_tokens.conf changes) */
+    if (!g_basic_nonce_ok) g_basic_nonce_ok = read_urandom(g_basic_nonce, sizeof(g_basic_nonce));
+    uint8_t key_dig[32];
+    ino_t h_ino = 0, t_ino = 0; time_t h_mtime = 0, t_mtime = 0; off_t h_sz = 0, t_sz = 0;
+    bool have_dig = false;
+    if (g_basic_nonce_ok) {
+        uint8_t kbuf[32 + 12 + 48 + 160];
+        size_t pos = 0;
+        memcpy(kbuf + pos, g_basic_nonce, 32); pos += 32;
+        memcpy(kbuf + pos, "subsonic|", 9); pos += 9;
+        size_t ul = strlen(parsed_user);
+        memcpy(kbuf + pos, parsed_user, ul); pos += ul;
+        kbuf[pos++] = '|';
+        size_t pl = strlen(parsed_pw);
+        memcpy(kbuf + pos, parsed_pw, pl); pos += pl;
+        have_dig = sha256_compute(kbuf, pos, key_dig);
+        secure_zero(kbuf, sizeof(kbuf));
+        if (have_dig) {
+            basic_auth_hash_stat(&h_ino, &h_mtime, &h_sz, &t_ino, &t_mtime, &t_sz);
+            for (int i = 0; i < BASIC_AUTH_CACHE_SLOTS; i++) {
+                basic_auth_slot_t *s = &g_basic_cache[i];
+                if (s->expires_at > now && s->hash_ino == h_ino &&
+                    s->hash_mtime == h_mtime && s->hash_size == h_sz &&
+                    s->tok_ino == t_ino && s->tok_mtime == t_mtime && s->tok_size == t_sz &&
+                    ct_memeq32(s->digest, key_dig)) {
+                    lr->fails = 0; lr->locked_until = 0; lr->window_start = 0;
+                    if (user_out) snprintf(user_out, 48, "%s", parsed_user[0] ? parsed_user : "korra-music");
+                    secure_zero(parsed_pw, sizeof(parsed_pw));
+                    return true;
+                }
+            }
+        }
+    }
+
+    bool ok = false;
+    char matched_user[48] = "";
+    if (strncmp(parsed_user, "korra-", 6) == 0) {
+        ok = verify_app_token(parsed_user, parsed_pw, "subsonic");
+        if (ok) snprintf(matched_user, sizeof(matched_user), "%s", parsed_user);
+    } else if (is_apikey) {
+        /* OpenSubsonic apiKey without username: check against all scoped "subsonic" tokens */
+        app_token_rec_t arr[MAX_APP_TOKENS];
+        int cnt = load_app_tokens(arr, MAX_APP_TOKENS);
+        for (int i = 0; i < cnt; i++) {
+            if (strcmp(arr[i].scope, "subsonic") != 0) continue;
+            char *h = crypt(parsed_pw, arr[i].hash);
+            if (h && ct_streq(h, arr[i].hash)) {
+                ok = true;
+                snprintf(matched_user, sizeof(matched_user), "korra-%s", arr[i].id);
+                break;
+            }
+        }
+        secure_zero(arr, sizeof(arr));
+    }
+
+    secure_zero(parsed_pw, sizeof(parsed_pw));
+    if (ok) {
+        lr->fails = 0; lr->locked_until = 0; lr->window_start = 0;
+        if (have_dig) {
+            basic_auth_slot_t *s = &g_basic_cache[g_basic_cache_next % BASIC_AUTH_CACHE_SLOTS];
+            g_basic_cache_next++;
+            memcpy(s->digest, key_dig, 32);
+            s->expires_at = now + 300;
+            s->hash_ino = h_ino; s->hash_mtime = h_mtime; s->hash_size = h_sz;
+            s->tok_ino = t_ino; s->tok_mtime = t_mtime; s->tok_size = t_sz;
+        }
+        if (user_out) snprintf(user_out, 48, "%s", matched_user[0] ? matched_user : "korra-music");
+        return true;
+    }
+
+    if (lr->window_start == 0 || now - lr->window_start > 300) {
+        lr->window_start = now;
+        lr->fails = 1;
+    } else {
+        lr->fails++;
+    }
+    if (lr->fails >= 10) lr->locked_until = now + 60;
+    return false;
+}
+
+/* ---- Subsonic JSON response helpers ---- */
+
+static void sub_sb_begin(abs_sb_t *sb, bool ok) {
+    abs_sb_init(sb, 2048);
+    abs_sb_printf(sb, "{\"subsonic-response\":{\"status\":\"%s\",\"version\":\"%s\","
+                      "\"type\":\"%s\",\"serverVersion\":\"%s\",\"openSubsonic\":true",
+                  ok ? "ok" : "failed", SUB_API_VERSION, SUB_SERVER_TYPE, SUB_SERVER_VERSION);
+}
+
+static void sub_send_sb(int fd, abs_sb_t *sb, const char *fmt_param) {
+    (void)fmt_param;
+    abs_sb_puts(sb, "}}");
+    if (sb->oom || !sb->b) {
+        send_json(fd, 500, "Error", "{\"subsonic-response\":{\"status\":\"failed\",\"version\":\"1.16.1\",\"error\":{\"code\":0,\"message\":\"Out of memory\"}}}");
+    } else {
+        send_http(fd, 200, "OK", "application/json; charset=utf-8", "Cache-Control: no-store\r\n", sb->b, sb->len);
+    }
+    free(sb->b);
+    sb->b = NULL;
+}
+
+static void sub_send_err(int fd, int code, const char *msg) {
+    abs_sb_t sb;
+    sub_sb_begin(&sb, false);
+    abs_sb_printf(&sb, ",\"error\":{\"code\":%d,\"message\":", code);
+    abs_sb_jstr(&sb, msg ? msg : "Error");
+    abs_sb_puts(&sb, "}");
+    sub_send_sb(fd, &sb, "json");
+}
+
+static void sub_sb_song(abs_sb_t *sb, const korra_track_t *t) {
+    const char *artist = korra_radio_track_artist(t);
+    char aid[20], alid[20], dt[32];
+    korra_radio_artist_id(artist, aid);
+    korra_radio_album_id(t, alid);
+    iso8601_utc(t->mtime > 0 ? t->mtime : (int64_t)time(NULL), dt, sizeof(dt));
+
+    abs_sb_puts(sb, "{\"id\":"); abs_sb_jstr(sb, t->id);
+    abs_sb_puts(sb, ",\"parent\":"); abs_sb_jstr(sb, alid);
+    abs_sb_puts(sb, ",\"isDir\":false,\"type\":\"music\",\"mediaType\":\"song\"");
+    abs_sb_puts(sb, ",\"title\":"); abs_sb_jstr(sb, t->title[0] ? t->title : t->rel_path);
+    abs_sb_puts(sb, ",\"album\":"); abs_sb_jstr(sb, t->album[0] ? t->album : (t->folder[0] ? t->folder : "Unknown Album"));
+    abs_sb_puts(sb, ",\"artist\":"); abs_sb_jstr(sb, t->artist[0] ? t->artist : artist);
+    abs_sb_puts(sb, ",\"albumId\":"); abs_sb_jstr(sb, alid);
+    abs_sb_puts(sb, ",\"artistId\":"); abs_sb_jstr(sb, aid);
+    if (t->track_no > 0) abs_sb_printf(sb, ",\"track\":%u", (unsigned)t->track_no);
+    if (t->disc_no > 0)  abs_sb_printf(sb, ",\"discNumber\":%u", (unsigned)t->disc_no);
+    if (t->year[0] && atoi(t->year) > 0) abs_sb_printf(sb, ",\"year\":%d", atoi(t->year));
+    if (t->genre[0]) { abs_sb_puts(sb, ",\"genre\":"); abs_sb_jstr(sb, t->genre); }
+    if (t->mood[0]) {
+        abs_sb_puts(sb, ",\"moods\":[");
+        char mtoks[4][48];
+        size_t nm = korra_radio_split_tokens(t->mood, mtoks, 4);
+        for (size_t k = 0; k < nm; k++) { if (k) abs_sb_puts(sb, ","); abs_sb_jstr(sb, mtoks[k]); }
+        abs_sb_puts(sb, "]");
+    }
+    if (t->bpm > 0) abs_sb_printf(sb, ",\"bpm\":%u", (unsigned)t->bpm);
+    if (t->cover_ext[0]) { abs_sb_puts(sb, ",\"coverArt\":"); abs_sb_jstr(sb, t->cover_id); }
+    abs_sb_printf(sb, ",\"size\":%llu,\"contentType\":", (unsigned long long)t->size);
+    abs_sb_jstr(sb, korra_music_mime(t->fmt));
+    abs_sb_puts(sb, ",\"suffix\":"); abs_sb_jstr(sb, t->fmt[0] ? t->fmt : "mp3");
+    abs_sb_printf(sb, ",\"duration\":%u", (unsigned)t->duration_s);
+    if (t->bitrate_kbps > 0) abs_sb_printf(sb, ",\"bitRate\":%u", (unsigned)t->bitrate_kbps);
+    if (t->sample_rate > 0) abs_sb_printf(sb, ",\"samplingRate\":%u", (unsigned)t->sample_rate);
+    abs_sb_puts(sb, ",\"path\":"); abs_sb_jstr(sb, t->rel_path);
+    abs_sb_puts(sb, ",\"created\":"); abs_sb_jstr(sb, dt);
+    uint32_t pc = sub_scrob_count(t->id);
+    if (pc > 0) abs_sb_printf(sb, ",\"playCount\":%u", (unsigned)pc);
+    int64_t sts = sub_star_ts('s', t->id);
+    if (sts > 0) {
+        char sdt[32]; iso8601_utc(sts, sdt, sizeof(sdt));
+        abs_sb_puts(sb, ",\"starred\":"); abs_sb_jstr(sb, sdt);
+    }
+    abs_sb_puts(sb, "}");
+}
+
+/* ---- Derived Artist & Album Aggregates (streaming over mmap, freed immediately) ---- */
+
+typedef struct {
+    char     id[20];
+    char     name[128];
+    char     cover_id[17];
+    uint32_t album_count;
+    uint64_t last_folder_h;
+} sub_artist_agg_t;
+
+typedef struct {
+    char     id[20];
+    char     folder_id[17];
+    char     name[160];
+    char     artist[128];
+    char     artist_id[20];
+    char     cover_id[17];
+    char     genre[64];
+    int      year;
+    uint32_t song_count;
+    uint32_t duration;
+    int64_t  newest_mtime;
+    uint32_t play_count;
+    int64_t  last_played;
+    int64_t  starred_ts;
+} sub_album_agg_t;
+
+static int cmp_sub_artist_name(const void *a, const void *b) {
+    return strcasecmp(((const sub_artist_agg_t *)a)->name, ((const sub_artist_agg_t *)b)->name);
+}
+static int cmp_sub_album_newest(const void *a, const void *b) {
+    const sub_album_agg_t *aa = (const sub_album_agg_t *)a, *bb = (const sub_album_agg_t *)b;
+    if (bb->newest_mtime != aa->newest_mtime) return (bb->newest_mtime > aa->newest_mtime) ? 1 : -1;
+    return strcasecmp(aa->name, bb->name);
+}
+static int cmp_sub_album_recent(const void *a, const void *b) {
+    const sub_album_agg_t *aa = (const sub_album_agg_t *)a, *bb = (const sub_album_agg_t *)b;
+    if (bb->last_played != aa->last_played) return (bb->last_played > aa->last_played) ? 1 : -1;
+    return cmp_sub_album_newest(a, b);
+}
+static int cmp_sub_album_frequent(const void *a, const void *b) {
+    const sub_album_agg_t *aa = (const sub_album_agg_t *)a, *bb = (const sub_album_agg_t *)b;
+    if (bb->play_count != aa->play_count) return (bb->play_count > aa->play_count) ? 1 : -1;
+    return strcasecmp(aa->name, bb->name);
+}
+static int cmp_sub_album_name(const void *a, const void *b) {
+    return strcasecmp(((const sub_album_agg_t *)a)->name, ((const sub_album_agg_t *)b)->name);
+}
+static int cmp_sub_album_artist(const void *a, const void *b) {
+    int c = strcasecmp(((const sub_album_agg_t *)a)->artist, ((const sub_album_agg_t *)b)->artist);
+    return c ? c : strcasecmp(((const sub_album_agg_t *)a)->name, ((const sub_album_agg_t *)b)->name);
+}
+static int cmp_sub_album_year(const void *a, const void *b) {
+    const sub_album_agg_t *aa = (const sub_album_agg_t *)a, *bb = (const sub_album_agg_t *)b;
+    if (bb->year != aa->year) return (bb->year > aa->year) ? 1 : -1;
+    return strcasecmp(aa->name, bb->name);
+}
+static int cmp_sub_track_order(const void *a, const void *b) {
+    const korra_track_t *ta = *(const korra_track_t *const *)a;
+    const korra_track_t *tb = *(const korra_track_t *const *)b;
+    if (ta->disc_no != tb->disc_no) return (int)ta->disc_no - (int)tb->disc_no;
+    if (ta->track_no != tb->track_no) return (int)ta->track_no - (int)tb->track_no;
+    return strcasecmp(ta->title, tb->title);
+}
+
+static size_t sub_collect_artists(const korra_track_t *tracks, size_t n, sub_artist_agg_t **out_arr) {
+    *out_arr = NULL;
+    if (!tracks || !n) return 0;
+    size_t cap = 256, cnt = 0, hcap = 1024;
+    sub_artist_agg_t *arr = calloc(cap, sizeof(sub_artist_agg_t));
+    int32_t *htab = malloc(hcap * sizeof(int32_t));
+    if (!arr || !htab) { free(arr); free(htab); return 0; }
+    memset(htab, 0xFF, hcap * sizeof(int32_t));
+
+    for (size_t i = 0; i < n; i++) {
+        const char *aname = korra_radio_track_artist(&tracks[i]);
+        char aid[20];
+        korra_radio_artist_id(aname, aid);
+        uint64_t ah = korra_music_fnv1a(aid, 19);
+
+        if ((cnt + 1) * 10 > hcap * 6) {
+            size_t nh = hcap * 2;
+            int32_t *nht = malloc(nh * sizeof(int32_t));
+            if (nht) {
+                memset(nht, 0xFF, nh * sizeof(int32_t));
+                for (size_t j = 0; j < cnt; j++) {
+                    size_t sl = (size_t)(korra_music_fnv1a(arr[j].id, 19) & (nh - 1));
+                    while (nht[sl] >= 0) sl = (sl + 1) & (nh - 1);
+                    nht[sl] = (int32_t)j;
+                }
+                free(htab); htab = nht; hcap = nh;
+            }
+        }
+        size_t sl = (size_t)(ah & (hcap - 1));
+        int32_t idx = -1;
+        while (htab[sl] >= 0) {
+            if (strcmp(arr[htab[sl]].id, aid) == 0) { idx = htab[sl]; break; }
+            sl = (sl + 1) & (hcap - 1);
+        }
+        if (idx < 0) {
+            if (cnt >= cap) {
+                size_t nc = cap * 2;
+                sub_artist_agg_t *na = realloc(arr, nc * sizeof(sub_artist_agg_t));
+                if (!na) continue;
+                arr = na; cap = nc;
+            }
+            idx = (int32_t)cnt++;
+            memset(&arr[idx], 0, sizeof(sub_artist_agg_t));
+            snprintf(arr[idx].id, sizeof(arr[idx].id), "%s", aid);
+            snprintf(arr[idx].name, sizeof(arr[idx].name), "%s", aname);
+            htab[sl] = idx;
+        }
+        uint64_t fh = korra_music_fnv1a(tracks[i].folder_id, strlen(tracks[i].folder_id));
+        if (arr[idx].last_folder_h != fh) {
+            arr[idx].album_count++;
+            arr[idx].last_folder_h = fh;
+        }
+        if (!arr[idx].cover_id[0] && tracks[i].cover_ext[0])
+            snprintf(arr[idx].cover_id, sizeof(arr[idx].cover_id), "%s", tracks[i].cover_id);
+    }
+    free(htab);
+    if (cnt > 1) qsort(arr, cnt, sizeof(sub_artist_agg_t), cmp_sub_artist_name);
+    *out_arr = arr;
+    return cnt;
+}
+
+static size_t sub_collect_albums(const korra_track_t *tracks, size_t n,
+                                 const char *filter_artist_id, sub_album_agg_t **out_arr) {
+    *out_arr = NULL;
+    if (!tracks || !n) return 0;
+    size_t cap = 256, cnt = 0;
+    sub_album_agg_t *arr = calloc(cap, sizeof(sub_album_agg_t));
+    if (!arr) return 0;
+
+    /* music.idx is sorted by (root_idx, folder, disc_no, track_no) so folder_id is contiguous */
+    for (size_t i = 0; i < n; i++) {
+        const korra_track_t *t = &tracks[i];
+        const char *aname = korra_radio_track_artist(t);
+        char aid[20];
+        korra_radio_artist_id(aname, aid);
+        if (filter_artist_id && filter_artist_id[0] && strcmp(aid, filter_artist_id) != 0)
+            continue;
+
+        sub_album_agg_t *al = (cnt > 0 && strcmp(arr[cnt - 1].folder_id, t->folder_id) == 0) ? &arr[cnt - 1] : NULL;
+        if (!al) {
+            for (size_t j = 0; j < cnt; j++) {
+                if (strcmp(arr[j].folder_id, t->folder_id) == 0) { al = &arr[j]; break; }
+            }
+        }
+        if (!al) {
+            if (cnt >= cap) {
+                size_t nc = cap * 2;
+                sub_album_agg_t *na = realloc(arr, nc * sizeof(sub_album_agg_t));
+                if (!na) continue;
+                arr = na; cap = nc;
+            }
+            al = &arr[cnt++];
+            memset(al, 0, sizeof(*al));
+            korra_radio_album_id(t, al->id);
+            snprintf(al->folder_id, sizeof(al->folder_id), "%s", t->folder_id);
+            const char *leaf = strrchr(t->folder, '/');
+            snprintf(al->name, sizeof(al->name), "%s",
+                     t->album[0] ? t->album : (leaf ? leaf + 1 : (t->folder[0] ? t->folder : "Unknown Album")));
+            snprintf(al->artist, sizeof(al->artist), "%s", aname);
+            snprintf(al->artist_id, sizeof(al->artist_id), "%s", aid);
+            if (t->genre[0]) snprintf(al->genre, sizeof(al->genre), "%s", t->genre);
+            if (t->year[0]) al->year = atoi(t->year);
+            al->starred_ts = sub_star_ts('a', al->id);
+        }
+        al->song_count++;
+        al->duration += t->duration_s;
+        if (t->mtime > al->newest_mtime) al->newest_mtime = t->mtime;
+        if (!al->cover_id[0] && t->cover_ext[0]) snprintf(al->cover_id, sizeof(al->cover_id), "%s", t->cover_id);
+        if (!al->genre[0] && t->genre[0]) snprintf(al->genre, sizeof(al->genre), "%s", t->genre);
+        if (!al->year && t->year[0]) al->year = atoi(t->year);
+        uint32_t pc = sub_scrob_count(t->id);
+        al->play_count += pc;
+        int64_t lp = sub_scrob_last_played(t->id);
+        if (lp > al->last_played) al->last_played = lp;
+    }
+    *out_arr = arr;
+    return cnt;
+}
+
+static void sub_sb_album(abs_sb_t *sb, const sub_album_agg_t *al, bool with_songs_open) {
+    char dt[32];
+    iso8601_utc(al->newest_mtime > 0 ? al->newest_mtime : (int64_t)time(NULL), dt, sizeof(dt));
+    abs_sb_puts(sb, "{\"id\":"); abs_sb_jstr(sb, al->id);
+    abs_sb_puts(sb, ",\"name\":"); abs_sb_jstr(sb, al->name);
+    abs_sb_puts(sb, ",\"title\":"); abs_sb_jstr(sb, al->name);
+    abs_sb_puts(sb, ",\"artist\":"); abs_sb_jstr(sb, al->artist);
+    abs_sb_puts(sb, ",\"artistId\":"); abs_sb_jstr(sb, al->artist_id);
+    if (al->cover_id[0]) { abs_sb_puts(sb, ",\"coverArt\":"); abs_sb_jstr(sb, al->cover_id); }
+    abs_sb_printf(sb, ",\"songCount\":%u,\"duration\":%u", (unsigned)al->song_count, (unsigned)al->duration);
+    if (al->year > 0) abs_sb_printf(sb, ",\"year\":%d", al->year);
+    if (al->genre[0]) { abs_sb_puts(sb, ",\"genre\":"); abs_sb_jstr(sb, al->genre); }
+    abs_sb_puts(sb, ",\"created\":"); abs_sb_jstr(sb, dt);
+    if (al->play_count > 0) abs_sb_printf(sb, ",\"playCount\":%u", (unsigned)al->play_count);
+    if (al->starred_ts > 0) {
+        char sdt[32]; iso8601_utc(al->starred_ts, sdt, sizeof(sdt));
+        abs_sb_puts(sb, ",\"starred\":"); abs_sb_jstr(sb, sdt);
+    }
+    if (!with_songs_open) abs_sb_puts(sb, "}");
+}
+
+/* ---- User Playlists (.m3u8 in .korraos/music/playlists/) + Virtual Smart Mood Playlists ---- */
+
+typedef struct {
+    char     id[48];
+    char     name[128];
+    char     comment[160];
+    char     file_path[PATH_MAX];
+    char     mood_slug[32];
+    bool     is_virtual;
+    uint32_t song_count;
+    uint32_t duration;
+    int64_t  changed;
+    char     cover_id[17];
+} sub_pl_info_t;
+
+static void sub_playlists_dir(char *out, size_t osz) {
+    char cdir[540];
+    web_music_cache_dir(cdir, sizeof(cdir));
+    snprintf(out, osz, "%s/playlists", cdir);
+}
+
+static size_t sub_read_m3u_tracks(const char *m3u_path, const korra_track_t *tracks, size_t n,
+                                  size_t *out_idx, size_t max_out, uint32_t *dur_out, char cover_out[17]) {
+    if (dur_out) *dur_out = 0;
+    if (cover_out) cover_out[0] = '\0';
+    int fd = open(m3u_path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    FILE *f = fdopen(fd, "r");
+    if (!f) { close(fd); return 0; }
+    char line[600];
+    size_t cnt = 0;
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (!line[0] || line[0] == '#') continue;
+        /* Match by 16-hex track ID or by rel_path suffix */
+        size_t hit = n;
+        if (strlen(line) == 16) {
+            for (size_t i = 0; i < n; i++) if (strcmp(tracks[i].id, line) == 0) { hit = i; break; }
+        }
+        if (hit == n) {
+            for (size_t i = 0; i < n; i++) {
+                if (strcmp(tracks[i].rel_path, line) == 0) { hit = i; break; }
+            }
+        }
+        if (hit < n) {
+            if (out_idx && cnt < max_out) out_idx[cnt] = hit;
+            if (dur_out) *dur_out += tracks[hit].duration_s;
+            if (cover_out && !cover_out[0] && tracks[hit].cover_ext[0])
+                snprintf(cover_out, 17, "%s", tracks[hit].cover_id);
+            cnt++;
+        }
+    }
+    fclose(f);
+    return cnt;
+}
+
+static size_t sub_collect_playlists(const korra_track_t *tracks, size_t n,
+                                    sub_pl_info_t *out, size_t max_out) {
+    size_t cnt = 0;
+    /* 1. User .m3u8 playlists stored in .korraos/music/playlists/ */
+    char pdir[600];
+    sub_playlists_dir(pdir, sizeof(pdir));
+    DIR *d = opendir(pdir);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL && cnt < max_out) {
+            if (de->d_name[0] == '.') continue;
+            size_t dl = strlen(de->d_name);
+            if (dl < 6 || strcasecmp(de->d_name + dl - 5, ".m3u8") != 0) continue;
+            char full[PATH_MAX];
+            snprintf(full, sizeof(full), "%.3800s/%.255s", pdir, de->d_name);
+            struct stat st;
+            if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            sub_pl_info_t *pl = &out[cnt];
+            memset(pl, 0, sizeof(*pl));
+            size_t stem = dl - 5;
+            if (stem >= sizeof(pl->name)) stem = sizeof(pl->name) - 1;
+            memcpy(pl->name, de->d_name, stem); pl->name[stem] = '\0';
+            uint64_t h = korra_music_fnv1a(pl->name, strlen(pl->name));
+            snprintf(pl->id, sizeof(pl->id), "pl-%016llx", (unsigned long long)h);
+            snprintf(pl->file_path, sizeof(pl->file_path), "%s", full);
+            pl->changed = (int64_t)st.st_mtime;
+            pl->song_count = (uint32_t)sub_read_m3u_tracks(full, tracks, n, NULL, 0, &pl->duration, pl->cover_id);
+            cnt++;
+        }
+        closedir(d);
+    }
+
+    /* 2. Virtual Smart Radio Playlists (Mood Radio — playable & offline-pinnable in any Subsonic client!) */
+    korra_radio_mood_info_t moods[16];
+    size_t nm = korra_radio_list_moods(tracks, n, moods, 12);
+    int64_t now_ts = (int64_t)time(NULL);
+    for (size_t i = 0; i < nm && cnt < max_out; i++) {
+        sub_pl_info_t *pl = &out[cnt++];
+        memset(pl, 0, sizeof(*pl));
+        snprintf(pl->id, sizeof(pl->id), "pl-mood-%.39s", moods[i].slug);
+        snprintf(pl->name, sizeof(pl->name), "Radio: %.55s", moods[i].label);
+        snprintf(pl->comment, sizeof(pl->comment), "KorraOS dynamic %.47s mood radio mix", moods[i].label);
+        snprintf(pl->mood_slug, sizeof(pl->mood_slug), "%.31s", moods[i].slug);
+        pl->is_virtual = true;
+        pl->song_count = moods[i].track_count > 50 ? 50 : moods[i].track_count;
+        pl->duration = pl->song_count * 210;
+        pl->changed = now_ts;
+    }
+    return cnt;
+}
+
+static bool sub_safe_playlist_filename(const char *name, char *out, size_t osz) {
+    if (!name || !name[0]) return false;
+    size_t w = 0;
+    for (size_t i = 0; name[i] && w + 1 < osz && w < 80; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (c == '/' || c == '\\' || c < 0x20 || c == 0x7F) continue;
+        if (w == 0 && c == '.') continue;
+        out[w++] = (char)c;
+    }
+    while (w > 0 && out[w - 1] == ' ') w--;
+    out[w] = '\0';
+    return w > 0;
+}
+
+/* ---- Main OpenSubsonic Route Dispatcher (/rest/...) ---- */
+
+static bool sub_is_route(const char *target) {
+    return strncmp(target, "/rest/", 6) == 0;
+}
+
+static void handle_subsonic(int fd, const char *method, const char *target,
+                            const char *qs, const char *hdrs, const char *body, uint32_t peer_ip) {
+    if (strcmp(method, "GET") != 0 && strcmp(method, "POST") != 0) {
+        send_http(fd, 405, "Method Not Allowed", "text/plain", NULL, "Method Not Allowed", 18);
+        return;
+    }
+    /* Extract method name: strip leading "/rest/" and optional ".view" suffix */
+    char op[64] = "";
+    const char *mstart = target + 6;
+    size_t mlen = strlen(mstart);
+    if (mlen >= 5 && strcasecmp(mstart + mlen - 5, ".view") == 0) mlen -= 5;
+    if (mlen == 0 || mlen >= sizeof(op)) { sub_send_err(fd, 0, "Unknown endpoint"); return; }
+    memcpy(op, mstart, mlen);
+    op[mlen] = '\0';
+
+    char fmt_p[16] = "json";
+    sub_param(qs, body, "f", fmt_p, sizeof(fmt_p));
+
+    /* OpenSubsonic spec: getOpenSubsonicExtensions is accessible without authentication */
+    if (strcmp(op, "getOpenSubsonicExtensions") == 0) {
+        abs_sb_t sb;
+        sub_sb_begin(&sb, true);
+        abs_sb_puts(&sb, ",\"openSubsonicExtensions\":["
+                         "{\"name\":\"apiKeyAuthentication\",\"versions\":[1]},"
+                         "{\"name\":\"formPost\",\"versions\":[1]}]");
+        sub_send_sb(fd, &sb, fmt_p);
+        return;
+    }
+
+    /* Authenticate via apiKey, u+p/p=enc:, or Basic (strictly scoped "subsonic" App Passwords) */
+    char u[64] = "", p[200] = "", tok[64] = "", salt[64] = "", apikey[200] = "";
+    sub_param(qs, body, "u", u, sizeof(u));
+    sub_param(qs, body, "p", p, sizeof(p));
+    sub_param(qs, body, "t", tok, sizeof(tok));
+    sub_param(qs, body, "s", salt, sizeof(salt));
+    sub_param(qs, body, "apiKey", apikey, sizeof(apikey));
+
+    bool authed = false, rate_limited = false;
+    char auth_user[48] = "korra-music";
+
+    if (apikey[0]) {
+        authed = sub_verify_apikey_or_pw(u, apikey, true, peer_ip, auth_user, &rate_limited);
+        secure_zero(apikey, sizeof(apikey));
+    } else if (p[0]) {
+        char decoded[200] = "";
+        const char *pw = p;
+        if (strncmp(p, "enc:", 4) == 0 && sub_hex_decode(p + 4, decoded, sizeof(decoded))) pw = decoded;
+        authed = sub_verify_apikey_or_pw(u, pw, false, peer_ip, auth_user, &rate_limited);
+        secure_zero(decoded, sizeof(decoded));
+        secure_zero(p, sizeof(p));
+    } else if (tok[0] || salt[0]) {
+        /* Tell OpenSubsonic clients to switch to apiKeyAuthentication (error code 41) */
+        sub_send_err(fd, 41, "Token authentication not supported; use OpenSubsonic apiKey or password");
+        return;
+    } else {
+        /* Try HTTP Basic auth with scoped subsonic app password */
+        char ahdr[256] = "";
+        if (extract_header_val(hdrs, "Authorization", ahdr, sizeof(ahdr)) && strncasecmp(ahdr, "Basic ", 6) == 0) {
+            char dec[256] = "";
+            web_b64_decode(ahdr + 6, dec, sizeof(dec));
+            char *col = strchr(dec, ':');
+            if (col) {
+                *col = '\0';
+                authed = sub_verify_apikey_or_pw(dec, col + 1, false, peer_ip, auth_user, &rate_limited);
+            }
+            secure_zero(dec, sizeof(dec));
+        }
+        secure_zero(ahdr, sizeof(ahdr));
+    }
+
+    if (rate_limited) {
+        send_json(fd, 429, "Too Many Requests", "{\"subsonic-response\":{\"status\":\"failed\",\"version\":\"1.16.1\",\"error\":{\"code\":40,\"message\":\"Too many failed attempts\"}}}");
+        return;
+    }
+    if (!authed) {
+        sub_send_err(fd, 40, "Wrong username or password");
+        return;
+    }
+
+    /* Fast non-library endpoints */
+    if (strcmp(op, "ping") == 0) {
+        abs_sb_t sb; sub_sb_begin(&sb, true); sub_send_sb(fd, &sb, fmt_p); return;
+    }
+    if (strcmp(op, "getLicense") == 0) {
+        abs_sb_t sb; sub_sb_begin(&sb, true);
+        abs_sb_puts(&sb, ",\"license\":{\"valid\":true,\"email\":\"local@korraos.local\"}");
+        sub_send_sb(fd, &sb, fmt_p); return;
+    }
+    if (strcmp(op, "getUser") == 0) {
+        abs_sb_t sb; sub_sb_begin(&sb, true);
+        abs_sb_puts(&sb, ",\"user\":{\"username\":"); abs_sb_jstr(&sb, auth_user);
+        abs_sb_puts(&sb, ",\"scrobblingEnabled\":true,\"adminRole\":false,\"settingsRole\":false,"
+                         "\"downloadRole\":true,\"uploadRole\":false,\"playlistRole\":true,"
+                         "\"coverArtRole\":false,\"commentRole\":false,\"podcastRole\":false,"
+                         "\"streamRole\":true,\"jukeboxRole\":false,\"shareRole\":false}");
+        sub_send_sb(fd, &sb, fmt_p); return;
+    }
+    if (strcmp(op, "getMusicFolders") == 0) {
+        abs_sb_t sb; sub_sb_begin(&sb, true);
+        abs_sb_puts(&sb, ",\"musicFolders\":{\"musicFolder\":[{\"id\":1,\"name\":\"Music\"}]}");
+        sub_send_sb(fd, &sb, fmt_p); return;
+    }
+
+    /* Media delivery endpoints: stream, download, getCoverArt */
+    char cache_dir[540];
+    web_music_cache_dir(cache_dir, sizeof(cache_dir));
+
+    if (strcmp(op, "stream") == 0 || strcmp(op, "download") == 0) {
+        char id[32] = "";
+        if (!sub_param(qs, body, "id", id, sizeof(id)) || strlen(id) != 16) {
+            sub_send_err(fd, 70, "Track not found");
+            return;
+        }
+        char fqs[48];
+        snprintf(fqs, sizeof(fqs), "id=%s", id);
+        handle_music_stream(fd, fqs, hdrs);
+        return;
+    }
+
+    if (strcmp(op, "getCoverArt") == 0) {
+        char id[48] = "";
+        if (!sub_param(qs, body, "id", id, sizeof(id)) || !id[0]) {
+            send_http(fd, 404, "Not Found", "text/plain", NULL, "No Cover", 8);
+            return;
+        }
+        char cid[17] = "";
+        if (strlen(id) == 16) {
+            snprintf(cid, sizeof(cid), "%.16s", id);
+            /* If id is a track id rather than cover id, resolve to its cover_id */
+            char cp[640];
+            snprintf(cp, sizeof(cp), "%s/covers/%s.jpg", cache_dir, cid);
+            if (access(cp, R_OK) != 0) {
+                snprintf(cp, sizeof(cp), "%s/covers/%s.png", cache_dir, cid);
+                if (access(cp, R_OK) != 0) {
+                    korra_track_t tr;
+                    if (korra_music_get_by_id(cache_dir, id, &tr) && tr.cover_ext[0])
+                        snprintf(cid, sizeof(cid), "%s", tr.cover_id);
+                }
+            }
+        } else if (strncmp(id, "al-", 3) == 0 && strlen(id) == 19) {
+            snprintf(cid, sizeof(cid), "%.16s", id + 3);
+        } else if (strncmp(id, "ar-", 3) == 0 && strlen(id) == 19) {
+            size_t ntr = 0;
+            const korra_track_t *trs = korra_music_mmap_tracks(cache_dir, &ntr);
+            for (size_t i = 0; i < ntr; i++) {
+                char aid[20];
+                korra_radio_artist_id(korra_radio_track_artist(&trs[i]), aid);
+                if (strcmp(aid, id) == 0 && trs[i].cover_ext[0]) {
+                    snprintf(cid, sizeof(cid), "%s", trs[i].cover_id);
+                    break;
+                }
+            }
+        }
+        if (strlen(cid) != 16) {
+            send_http(fd, 404, "Not Found", "text/plain", NULL, "No Cover", 8);
+            return;
+        }
+        char fqs[48];
+        snprintf(fqs, sizeof(fqs), "id=%s", cid);
+        handle_music_cover(fd, fqs);
+        return;
+    }
+
+    /* Zero-copy read-only mmap view of music.idx */
+    size_t ntracks = 0;
+    const korra_track_t *tracks = korra_music_mmap_tracks(cache_dir, &ntracks);
+
+    /* ---- getArtists / getIndexes ---- */
+    if (strcmp(op, "getArtists") == 0 || strcmp(op, "getIndexes") == 0) {
+        sub_artist_agg_t *arts = NULL;
+        size_t na = sub_collect_artists(tracks, ntracks, &arts);
+        abs_sb_t sb;
+        sub_sb_begin(&sb, true);
+        bool is_idx = (strcmp(op, "getIndexes") == 0);
+        abs_sb_printf(&sb, ",\"%s\":{\"ignoredArticles\":\"The An A\",\"index\":[", is_idx ? "indexes" : "artists");
+        char cur_bucket = 0;
+        bool open_grp = false;
+        for (size_t i = 0; i < na; i++) {
+            unsigned char ch = (unsigned char)arts[i].name[0];
+            char b = (ch >= 'a' && ch <= 'z') ? (char)(ch - 'a' + 'A') :
+                     (ch >= 'A' && ch <= 'Z') ? (char)ch : '#';
+            if (b != cur_bucket) {
+                if (open_grp) abs_sb_puts(&sb, "]}");
+                abs_sb_printf(&sb, "%s{\"name\":\"%c\",\"artist\":[", open_grp ? "," : "", b);
+                cur_bucket = b;
+                open_grp = true;
+            } else {
+                abs_sb_puts(&sb, ",");
+            }
+            abs_sb_puts(&sb, "{\"id\":"); abs_sb_jstr(&sb, arts[i].id);
+            abs_sb_puts(&sb, ",\"name\":"); abs_sb_jstr(&sb, arts[i].name);
+            abs_sb_printf(&sb, ",\"albumCount\":%u", (unsigned)arts[i].album_count);
+            if (arts[i].cover_id[0]) { abs_sb_puts(&sb, ",\"coverArt\":"); abs_sb_jstr(&sb, arts[i].cover_id); }
+            int64_t sts = sub_star_ts('r', arts[i].id);
+            if (sts > 0) {
+                char sdt[32]; iso8601_utc(sts, sdt, sizeof(sdt));
+                abs_sb_puts(&sb, ",\"starred\":"); abs_sb_jstr(&sb, sdt);
+            }
+            abs_sb_puts(&sb, "}");
+        }
+        if (open_grp) abs_sb_puts(&sb, "]}");
+        abs_sb_puts(&sb, "]}");
+        free(arts);
+        sub_send_sb(fd, &sb, fmt_p);
+        return;
+    }
+
+    /* ---- getArtist ---- */
+    if (strcmp(op, "getArtist") == 0) {
+        char id[48] = "";
+        if (!sub_param(qs, body, "id", id, sizeof(id)) || !id[0]) { sub_send_err(fd, 10, "Missing id"); return; }
+        sub_album_agg_t *als = NULL;
+        size_t nal = sub_collect_albums(tracks, ntracks, id, &als);
+        if (nal == 0) { free(als); sub_send_err(fd, 70, "Artist not found"); return; }
+        if (nal > 1) qsort(als, nal, sizeof(sub_album_agg_t), cmp_sub_album_year);
+        abs_sb_t sb;
+        sub_sb_begin(&sb, true);
+        abs_sb_puts(&sb, ",\"artist\":{\"id\":"); abs_sb_jstr(&sb, id);
+        abs_sb_puts(&sb, ",\"name\":"); abs_sb_jstr(&sb, als[0].artist);
+        abs_sb_printf(&sb, ",\"albumCount\":%zu", nal);
+        if (als[0].cover_id[0]) { abs_sb_puts(&sb, ",\"coverArt\":"); abs_sb_jstr(&sb, als[0].cover_id); }
+        int64_t sts = sub_star_ts('r', id);
+        if (sts > 0) {
+            char sdt[32]; iso8601_utc(sts, sdt, sizeof(sdt));
+            abs_sb_puts(&sb, ",\"starred\":"); abs_sb_jstr(&sb, sdt);
+        }
+        abs_sb_puts(&sb, ",\"album\":[");
+        for (size_t i = 0; i < nal; i++) {
+            if (i) abs_sb_puts(&sb, ",");
+            sub_sb_album(&sb, &als[i], false);
+        }
+        abs_sb_puts(&sb, "]}");
+        free(als);
+        sub_send_sb(fd, &sb, fmt_p);
+        return;
+    }
+
+    /* ---- getAlbumList2 / getAlbumList ---- */
+    if (strcmp(op, "getAlbumList2") == 0 || strcmp(op, "getAlbumList") == 0) {
+        char type[32] = "newest", sz_s[16] = "40", off_s[16] = "0", gen[64] = "", fy_s[16] = "", ty_s[16] = "";
+        sub_param(qs, body, "type", type, sizeof(type));
+        sub_param(qs, body, "size", sz_s, sizeof(sz_s));
+        sub_param(qs, body, "offset", off_s, sizeof(off_s));
+        sub_param(qs, body, "genre", gen, sizeof(gen));
+        sub_param(qs, body, "fromYear", fy_s, sizeof(fy_s));
+        sub_param(qs, body, "toYear", ty_s, sizeof(ty_s));
+        long sz = atol(sz_s); if (sz <= 0) sz = 40; if (sz > 500) sz = 500;
+        long off = atol(off_s); if (off < 0) off = 0;
+
+        sub_album_agg_t *als = NULL;
+        size_t nal = sub_collect_albums(tracks, ntracks, NULL, &als);
+
+        /* Filter in-place for starred / byGenre / byYear */
+        size_t kept = 0;
+        int fy = atoi(fy_s), ty = atoi(ty_s);
+        for (size_t i = 0; i < nal; i++) {
+            bool ok = true;
+            if (strcmp(type, "starred") == 0) ok = (als[i].starred_ts > 0);
+            else if (strcmp(type, "byGenre") == 0 && gen[0]) ok = korra_radio_str_icontains(als[i].genre, gen);
+            else if (strcmp(type, "byYear") == 0) {
+                int lo = fy <= ty ? fy : ty, hi = fy <= ty ? ty : fy;
+                ok = (als[i].year > 0 && (lo <= 0 || als[i].year >= lo) && (hi <= 0 || als[i].year <= hi));
+            }
+            if (ok) als[kept++] = als[i];
+        }
+        nal = kept;
+
+        if (strcmp(type, "random") == 0 && nal > 1) {
+            uint64_t rng = korra_radio_rng_seed();
+            for (size_t i = nal - 1; i > 0; i--) {
+                size_t j = (size_t)(korra_radio_rng_next(&rng) % (i + 1));
+                sub_album_agg_t tmp = als[i]; als[i] = als[j]; als[j] = tmp;
+            }
+        } else if (nal > 1) {
+            if (strcmp(type, "alphabeticalByName") == 0) qsort(als, nal, sizeof(sub_album_agg_t), cmp_sub_album_name);
+            else if (strcmp(type, "alphabeticalByArtist") == 0) qsort(als, nal, sizeof(sub_album_agg_t), cmp_sub_album_artist);
+            else if (strcmp(type, "recent") == 0) qsort(als, nal, sizeof(sub_album_agg_t), cmp_sub_album_recent);
+            else if (strcmp(type, "frequent") == 0) qsort(als, nal, sizeof(sub_album_agg_t), cmp_sub_album_frequent);
+            else if (strcmp(type, "byYear") == 0) qsort(als, nal, sizeof(sub_album_agg_t), cmp_sub_album_year);
+            else qsort(als, nal, sizeof(sub_album_agg_t), cmp_sub_album_newest);
+        }
+
+        abs_sb_t sb;
+        sub_sb_begin(&sb, true);
+        abs_sb_printf(&sb, ",\"%s\":{\"album\":[", strcmp(op, "getAlbumList") == 0 ? "albumList" : "albumList2");
+        size_t end = (size_t)off + (size_t)sz;
+        if (end > nal) end = nal;
+        for (size_t i = (size_t)off; i < end; i++) {
+            if (i > (size_t)off) abs_sb_puts(&sb, ",");
+            sub_sb_album(&sb, &als[i], false);
+        }
+        abs_sb_puts(&sb, "]}");
+        free(als);
+        sub_send_sb(fd, &sb, fmt_p);
+        return;
+    }
+
+    /* ---- getAlbum ---- */
+    if (strcmp(op, "getAlbum") == 0) {
+        char id[48] = "";
+        if (!sub_param(qs, body, "id", id, sizeof(id)) || !id[0]) { sub_send_err(fd, 10, "Missing id"); return; }
+        const char *fid = (strncmp(id, "al-", 3) == 0) ? (id + 3) : id;
+        const korra_track_t **list = NULL;
+        size_t lcap = 32, ln = 0;
+        list = malloc(lcap * sizeof(*list));
+        sub_album_agg_t al;
+        memset(&al, 0, sizeof(al));
+        for (size_t i = 0; i < ntracks && list; i++) {
+            if (strcmp(tracks[i].folder_id, fid) != 0) continue;
+            if (ln == 0) {
+                korra_radio_album_id(&tracks[i], al.id);
+                snprintf(al.folder_id, sizeof(al.folder_id), "%s", tracks[i].folder_id);
+                const char *leaf = strrchr(tracks[i].folder, '/');
+                snprintf(al.name, sizeof(al.name), "%s",
+                         tracks[i].album[0] ? tracks[i].album : (leaf ? leaf + 1 : tracks[i].folder));
+                snprintf(al.artist, sizeof(al.artist), "%s", korra_radio_track_artist(&tracks[i]));
+                korra_radio_artist_id(al.artist, al.artist_id);
+                if (tracks[i].genre[0]) snprintf(al.genre, sizeof(al.genre), "%s", tracks[i].genre);
+                if (tracks[i].year[0]) al.year = atoi(tracks[i].year);
+                al.starred_ts = sub_star_ts('a', al.id);
+            }
+            if (ln >= lcap) {
+                size_t nc = lcap * 2;
+                const korra_track_t **nl = realloc(list, nc * sizeof(*list));
+                if (!nl) break;
+                list = nl; lcap = nc;
+            }
+            list[ln++] = &tracks[i];
+            al.song_count++;
+            al.duration += tracks[i].duration_s;
+            if (tracks[i].mtime > al.newest_mtime) al.newest_mtime = tracks[i].mtime;
+            if (!al.cover_id[0] && tracks[i].cover_ext[0]) snprintf(al.cover_id, sizeof(al.cover_id), "%s", tracks[i].cover_id);
+            al.play_count += sub_scrob_count(tracks[i].id);
+        }
+        if (ln == 0) { free(list); sub_send_err(fd, 70, "Album not found"); return; }
+        if (ln > 1) qsort(list, ln, sizeof(*list), cmp_sub_track_order);
+
+        abs_sb_t sb;
+        sub_sb_begin(&sb, true);
+        abs_sb_puts(&sb, ",\"album\":");
+        sub_sb_album(&sb, &al, true);
+        abs_sb_puts(&sb, ",\"song\":[");
+        for (size_t i = 0; i < ln; i++) {
+            if (i) abs_sb_puts(&sb, ",");
+            sub_sb_song(&sb, list[i]);
+        }
+        abs_sb_puts(&sb, "]}");
+        free(list);
+        sub_send_sb(fd, &sb, fmt_p);
+        return;
+    }
+
+    /* ---- getSong ---- */
+    if (strcmp(op, "getSong") == 0) {
+        char id[32] = "";
+        korra_track_t t;
+        if (!sub_param(qs, body, "id", id, sizeof(id)) || !korra_music_get_by_id(cache_dir, id, &t)) {
+            sub_send_err(fd, 70, "Song not found"); return;
+        }
+        abs_sb_t sb; sub_sb_begin(&sb, true);
+        abs_sb_puts(&sb, ",\"song\":"); sub_sb_song(&sb, &t);
+        sub_send_sb(fd, &sb, fmt_p);
+        return;
+    }
+
+    /* ---- search3 / search2 ---- */
+    if (strcmp(op, "search3") == 0 || strcmp(op, "search2") == 0) {
+        char q[128] = "", ac_s[16] = "20", alc_s[16] = "20", sc_s[16] = "40";
+        sub_param(qs, body, "query", q, sizeof(q));
+        sub_param(qs, body, "artistCount", ac_s, sizeof(ac_s));
+        sub_param(qs, body, "albumCount", alc_s, sizeof(alc_s));
+        sub_param(qs, body, "songCount", sc_s, sizeof(sc_s));
+        /* Strip surrounding quotes some Subsonic clients send (e.g. query="") */
+        size_t ql = strlen(q);
+        if (ql >= 2 && q[0] == '"' && q[ql - 1] == '"') { memmove(q, q + 1, ql - 2); q[ql - 2] = '\0'; }
+        long ac = atol(ac_s); if (ac < 0) ac = 0; if (ac > 200) ac = 200;
+        long alc = atol(alc_s); if (alc < 0) alc = 0; if (alc > 200) alc = 200;
+        long sc = atol(sc_s); if (sc < 0) sc = 0; if (sc > 200) sc = 200;
+
+        abs_sb_t sb;
+        sub_sb_begin(&sb, true);
+        abs_sb_printf(&sb, ",\"%s\":{\"artist\":[", strcmp(op, "search2") == 0 ? "searchResult2" : "searchResult3");
+
+        if (ac > 0) {
+            sub_artist_agg_t *arts = NULL;
+            size_t na = sub_collect_artists(tracks, ntracks, &arts);
+            long out_a = 0;
+            for (size_t i = 0; i < na && out_a < ac; i++) {
+                if (q[0] && !korra_radio_str_icontains(arts[i].name, q)) continue;
+                if (out_a++) abs_sb_puts(&sb, ",");
+                abs_sb_puts(&sb, "{\"id\":"); abs_sb_jstr(&sb, arts[i].id);
+                abs_sb_puts(&sb, ",\"name\":"); abs_sb_jstr(&sb, arts[i].name);
+                abs_sb_printf(&sb, ",\"albumCount\":%u", (unsigned)arts[i].album_count);
+                if (arts[i].cover_id[0]) { abs_sb_puts(&sb, ",\"coverArt\":"); abs_sb_jstr(&sb, arts[i].cover_id); }
+                abs_sb_puts(&sb, "}");
+            }
+            free(arts);
+        }
+        abs_sb_puts(&sb, "],\"album\":[");
+        if (alc > 0) {
+            sub_album_agg_t *als = NULL;
+            size_t nal = sub_collect_albums(tracks, ntracks, NULL, &als);
+            long out_al = 0;
+            for (size_t i = 0; i < nal && out_al < alc; i++) {
+                if (q[0] && !korra_radio_str_icontains(als[i].name, q) &&
+                    !korra_radio_str_icontains(als[i].artist, q) &&
+                    !korra_radio_str_icontains(als[i].genre, q)) continue;
+                if (out_al++) abs_sb_puts(&sb, ",");
+                sub_sb_album(&sb, &als[i], false);
+            }
+            free(als);
+        }
+        abs_sb_puts(&sb, "],\"song\":[");
+        if (sc > 0) {
+            long out_s = 0;
+            for (size_t i = 0; i < ntracks && out_s < sc; i++) {
+                const korra_track_t *t = &tracks[i];
+                if (q[0] && !korra_radio_str_icontains(t->title, q) &&
+                    !korra_radio_str_icontains(t->artist, q) &&
+                    !korra_radio_str_icontains(t->album, q) &&
+                    !korra_radio_str_icontains(t->genre, q) &&
+                    !korra_radio_str_icontains(t->mood, q)) continue;
+                if (out_s++) abs_sb_puts(&sb, ",");
+                sub_sb_song(&sb, t);
+            }
+        }
+        abs_sb_puts(&sb, "]}");
+        sub_send_sb(fd, &sb, fmt_p);
+        return;
+    }
+
+    /* ---- getGenres (Style Radio directory) ---- */
+    if (strcmp(op, "getGenres") == 0) {
+        korra_radio_genre_info_t *gs = calloc(256, sizeof(*gs));
+        size_t ng = gs ? korra_radio_list_genres(tracks, ntracks, gs, 256) : 0;
+        abs_sb_t sb; sub_sb_begin(&sb, true);
+        abs_sb_puts(&sb, ",\"genres\":{\"genre\":[");
+        for (size_t i = 0; i < ng; i++) {
+            if (i) abs_sb_puts(&sb, ",");
+            abs_sb_puts(&sb, "{\"value\":"); abs_sb_jstr(&sb, gs[i].name);
+            abs_sb_printf(&sb, ",\"songCount\":%u,\"albumCount\":%u}", (unsigned)gs[i].song_count, (unsigned)gs[i].album_count);
+        }
+        abs_sb_puts(&sb, "]}");
+        free(gs);
+        sub_send_sb(fd, &sb, fmt_p);
+        return;
+    }
+
+    /* ---- getSongsByGenre / getRandomSongs (Style Radio, Mood Radio & Era Mix) ---- */
+    if (strcmp(op, "getRandomSongs") == 0 || strcmp(op, "getSongsByGenre") == 0) {
+        char gen[64] = "", sz_s[16] = "50", fy_s[16] = "", ty_s[16] = "";
+        sub_param(qs, body, "genre", gen, sizeof(gen));
+        if (!sub_param(qs, body, "size", sz_s, sizeof(sz_s)))
+            sub_param(qs, body, "count", sz_s, sizeof(sz_s));
+        sub_param(qs, body, "fromYear", fy_s, sizeof(fy_s));
+        sub_param(qs, body, "toYear", ty_s, sizeof(ty_s));
+        long sz = atol(sz_s); if (sz <= 0) sz = 50; if (sz > 200) sz = 200;
+
+        size_t *picks = malloc((size_t)sz * sizeof(size_t));
+        size_t got = picks ? korra_radio_style(tracks, ntracks, gen, atoi(fy_s), atoi(ty_s),
+                                               sub_is_song_starred, sub_scrob_last_played,
+                                               picks, (size_t)sz) : 0;
+        abs_sb_t sb; sub_sb_begin(&sb, true);
+        abs_sb_printf(&sb, ",\"%s\":{\"song\":[",
+                      strcmp(op, "getSongsByGenre") == 0 ? "songsByGenre" : "randomSongs");
+        for (size_t i = 0; i < got; i++) {
+            if (i) abs_sb_puts(&sb, ",");
+            sub_sb_song(&sb, &tracks[picks[i]]);
+        }
+        abs_sb_puts(&sb, "]}");
+        free(picks);
+        sub_send_sb(fd, &sb, fmt_p);
+        return;
+    }
+
+    /* ---- getSimilarSongs2 / getSimilarSongs (Plex-Style Artist Radio!) ---- */
+    if (strcmp(op, "getSimilarSongs2") == 0 || strcmp(op, "getSimilarSongs") == 0) {
+        char id[128] = "", cnt_s[16] = "50";
+        sub_param(qs, body, "id", id, sizeof(id));
+        sub_param(qs, body, "count", cnt_s, sizeof(cnt_s));
+        long cnt = atol(cnt_s); if (cnt <= 0) cnt = 50; if (cnt > 200) cnt = 200;
+
+        size_t *picks = malloc((size_t)cnt * sizeof(size_t));
+        size_t got = (picks && id[0]) ? korra_radio_artist(tracks, ntracks, id,
+                                                           sub_is_song_starred, sub_scrob_last_played,
+                                                           picks, (size_t)cnt, NULL, 0, NULL) : 0;
+        abs_sb_t sb; sub_sb_begin(&sb, true);
+        abs_sb_printf(&sb, ",\"%s\":{\"song\":[",
+                      strcmp(op, "getSimilarSongs") == 0 ? "similarSongs" : "similarSongs2");
+        for (size_t i = 0; i < got; i++) {
+            if (i) abs_sb_puts(&sb, ",");
+            sub_sb_song(&sb, &tracks[picks[i]]);
+        }
+        abs_sb_puts(&sb, "]}");
+        free(picks);
+        sub_send_sb(fd, &sb, fmt_p);
+        return;
+    }
+
+    /* ---- getArtistInfo2 / getArtistInfo (Similar Artists graph) ---- */
+    if (strcmp(op, "getArtistInfo2") == 0 || strcmp(op, "getArtistInfo") == 0) {
+        char id[128] = "", cnt_s[16] = "20";
+        sub_param(qs, body, "id", id, sizeof(id));
+        sub_param(qs, body, "count", cnt_s, sizeof(cnt_s));
+        long cnt = atol(cnt_s); if (cnt <= 0) cnt = 20; if (cnt > 50) cnt = 50;
+
+        korra_radio_similar_artist_t sims[50];
+        size_t nsims = 0;
+        if (id[0]) {
+            (void)korra_radio_artist(tracks, ntracks, id, NULL, NULL, NULL, 0, sims, (size_t)cnt, &nsims);
+        }
+        abs_sb_t sb; sub_sb_begin(&sb, true);
+        abs_sb_printf(&sb, ",\"%s\":{\"similarArtist\":[",
+                      strcmp(op, "getArtistInfo") == 0 ? "artistInfo" : "artistInfo2");
+        for (size_t i = 0; i < nsims; i++) {
+            if (i) abs_sb_puts(&sb, ",");
+            abs_sb_puts(&sb, "{\"id\":"); abs_sb_jstr(&sb, sims[i].artist_id);
+            abs_sb_puts(&sb, ",\"name\":"); abs_sb_jstr(&sb, sims[i].name);
+            abs_sb_printf(&sb, ",\"albumCount\":%u", (unsigned)sims[i].album_count);
+            if (sims[i].cover_id[0]) { abs_sb_puts(&sb, ",\"coverArt\":"); abs_sb_jstr(&sb, sims[i].cover_id); }
+            abs_sb_puts(&sb, "}");
+        }
+        abs_sb_puts(&sb, "]}");
+        sub_send_sb(fd, &sb, fmt_p);
+        return;
+    }
+
+    /* ---- getTopSongs ---- */
+    if (strcmp(op, "getTopSongs") == 0) {
+        char artist[128] = "", cnt_s[16] = "50";
+        sub_param(qs, body, "artist", artist, sizeof(artist));
+        sub_param(qs, body, "count", cnt_s, sizeof(cnt_s));
+        long cnt = atol(cnt_s); if (cnt <= 0) cnt = 50; if (cnt > 200) cnt = 200;
+
+        typedef struct { size_t idx; uint32_t score; } top_s_t;
+        top_s_t *cand = malloc((ntracks ? ntracks : 1) * sizeof(top_s_t));
+        size_t nc = 0;
+        for (size_t i = 0; i < ntracks && cand && artist[0]; i++) {
+            if (strcasecmp(korra_radio_track_artist(&tracks[i]), artist) != 0 &&
+                strcasecmp(tracks[i].artist, artist) != 0) continue;
+            cand[nc].idx = i;
+            cand[nc].score = sub_scrob_count(tracks[i].id) * 10U + (sub_is_song_starred(tracks[i].id) ? 50U : 0U);
+            nc++;
+        }
+        /* Simple partial selection of top cnt */
+        abs_sb_t sb; sub_sb_begin(&sb, true);
+        abs_sb_puts(&sb, ",\"topSongs\":{\"song\":[");
+        size_t limit = nc < (size_t)cnt ? nc : (size_t)cnt;
+        for (size_t k = 0; k < limit; k++) {
+            size_t best = k;
+            for (size_t j = k + 1; j < nc; j++)
+                if (cand[j].score > cand[best].score) best = j;
+            if (best != k) { top_s_t t = cand[k]; cand[k] = cand[best]; cand[best] = t; }
+            if (k) abs_sb_puts(&sb, ",");
+            sub_sb_song(&sb, &tracks[cand[k].idx]);
+        }
+        abs_sb_puts(&sb, "]}");
+        free(cand);
+        sub_send_sb(fd, &sb, fmt_p);
+        return;
+    }
+
+    /* ---- getPlaylists / getPlaylist / createPlaylist / updatePlaylist / deletePlaylist ---- */
+    if (strcmp(op, "getPlaylists") == 0) {
+        sub_pl_info_t *pls = calloc(SUB_MAX_PLAYLISTS, sizeof(sub_pl_info_t));
+        size_t np = pls ? sub_collect_playlists(tracks, ntracks, pls, SUB_MAX_PLAYLISTS) : 0;
+        abs_sb_t sb; sub_sb_begin(&sb, true);
+        abs_sb_puts(&sb, ",\"playlists\":{\"playlist\":[");
+        for (size_t i = 0; i < np; i++) {
+            char dt[32]; iso8601_utc(pls[i].changed, dt, sizeof(dt));
+            if (i) abs_sb_puts(&sb, ",");
+            abs_sb_puts(&sb, "{\"id\":"); abs_sb_jstr(&sb, pls[i].id);
+            abs_sb_puts(&sb, ",\"name\":"); abs_sb_jstr(&sb, pls[i].name);
+            if (pls[i].comment[0]) { abs_sb_puts(&sb, ",\"comment\":"); abs_sb_jstr(&sb, pls[i].comment); }
+            abs_sb_puts(&sb, ",\"owner\":"); abs_sb_jstr(&sb, pls[i].is_virtual ? "KorraOS Radio" : auth_user);
+            abs_sb_printf(&sb, ",\"public\":true,\"songCount\":%u,\"duration\":%u,\"created\":",
+                          (unsigned)pls[i].song_count, (unsigned)pls[i].duration);
+            abs_sb_jstr(&sb, dt);
+            abs_sb_puts(&sb, ",\"changed\":"); abs_sb_jstr(&sb, dt);
+            if (pls[i].cover_id[0]) { abs_sb_puts(&sb, ",\"coverArt\":"); abs_sb_jstr(&sb, pls[i].cover_id); }
+            abs_sb_puts(&sb, "}");
+        }
+        abs_sb_puts(&sb, "]}");
+        free(pls);
+        sub_send_sb(fd, &sb, fmt_p);
+        return;
+    }
+
+    if (strcmp(op, "getPlaylist") == 0) {
+        char id[64] = "";
+        if (!sub_param(qs, body, "id", id, sizeof(id)) || !id[0]) { sub_send_err(fd, 10, "Missing id"); return; }
+        sub_pl_info_t *pls = calloc(SUB_MAX_PLAYLISTS, sizeof(sub_pl_info_t));
+        size_t np = pls ? sub_collect_playlists(tracks, ntracks, pls, SUB_MAX_PLAYLISTS) : 0;
+        const sub_pl_info_t *hit = NULL;
+        for (size_t i = 0; i < np; i++) if (strcmp(pls[i].id, id) == 0) { hit = &pls[i]; break; }
+        if (!hit) { free(pls); sub_send_err(fd, 70, "Playlist not found"); return; }
+
+        size_t *picks = malloc(500 * sizeof(size_t));
+        size_t got = 0;
+        uint32_t dur = 0;
+        char cover[17] = "";
+        if (picks) {
+            if (hit->is_virtual && hit->mood_slug[0]) {
+                got = korra_radio_mood(tracks, ntracks, hit->mood_slug,
+                                       sub_is_song_starred, sub_scrob_last_played, picks, 50);
+                for (size_t i = 0; i < got; i++) {
+                    dur += tracks[picks[i]].duration_s;
+                    if (!cover[0] && tracks[picks[i]].cover_ext[0])
+                        snprintf(cover, sizeof(cover), "%s", tracks[picks[i]].cover_id);
+                }
+            } else {
+                got = sub_read_m3u_tracks(hit->file_path, tracks, ntracks, picks, 500, &dur, cover);
+            }
+        }
+        char dt[32]; iso8601_utc(hit->changed, dt, sizeof(dt));
+        abs_sb_t sb; sub_sb_begin(&sb, true);
+        abs_sb_puts(&sb, ",\"playlist\":{\"id\":"); abs_sb_jstr(&sb, hit->id);
+        abs_sb_puts(&sb, ",\"name\":"); abs_sb_jstr(&sb, hit->name);
+        if (hit->comment[0]) { abs_sb_puts(&sb, ",\"comment\":"); abs_sb_jstr(&sb, hit->comment); }
+        abs_sb_puts(&sb, ",\"owner\":"); abs_sb_jstr(&sb, hit->is_virtual ? "KorraOS Radio" : auth_user);
+        abs_sb_printf(&sb, ",\"public\":true,\"songCount\":%zu,\"duration\":%u,\"created\":", got, (unsigned)dur);
+        abs_sb_jstr(&sb, dt);
+        abs_sb_puts(&sb, ",\"changed\":"); abs_sb_jstr(&sb, dt);
+        if (cover[0]) { abs_sb_puts(&sb, ",\"coverArt\":"); abs_sb_jstr(&sb, cover); }
+        abs_sb_puts(&sb, ",\"entry\":[");
+        for (size_t i = 0; i < got; i++) {
+            if (i) abs_sb_puts(&sb, ",");
+            sub_sb_song(&sb, &tracks[picks[i]]);
+        }
+        abs_sb_puts(&sb, "]}");
+        free(picks);
+        free(pls);
+        sub_send_sb(fd, &sb, fmt_p);
+        return;
+    }
+
+    if (strcmp(op, "createPlaylist") == 0 || strcmp(op, "updatePlaylist") == 0) {
+        char pl_id[64] = "", name[128] = "", safe_name[96] = "";
+        sub_param(qs, body, "playlistId", pl_id, sizeof(pl_id));
+        sub_param(qs, body, "name", name, sizeof(name));
+        if (strncmp(pl_id, "pl-mood-", 8) == 0) { sub_send_err(fd, 50, "Virtual radio playlist is read-only"); return; }
+
+        char pdir[600];
+        sub_playlists_dir(pdir, sizeof(pdir));
+        sub_ensure_cache_dir();
+        mkdir(pdir, 0755);
+
+        char fpath[PATH_MAX] = "";
+        if (pl_id[0]) {
+            sub_pl_info_t *pls = calloc(SUB_MAX_PLAYLISTS, sizeof(sub_pl_info_t));
+            size_t np = pls ? sub_collect_playlists(tracks, ntracks, pls, SUB_MAX_PLAYLISTS) : 0;
+            for (size_t i = 0; i < np; i++) {
+                if (!pls[i].is_virtual && strcmp(pls[i].id, pl_id) == 0) {
+                    snprintf(fpath, sizeof(fpath), "%s", pls[i].file_path);
+                    snprintf(safe_name, sizeof(safe_name), "%.95s", pls[i].name);
+                    break;
+                }
+            }
+            free(pls);
+            if (!fpath[0]) { sub_send_err(fd, 70, "Playlist not found"); return; }
+        } else {
+            if (!sub_safe_playlist_filename(name, safe_name, sizeof(safe_name))) {
+                sub_send_err(fd, 10, "Missing playlist name"); return;
+            }
+            snprintf(fpath, sizeof(fpath), "%.3800s/%.95s.m3u8", pdir, safe_name);
+        }
+
+        char song_ids[64][64];
+        size_t nadd = sub_param_all(qs, body,
+                                    strcmp(op, "updatePlaylist") == 0 ? "songIdToAdd" : "songId",
+                                    song_ids, 64);
+        char rm_idx_s[64][64];
+        size_t nrm = strcmp(op, "updatePlaylist") == 0
+                     ? sub_param_all(qs, body, "songIndexToRemove", rm_idx_s, 64) : 0;
+
+        /* Build final track ID list */
+        char (*cur_ids)[17] = calloc(2048, 17);
+        size_t ncur = 0;
+        if (!cur_ids) { sub_send_err(fd, 0, "Out of memory"); return; }
+
+        if (strcmp(op, "updatePlaylist") == 0) {
+            size_t *eidxs = malloc(2048 * sizeof(size_t));
+            if (eidxs) {
+                size_t ne = sub_read_m3u_tracks(fpath, tracks, ntracks, eidxs, 2048, NULL, NULL);
+                for (size_t row = 0; row < ne && ncur < 2048; row++) {
+                    bool drop = false;
+                    for (size_t k = 0; k < nrm; k++) {
+                        if (strtoul(rm_idx_s[k], NULL, 10) == row) { drop = true; break; }
+                    }
+                    if (!drop) snprintf(cur_ids[ncur++], 17, "%s", tracks[eidxs[row]].id);
+                }
+                free(eidxs);
+            }
+        }
+        for (size_t i = 0; i < nadd && ncur < 2048; i++) {
+            korra_track_t tr;
+            if (korra_music_get_by_id(cache_dir, song_ids[i], &tr)) {
+                snprintf(cur_ids[ncur++], 17, "%s", tr.id);
+            }
+        }
+
+        int pfd = open(fpath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+        if (pfd < 0) { free(cur_ids); sub_send_err(fd, 0, "Could not save playlist"); return; }
+        (void)write_all(pfd, "#EXTM3U\n", 8);
+        for (size_t i = 0; i < ncur; i++) {
+            char ln[32];
+            int n = snprintf(ln, sizeof(ln), "%s\n", cur_ids[i]);
+            if (n > 0) (void)write_all(pfd, ln, (size_t)n);
+        }
+        (void)fsync(pfd);
+        close(pfd);
+
+        uint64_t h = korra_music_fnv1a(safe_name, strlen(safe_name));
+        char out_id[32];
+        snprintf(out_id, sizeof(out_id), "pl-%016llx", (unsigned long long)h);
+        abs_sb_t sb; sub_sb_begin(&sb, true);
+        if (strcmp(op, "createPlaylist") == 0) {
+            uint64_t total_dur = 0;
+            for (size_t i = 0; i < ncur; i++) {
+                korra_track_t tr;
+                if (korra_music_get_by_id(cache_dir, cur_ids[i], &tr)) total_dur += tr.duration_s;
+            }
+            char dt[32]; iso8601_utc((int64_t)time(NULL), dt, sizeof(dt));
+            abs_sb_puts(&sb, ",\"playlist\":{\"id\":"); abs_sb_jstr(&sb, out_id);
+            abs_sb_puts(&sb, ",\"name\":"); abs_sb_jstr(&sb, safe_name);
+            abs_sb_printf(&sb, ",\"owner\":\"korra\",\"public\":false,\"songCount\":%u,\"duration\":%llu,\"created\":",
+                          (unsigned)ncur, (unsigned long long)total_dur);
+            abs_sb_jstr(&sb, dt);
+            abs_sb_puts(&sb, ",\"changed\":"); abs_sb_jstr(&sb, dt);
+            abs_sb_puts(&sb, ",\"entry\":[");
+            size_t emitted = 0;
+            for (size_t i = 0; i < ncur; i++) {
+                korra_track_t tr;
+                if (korra_music_get_by_id(cache_dir, cur_ids[i], &tr)) {
+                    if (emitted++) abs_sb_puts(&sb, ",");
+                    sub_sb_song(&sb, &tr);
+                }
+            }
+            abs_sb_puts(&sb, "]}");
+        }
+        free(cur_ids);
+        sub_send_sb(fd, &sb, fmt_p);
+        return;
+    }
+
+    if (strcmp(op, "deletePlaylist") == 0) {
+        char id[64] = "";
+        if (!sub_param(qs, body, "id", id, sizeof(id)) || !id[0]) { sub_send_err(fd, 10, "Missing id"); return; }
+        if (strncmp(id, "pl-mood-", 8) == 0) { sub_send_err(fd, 50, "Virtual radio playlist cannot be deleted"); return; }
+        sub_pl_info_t *pls = calloc(SUB_MAX_PLAYLISTS, sizeof(sub_pl_info_t));
+        size_t np = pls ? sub_collect_playlists(tracks, ntracks, pls, SUB_MAX_PLAYLISTS) : 0;
+        bool deleted = false;
+        for (size_t i = 0; i < np; i++) {
+            if (!pls[i].is_virtual && strcmp(pls[i].id, id) == 0) {
+                if (unlink(pls[i].file_path) == 0) deleted = true;
+                break;
+            }
+        }
+        free(pls);
+        if (!deleted) { sub_send_err(fd, 70, "Playlist not found"); return; }
+        abs_sb_t sb; sub_sb_begin(&sb, true); sub_send_sb(fd, &sb, fmt_p);
+        return;
+    }
+
+    /* ---- star / unstar / getStarred2 / getStarred ---- */
+    if (strcmp(op, "star") == 0 || strcmp(op, "unstar") == 0) {
+        bool on = (strcmp(op, "star") == 0);
+        char ids[32][64];
+        size_t n1 = sub_param_all(qs, body, "id", ids, 32);
+        for (size_t i = 0; i < n1; i++) sub_star_set('s', ids[i], on);
+        size_t n2 = sub_param_all(qs, body, "albumId", ids, 32);
+        for (size_t i = 0; i < n2; i++) sub_star_set('a', ids[i], on);
+        size_t n3 = sub_param_all(qs, body, "artistId", ids, 32);
+        for (size_t i = 0; i < n3; i++) sub_star_set('r', ids[i], on);
+        abs_sb_t sb; sub_sb_begin(&sb, true); sub_send_sb(fd, &sb, fmt_p);
+        return;
+    }
+
+    if (strcmp(op, "getStarred2") == 0 || strcmp(op, "getStarred") == 0) {
+        abs_sb_t sb; sub_sb_begin(&sb, true);
+        abs_sb_printf(&sb, ",\"%s\":{\"artist\":[", strcmp(op, "getStarred") == 0 ? "starred" : "starred2");
+        sub_artist_agg_t *arts = NULL;
+        size_t na = sub_collect_artists(tracks, ntracks, &arts);
+        size_t cnt = 0;
+        for (size_t i = 0; i < na; i++) {
+            int64_t sts = sub_star_ts('r', arts[i].id);
+            if (!sts) continue;
+            char sdt[32]; iso8601_utc(sts, sdt, sizeof(sdt));
+            if (cnt++) abs_sb_puts(&sb, ",");
+            abs_sb_puts(&sb, "{\"id\":"); abs_sb_jstr(&sb, arts[i].id);
+            abs_sb_puts(&sb, ",\"name\":"); abs_sb_jstr(&sb, arts[i].name);
+            abs_sb_printf(&sb, ",\"albumCount\":%u,\"starred\":", (unsigned)arts[i].album_count);
+            abs_sb_jstr(&sb, sdt);
+            if (arts[i].cover_id[0]) { abs_sb_puts(&sb, ",\"coverArt\":"); abs_sb_jstr(&sb, arts[i].cover_id); }
+            abs_sb_puts(&sb, "}");
+        }
+        free(arts);
+
+        abs_sb_puts(&sb, "],\"album\":[");
+        sub_album_agg_t *als = NULL;
+        size_t nal = sub_collect_albums(tracks, ntracks, NULL, &als);
+        cnt = 0;
+        for (size_t i = 0; i < nal; i++) {
+            if (als[i].starred_ts <= 0) continue;
+            if (cnt++) abs_sb_puts(&sb, ",");
+            sub_sb_album(&sb, &als[i], false);
+        }
+        free(als);
+
+        abs_sb_puts(&sb, "],\"song\":[");
+        cnt = 0;
+        for (size_t i = 0; i < ntracks; i++) {
+            if (!sub_is_song_starred(tracks[i].id)) continue;
+            if (cnt++) abs_sb_puts(&sb, ",");
+            sub_sb_song(&sb, &tracks[i]);
+        }
+        abs_sb_puts(&sb, "]}");
+        sub_send_sb(fd, &sb, fmt_p);
+        return;
+    }
+
+    /* ---- scrobble ---- */
+    if (strcmp(op, "scrobble") == 0) {
+        char id[32] = "", ts_s[32] = "", subm[16] = "true";
+        sub_param(qs, body, "id", id, sizeof(id));
+        sub_param(qs, body, "time", ts_s, sizeof(ts_s));
+        sub_param(qs, body, "submission", subm, sizeof(subm));
+        if (id[0] && strcasecmp(subm, "false") != 0 && strcmp(subm, "0") != 0) {
+            sub_scrob_record(id, strtoll(ts_s, NULL, 10));
+        }
+        abs_sb_t sb; sub_sb_begin(&sb, true); sub_send_sb(fd, &sb, fmt_p);
+        return;
+    }
+
+    sub_send_err(fd, 0, "Unsupported Subsonic method");
+}
+
+/* ---- KorraOS Web UI Radio & Starred API (/api/music/radio*, /api/music/star) ---- */
+
+static void handle_music_radio_options(int fd) {
+    char cache_dir[540];
+    web_music_cache_dir(cache_dir, sizeof(cache_dir));
+    size_t ntracks = 0;
+    const korra_track_t *tracks = korra_music_mmap_tracks(cache_dir, &ntracks);
+
+    korra_radio_mood_info_t moods[32];
+    size_t nm = korra_radio_list_moods(tracks, ntracks, moods, 32);
+    korra_radio_genre_info_t *genres = calloc(120, sizeof(*genres));
+    size_t ng = genres ? korra_radio_list_genres(tracks, ntracks, genres, 120) : 0;
+    sub_artist_agg_t *arts = NULL;
+    size_t na = sub_collect_artists(tracks, ntracks, &arts);
+
+    abs_sb_t sb;
+    abs_sb_init(&sb, 8192);
+    abs_sb_puts(&sb, "{\"ok\":true,\"moods\":[");
+    for (size_t i = 0; i < nm; i++) {
+        if (i) abs_sb_puts(&sb, ",");
+        abs_sb_puts(&sb, "{\"slug\":"); abs_sb_jstr(&sb, moods[i].slug);
+        abs_sb_puts(&sb, ",\"label\":"); abs_sb_jstr(&sb, moods[i].label);
+        abs_sb_printf(&sb, ",\"count\":%u,\"custom\":%s}", (unsigned)moods[i].track_count,
+                      moods[i].custom ? "true" : "false");
+    }
+    abs_sb_puts(&sb, "],\"genres\":[");
+    for (size_t i = 0; i < ng; i++) {
+        if (i) abs_sb_puts(&sb, ",");
+        abs_sb_puts(&sb, "{\"name\":"); abs_sb_jstr(&sb, genres[i].name);
+        abs_sb_printf(&sb, ",\"songs\":%u,\"albums\":%u}",
+                      (unsigned)genres[i].song_count, (unsigned)genres[i].album_count);
+    }
+    abs_sb_puts(&sb, "],\"artists\":[");
+    size_t max_a = na < 300 ? na : 300;
+    for (size_t i = 0; i < max_a; i++) {
+        if (i) abs_sb_puts(&sb, ",");
+        abs_sb_puts(&sb, "{\"id\":"); abs_sb_jstr(&sb, arts[i].id);
+        abs_sb_puts(&sb, ",\"name\":"); abs_sb_jstr(&sb, arts[i].name);
+        abs_sb_printf(&sb, ",\"albums\":%u}", (unsigned)arts[i].album_count);
+    }
+    abs_sb_puts(&sb, "]}");
+    free(genres);
+    free(arts);
+    if (sb.oom || !sb.b) send_json(fd, 500, "Error", "{\"ok\":false}");
+    else send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, sb.b, sb.len);
+    free(sb.b);
+}
+
+static void handle_music_radio(int fd, const char *qs) {
+    char mode[24] = "mix", seed[128] = "", lim_s[16] = "50", fy_s[16] = "", ty_s[16] = "";
+    (void)query_param(qs, "mode", mode, sizeof(mode));
+    (void)query_param(qs, "seed", seed, sizeof(seed));
+    (void)query_param(qs, "limit", lim_s, sizeof(lim_s));
+    (void)query_param(qs, "fromYear", fy_s, sizeof(fy_s));
+    (void)query_param(qs, "toYear", ty_s, sizeof(ty_s));
+    long lim = atol(lim_s); if (lim <= 0) lim = 50; if (lim > 200) lim = 200;
+
+    char cache_dir[540];
+    web_music_cache_dir(cache_dir, sizeof(cache_dir));
+    size_t ntracks = 0;
+    const korra_track_t *tracks = korra_music_mmap_tracks(cache_dir, &ntracks);
+
+    size_t *picks = malloc((size_t)lim * sizeof(size_t));
+    korra_radio_similar_artist_t sims[16];
+    size_t nsims = 0, got = 0;
+    if (picks && ntracks > 0) {
+        if (strcasecmp(mode, "artist") == 0) {
+            got = korra_radio_artist(tracks, ntracks, seed, sub_is_song_starred, sub_scrob_last_played,
+                                     picks, (size_t)lim, sims, 16, &nsims);
+        } else if (strcasecmp(mode, "mood") == 0) {
+            got = korra_radio_mood(tracks, ntracks, seed, sub_is_song_starred, sub_scrob_last_played,
+                                   picks, (size_t)lim);
+        } else {
+            got = korra_radio_style(tracks, ntracks, strcasecmp(mode, "style") == 0 ? seed : "",
+                                    atoi(fy_s), atoi(ty_s), sub_is_song_starred, sub_scrob_last_played,
+                                    picks, (size_t)lim);
+        }
+    }
+
+    size_t cap = 16384, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) { free(picks); send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    char em[48], es[270];
+    json_escape(mode, em, sizeof(em));
+    json_escape(seed, es, sizeof(es));
+    len = (size_t)snprintf(buf, cap, "{\"ok\":true,\"mode\":\"%s\",\"seed\":\"%s\",\"tracks\":[", em, es);
+    for (size_t i = 0; i < got; i++) append_track_json(&buf, &len, &cap, &tracks[picks[i]], i == 0);
+    const char *mid = "],\"similar_artists\":[";
+    size_t ml = strlen(mid);
+    if (len + ml + 32 >= cap) {
+        size_t nc = cap * 2 + 1024;
+        char *nb = realloc(buf, nc);
+        if (!nb) { free(buf); free(picks); send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+        buf = nb; cap = nc;
+    }
+    memcpy(buf + len, mid, ml); len += ml; buf[len] = '\0';
+    for (size_t i = 0; i < nsims; i++) {
+        char ea[270], row[512];
+        json_escape(sims[i].name, ea, sizeof(ea));
+        int n = snprintf(row, sizeof(row), "%s{\"id\":\"%s\",\"name\":\"%s\",\"score\":%.2f,\"albums\":%u}",
+                         i ? "," : "", sims[i].artist_id, ea, sims[i].score, (unsigned)sims[i].album_count);
+        if (n > 0) {
+            if (len + (size_t)n + 16 >= cap) {
+                size_t nc = cap * 2 + (size_t)n + 32;
+                char *nb = realloc(buf, nc);
+                if (!nb) break;
+                buf = nb; cap = nc;
+            }
+            memcpy(buf + len, row, (size_t)n); len += (size_t)n; buf[len] = '\0';
+        }
+    }
+    if (len + 4 >= cap) {
+        char *nb = realloc(buf, cap + 16);
+        if (!nb) { free(buf); free(picks); send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+        buf = nb; cap += 16;
+    }
+    memcpy(buf + len, "]}", 3); len += 2;
+    send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, buf, len);
+    free(buf);
+    free(picks);
+}
+
+static void handle_music_star(int fd, const char *body) {
+    char id[32] = "";
+    bool starred = true;
+    if (!json_get_str(body, "id", id, sizeof(id)) || !id[0]) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_id\"}");
+        return;
+    }
+    char kind = 's';
+    if (strncmp(id, "ar-", 3) == 0 && strlen(id) == 19) kind = 'r';
+    else if (strncmp(id, "al-", 3) == 0 && strlen(id) == 19) kind = 'a';
+    else if (strlen(id) != 16) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_id\"}");
+        return;
+    }
+    (void)book_json_get_bool(body, "starred", &starred);
+    sub_star_set(kind, id, starred);
+    char out[128];
+    snprintf(out, sizeof(out), "{\"ok\":true,\"id\":\"%s\",\"starred\":%s}", id, starred ? "true" : "false");
+    send_json(fd, 200, "OK", out);
+}

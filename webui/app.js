@@ -156,8 +156,13 @@
       debrid_logs_title: 'Debrid Daemon Logs (korra-debridd)',
       btn_books_upload: 'Upload Book', btn_books_rescan: 'Rescan', btn_books_settings: 'OPDS & Settings',
       btn_move_to: 'Move to folder', fm_move_lbl: 'Target Folder',
-      music_nothing: 'Select a track or shuffle your library', btn_music_edit_tags: 'Edit Tags',
-      music_tab_folders: 'Albums & Folders', music_tab_tracks: 'All Tracks', music_tab_tags: 'Tag Editor & Rename',
+      music_nothing: 'Select a track or shuffle your library', btn_music_edit_tags: 'Edit Tags', btn_music_artist_radio: 'Artist Radio',
+      music_tab_folders: 'Albums & Folders', music_tab_tracks: 'All Tracks', music_tab_radio: 'Radio', music_tab_tags: 'Tag Editor & Rename',
+      music_radio_mood_hdr: 'Mood Radio', music_radio_mix: 'Library Mix', music_radio_hint: 'Offline Plex-style stations built from Genre/Style, Mood tags (TMOO/MOOD), Era, BPM & artist diversity.',
+      music_radio_artist_hdr: 'Artist Radio', music_radio_similar: 'Similar Artists', music_radio_style_hdr: 'Style / Genre & Era Radio',
+      btn_radio_start: '▶ Start Radio', btn_radio_reroll: '↻ New Mix',
+      music_sub_title: 'OpenSubsonic API (DAPs, GabagoolOS, Symfonium, Feishin)',
+      music_sub_hint: 'Stream and pin your music library offline via OpenSubsonic 1.16.1 (/rest/*) with scoped App Passwords (System → Security → App Passwords → OpenSubsonic).',
       btn_back: '← Back', btn_play_folder: '▶ Play Folder', btn_tag_album: '✎ Tag / Rename Album',
       music_col_dur: 'Time', music_col_album: 'Album / Folder', music_src_all: 'All (Music + Soulseek)',
       music_lookup_title: 'Online Metadata Lookup (Bandcamp · Deezer · iTunes · MusicBrainz · FreeDB · Discogs)',
@@ -347,8 +352,13 @@
       debrid_logs_title: 'Логи демона (korra-debridd)',
       btn_books_upload: 'Загрузить книгу', btn_books_rescan: 'Пересканировать', btn_books_settings: 'OPDS и настройки',
       btn_move_to: 'Переместить в папку', fm_move_lbl: 'Целевая папка',
-      music_nothing: 'Выберите трек или включите шафл по библиотеке', btn_music_edit_tags: 'Теги',
-      music_tab_folders: 'Папки и альбомы', music_tab_tracks: 'Все треки', music_tab_tags: 'Теги и переименование',
+      music_nothing: 'Выберите трек или включите шафл по библиотеке', btn_music_edit_tags: 'Теги', btn_music_artist_radio: 'Радио артиста',
+      music_tab_folders: 'Папки и альбомы', music_tab_tracks: 'Все треки', music_tab_radio: 'Радио', music_tab_tags: 'Теги и переименование',
+      music_radio_mood_hdr: 'Радио по настроению (Mood Radio)', music_radio_mix: 'Микс библиотеки', music_radio_hint: 'Офлайн-станции в стиле Plex по жанрам, стилям, тегам настроения (TMOO/MOOD), эпохе, BPM и разнообразию артистов.',
+      music_radio_artist_hdr: 'Радио артиста (Artist Radio)', music_radio_similar: 'Похожие исполнители', music_radio_style_hdr: 'Радио по стилю / жанру и эпохе',
+      btn_radio_start: '▶ Включить радио', btn_radio_reroll: '↻ Новый микс',
+      music_sub_title: 'OpenSubsonic API (DAP, GabagoolOS, Symfonium, Feishin)',
+      music_sub_hint: 'Стриминг и офлайн-кэш библиотеки через OpenSubsonic 1.16.1 (/rest/*) с отдельным паролем приложения (Система → Безопасность → Пароли приложений → OpenSubsonic).',
       btn_back: '← Назад', btn_play_folder: '▶ Играть папку', btn_tag_album: '✎ Теги / Переименовать альбом',
       music_col_dur: 'Время', music_col_album: 'Альбом / Папка', music_src_all: 'Все (Music + Soulseek)',
       music_lookup_title: 'Подбор тегов онлайн (Bandcamp · Deezer · iTunes · MusicBrainz · FreeDB · Discogs)',
@@ -6323,6 +6333,8 @@
   let musicSeeking = false;
   let musicPendingSeek = null;
   let musicFolderHydrated = false;
+  let musicRadioState = { mode: '', seed: '', label: '', fromYear: '', toYear: '' };
+  let musicRadioLoaded = false;
   const mAudio = $('music-audio');
 
   const savedVol = parseInt(localStorage.getItem('korra_music_vol') || '85', 10);
@@ -6347,7 +6359,11 @@
     document.querySelectorAll('#tab-music .subpanel').forEach((p) => p.classList.toggle('active', p.id === `music-pane-${name}`));
     if (name === 'folders') loadMusicFolders(musicFldOffset);
     if (name === 'tracks') loadMusicTracks(musicTrkOffset);
-    if (name === 'settings') refreshMusicStatus();
+    if (name === 'radio') loadMusicRadioOptions(false);
+    if (name === 'settings') {
+      refreshMusicStatus();
+      if ($('music-sub-url')) $('music-sub-url').textContent = `${location.origin}  (OpenSubsonic 1.16.1 · /rest/ping)`;
+    }
   }
   document.querySelectorAll('#music-subtabs .subtab').forEach((b) => {
     b.onclick = () => switchMusicTab(b.dataset.musicTab);
@@ -6398,8 +6414,13 @@
     $('music-now-src').classList.remove('hidden');
     $('btn-music-now-tag').classList.remove('hidden');
     $('btn-music-now-tag').onclick = () => openMusicTagEditor({ type: 'track', track: t });
+    if ($('btn-music-now-radio')) {
+      const seedAr = t.album_artist || t.artist || '';
+      $('btn-music-now-radio').classList.toggle('hidden', !seedAr);
+      $('btn-music-now-radio').onclick = () => startMusicRadio('artist', seedAr, `${tr('Artist Radio', 'Радио артиста')}: ${seedAr}`, true);
+    }
     updateShuffleButtons();
-    document.querySelectorAll('#music-fld-tracks tr, #music-trk-body tr').forEach((trEl) => {
+    document.querySelectorAll('#music-fld-tracks tr, #music-trk-body tr, #music-radio-tracks tr').forEach((trEl) => {
       trEl.classList.toggle('music-row-active', trEl.dataset.tid === t.id);
     });
   }
@@ -6733,7 +6754,154 @@
       playMusicAt(0);
     };
     $('btn-music-fld-tag').onclick = () => openMusicTagEditor({ type: 'folder', folder: f, sample: tracks[0] });
+    if ($('btn-music-fld-radio')) {
+      const ar = f.artist || (tracks[0] && (tracks[0].album_artist || tracks[0].artist)) || '';
+      $('btn-music-fld-radio').classList.toggle('hidden', !ar);
+      $('btn-music-fld-radio').onclick = () => startMusicRadio('artist', ar, `${tr('Artist Radio', 'Радио артиста')}: ${ar}`, true);
+    }
   }
+
+  async function loadMusicRadioOptions(force) {
+    if (musicRadioLoaded && !force) return;
+    const r = await api('/api/music/radio/options');
+    if (!r || !r.ok) return;
+    musicRadioLoaded = true;
+    const moodBox = $('music-radio-moods');
+    if (moodBox) {
+      moodBox.textContent = '';
+      const moods = r.moods || [];
+      if (!moods.length) {
+        const em = document.createElement('span');
+        em.className = 'muted';
+        em.textContent = tr('Scan your music library to build Mood Radio stations.', 'Просканируйте библиотеку для создания станций настроения.');
+        moodBox.appendChild(em);
+      } else {
+        moods.forEach((m) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'radio-chip';
+          btn.dataset.moodSlug = m.slug;
+          const lbl = document.createElement('span');
+          lbl.textContent = m.label;
+          const cnt = document.createElement('span');
+          cnt.className = 'radio-chip-cnt';
+          cnt.textContent = String(m.count || 0);
+          btn.append(lbl, cnt);
+          btn.onclick = () => startMusicRadio('mood', m.slug, `${tr('Mood Radio', 'Радио настроения')}: ${m.label}`, false);
+          moodBox.appendChild(btn);
+        });
+      }
+    }
+    const arSel = $('music-radio-artist');
+    if (arSel) {
+      const prev = arSel.value;
+      arSel.textContent = '';
+      (r.artists || []).forEach((a) => {
+        const opt = document.createElement('option');
+        opt.value = a.id;
+        opt.textContent = `${a.name} (${a.albums})`;
+        arSel.appendChild(opt);
+      });
+      if (prev) arSel.value = prev;
+    }
+    const gnSel = $('music-radio-genre');
+    if (gnSel) {
+      const prev = gnSel.value;
+      gnSel.textContent = '';
+      const anyOpt = document.createElement('option');
+      anyOpt.value = '';
+      anyOpt.textContent = tr('Any Style / Genre', 'Любой стиль / жанр');
+      gnSel.appendChild(anyOpt);
+      (r.genres || []).forEach((g) => {
+        const opt = document.createElement('option');
+        opt.value = g.name;
+        opt.textContent = `${g.name} (${g.songs})`;
+        gnSel.appendChild(opt);
+      });
+      if (prev) gnSel.value = prev;
+    }
+  }
+
+  async function startMusicRadio(mode, seed, label, switchTab, fromYear, toYear) {
+    if (switchTab) switchMusicTab('radio');
+    const qs = new URLSearchParams({ mode: mode || 'mix', seed: seed || '', limit: '60' });
+    if (fromYear) qs.set('fromYear', String(fromYear));
+    if (toYear) qs.set('toYear', String(toYear));
+    const r = await api(`/api/music/radio?${qs.toString()}`);
+    if (!r || !r.ok) return;
+    const tracks = r.tracks || [];
+    musicRadioState = { mode: mode || 'mix', seed: seed || '', label: label || 'Radio', fromYear: fromYear || '', toYear: toYear || '' };
+    document.querySelectorAll('#music-radio-moods .radio-chip').forEach((c) => {
+      c.classList.toggle('active', mode === 'mood' && c.dataset.moodSlug === seed);
+    });
+    const simWrap = $('music-radio-similar-wrap');
+    const simBox = $('music-radio-similar');
+    if (simWrap && simBox) {
+      const sims = r.similar_artists || [];
+      simBox.textContent = '';
+      simWrap.classList.toggle('hidden', !sims.length);
+      sims.forEach((sa) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'radio-chip';
+        btn.textContent = sa.name;
+        btn.onclick = () => startMusicRadio('artist', sa.id, `${tr('Artist Radio', 'Радио артиста')}: ${sa.name}`, false);
+        simBox.appendChild(btn);
+      });
+    }
+    const qCard = $('music-radio-queue-card');
+    if (qCard) qCard.classList.remove('hidden');
+    if ($('music-radio-title')) $('music-radio-title').textContent = label || tr('Radio', 'Радио');
+    if ($('music-radio-sub')) $('music-radio-sub').textContent = `${tracks.length} ${tr('tracks', 'треков')}`;
+    const tb = $('music-radio-tracks');
+    if (tb) {
+      tb.textContent = '';
+      tracks.forEach((t, i) => {
+        const trEl = document.createElement('tr');
+        trEl.dataset.tid = t.id;
+        const tdNum = document.createElement('td'); tdNum.className = 'mono muted'; tdNum.textContent = String(i + 1);
+        const tdN = document.createElement('td');
+        const main = document.createElement('div'); main.className = 't-main'; main.textContent = t.title || t.rel_path;
+        const sub = document.createElement('div'); sub.className = 't-sub'; sub.textContent = t.artist || '';
+        tdN.append(main, sub);
+        const tdAl = document.createElement('td'); tdAl.className = 'muted'; tdAl.textContent = t.album || t.folder || '';
+        const tdG = document.createElement('td'); tdG.className = 'muted'; tdG.textContent = [t.genre, t.mood].filter(Boolean).join(' · ') || '—';
+        const tdD = document.createElement('td'); tdD.className = 'mono muted'; tdD.textContent = fmtDur(t.duration);
+        const tdA = document.createElement('td');
+        const bPlay = document.createElement('button'); bPlay.type = 'button'; bPlay.className = 'btn ghost sm'; bPlay.textContent = '▶';
+        bPlay.onclick = () => { musicShuffleMode = 'off'; musicSavedQueue = []; musicQueue = tracks.slice(); playMusicAt(i); };
+        tdA.appendChild(bPlay);
+        trEl.append(tdNum, tdN, tdAl, tdG, tdD, tdA);
+        trEl.ondblclick = () => { musicShuffleMode = 'off'; musicSavedQueue = []; musicQueue = tracks.slice(); playMusicAt(i); };
+        tb.appendChild(trEl);
+      });
+    }
+    if (tracks.length) {
+      musicShuffleMode = 'off';
+      musicSavedQueue = [];
+      musicQueue = tracks.slice();
+      playMusicAt(0);
+    }
+  }
+  if ($('btn-radio-refresh')) $('btn-radio-refresh').onclick = () => loadMusicRadioOptions(true);
+  if ($('btn-radio-mix')) $('btn-radio-mix').onclick = () => startMusicRadio('mix', '', tr('Library Mix Radio', 'Микс библиотеки'), false);
+  if ($('btn-radio-artist')) $('btn-radio-artist').onclick = () => {
+    const sel = $('music-radio-artist');
+    if (!sel || !sel.value) return;
+    const lbl = sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].textContent.replace(/\s*\(\d+\)$/, '') : sel.value;
+    startMusicRadio('artist', sel.value, `${tr('Artist Radio', 'Радио артиста')}: ${lbl}`, false);
+  };
+  if ($('btn-radio-style')) $('btn-radio-style').onclick = () => {
+    const g = ($('music-radio-genre') && $('music-radio-genre').value) || '';
+    const fy = ($('music-radio-from') && $('music-radio-from').value.trim()) || '';
+    const ty = ($('music-radio-to') && $('music-radio-to').value.trim()) || '';
+    const era = (fy || ty) ? ` (${fy || '…'}–${ty || '…'})` : '';
+    const lbl = `${g || tr('Style Radio', 'Стиль-радио')}${era}`;
+    startMusicRadio(g ? 'style' : 'mix', g, lbl, false, fy, ty);
+  };
+  if ($('btn-radio-reroll')) $('btn-radio-reroll').onclick = () => {
+    if (musicRadioState.mode) startMusicRadio(musicRadioState.mode, musicRadioState.seed, musicRadioState.label, false, musicRadioState.fromYear, musicRadioState.toYear);
+  };
   $('btn-music-fld-back').onclick = () => {
     musicOpenFolder = null;
     $('music-folder-detail').classList.add('hidden');
@@ -7273,6 +7441,7 @@
       if (res && res.ok && box) {
         box.textContent = `${tr('Save now (shown once):', 'Сохраните сейчас (показывается 1 раз):')} ${res.username} : ${res.password} (${res.scope})`;
         if (res.scope === 'komga') box.textContent += ` · API key: ${res.username}:${res.password}`;
+        if (res.scope === 'subsonic') box.textContent += ` · Subsonic URL: ${location.origin} · API Key / Password: ${res.password}`;
         box.classList.remove('hidden');
         $('apw-label').value = '';
         refreshAppPasswords();

@@ -8,7 +8,7 @@ define KORRA_WEBD_BUILD_CMDS
 	rm -f $(@D)/korra-webd
 	$(TARGET_MAKE_ENV) $(MAKE) -C $(@D) all CC="$(TARGET_CC)" \
 		CFLAGS="$(TARGET_CFLAGS) -O2 -flto=auto -Wall -Wextra -std=gnu11 -D_FILE_OFFSET_BITS=64 -DKORRA_TLS -DKORRA_ZSTD -DKORRA_LZMA -DKORRA_SQLITE" \
-		LDFLAGS="$(TARGET_LDFLAGS) -flto=auto -lcrypt -lgnutls -lz -lzstd -llzma -lsqlite3" \
+		LDFLAGS="$(TARGET_LDFLAGS) -flto=auto -lcrypt -lgnutls -lz -lm -lzstd -llzma -lsqlite3" \
 		TLS_CFLAGS="" TLS_LDFLAGS="" \
 		ZSTD_CFLAGS="" ZSTD_LDFLAGS="" \
 		LZMA_CFLAGS="" LZMA_LDFLAGS="" \

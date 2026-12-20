@@ -2,6 +2,17 @@
 
 All notable changes to KorraOS are documented here.
 
+## [1.6.0] — 2026-12-20 (Native OpenSubsonic 1.16.1 API & Plex-Style Offline Radio)
+
+- **Music → Native OpenSubsonic 1.16.1 REST API (`/rest/*`) inside `korra-webd` (0 extra daemons, ~0 permanent RAM):**
+  - Stream, browse, search, star, scrobble, manage `.m3u8` playlists, and pin music offline from DAPs & Subsonic clients (`fiio-m6-gabagoolOS`, Symfonium, Feishin, Tempo, Amperfy) directly over the zero-copy mmap `music.idx` index with forked HTTP `Range` streaming and embedded/folder cover art.
+  - Strictly authenticated via revocable **`subsonic`** App Passwords (**System → Security → App Passwords → OpenSubsonic**), supporting OpenSubsonic `apiKeyAuthentication` (automatic `code 41` → `getOpenSubsonicExtensions` → `apiKey` negotiation over both LAN HTTP and HTTPS), `formPost`, `enc:<hex>` and Basic auth, without storing plaintext secrets on SSD.
+- **Plex-style Offline Radio Engine (`korra_radio.inc`) — Artist Radio, Style/Era Radio & Mood Radio:**
+  - Extended `music.idx` (v2, automatic background migration on existing installs) to extract multi-value `Genre`/`Style`, `Mood` (`TMOO` / `MOOD` / `TXXX:MOOD` / `STYLE` / `GROUPING` / `©grp`), and `BPM` (`TBPM` / `BPM` / `tmpo`) tags from MP3, FLAC, OGG/Opus, and M4A.
+  - **Artist Radio** (`getSimilarSongs2` / `getArtistInfo2` / `/api/music/radio?mode=artist`): scores artist similarity via TF-IDF cosine over multi-token genres/styles, Mood Jaccard overlap, Gaussian Era & BPM proximity, collaboration/shared-folder boost, starred boost, recent-play cooldown, and diversity-preserving interleaving (≥3-track artist separation).
+  - **Style / Era Radio** (`getGenres`, `getSongsByGenre`, `getRandomSongs?genre=...&fromYear=...&toYear=...`) and **Mood Radio** (10 built-in moods — `Chill`, `Late Night`, `Focus`, `Energetic`, `Melancholic`, `Dark`, `Upbeat`, `Acoustic`, `Workout`, `Retro` — plus custom `TMOO`/`MOOD` tag stations exposed both via `getRandomSongs?genre=Mood:<slug>` and as virtual pinnable playlists `pl-mood-<slug>`).
+  - Added **Music → Radio** subtab, **Artist Radio** buttons on Now Playing & Album views, and OpenSubsonic settings info in Web UI (EN + RU), plus `tests/test_korra_subsonic.py` in normal & ASan/UBSan CI jobs.
+
 ## [1.5.0] — 2026-12-15 (Native indexer search, Debrid settings overhaul, durable Knowledge queue)
 
 - **Passwords → Versions:** keep up to 30 previous encrypted KeePass files directly beside each database in `<folder>/.korra-vaults/<database>/<revision>.kdbx` (hidden from WebDAV and Files, readable by Syncthing in shared folders as `0750`/`0640`). Restore a snapshot with SHA-256 verification without losing the version it replaces. Changes from WebDAV, Files and external writes to discovered vaults are tracked.

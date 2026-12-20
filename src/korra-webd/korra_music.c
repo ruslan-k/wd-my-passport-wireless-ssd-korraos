@@ -37,7 +37,7 @@
 #include <unistd.h>
 
 #define MUSIC_IDX_MAGIC   0x4B4D5553U /* "KMUS" */
-#define MUSIC_IDX_VERSION 1U
+#define MUSIC_IDX_VERSION 2U
 #define MAX_COVER_BYTES   (2 * 1024 * 1024)
 
 typedef struct {
@@ -56,6 +56,42 @@ static uint64_t fnv1a_64(const void *data, size_t len) {
         h *= 1099511628211ULL;
     }
     return h;
+}
+
+uint64_t korra_music_fnv1a(const void *data, size_t len) {
+    return fnv1a_64(data, len);
+}
+
+static void trim_inplace(char *s);
+
+static void append_tag_token(char *dst, size_t dsz, const char *val) {
+    if (!dst || dsz < 2 || !val || !val[0]) return;
+    char clean[64];
+    snprintf(clean, sizeof(clean), "%s", val);
+    trim_inplace(clean);
+    if (!clean[0]) return;
+    if (!dst[0]) {
+        snprintf(dst, dsz, "%s", clean);
+        return;
+    }
+    /* Avoid duplicate tokens (case-insensitive) */
+    const char *p = dst;
+    size_t clen = strlen(clean);
+    while (*p) {
+        while (*p == ' ' || *p == ';' || *p == ',' || *p == '/') p++;
+        const char *e = p;
+        while (*e && *e != ';' && *e != ',' && *e != '/') e++;
+        size_t tlen = (size_t)(e - p);
+        while (tlen > 0 && (unsigned char)p[tlen - 1] <= ' ') tlen--;
+        if (tlen == clen && strncasecmp(p, clean, clen) == 0) return;
+        p = e;
+    }
+    size_t cur = strlen(dst);
+    if (cur + 2 + clen < dsz) {
+        dst[cur++] = ';';
+        dst[cur++] = ' ';
+        memcpy(dst + cur, clean, clen + 1);
+    }
 }
 
 static void make_hash_id(uint8_t root_idx, const char *path, char out[17]) {
@@ -453,8 +489,52 @@ static void parse_mp3_meta(const char *full_path, korra_track_t *t, const char *
                         int dn = atoi(tmp);
                         if (dn > 0 && dn < 65535) t->disc_no = (uint16_t)dn;
                     } else if (strcmp(fid, "TCON") == 0 || strcmp(fid, "TCO") == 0) {
-                        decode_id3_text(fp, fsz, t->genre, sizeof(t->genre));
-                        clean_genre(t->genre, sizeof(t->genre));
+                        char gtmp[64] = "";
+                        decode_id3_text(fp, fsz, gtmp, sizeof(gtmp));
+                        clean_genre(gtmp, sizeof(gtmp));
+                        append_tag_token(t->genre, sizeof(t->genre), gtmp);
+                    } else if (strcmp(fid, "TMOO") == 0 || strcmp(fid, "TIT1") == 0) {
+                        char mtmp[64] = "";
+                        decode_id3_text(fp, fsz, mtmp, sizeof(mtmp));
+                        append_tag_token(t->mood, sizeof(t->mood), mtmp);
+                    } else if (strcmp(fid, "TBPM") == 0 || strcmp(fid, "TBP") == 0) {
+                        decode_id3_text(fp, fsz, tmp, sizeof(tmp));
+                        int bp = atoi(tmp);
+                        if (bp >= 30 && bp <= 300) t->bpm = (uint16_t)bp;
+                    } else if (strcmp(fid, "TXXX") == 0 && fsz > 2) {
+                        uint8_t enc = fp[0];
+                        size_t dsep = 1;
+                        if (enc == 1 || enc == 2) {
+                            while (dsep + 1 < fsz && !(fp[dsep] == 0 && fp[dsep + 1] == 0)) dsep += 2;
+                            if (dsep + 2 < fsz) {
+                                uint8_t dblk[66], vblk[66];
+                                size_t dl = dsep - 1; if (dl > 64) dl = 64;
+                                dblk[0] = enc; memcpy(dblk + 1, fp + 1, dl);
+                                size_t vl = fsz - (dsep + 2); if (vl > 64) vl = 64;
+                                vblk[0] = enc; memcpy(vblk + 1, fp + dsep + 2, vl);
+                                char desc[64] = "", val[64] = "";
+                                decode_id3_text(dblk, dl + 1, desc, sizeof(desc));
+                                decode_id3_text(vblk, vl + 1, val, sizeof(val));
+                                if (strcasecmp(desc, "MOOD") == 0 || strcasecmp(desc, "STYLE") == 0)
+                                    append_tag_token(t->mood, sizeof(t->mood), val);
+                            }
+                        } else {
+                            while (dsep < fsz && fp[dsep] != 0) dsep++;
+                            if (dsep + 1 < fsz) {
+                                char desc[64] = "", val[64] = "";
+                                size_t dl = dsep - 1; if (dl >= sizeof(desc)) dl = sizeof(desc) - 1;
+                                memcpy(desc, fp + 1, dl); desc[dl] = '\0'; trim_inplace(desc);
+                                size_t vl = fsz - (dsep + 1);
+                                if (vl > 0) {
+                                    uint8_t vblk[66];
+                                    if (vl > 64) vl = 64;
+                                    vblk[0] = enc; memcpy(vblk + 1, fp + dsep + 1, vl);
+                                    decode_id3_text(vblk, vl + 1, val, sizeof(val));
+                                    if (strcasecmp(desc, "MOOD") == 0 || strcasecmp(desc, "STYLE") == 0)
+                                        append_tag_token(t->mood, sizeof(t->mood), val);
+                                }
+                            }
+                        }
                     } else if (want_cover && !t->cover_ext[0] && (strcmp(fid, "APIC") == 0 || strcmp(fid, "PIC") == 0) && fsz > 16) {
                         uint8_t enc = fp[0];
                         size_t k = 1;
@@ -551,8 +631,12 @@ static void apply_vorbis_kv(const char *k, const char *v, korra_track_t *t) {
     else if (strcasecmp(k, "ALBUMARTIST") == 0 || strcasecmp(k, "ALBUM_ARTIST") == 0 || strcasecmp(k, "ALBUM ARTIST") == 0)
                                             snprintf(t->album_artist, sizeof(t->album_artist), "%s", v);
     else if (strcasecmp(k, "ALBUM") == 0)   snprintf(t->album, sizeof(t->album), "%s", v);
-    else if (strcasecmp(k, "GENRE") == 0)   snprintf(t->genre, sizeof(t->genre), "%s", v);
-    else if (strcasecmp(k, "DATE") == 0 || strcasecmp(k, "YEAR") == 0) {
+    else if (strcasecmp(k, "GENRE") == 0)   append_tag_token(t->genre, sizeof(t->genre), v);
+    else if (strcasecmp(k, "MOOD") == 0 || strcasecmp(k, "STYLE") == 0 || strcasecmp(k, "GROUPING") == 0)
+                                            append_tag_token(t->mood, sizeof(t->mood), v);
+    else if (strcasecmp(k, "BPM") == 0 || strcasecmp(k, "TEMPO") == 0) {
+        int bp = atoi(v); if (bp >= 30 && bp <= 300) t->bpm = (uint16_t)bp;
+    } else if (strcasecmp(k, "DATE") == 0 || strcasecmp(k, "YEAR") == 0) {
         if (!t->year[0]) extract_year(v, t->year);
     } else if (strcasecmp(k, "TRACKNUMBER") == 0) {
         int tn = atoi(v); if (tn > 0 && tn < 65535) t->track_no = (uint16_t)tn;
@@ -675,8 +759,16 @@ static void parse_m4a_ilst(const uint8_t *buf, size_t len, korra_track_t *t, con
                 else if (memcmp(nm, "\xA9" "alb", 4) == 0) decode_8bit_smart(val, vlen, t->album, sizeof(t->album));
                 else if (memcmp(nm, "\xA9" "day", 4) == 0) {
                     char tmp[32]; decode_8bit_smart(val, vlen, tmp, sizeof(tmp)); extract_year(tmp, t->year);
-                } else if (memcmp(nm, "\xA9" "gen", 4) == 0) decode_8bit_smart(val, vlen, t->genre, sizeof(t->genre));
-                else if (memcmp(nm, "trkn", 4) == 0 && vlen >= 4) t->track_no = (uint16_t)((val[2] << 8) | val[3]);
+                } else if (memcmp(nm, "\xA9" "gen", 4) == 0) {
+                    char gtmp[64] = ""; decode_8bit_smart(val, vlen, gtmp, sizeof(gtmp));
+                    append_tag_token(t->genre, sizeof(t->genre), gtmp);
+                } else if (memcmp(nm, "\xA9" "grp", 4) == 0) {
+                    char mtmp[64] = ""; decode_8bit_smart(val, vlen, mtmp, sizeof(mtmp));
+                    append_tag_token(t->mood, sizeof(t->mood), mtmp);
+                } else if (memcmp(nm, "tmpo", 4) == 0 && vlen >= 2) {
+                    uint16_t bp = (uint16_t)((val[0] << 8) | val[1]);
+                    if (bp >= 30 && bp <= 300) t->bpm = bp;
+                } else if (memcmp(nm, "trkn", 4) == 0 && vlen >= 4) t->track_no = (uint16_t)((val[2] << 8) | val[3]);
                 else if (memcmp(nm, "disk", 4) == 0 && vlen >= 4) t->disc_no = (uint16_t)((val[2] << 8) | val[3]);
                 else if (want_cover && !t->cover_ext[0] && memcmp(nm, "covr", 4) == 0)
                     save_cover_file(cache_dir, t->folder_id, val, vlen, t->cover_id, t->cover_ext);
@@ -1202,6 +1294,14 @@ bool korra_music_get_stats(const char *cache_dir, korra_music_stats_t *st) {
     return true;
 }
 
+const korra_track_t *korra_music_mmap_tracks(const char *cache_dir, size_t *count_out) {
+    if (count_out) *count_out = 0;
+    const music_mmap_t *m = music_mmap_get(cache_dir);
+    if (!m || !m->tracks) return NULL;
+    if (count_out) *count_out = m->count;
+    return m->tracks;
+}
+
 bool korra_music_get_by_id(const char *cache_dir, const char *id, korra_track_t *out) {
     if (!id || strlen(id) != 16) return false;
     const music_mmap_t *m = music_mmap_get(cache_dir);
@@ -1575,6 +1675,8 @@ static bool write_mp3_tags(const char *full_path, const korra_track_t *t,
     id3_append_text_frame(&frames, &flen, &fcap, "TALB", t->album);
     id3_append_text_frame(&frames, &flen, &fcap, "TDRC", t->year);
     id3_append_text_frame(&frames, &flen, &fcap, "TCON", t->genre);
+    if (t->mood[0]) id3_append_text_frame(&frames, &flen, &fcap, "TMOO", t->mood);
+    if (t->bpm > 0) { char nb[16]; snprintf(nb, sizeof(nb), "%u", t->bpm); id3_append_text_frame(&frames, &flen, &fcap, "TBPM", nb); }
     if (t->track_no > 0) { char nb[16]; snprintf(nb, sizeof(nb), "%u", t->track_no); id3_append_text_frame(&frames, &flen, &fcap, "TRCK", nb); }
     if (t->disc_no > 0)  { char nb[16]; snprintf(nb, sizeof(nb), "%u", t->disc_no);  id3_append_text_frame(&frames, &flen, &fcap, "TPOS", nb); }
 
@@ -1685,6 +1787,8 @@ static bool write_flac_tags(const char *full_path, const korra_track_t *t,
     vc_add(&vc, &vclen, &vccap, &vcnt, "ALBUM", t->album);
     vc_add(&vc, &vclen, &vccap, &vcnt, "DATE", t->year);
     vc_add(&vc, &vclen, &vccap, &vcnt, "GENRE", t->genre);
+    if (t->mood[0]) vc_add(&vc, &vclen, &vccap, &vcnt, "MOOD", t->mood);
+    if (t->bpm > 0) { char nb[16]; snprintf(nb, sizeof(nb), "%u", t->bpm); vc_add(&vc, &vclen, &vccap, &vcnt, "BPM", nb); }
     if (t->track_no > 0) { char nb[16]; snprintf(nb, sizeof(nb), "%u", t->track_no); vc_add(&vc, &vclen, &vccap, &vcnt, "TRACKNUMBER", nb); }
     if (t->disc_no > 0)  { char nb[16]; snprintf(nb, sizeof(nb), "%u", t->disc_no);  vc_add(&vc, &vclen, &vccap, &vcnt, "DISCNUMBER", nb); }
     put_le32(vc + cnt_off, vcnt);

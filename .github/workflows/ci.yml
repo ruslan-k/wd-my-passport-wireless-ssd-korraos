@@ -43,6 +43,7 @@ jobs:
           python3 tests/test_korra_audiobooks.py
           python3 tests/test_korra_abs.py
           python3 tests/test_korra_music.py
+          python3 tests/test_korra_subsonic.py
           python3 tests/test_korra_debridd.py
           python3 tests/test_korra_search.py
           cc ${SAN_FLAGS:--O2} -D_FILE_OFFSET_BITS=64 tests/test_korra_jacred.c -larchive -lz -lsqlite3 -lcurl -lgnutls -o "$RUNNER_TEMP/check-jacred" && "$RUNNER_TEMP/check-jacred"
@@ -93,6 +94,7 @@ jobs:
           python3 tests/test_korra_audiobooks.py
           python3 tests/test_korra_abs.py
           python3 tests/test_korra_music.py
+          python3 tests/test_korra_subsonic.py
           python3 tests/test_korra_debridd.py
           python3 tests/test_korra_search.py
           cc ${SAN_FLAGS:--O2} -D_FILE_OFFSET_BITS=64 tests/test_korra_jacred.c -larchive -lz -lsqlite3 -lcurl -lgnutls -o "$RUNNER_TEMP/check-jacred" && "$RUNNER_TEMP/check-jacred"

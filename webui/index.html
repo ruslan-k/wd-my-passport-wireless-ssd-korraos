@@ -870,6 +870,7 @@
             <div class="music-now-tags">
               <span id="music-now-fmt" class="tag-pill hidden"></span>
               <span id="music-now-src" class="tag-pill hidden"></span>
+              <button id="btn-music-now-radio" type="button" class="btn ghost sm hidden" data-i18n="btn_music_artist_radio">Artist Radio</button>
               <button id="btn-music-now-tag" type="button" class="btn ghost sm hidden" data-i18n="btn_music_edit_tags">Edit Tags</button>
             </div>
           </div>
@@ -897,6 +898,7 @@
       <div id="music-subtabs" class="subtabs">
         <button type="button" class="subtab active" data-music-tab="folders"><span data-i18n="music_tab_folders">Albums &amp; Folders</span></button>
         <button type="button" class="subtab" data-music-tab="tracks"><span data-i18n="music_tab_tracks">All Tracks</span></button>
+        <button type="button" class="subtab" data-music-tab="radio"><span data-i18n="music_tab_radio">Radio</span></button>
         <button type="button" class="subtab" data-music-tab="tags"><span data-i18n="music_tab_tags">Tag Editor &amp; Rename</span></button>
         <button type="button" class="subtab" data-music-tab="settings"><span data-i18n="slsk_tab_cfg">Settings</span></button>
       </div>
@@ -911,6 +913,7 @@
               <div class="actions" style="margin-top:8px">
                 <button id="btn-music-fld-back" type="button" class="btn sm ghost" data-i18n="btn_back">← Back</button>
                 <button id="btn-music-fld-play" type="button" class="btn primary sm" data-i18n="btn_play_folder">▶ Play Folder</button>
+                <button id="btn-music-fld-radio" type="button" class="btn sm ghost hidden" data-i18n="btn_music_artist_radio">Artist Radio</button>
                 <button id="btn-music-fld-tag" type="button" class="btn sm" data-i18n="btn_tag_album">✎ Tag / Rename Album</button>
               </div>
             </div>
@@ -968,6 +971,60 @@
             </table>
           </div>
           <div id="music-trk-pager" class="pager-bar" style="margin-top:12px"></div>
+        </div>
+      </div>
+
+      <div id="music-pane-radio" class="subpanel">
+        <div class="card" style="margin-bottom:12px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+            <div class="card-h" style="margin:0" data-i18n="music_radio_mood_hdr">Mood Radio</div>
+            <div class="actions" style="margin:0;gap:6px">
+              <button id="btn-radio-mix" type="button" class="btn sm primary" data-i18n="music_radio_mix">Library Mix</button>
+              <button id="btn-radio-refresh" type="button" class="btn sm ghost" data-i18n="btn_refresh">Refresh</button>
+            </div>
+          </div>
+          <p class="muted" style="margin-top:0" data-i18n="music_radio_hint">Offline Plex-style stations built from Genre/Style, Mood tags (TMOO/MOOD), Era, BPM &amp; artist diversity.</p>
+          <div id="music-radio-moods" class="radio-chips"></div>
+        </div>
+
+        <div class="grid" style="margin-bottom:12px">
+          <div class="card">
+            <div class="card-h" data-i18n="music_radio_artist_hdr">Artist Radio</div>
+            <div class="actions" style="gap:8px;flex-wrap:wrap">
+              <select id="music-radio-artist" style="flex:1;min-width:180px;background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px"></select>
+              <button id="btn-radio-artist" type="button" class="btn primary sm" data-i18n="btn_radio_start">▶ Start Radio</button>
+            </div>
+            <div id="music-radio-similar-wrap" class="hidden" style="margin-top:10px">
+              <div class="muted" style="font-size:12px;margin-bottom:6px" data-i18n="music_radio_similar">Similar Artists</div>
+              <div id="music-radio-similar" class="radio-chips"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-h" data-i18n="music_radio_style_hdr">Style / Genre &amp; Era Radio</div>
+            <div class="actions" style="gap:8px;flex-wrap:wrap">
+              <select id="music-radio-genre" style="flex:1;min-width:150px;background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px"></select>
+              <input id="music-radio-from" type="number" min="1900" max="2099" placeholder="From" style="width:78px">
+              <input id="music-radio-to" type="number" min="1900" max="2099" placeholder="To" style="width:78px">
+              <button id="btn-radio-style" type="button" class="btn primary sm" data-i18n="btn_radio_start">▶ Start Radio</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="music-radio-queue-card" class="card hidden">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+            <div>
+              <div id="music-radio-title" class="card-h" style="margin:0">Radio</div>
+              <div id="music-radio-sub" class="muted" style="font-size:12px"></div>
+            </div>
+            <button id="btn-radio-reroll" type="button" class="btn sm ghost" data-i18n="btn_radio_reroll">↻ New Mix</button>
+          </div>
+          <div class="table-wrap">
+            <table class="tbl">
+              <thead><tr><th>#</th><th data-i18n="col_name">Track</th><th data-i18n="music_col_album">Album / Folder</th><th data-i18n="music_f_genre">Genre</th><th data-i18n="music_col_dur">Time</th><th style="width:1%;white-space:nowrap" data-i18n="col_actions">Actions</th></tr></thead>
+              <tbody id="music-radio-tracks"></tbody>
+            </table>
+          </div>
         </div>
       </div>
 
@@ -1056,6 +1113,11 @@
             <span id="music-cfg-msg" class="muted"></span>
           </div>
         </form>
+        <div class="card" style="margin-top:12px">
+          <div class="card-h" data-i18n="music_sub_title">OpenSubsonic API (DAPs, GabagoolOS, Symfonium, Feishin)</div>
+          <p class="muted" data-i18n="music_sub_hint">Stream and pin your music library offline via OpenSubsonic 1.16.1 (/rest/*) with scoped App Passwords (System → Security → App Passwords → OpenSubsonic).</p>
+          <div id="music-sub-url" class="mono muted" style="background:var(--panel-2);padding:8px 10px;border-radius:8px"></div>
+        </div>
       </div>
     </section>
 
@@ -2062,6 +2124,7 @@
                   <option value="webdav">WebDAV (/dav/)</option>
                   <option value="all">WebDAV + OPDS</option>
                   <option value="abs">Audiobookshelf</option>
+                  <option value="subsonic">OpenSubsonic (Music / GabagoolOS)</option>
                 </select>
                 <button type="submit" class="btn primary sm" data-i18n="apw_create">Create</button>
               </div>

@@ -22,9 +22,11 @@ typedef struct {
     char     album_artist[128];
     char     album[160];
     char     genre[64];
+    char     mood[64];        /* ID3 TMOO/TIT1/TXXX:MOOD, Vorbis MOOD/STYLE, MP4 ©grp */
     char     year[8];
     uint16_t track_no;
     uint16_t disc_no;
+    uint16_t bpm;             /* ID3 TBPM, Vorbis BPM/TEMPO, MP4 tmpo */
     uint32_t duration_s;
     uint16_t bitrate_kbps;
     uint32_t sample_rate;
@@ -108,6 +110,12 @@ size_t korra_music_list_folders(const char *cache_dir, int root_filter, const ch
 
 /* Lookup single track by 16-hex id */
 bool korra_music_get_by_id(const char *cache_dir, const char *id, korra_track_t *out);
+
+/* Zero-copy read-only view of all indexed tracks (backed by cached mmap of music.idx). */
+const korra_track_t *korra_music_mmap_tracks(const char *cache_dir, size_t *count_out);
+
+/* FNV-1a 64-bit helper for deterministic artist/album/playlist IDs */
+uint64_t korra_music_fnv1a(const void *data, size_t len);
 
 /* Build Fisher-Yates shuffled playlist (mode_folders=false -> shuffle tracks;
    mode_folders=true -> shuffle folders keeping each folder's tracks in track order). */

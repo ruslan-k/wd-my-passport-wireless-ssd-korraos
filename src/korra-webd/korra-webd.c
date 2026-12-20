@@ -5397,7 +5397,7 @@ static void handle_app_passwords_create(int fd, const char *body) {
     char label[64] = "", scope[16] = "opds";
     (void)json_get_str(body, "label", label, sizeof(label));
     (void)json_get_str(body, "scope", scope, sizeof(scope));
-    if (strcmp(scope, "opds") != 0 && strcmp(scope, "webdav") != 0 && strcmp(scope, "abs") != 0 && strcmp(scope, "komga") != 0 && strcmp(scope, "all") != 0) {
+    if (strcmp(scope, "opds") != 0 && strcmp(scope, "webdav") != 0 && strcmp(scope, "abs") != 0 && strcmp(scope, "komga") != 0 && strcmp(scope, "subsonic") != 0 && strcmp(scope, "all") != 0) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_scope\"}");
         return;
     }
@@ -7415,23 +7415,24 @@ static void music_trigger_scan(void) {
 }
 
 static void append_track_json(char **buf, size_t *len, size_t *cap, const korra_track_t *t, bool first) {
-    char et[400], ea[270], eaa[270], eal[340], eg[140], ef[800], er[1060];
+    char et[400], ea[270], eaa[270], eal[340], eg[140], emo[140], ef[800], er[1060];
     json_escape(t->title, et, sizeof(et));
     json_escape(t->artist, ea, sizeof(ea));
     json_escape(t->album_artist, eaa, sizeof(eaa));
     json_escape(t->album, eal, sizeof(eal));
     json_escape(t->genre, eg, sizeof(eg));
+    json_escape(t->mood, emo, sizeof(emo));
     json_escape(t->folder, ef, sizeof(ef));
     json_escape(t->rel_path, er, sizeof(er));
     char row[4096];
     int n = snprintf(row, sizeof(row),
         "%s{\"id\":\"%s\",\"root\":%u,\"root_name\":\"%s\",\"folder_id\":\"%s\","
         "\"folder\":\"%s\",\"rel_path\":\"%s\",\"title\":\"%s\",\"artist\":\"%s\","
-        "\"album_artist\":\"%s\",\"album\":\"%s\",\"genre\":\"%s\",\"year\":\"%s\","
+        "\"album_artist\":\"%s\",\"album\":\"%s\",\"genre\":\"%s\",\"mood\":\"%s\",\"bpm\":%u,\"year\":\"%s\","
         "\"track_no\":%u,\"disc_no\":%u,\"duration\":%u,\"bitrate\":%u,\"sample_rate\":%u,"
         "\"fmt\":\"%s\",\"cover_id\":\"%s\",\"has_cover\":%s,\"size\":%llu}",
         first ? "" : ",", t->id, (unsigned)t->root_idx, t->root_idx == 1 ? "Soulseek" : "Music",
-        t->folder_id, ef, er, et, ea, eaa, eal, eg, t->year,
+        t->folder_id, ef, er, et, ea, eaa, eal, eg, emo, (unsigned)t->bpm, t->year,
         (unsigned)t->track_no, (unsigned)t->disc_no, (unsigned)t->duration_s,
         (unsigned)t->bitrate_kbps, (unsigned)t->sample_rate, t->fmt,
         t->cover_ext[0] ? t->cover_id : "", t->cover_ext[0] ? "true" : "false",
@@ -7458,7 +7459,15 @@ static void handle_music_status(int fd) {
     char cache_dir[540];
     web_music_cache_dir(cache_dir, sizeof(cache_dir));
     korra_music_stats_t st;
-    (void)korra_music_get_stats(cache_dir, &st);
+    if (!korra_music_get_stats(cache_dir, &st) && !music_is_scanning()) {
+        /* If an older music.idx version exists on disk, rebuild in background automatically. */
+        char idx_path[600];
+        struct stat ixst;
+        snprintf(idx_path, sizeof(idx_path), "%s/music.idx", cache_dir);
+        if (stat(idx_path, &ixst) == 0 && time(NULL) - g_music_last_auto_scan >= 60) {
+            music_trigger_scan();
+        }
+    }
     char em[540], es[540], edf[400], eff[280], out[2400];
     json_escape(c.music_dir, em, sizeof(em));
     json_escape(c.slsk_dir, es, sizeof(es));
@@ -13220,6 +13229,10 @@ static void handle_knowledge_delete(int fd, const char *body) {
 /* ---- Smart Disk Usage Analyzer API ---- */
 #include "korra_diskusage.inc"
 
+/* ---- Plex-style Offline Radio Engine & OpenSubsonic 1.16.1 REST API ---- */
+#include "korra_radio.inc"
+#include "korra_subsonic.inc"
+
 /* ---- HTTP Connection Handler ---- */
 
 static void handle_client(int cfd, uint32_t peer_ip) {
@@ -13410,6 +13423,13 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     /* Audiobookshelf-compatible API (own token auth; public discovery routes) */
     if (!body_ok && abs_is_route(target)) { abs_send_text(cfd, 400, "Bad Request", "Incomplete request"); return; }
     if (abs_dispatch(cfd, method, target, qs, hdrs, body, peer_ip)) return;
+
+    /* OpenSubsonic 1.16.1 REST API (/rest/<method>[.view]; own scoped App Password auth) */
+    if (sub_is_route(target)) {
+        if (!body_ok) { sub_send_err(cfd, 0, "Incomplete request"); return; }
+        handle_subsonic(cfd, method, target, qs, hdrs, body, peer_ip);
+        return;
+    }
 
     /* Public endpoints */
     if (strcmp(method, "POST") == 0 && strcmp(target, "/api/auth/login") == 0) {
@@ -13653,6 +13673,12 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_music_tracks(cfd, qs);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/shuffle") == 0) {
         handle_music_shuffle(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/radio/options") == 0) {
+        handle_music_radio_options(cfd);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/radio") == 0) {
+        handle_music_radio(cfd, qs);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/star") == 0) {
+        handle_music_star(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/cover") == 0) {
         handle_music_cover(cfd, qs);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/cover-proxy") == 0) {

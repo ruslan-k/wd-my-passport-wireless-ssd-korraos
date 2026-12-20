@@ -321,6 +321,11 @@ form.grid > .field { min-width: 0; }
 .music-fld-cov { width: 88px; height: 88px; border-radius: 12px; overflow: hidden; background: var(--panel-2); border: 1px solid var(--border); display: flex; align-items: center; justify-content: center; flex-shrink: 0; }
 .music-fld-cov img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .music-row-active { background: rgba(59,130,246,0.12); }
+.radio-chips { display: flex; flex-wrap: wrap; gap: 7px; }
+.radio-chip { display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); font: inherit; font-size: 12.5px; cursor: pointer; transition: border-color .15s, background .15s; }
+.radio-chip:hover { border-color: var(--accent); background: rgba(59,130,246,0.12); }
+.radio-chip.active { border-color: var(--accent); background: rgba(59,130,246,0.2); color: var(--text); font-weight: 600; }
+.radio-chip-cnt { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .music-lookup-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
 .music-lookup-item { display: flex; gap: 10px; align-items: center; padding: 8px 10px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; flex-wrap: wrap; }
 .music-lookup-cov { width: 56px; height: 56px; border-radius: 8px; overflow: hidden; background: var(--panel); border: 1px solid var(--border); display: flex; align-items: center; justify-content: center; flex-shrink: 0; font-size: 24px; }
