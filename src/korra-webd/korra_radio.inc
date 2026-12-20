@@ -264,8 +264,8 @@ static bool korra_radio_str_icontains(const char *hay, const char *needle) {
     return false;
 }
 
-static bool korra_radio_matches_pipe_keywords(const char *text, const char *pipe_kw) {
-    if (!text || !text[0] || !pipe_kw || !pipe_kw[0]) return false;
+static bool korra_radio_matches_pipe_lower(const char *low_text, const char *pipe_kw) {
+    if (!low_text || !low_text[0] || !pipe_kw || !pipe_kw[0]) return false;
     const char *p = pipe_kw;
     while (*p) {
         const char *bar = strchr(p, '|');
@@ -274,12 +274,19 @@ static bool korra_radio_matches_pipe_keywords(const char *text, const char *pipe
             char kw[48];
             memcpy(kw, p, kl);
             kw[kl] = '\0';
-            if (korra_radio_str_icontains(text, kw)) return true;
+            if (strstr(low_text, kw) != NULL) return true;
         }
         if (!bar) break;
         p = bar + 1;
     }
     return false;
+}
+
+static bool korra_radio_matches_pipe_keywords(const char *text, const char *pipe_kw) {
+    if (!text || !text[0] || !pipe_kw || !pipe_kw[0]) return false;
+    char low[512];
+    korra_radio_norm_lower(text, low, sizeof(low));
+    return korra_radio_matches_pipe_lower(low, pipe_kw);
 }
 
 static uint16_t korra_radio_macro_mask_str(const char *text) {
@@ -472,25 +479,19 @@ static uint16_t korra_radio_eff_bpm(const korra_track_t *t, const radio_meta_rec
     return rm ? rm->bpm_avg : 0;
 }
 
-static double korra_radio_mood_score_def(const korra_track_t *t, const radio_meta_rec_t *rm, const korra_mood_def_t *md) {
-    char eff_s[340], eff_m[240];
-    korra_radio_eff_styles(t, rm, eff_s, sizeof(eff_s));
-    korra_radio_eff_moods(t, rm, eff_m, sizeof(eff_m));
-    uint16_t bpm = korra_radio_eff_bpm(t, rm);
-
+static double korra_radio_mood_score_pre(const char *eff_s_low, const char *eff_m_low,
+                                         int year, uint16_t bpm, const korra_mood_def_t *md) {
     double sc = 0.0;
-    if (eff_m[0] && (korra_radio_str_icontains(eff_m, md->label) ||
-                     korra_radio_str_icontains(eff_m, md->slug) ||
-                     korra_radio_matches_pipe_keywords(eff_m, md->keywords))) {
+    if (eff_m_low[0] && (strstr(eff_m_low, md->slug) != NULL ||
+                         korra_radio_matches_pipe_lower(eff_m_low, md->keywords))) {
         sc = 1.0;
     }
-    if (eff_s[0] && korra_radio_matches_pipe_keywords(eff_s, md->keywords)) {
+    if (eff_s_low[0] && korra_radio_matches_pipe_lower(eff_s_low, md->keywords)) {
         if (sc < 0.78) sc = 0.78;
         else sc += 0.15;
     }
-    if (md->year_min > 0 && t->year[0]) {
-        int yr = atoi(t->year);
-        if (yr >= (int)md->year_min && yr <= (int)md->year_max) {
+    if (md->year_min > 0 && year > 0) {
+        if (year >= (int)md->year_min && year <= (int)md->year_max) {
             if (sc < 0.65) sc = 0.65;
             else sc += 0.15;
         }
@@ -506,10 +507,28 @@ static double korra_radio_mood_score_def(const korra_track_t *t, const radio_met
     return sc > 1.25 ? 1.25 : sc;
 }
 
+static double korra_radio_mood_score_def(const korra_track_t *t, const radio_meta_rec_t *rm, const korra_mood_def_t *md) {
+    char eff_s[340], eff_m[240], eff_s_low[340], eff_m_low[240];
+    korra_radio_eff_styles(t, rm, eff_s, sizeof(eff_s));
+    korra_radio_eff_moods(t, rm, eff_m, sizeof(eff_m));
+    korra_radio_norm_lower(eff_s, eff_s_low, sizeof(eff_s_low));
+    korra_radio_norm_lower(eff_m, eff_m_low, sizeof(eff_m_low));
+    int yr = t->year[0] ? atoi(t->year) : 0;
+    uint16_t bpm = korra_radio_eff_bpm(t, rm);
+    return korra_radio_mood_score_pre(eff_s_low, eff_m_low, yr, bpm, md);
+}
+
 static uint16_t korra_radio_mood_mask(const korra_track_t *t, const radio_meta_rec_t *rm) {
+    char eff_s[340], eff_m[240], eff_s_low[340], eff_m_low[240];
+    korra_radio_eff_styles(t, rm, eff_s, sizeof(eff_s));
+    korra_radio_eff_moods(t, rm, eff_m, sizeof(eff_m));
+    korra_radio_norm_lower(eff_s, eff_s_low, sizeof(eff_s_low));
+    korra_radio_norm_lower(eff_m, eff_m_low, sizeof(eff_m_low));
+    int yr = t->year[0] ? atoi(t->year) : 0;
+    uint16_t bpm = korra_radio_eff_bpm(t, rm);
     uint16_t mask = 0;
     for (size_t m = 0; m < KORRA_BUILTIN_MOODS; m++) {
-        if (korra_radio_mood_score_def(t, rm, &k_korra_moods[m]) >= 0.45)
+        if (korra_radio_mood_score_pre(eff_s_low, eff_m_low, yr, bpm, &k_korra_moods[m]) >= 0.45)
             mask |= (uint16_t)(1U << m);
     }
     return mask;
@@ -572,57 +591,98 @@ static size_t korra_radio_list_genres(const korra_track_t *tracks, size_t n,
                                       korra_radio_genre_info_t *out, size_t max_out) {
     if (!tracks || !n || !out || !max_out) return 0;
     korra_radio_meta_load();
-    size_t cap = 128, cnt = 0, total_albums = 0;
+    size_t cap = 256, cnt = 0, total_albums = 0;
     uint64_t last_global_fh = 0;
     typedef struct {
         korra_radio_genre_info_t info;
+        uint64_t                 name_h;
         uint64_t                 last_folder_h;
         uint64_t                 last_artist_h;
         uint32_t                 artist_count;
     } gslot_t;
     gslot_t *slots = calloc(cap, sizeof(gslot_t));
-    if (!slots) return 0;
+    /* Open-addressing hash table (8192 slots for <=4096 unique genres) -> O(1) lookup */
+    const size_t hcap = 8192, hmask = 8191;
+    int32_t *htab = malloc(hcap * sizeof(int32_t));
+    if (!slots || !htab) { free(slots); free(htab); return 0; }
+    memset(htab, 0xFF, hcap * sizeof(int32_t));
+
+    /* Per-album style cache: contiguous tracks in same folder+genre skip re-tokenization */
+    char prev_fid[17] = "", prev_genre[64] = "";
+    char prev_toks[12][48];
+    uint64_t prev_th[12];
+    size_t prev_nt = 0;
+    uint64_t prev_fh = 0;
+    const radio_meta_rec_t *prev_rm = NULL;
 
     for (size_t i = 0; i < n; i++) {
         if (tracks[i].root_idx != 0) continue;
-        uint64_t fh = korra_music_fnv1a(tracks[i].folder_id, strlen(tracks[i].folder_id));
+        bool same_fld = (prev_fid[0] && strcmp(tracks[i].folder_id, prev_fid) == 0);
+        uint64_t fh = same_fld ? prev_fh : korra_music_fnv1a(tracks[i].folder_id, strlen(tracks[i].folder_id));
         if (fh != last_global_fh) { last_global_fh = fh; total_albums++; }
-        const radio_meta_rec_t *rm = korra_radio_meta_get(tracks[i].folder_id);
-        char eff_s[340];
-        korra_radio_eff_styles(&tracks[i], rm, eff_s, sizeof(eff_s));
-        if (!eff_s[0]) continue;
+        const radio_meta_rec_t *rm = same_fld ? prev_rm : korra_radio_meta_get(tracks[i].folder_id);
+
+        if (!same_fld || strcmp(tracks[i].genre, prev_genre) != 0) {
+            snprintf(prev_fid, sizeof(prev_fid), "%.16s", tracks[i].folder_id);
+            snprintf(prev_genre, sizeof(prev_genre), "%.63s", tracks[i].genre);
+            prev_fh = fh;
+            prev_rm = rm;
+            prev_nt = 0;
+            char eff_s[340];
+            korra_radio_eff_styles(&tracks[i], rm, eff_s, sizeof(eff_s));
+            if (eff_s[0]) {
+                char toks[12][48];
+                size_t nt = korra_radio_split_tokens(eff_s, toks, 12);
+                for (size_t k = 0; k < nt; k++) {
+                    if (korra_radio_is_label_noise_genre(toks[k])) continue;
+                    bool dup_self = false;
+                    for (size_t prev = 0; prev < prev_nt; prev++) {
+                        if (strcasecmp(prev_toks[prev], toks[k]) == 0) { dup_self = true; break; }
+                    }
+                    if (dup_self) continue;
+                    char low[48];
+                    korra_radio_norm_lower(toks[k], low, sizeof(low));
+                    snprintf(prev_toks[prev_nt], sizeof(prev_toks[prev_nt]), "%.47s", toks[k]);
+                    prev_th[prev_nt] = korra_music_fnv1a(low, strlen(low));
+                    prev_nt++;
+                }
+            }
+        }
+        if (prev_nt == 0) continue;
+
         char anorm[140];
         korra_radio_norm_lower(korra_radio_track_artist(&tracks[i]), anorm, sizeof(anorm));
         uint64_t ah = korra_music_fnv1a(anorm, strlen(anorm));
-        char toks[12][48];
-        size_t nt = korra_radio_split_tokens(eff_s, toks, 12);
-        for (size_t k = 0; k < nt; k++) {
-            if (korra_radio_is_label_noise_genre(toks[k])) continue;
-            /* Deduplicate within same track (if local genre & enriched style repeat a token) */
-            bool dup_self = false;
-            for (size_t prev = 0; prev < k; prev++) {
-                if (strcasecmp(toks[prev], toks[k]) == 0) { dup_self = true; break; }
+        for (size_t k = 0; k < prev_nt; k++) {
+            uint64_t th = prev_th[k];
+            size_t slot = (size_t)(th & hmask);
+            int32_t found = -1;
+            while (htab[slot] >= 0) {
+                int32_t idx = htab[slot];
+                if (slots[idx].name_h == th && strcasecmp(slots[idx].info.name, prev_toks[k]) == 0) {
+                    found = idx;
+                    break;
+                }
+                slot = (slot + 1) & hmask;
             }
-            if (dup_self) continue;
-            size_t found = cnt;
-            for (size_t j = 0; j < cnt; j++) {
-                if (strcasecmp(slots[j].info.name, toks[k]) == 0) { found = j; break; }
-            }
-            if (found == cnt) {
+            if (found < 0) {
+                if (cnt >= 4096) continue;
                 if (cnt >= cap) {
-                    if (cap >= 4096) continue;
                     size_t ncap = cap * 2;
+                    if (ncap > 4096) ncap = 4096;
                     gslot_t *ns = realloc(slots, ncap * sizeof(gslot_t));
                     if (!ns) break;
                     slots = ns; cap = ncap;
                 }
                 memset(&slots[cnt], 0, sizeof(gslot_t));
-                snprintf(slots[cnt].info.name, sizeof(slots[cnt].info.name), "%.63s", toks[k]);
+                snprintf(slots[cnt].info.name, sizeof(slots[cnt].info.name), "%.63s", prev_toks[k]);
+                slots[cnt].name_h = th;
                 slots[cnt].info.song_count = 1;
                 slots[cnt].info.album_count = 1;
                 slots[cnt].artist_count = 1;
                 slots[cnt].last_folder_h = fh;
                 slots[cnt].last_artist_h = ah;
+                htab[slot] = (int32_t)cnt;
                 cnt++;
             } else {
                 slots[found].info.song_count++;
@@ -637,6 +697,7 @@ static size_t korra_radio_list_genres(const korra_track_t *tracks, size_t n,
             }
         }
     }
+    free(htab);
 
     /* Filter out rare single-artist / single-album noise on real libraries (>=30 albums),
      * keep the top `max_out` genres by popularity (album_count, song_count),
@@ -673,33 +734,56 @@ static size_t korra_radio_list_moods(const korra_track_t *tracks, size_t n,
     custom_mood_t custom[64];
     size_t ncustom = 0;
 
+    char prev_fid[17] = "", prev_genre[64] = "", prev_mood[64] = "";
+    char eff_s_low[340] = "", eff_m[240] = "", eff_m_low[240] = "";
+    char custom_toks[8][48];
+    size_t n_ctoks = 0;
+    const radio_meta_rec_t *prev_rm = NULL;
+
     for (size_t i = 0; i < n; i++) {
         if (tracks[i].root_idx != 0) continue;
-        const radio_meta_rec_t *rm = korra_radio_meta_get(tracks[i].folder_id);
+        bool same_fld = (prev_fid[0] && strcmp(tracks[i].folder_id, prev_fid) == 0);
+        const radio_meta_rec_t *rm = same_fld ? prev_rm : korra_radio_meta_get(tracks[i].folder_id);
+        if (!same_fld || strcmp(tracks[i].genre, prev_genre) != 0 || strcmp(tracks[i].mood, prev_mood) != 0) {
+            snprintf(prev_fid, sizeof(prev_fid), "%.16s", tracks[i].folder_id);
+            snprintf(prev_genre, sizeof(prev_genre), "%.63s", tracks[i].genre);
+            snprintf(prev_mood, sizeof(prev_mood), "%.63s", tracks[i].mood);
+            prev_rm = rm;
+            char eff_s[340];
+            korra_radio_eff_styles(&tracks[i], rm, eff_s, sizeof(eff_s));
+            korra_radio_eff_moods(&tracks[i], rm, eff_m, sizeof(eff_m));
+            korra_radio_norm_lower(eff_s, eff_s_low, sizeof(eff_s_low));
+            korra_radio_norm_lower(eff_m, eff_m_low, sizeof(eff_m_low));
+            n_ctoks = 0;
+            if (eff_m[0]) {
+                char toks[8][48];
+                size_t nt = korra_radio_split_tokens(eff_m, toks, 8);
+                for (size_t k = 0; k < nt; k++) {
+                    bool dup_self = false;
+                    for (size_t prev = 0; prev < n_ctoks; prev++)
+                        if (strcasecmp(custom_toks[prev], toks[k]) == 0) { dup_self = true; break; }
+                    if (dup_self || korra_radio_find_mood(toks[k]) || !korra_radio_is_valid_mood_tag(toks[k])) continue;
+                    snprintf(custom_toks[n_ctoks++], 48, "%.47s", toks[k]);
+                }
+            }
+        }
+        int yr = tracks[i].year[0] ? atoi(tracks[i].year) : 0;
+        uint16_t bpm = korra_radio_eff_bpm(&tracks[i], rm);
         for (size_t m = 0; m < KORRA_BUILTIN_MOODS; m++) {
-            if (korra_radio_mood_score_def(&tracks[i], rm, &k_korra_moods[m]) >= 0.45)
+            if (!k_korra_moods[m].in_mood_list) continue;
+            if (korra_radio_mood_score_pre(eff_s_low, eff_m_low, yr, bpm, &k_korra_moods[m]) >= 0.45)
                 counts[m]++;
         }
-        char eff_m[240];
-        korra_radio_eff_moods(&tracks[i], rm, eff_m, sizeof(eff_m));
-        if (eff_m[0]) {
-            char toks[8][48];
-            size_t nt = korra_radio_split_tokens(eff_m, toks, 8);
-            for (size_t k = 0; k < nt; k++) {
-                bool dup_self = false;
-                for (size_t prev = 0; prev < k; prev++)
-                    if (strcasecmp(toks[prev], toks[k]) == 0) { dup_self = true; break; }
-                if (dup_self || korra_radio_find_mood(toks[k]) || !korra_radio_is_valid_mood_tag(toks[k])) continue;
-                size_t hit = ncustom;
-                for (size_t j = 0; j < ncustom; j++) {
-                    if (strcasecmp(custom[j].name, toks[k]) == 0) { hit = j; break; }
-                }
-                if (hit < ncustom) custom[hit].cnt++;
-                else if (ncustom < 64) {
-                    snprintf(custom[ncustom].name, sizeof(custom[ncustom].name), "%.47s", toks[k]);
-                    custom[ncustom].cnt = 1;
-                    ncustom++;
-                }
+        for (size_t k = 0; k < n_ctoks; k++) {
+            size_t hit = ncustom;
+            for (size_t j = 0; j < ncustom; j++) {
+                if (strcasecmp(custom[j].name, custom_toks[k]) == 0) { hit = j; break; }
+            }
+            if (hit < ncustom) custom[hit].cnt++;
+            else if (ncustom < 64) {
+                snprintf(custom[ncustom].name, sizeof(custom[ncustom].name), "%.47s", custom_toks[k]);
+                custom[ncustom].cnt = 1;
+                ncustom++;
             }
         }
     }

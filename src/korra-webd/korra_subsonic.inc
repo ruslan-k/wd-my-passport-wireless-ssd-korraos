@@ -2044,116 +2044,201 @@ static int cmp_radio_opt_artist(const void *a, const void *b) {
     return strcasecmp(xa->label, xb->label);
 }
 
+typedef struct {
+    char   *suffix;
+    size_t  len;
+    ino_t   idx_ino;
+    time_t  idx_mtime;
+    off_t   idx_sz;
+    ino_t   meta_ino;
+    time_t  meta_mtime;
+    off_t   meta_sz;
+    bool    valid;
+} radio_opts_cache_t;
+
+static radio_opts_cache_t g_radio_opts_cache = {0};
+
 static void handle_music_radio_options(int fd) {
-    char cache_dir[540];
+    char cache_dir[540], idx_path[600], meta_path[600];
     web_music_cache_dir(cache_dir, sizeof(cache_dir));
-    size_t ntracks = 0;
-    const korra_track_t *tracks = korra_music_mmap_tracks(cache_dir, &ntracks);
-    korra_radio_meta_load();
-    radio_homonym_set_t hset;
-    korra_radio_homonyms_build(tracks, ntracks, &hset);
+    snprintf(idx_path, sizeof(idx_path), "%.540s/music.idx", cache_dir);
+    snprintf(meta_path, sizeof(meta_path), "%.540s/radio-meta.tsv", cache_dir);
 
-    korra_radio_mood_info_t moods[32];
-    size_t nm = korra_radio_list_moods(tracks, ntracks, moods, 32);
-    korra_radio_genre_info_t *genres = calloc(100, sizeof(*genres));
-    size_t ng = genres ? korra_radio_list_genres(tracks, ntracks, genres, 100) : 0;
+    struct stat ist, mst;
+    memset(&ist, 0, sizeof(ist));
+    memset(&mst, 0, sizeof(mst));
+    (void)stat(idx_path, &ist);
+    (void)stat(meta_path, &mst);
 
-    size_t acap = 128, na = 0, total_albums = 0, enriched_albums = 0;
-    radio_opt_artist_t *arts = calloc(acap, sizeof(*arts));
-    uint64_t last_global_fh = 0;
-    for (size_t i = 0; i < ntracks && arts; i++) {
-        if (tracks[i].root_idx != 0) continue;
-        const radio_meta_rec_t *rm = korra_radio_meta_get(tracks[i].folder_id);
-        uint64_t fh = korra_music_fnv1a(tracks[i].folder_id, strlen(tracks[i].folder_id));
-        if (fh != last_global_fh) {
-            last_global_fh = fh;
-            total_albums++;
-            if (rm && rm->sources[0]) enriched_albums++;
-        }
-        const char *aname = korra_radio_track_artist(&tracks[i]);
-        char anorm[140], rid[20];
-        korra_radio_norm_lower(aname, anorm, sizeof(anorm));
-        uint64_t nh = korra_music_fnv1a(anorm, strlen(anorm));
-        if (!nh) nh = 1;
-        uint64_t ph = korra_radio_track_prof_key_h(&tracks[i], rm, &hset, NULL, rid);
+    bool cache_hit = (g_radio_opts_cache.valid && g_radio_opts_cache.suffix &&
+                      g_radio_opts_cache.idx_ino == ist.st_ino &&
+                      g_radio_opts_cache.idx_mtime == ist.st_mtime &&
+                      g_radio_opts_cache.idx_sz == ist.st_size &&
+                      g_radio_opts_cache.meta_ino == mst.st_ino &&
+                      g_radio_opts_cache.meta_mtime == mst.st_mtime &&
+                      g_radio_opts_cache.meta_sz == mst.st_size);
 
-        size_t hit = na;
-        for (size_t j = 0; j < na; j++) {
-            if (arts[j].prof_h == ph) { hit = j; break; }
-        }
-        if (hit == na) {
-            if (na >= acap) {
-                size_t nc = acap * 2;
-                radio_opt_artist_t *nr = realloc(arts, nc * sizeof(*arts));
-                if (!nr) continue;
-                arts = nr; acap = nc;
+    if (!cache_hit) {
+        size_t ntracks = 0;
+        const korra_track_t *tracks = korra_music_mmap_tracks(cache_dir, &ntracks);
+        korra_radio_meta_load();
+        radio_homonym_set_t hset;
+        korra_radio_homonyms_build(tracks, ntracks, &hset);
+
+        korra_radio_mood_info_t moods[32];
+        size_t nm = korra_radio_list_moods(tracks, ntracks, moods, 32);
+        korra_radio_genre_info_t *genres = calloc(100, sizeof(*genres));
+        size_t ng = genres ? korra_radio_list_genres(tracks, ntracks, genres, 100) : 0;
+
+        size_t acap = 256, na = 0, ahcap = 512, total_albums = 0, enriched_albums = 0;
+        radio_opt_artist_t *arts = calloc(acap, sizeof(*arts));
+        int32_t *ahtab = malloc(ahcap * sizeof(int32_t));
+        if (ahtab) memset(ahtab, 0xFF, ahcap * sizeof(int32_t));
+        uint64_t last_global_fh = 0;
+        for (size_t i = 0; i < ntracks && arts && ahtab; i++) {
+            if (tracks[i].root_idx != 0) continue;
+            const radio_meta_rec_t *rm = korra_radio_meta_get(tracks[i].folder_id);
+            uint64_t fh = korra_music_fnv1a(tracks[i].folder_id, strlen(tracks[i].folder_id));
+            if (fh != last_global_fh) {
+                last_global_fh = fh;
+                total_albums++;
+                if (rm && rm->sources[0]) enriched_albums++;
             }
-            memset(&arts[na], 0, sizeof(arts[na]));
-            arts[na].prof_h = ph;
-            arts[na].name_h = nh;
-            snprintf(arts[na].id, sizeof(arts[na].id), "%s", rid);
-            snprintf(arts[na].name, sizeof(arts[na].name), "%.127s", aname);
-            if (rm && rm->artist_label[0])
-                snprintf(arts[na].label, sizeof(arts[na].label), "%.47s", rm->artist_label);
-            arts[na].album_count = 1;
-            arts[na].last_folder_h = fh;
-            na++;
-        } else if (arts[hit].last_folder_h != fh) {
-            arts[hit].album_count++;
-            arts[hit].last_folder_h = fh;
-            if (rm && rm->artist_label[0] &&
-                (!arts[hit].label[0] || strlen(rm->artist_label) > strlen(arts[hit].label)))
-                snprintf(arts[hit].label, sizeof(arts[hit].label), "%.47s", rm->artist_label);
+            const char *aname = korra_radio_track_artist(&tracks[i]);
+            char anorm[140], rid[20];
+            korra_radio_norm_lower(aname, anorm, sizeof(anorm));
+            uint64_t nh = korra_music_fnv1a(anorm, strlen(anorm));
+            if (!nh) nh = 1;
+            uint64_t ph = korra_radio_track_prof_key_h(&tracks[i], rm, &hset, NULL, rid);
+
+            size_t mask = ahcap - 1;
+            size_t slot = (size_t)(ph & mask);
+            int32_t hit = -1;
+            while (ahtab[slot] >= 0) {
+                int32_t idx = ahtab[slot];
+                if (arts[idx].prof_h == ph) { hit = idx; break; }
+                slot = (slot + 1) & mask;
+            }
+            if (hit < 0) {
+                if (na >= acap) {
+                    size_t nc = acap * 2;
+                    radio_opt_artist_t *nr = realloc(arts, nc * sizeof(*arts));
+                    if (!nr) continue;
+                    arts = nr; acap = nc;
+                }
+                if ((na + 1) * 2 >= ahcap) {
+                    size_t nhc = ahcap * 2;
+                    int32_t *nht = malloc(nhc * sizeof(int32_t));
+                    if (!nht) continue;
+                    memset(nht, 0xFF, nhc * sizeof(int32_t));
+                    size_t nmask = nhc - 1;
+                    for (size_t j = 0; j < na; j++) {
+                        size_t s = (size_t)(arts[j].prof_h & nmask);
+                        while (nht[s] >= 0) s = (s + 1) & nmask;
+                        nht[s] = (int32_t)j;
+                    }
+                    free(ahtab);
+                    ahtab = nht; ahcap = nhc;
+                    mask = nmask;
+                    slot = (size_t)(ph & mask);
+                    while (ahtab[slot] >= 0) slot = (slot + 1) & mask;
+                }
+                memset(&arts[na], 0, sizeof(arts[na]));
+                arts[na].prof_h = ph;
+                arts[na].name_h = nh;
+                snprintf(arts[na].id, sizeof(arts[na].id), "%s", rid);
+                snprintf(arts[na].name, sizeof(arts[na].name), "%.127s", aname);
+                if (rm && rm->artist_label[0])
+                    snprintf(arts[na].label, sizeof(arts[na].label), "%.47s", rm->artist_label);
+                arts[na].album_count = 1;
+                arts[na].last_folder_h = fh;
+                ahtab[slot] = (int32_t)na;
+                na++;
+            } else if (arts[hit].last_folder_h != fh) {
+                arts[hit].album_count++;
+                arts[hit].last_folder_h = fh;
+                if (rm && rm->artist_label[0] &&
+                    (!arts[hit].label[0] || strlen(rm->artist_label) > strlen(arts[hit].label)))
+                    snprintf(arts[hit].label, sizeof(arts[hit].label), "%.47s", rm->artist_label);
+            }
         }
+        free(ahtab);
+        korra_radio_homonyms_free(&hset);
+        if (na > 1) qsort(arts, na, sizeof(*arts), cmp_radio_opt_artist);
+
+        abs_sb_t suf;
+        abs_sb_init(&suf, 8192);
+        abs_sb_printf(&suf, ",\"enriched_albums\":%zu,\"total_albums\":%zu,\"moods\":[",
+                      enriched_albums, total_albums);
+        for (size_t i = 0; i < nm; i++) {
+            if (i) abs_sb_puts(&suf, ",");
+            abs_sb_puts(&suf, "{\"slug\":"); abs_sb_jstr(&suf, moods[i].slug);
+            abs_sb_puts(&suf, ",\"label\":"); abs_sb_jstr(&suf, moods[i].label);
+            abs_sb_printf(&suf, ",\"count\":%u,\"custom\":%s}", (unsigned)moods[i].track_count,
+                          moods[i].custom ? "true" : "false");
+        }
+        abs_sb_puts(&suf, "],\"genres\":[");
+        for (size_t i = 0; i < ng; i++) {
+            if (i) abs_sb_puts(&suf, ",");
+            abs_sb_puts(&suf, "{\"name\":"); abs_sb_jstr(&suf, genres[i].name);
+            abs_sb_printf(&suf, ",\"songs\":%u,\"albums\":%u}",
+                          (unsigned)genres[i].song_count, (unsigned)genres[i].album_count);
+        }
+        abs_sb_puts(&suf, "],\"artists\":[");
+        for (size_t i = 0; i < na; i++) {
+            bool dup = (i > 0 && arts[i - 1].name_h == arts[i].name_h) ||
+                       (i + 1 < na && arts[i + 1].name_h == arts[i].name_h);
+            char disp[180];
+            if (dup && arts[i].label[0])
+                snprintf(disp, sizeof(disp), "%.120s (%.47s)", arts[i].name, arts[i].label);
+            else
+                snprintf(disp, sizeof(disp), "%.127s", arts[i].name);
+            if (i) abs_sb_puts(&suf, ",");
+            abs_sb_puts(&suf, "{\"id\":"); abs_sb_jstr(&suf, arts[i].id);
+            abs_sb_puts(&suf, ",\"name\":"); abs_sb_jstr(&suf, disp);
+            abs_sb_printf(&suf, ",\"albums\":%u}", (unsigned)arts[i].album_count);
+        }
+        abs_sb_puts(&suf, "]}");
+        free(genres);
+        free(arts);
+        if (suf.oom || !suf.b) {
+            free(suf.b);
+            send_json(fd, 500, "Error", "{\"ok\":false}");
+            return;
+        }
+        free(g_radio_opts_cache.suffix);
+        g_radio_opts_cache.suffix = suf.b;
+        g_radio_opts_cache.len = suf.len;
+        g_radio_opts_cache.idx_ino = ist.st_ino;
+        g_radio_opts_cache.idx_mtime = ist.st_mtime;
+        g_radio_opts_cache.idx_sz = ist.st_size;
+        g_radio_opts_cache.meta_ino = mst.st_ino;
+        g_radio_opts_cache.meta_mtime = mst.st_mtime;
+        g_radio_opts_cache.meta_sz = mst.st_size;
+        g_radio_opts_cache.valid = true;
     }
-    korra_radio_homonyms_free(&hset);
-    if (na > 1) qsort(arts, na, sizeof(*arts), cmp_radio_opt_artist);
 
     web_music_cfg_t mcfg;
     web_music_cfg_load(&mcfg);
-
+    bool has_dc = (mcfg.discogs_token[0] != '\0');
+    secure_zero(&mcfg, sizeof(mcfg));
     bool enriching = music_is_enriching();
     bool enrich_pending = (!enriching && music_enrich_want_read(cache_dir, NULL));
-    abs_sb_t sb;
-    abs_sb_init(&sb, 8192);
-    abs_sb_printf(&sb, "{\"ok\":true,\"enriched_albums\":%zu,\"total_albums\":%zu,\"enriching\":%s,\"enrich_pending\":%s,"
-                       "\"has_discogs_token\":%s,\"moods\":[",
-                  enriched_albums, total_albums, enriching ? "true" : "false", enrich_pending ? "true" : "false",
-                  mcfg.discogs_token[0] ? "true" : "false");
-    for (size_t i = 0; i < nm; i++) {
-        if (i) abs_sb_puts(&sb, ",");
-        abs_sb_puts(&sb, "{\"slug\":"); abs_sb_jstr(&sb, moods[i].slug);
-        abs_sb_puts(&sb, ",\"label\":"); abs_sb_jstr(&sb, moods[i].label);
-        abs_sb_printf(&sb, ",\"count\":%u,\"custom\":%s}", (unsigned)moods[i].track_count,
-                      moods[i].custom ? "true" : "false");
-    }
-    abs_sb_puts(&sb, "],\"genres\":[");
-    for (size_t i = 0; i < ng; i++) {
-        if (i) abs_sb_puts(&sb, ",");
-        abs_sb_puts(&sb, "{\"name\":"); abs_sb_jstr(&sb, genres[i].name);
-        abs_sb_printf(&sb, ",\"songs\":%u,\"albums\":%u}",
-                      (unsigned)genres[i].song_count, (unsigned)genres[i].album_count);
-    }
-    abs_sb_puts(&sb, "],\"artists\":[");
-    for (size_t i = 0; i < na; i++) {
-        bool dup = (i > 0 && arts[i - 1].name_h == arts[i].name_h) ||
-                   (i + 1 < na && arts[i + 1].name_h == arts[i].name_h);
-        char disp[180];
-        if (dup && arts[i].label[0])
-            snprintf(disp, sizeof(disp), "%.120s (%.47s)", arts[i].name, arts[i].label);
-        else
-            snprintf(disp, sizeof(disp), "%.127s", arts[i].name);
-        if (i) abs_sb_puts(&sb, ",");
-        abs_sb_puts(&sb, "{\"id\":"); abs_sb_jstr(&sb, arts[i].id);
-        abs_sb_puts(&sb, ",\"name\":"); abs_sb_jstr(&sb, disp);
-        abs_sb_printf(&sb, ",\"albums\":%u}", (unsigned)arts[i].album_count);
-    }
-    abs_sb_puts(&sb, "]}");
-    free(genres);
-    free(arts);
-    if (sb.oom || !sb.b) send_json(fd, 500, "Error", "{\"ok\":false}");
-    else send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, sb.b, sb.len);
-    free(sb.b);
+
+    char hdr[192];
+    int hlen = snprintf(hdr, sizeof(hdr),
+                        "{\"ok\":true,\"enriching\":%s,\"enrich_pending\":%s,\"has_discogs_token\":%s",
+                        enriching ? "true" : "false", enrich_pending ? "true" : "false",
+                        has_dc ? "true" : "false");
+    if (hlen <= 0) { send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    size_t total_len = (size_t)hlen + g_radio_opts_cache.len;
+    char *resp = malloc(total_len + 1);
+    if (!resp) { send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    memcpy(resp, hdr, (size_t)hlen);
+    memcpy(resp + hlen, g_radio_opts_cache.suffix, g_radio_opts_cache.len);
+    resp[total_len] = '\0';
+    send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, resp, total_len);
+    free(resp);
 }
 
 static void handle_music_radio(int fd, const char *qs) {

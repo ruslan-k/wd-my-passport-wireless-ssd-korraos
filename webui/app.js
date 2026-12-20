@@ -6906,15 +6906,11 @@
     pollMusicRadioEnrich();
   };
 
-  async function loadMusicRadioOptions(force) {
-    if (musicRadioLoaded && !force) return;
-    const r = await api('/api/music/radio/options');
+  function renderMusicRadioOptions(r) {
     if (!r || !r.ok) return;
-    musicRadioLoaded = true;
     if ($('music-enrich-pill')) {
       $('music-enrich-pill').textContent = `${r.enriched_albums || 0} / ${r.total_albums || 0}`;
     }
-    if (r.enriching || r.enrich_pending) pollMusicRadioEnrich();
     const moodBox = $('music-radio-moods');
     if (moodBox) {
       moodBox.textContent = '';
@@ -6960,6 +6956,25 @@
       });
       if (prev) gnSel.value = prev;
     }
+  }
+
+  async function loadMusicRadioOptions(force) {
+    if (musicRadioLoaded && !force) return;
+    if (!musicRadioLoaded) {
+      try {
+        const cached = localStorage.getItem('korra_radio_opts_v1');
+        if (cached) {
+          const cr = JSON.parse(cached);
+          if (cr && cr.ok) renderMusicRadioOptions(cr);
+        }
+      } catch (_) {}
+    }
+    const r = await api('/api/music/radio/options');
+    if (!r || !r.ok) return;
+    musicRadioLoaded = true;
+    try { localStorage.setItem('korra_radio_opts_v1', JSON.stringify(r)); } catch (_) {}
+    renderMusicRadioOptions(r);
+    if (r.enriching || r.enrich_pending) pollMusicRadioEnrich();
   }
 
   async function startMusicRadio(mode, seed, label, switchTab, fromYear, toYear) {
