@@ -537,28 +537,67 @@ static int cmp_radio_genre_alpha(const void *a, const void *b) {
     return strcasecmp(ga->name, gb->name);
 }
 
+static int cmp_radio_genre_pop(const void *a, const void *b) {
+    const korra_radio_genre_info_t *ga = (const korra_radio_genre_info_t *)a;
+    const korra_radio_genre_info_t *gb = (const korra_radio_genre_info_t *)b;
+    if (gb->album_count != ga->album_count) return (gb->album_count > ga->album_count) ? 1 : -1;
+    if (gb->song_count != ga->song_count) return (gb->song_count > ga->song_count) ? 1 : -1;
+    return strcasecmp(ga->name, gb->name);
+}
+
+static bool korra_radio_is_label_noise_genre(const char *s) {
+    if (!s || !s[0]) return true;
+    /* Drop record labels / catalog-code tags (e.g. "Relapse records", "Raub-039", "Altare Productions") */
+    if (korra_radio_str_icontains(s, "records") ||
+        korra_radio_str_icontains(s, "recordings") ||
+        korra_radio_str_icontains(s, "productions") ||
+        korra_radio_str_icontains(s, "discography"))
+        return true;
+    /* Reject catalog numbers like "Raub-039", "Lp002" (contains a hyphen/letters + >=2 digits, excluding eras like 80s/90s/2000s) */
+    int digits = 0;
+    bool has_alpha = false;
+    for (const char *p = s; *p; p++) {
+        if (*p >= '0' && *p <= '9') digits++;
+        else if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z')) has_alpha = true;
+    }
+    if (digits >= 2 && has_alpha) {
+        size_t sl = strlen(s);
+        bool era = (sl <= 6 && (s[sl - 1] == 's' || s[sl - 1] == 'S') && s[0] >= '1' && s[0] <= '9');
+        if (!era) return true;
+    }
+    return false;
+}
+
 static size_t korra_radio_list_genres(const korra_track_t *tracks, size_t n,
                                       korra_radio_genre_info_t *out, size_t max_out) {
     if (!tracks || !n || !out || !max_out) return 0;
     korra_radio_meta_load();
-    size_t cap = 128, cnt = 0;
+    size_t cap = 128, cnt = 0, total_albums = 0;
+    uint64_t last_global_fh = 0;
     typedef struct {
         korra_radio_genre_info_t info;
         uint64_t                 last_folder_h;
+        uint64_t                 last_artist_h;
+        uint32_t                 artist_count;
     } gslot_t;
     gslot_t *slots = calloc(cap, sizeof(gslot_t));
     if (!slots) return 0;
 
     for (size_t i = 0; i < n; i++) {
         if (tracks[i].root_idx != 0) continue;
+        uint64_t fh = korra_music_fnv1a(tracks[i].folder_id, strlen(tracks[i].folder_id));
+        if (fh != last_global_fh) { last_global_fh = fh; total_albums++; }
         const radio_meta_rec_t *rm = korra_radio_meta_get(tracks[i].folder_id);
         char eff_s[340];
         korra_radio_eff_styles(&tracks[i], rm, eff_s, sizeof(eff_s));
         if (!eff_s[0]) continue;
+        char anorm[140];
+        korra_radio_norm_lower(korra_radio_track_artist(&tracks[i]), anorm, sizeof(anorm));
+        uint64_t ah = korra_music_fnv1a(anorm, strlen(anorm));
         char toks[12][48];
         size_t nt = korra_radio_split_tokens(eff_s, toks, 12);
-        uint64_t fh = korra_music_fnv1a(tracks[i].folder_id, strlen(tracks[i].folder_id));
         for (size_t k = 0; k < nt; k++) {
+            if (korra_radio_is_label_noise_genre(toks[k])) continue;
             /* Deduplicate within same track (if local genre & enriched style repeat a token) */
             bool dup_self = false;
             for (size_t prev = 0; prev < k; prev++) {
@@ -571,7 +610,7 @@ static size_t korra_radio_list_genres(const korra_track_t *tracks, size_t n,
             }
             if (found == cnt) {
                 if (cnt >= cap) {
-                    if (cap >= 2048) continue;
+                    if (cap >= 4096) continue;
                     size_t ncap = cap * 2;
                     gslot_t *ns = realloc(slots, ncap * sizeof(gslot_t));
                     if (!ns) break;
@@ -581,7 +620,9 @@ static size_t korra_radio_list_genres(const korra_track_t *tracks, size_t n,
                 snprintf(slots[cnt].info.name, sizeof(slots[cnt].info.name), "%.63s", toks[k]);
                 slots[cnt].info.song_count = 1;
                 slots[cnt].info.album_count = 1;
+                slots[cnt].artist_count = 1;
                 slots[cnt].last_folder_h = fh;
+                slots[cnt].last_artist_h = ah;
                 cnt++;
             } else {
                 slots[found].info.song_count++;
@@ -589,19 +630,33 @@ static size_t korra_radio_list_genres(const korra_track_t *tracks, size_t n,
                     slots[found].info.album_count++;
                     slots[found].last_folder_h = fh;
                 }
+                if (slots[found].last_artist_h != ah) {
+                    slots[found].artist_count++;
+                    slots[found].last_artist_h = ah;
+                }
             }
         }
     }
 
-    size_t out_n = cnt < max_out ? cnt : max_out;
-    korra_radio_genre_info_t *tmp = malloc(cnt * sizeof(korra_radio_genre_info_t));
+    /* Filter out rare single-artist / single-album noise on real libraries (>=30 albums),
+     * keep the top `max_out` genres by popularity (album_count, song_count),
+     * then present those top genres in alphabetical order A-Z. */
+    bool filter_rare = (total_albums >= 30);
+    korra_radio_genre_info_t *tmp = malloc((cnt ? cnt : 1) * sizeof(korra_radio_genre_info_t));
+    size_t kept = 0, out_n = 0;
     if (tmp) {
-        for (size_t i = 0; i < cnt; i++) tmp[i] = slots[i].info;
-        if (cnt > 1) qsort(tmp, cnt, sizeof(korra_radio_genre_info_t), cmp_radio_genre_alpha);
+        for (size_t i = 0; i < cnt; i++) {
+            if (filter_rare && (slots[i].info.album_count < 3 || slots[i].artist_count < 2)) continue;
+            tmp[kept++] = slots[i].info;
+        }
+        if (kept == 0 && cnt > 0) {
+            for (size_t i = 0; i < cnt; i++) tmp[kept++] = slots[i].info;
+        }
+        if (kept > 1) qsort(tmp, kept, sizeof(korra_radio_genre_info_t), cmp_radio_genre_pop);
+        out_n = kept < max_out ? kept : max_out;
+        if (out_n > 1) qsort(tmp, out_n, sizeof(korra_radio_genre_info_t), cmp_radio_genre_alpha);
         memcpy(out, tmp, out_n * sizeof(korra_radio_genre_info_t));
         free(tmp);
-    } else {
-        out_n = 0;
     }
     free(slots);
     return out_n;
