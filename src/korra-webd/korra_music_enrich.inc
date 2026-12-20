@@ -318,7 +318,7 @@ static void enr_write_status(const char *cache_dir, bool running, size_t done, s
         "\"errors\":%zu,\"current\":\"%s\",\"reason\":\"%s\",\"updated_at\":%lld}\n",
         running ? "true" : "false", done, total, enriched, skipped, errors,
         ec, er, (long long)time(NULL));
-    if (n > 0) (void)write(fd, buf, (size_t)n);
+    if (n > 0) { ssize_t wr = write(fd, buf, (size_t)n); (void)wr; }
     close(fd);
     (void)rename(tmp, path);
 }
