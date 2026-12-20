@@ -163,8 +163,8 @@
       btn_radio_start: '▶ Start Radio', btn_radio_reroll: '↻ New Mix',
       music_sub_title: 'OpenSubsonic API (DAPs, GabagoolOS, Symfonium, Feishin)',
       music_sub_hint: 'Streams and pins your primary Music folder (excluding Downloads/Soulseek) via OpenSubsonic 1.16.1 (/rest/*) with scoped App Passwords (System → Security → App Passwords → OpenSubsonic).',
-      music_lb_title: 'ListenBrainz Scrobbling (Last.fm Bridge)',
-      music_lb_hint: 'Scrobbles tracks from your primary Music folder only (never Downloads/Soulseek) with an offline queue. Link Last.fm inside your ListenBrainz settings to mirror listens to Last.fm automatically.',
+      music_lb_title: 'ListenBrainz Scrobbling',
+      music_lb_hint: 'Scrobbles tracks from your primary Music folder only (never Downloads/Soulseek) directly to ListenBrainz with an offline queue.',
       music_lb_token_lbl: 'ListenBrainz User Token (0600, excluded from backups — listenbrainz.org/settings/)',
       music_lb_enable_lbl: 'Enable ListenBrainz scrobbling (Music folder only)',
       music_lb_subfwd_lbl: 'Also forward OpenSubsonic scrobbles (leave off if your DAP scrobbles directly)',
@@ -368,8 +368,8 @@
       btn_radio_start: '▶ Включить радио', btn_radio_reroll: '↻ Новый микс',
       music_sub_title: 'OpenSubsonic API (DAP, GabagoolOS, Symfonium, Feishin)',
       music_sub_hint: 'Стриминг и офлайн-кэш основной папки Music (без Downloads/Soulseek) через OpenSubsonic 1.16.1 (/rest/*) с отдельным паролем приложения (Система → Безопасность → Пароли приложений → OpenSubsonic).',
-      music_lb_title: 'Скробблинг ListenBrainz (мост в Last.fm)',
-      music_lb_hint: 'Скробблит только треки из основной папки Music (без Downloads/Soulseek) с офлайн-очередью. Подключите Last.fm в настройках ListenBrainz, чтобы прослушивания автоматически уходили и в Last.fm.',
+      music_lb_title: 'Скробблинг ListenBrainz',
+      music_lb_hint: 'Скробблит только треки из основной папки Music (без Downloads/Soulseek) напрямую в ListenBrainz с офлайн-очередью.',
       music_lb_token_lbl: 'Токен пользователя ListenBrainz (0600, не попадает в бэкап — listenbrainz.org/settings/)',
       music_lb_enable_lbl: 'Включить скробблинг ListenBrainz (только папка Music)',
       music_lb_subfwd_lbl: 'Также пересылать скробблы OpenSubsonic (оставьте выкл., если плеер скробблит сам)',
@@ -6357,7 +6357,7 @@
   let musicRadioPickedArtist = null;
   let musicRadioAcMatches = [];
   let musicRadioAcIdx = -1;
-  let musicScrob = { id: '', root: -1, startedAt: 0, duration: 0, playedSec: 0, lastT: 0, nowSent: false, submitted: false };
+  let musicScrob = { id: '', root: -1, startedAt: 0, duration: 0, accumSec: 0, playingSince: 0, nowSent: false, submitted: false };
   const mAudio = $('music-audio');
 
   function resetMusicScrob(t) {
@@ -6366,16 +6366,34 @@
       root: t ? (t.root === undefined ? 0 : t.root) : -1,
       startedAt: Math.floor(Date.now() / 1000),
       duration: (t && t.duration) || 0,
-      playedSec: 0,
-      lastT: 0,
+      accumSec: 0,
+      playingSince: 0,
       nowSent: false,
       submitted: false,
     };
+  }
+  function musicScrobPlayedSec() {
+    return musicScrob.accumSec + (musicScrob.playingSince ? Math.max(0, (Date.now() - musicScrob.playingSince) / 1000) : 0);
+  }
+  function musicScrobPauseAccum() {
+    if (musicScrob.playingSince) {
+      musicScrob.accumSec += Math.max(0, (Date.now() - musicScrob.playingSince) / 1000);
+      musicScrob.playingSince = 0;
+    }
   }
   function sendMusicScrobble(id, submission, ts) {
     if (!id) return;
     const payload = submission ? { id, submission: true, ts } : { id, submission: false };
     api('/api/music/scrobble', { method: 'POST', body: JSON.stringify(payload) }).catch(() => {});
+  }
+  function checkMusicScrobSubmit(dur, minRatio) {
+    if (!musicScrob.id || musicScrob.root !== 0 || musicScrob.submitted) return;
+    const d = dur > 0 ? dur : (musicScrob.duration || 0);
+    const thr = d > 0 ? Math.min(240, Math.max(5, d * minRatio)) : 30;
+    if (musicScrobPlayedSec() >= thr) {
+      musicScrob.submitted = true;
+      sendMusicScrobble(musicScrob.id, true, musicScrob.startedAt);
+    }
   }
 
   const savedVol = parseInt(localStorage.getItem('korra_music_vol') || '85', 10);
@@ -6512,7 +6530,7 @@
     msActivate('music', true);
     sbPlayerRender();
     sbPlayerSave('music', true);
-    musicScrob.lastT = isFinite(mAudio.currentTime) ? mAudio.currentTime : 0;
+    if (!musicScrob.playingSince) musicScrob.playingSince = Date.now();
     if (musicScrob.id && musicScrob.root === 0 && !musicScrob.nowSent) {
       musicScrob.nowSent = true;
       musicScrob.startedAt = Math.floor(Date.now() / 1000);
@@ -6520,6 +6538,7 @@
     }
   });
   mAudio.addEventListener('pause', () => {
+    musicScrobPauseAccum();
     $('btn-music-play').textContent = '▶';
     $('music-art').classList.remove('playing');
     msOnPause('music');
@@ -6540,7 +6559,6 @@
     sbPlayerRender();
   });
   mAudio.addEventListener('seeked', () => {
-    musicScrob.lastT = isFinite(mAudio.currentTime) ? mAudio.currentTime : 0;
     msSyncPos('music', true);
     sbPlayerRender();
     sbPlayerSave('music', true);
@@ -6553,30 +6571,15 @@
     if (!musicSeeking && dur > 0) {
       $('music-seek').value = String(Math.min(1000, Math.round((mAudio.currentTime / dur) * 1000)));
     }
-    if (!mAudio.paused && musicScrob.id && musicScrob.root === 0 && !musicScrob.submitted) {
-      const curT = isFinite(mAudio.currentTime) ? mAudio.currentTime : 0;
-      const dt = curT - musicScrob.lastT;
-      if (dt > 0 && dt < 5) musicScrob.playedSec += dt;
-      musicScrob.lastT = curT;
-      const d = dur > 0 ? dur : (musicScrob.duration || 0);
-      const thr = d > 0 ? Math.min(240, Math.max(5, d * 0.5)) : 30;
-      if (musicScrob.playedSec >= thr) {
-        musicScrob.submitted = true;
-        sendMusicScrobble(musicScrob.id, true, musicScrob.startedAt);
-      }
-    }
+    if (!mAudio.paused) checkMusicScrobSubmit(dur, 0.5);
     msSyncPos('music', false);
     sbPlayerRender();
     if (!mAudio.paused) sbPlayerSave('music', false);
   });
   mAudio.addEventListener('ended', () => {
-    if (musicScrob.id && musicScrob.root === 0 && !musicScrob.submitted) {
-      const d = isFinite(mAudio.duration) && mAudio.duration > 0 ? mAudio.duration : (musicScrob.duration || 0);
-      if (d > 0 && musicScrob.playedSec >= Math.min(240, d * 0.45)) {
-        musicScrob.submitted = true;
-        sendMusicScrobble(musicScrob.id, true, musicScrob.startedAt);
-      }
-    }
+    musicScrobPauseAccum();
+    const d = isFinite(mAudio.duration) && mAudio.duration > 0 ? mAudio.duration : (musicScrob.duration || 0);
+    checkMusicScrobSubmit(d, 0.45);
     if (musicRepeat === 'one') {
       resetMusicScrob(musicQueue[musicIdx]);
       mAudio.currentTime = 0;
