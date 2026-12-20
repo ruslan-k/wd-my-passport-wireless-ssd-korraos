@@ -1871,7 +1871,7 @@
       }
       if (tab === 'storage') { if (lastStorageVol) renderStorageVol(lastStorageVol); refreshStorage(); refreshFsck(); }
       if (tab === 'network') refreshNetwork();
-      if (tab === 'import') refreshImport();
+      if (tab === 'import') refreshImport(); else stopImportPoll();
       if (tab === 'slsk') {
         refreshSlsk(); refreshSlskTransfers(); refreshSlskWishlist(); refreshSlskChat();
         startSlskAuto();
@@ -2469,18 +2469,52 @@
       }
     } catch (_) {}
   }
+  let importPollTimer = null;
+  let importKickTicks = 0;
+  function stopImportPoll() {
+    if (importPollTimer) { clearTimeout(importPollTimer); importPollTimer = null; }
+  }
   async function refreshImport() {
+    stopImportPoll();
     try {
       const d = await api('/api/import/status');
-      const st = (d.state || 'idle').toUpperCase();
-      fillKv($('import-detail'), [
-        [tr('Status', 'Статус'), st, st === 'DONE' || st === 'IDLE' ? 'ok-txt' : ''],
-        [tr('Destination', 'Папка назначения'), '/mnt/data/Imports', ''],
-        [tr('Copied Files', 'Скопировано файлов'), String(d.copied ?? 0), ''],
+      const rawSt = (d.state || 'idle').toLowerCase();
+      const st = rawSt.toUpperCase();
+      const pct = Math.max(0, Math.min(100, Number(d.percent ?? 0)));
+      const tot = Number(d.total || 0);
+      const copiedTxt = tot > 0 ? `${d.copied ?? 0} / ${tot}` : String(d.copied ?? 0);
+      const stCls = (rawSt === 'done' || rawSt === 'idle') ? 'ok-txt'
+        : (rawSt === 'running' ? 'warn-txt' : 'err-txt');
+      const rows = [
+        [tr('Status', 'Статус'), st, stCls],
+      ];
+      if (d.source) rows.push([tr('Source', 'Источник'), d.source, '']);
+      rows.push(
+        [tr('Destination', 'Папка назначения'), d.dest || '/mnt/data/Imports', ''],
+        [tr('Copied Files', 'Скопировано файлов'), copiedTxt, ''],
         [tr('Skipped (SHA-256 Duplicates)', 'Пропущено (дубликаты SHA-256)'), String(d.skipped ?? 0), ''],
         [tr('Failed', 'Ошибок'), String(d.failed ?? 0), (d.failed || 0) > 0 ? 'err-txt' : 'ok-txt'],
-        [tr('Progress', 'Прогресс'), `${d.percent ?? 0}%`, ''],
-      ]);
+        [tr('Progress', 'Прогресс'), `${pct}%`, ''],
+      );
+      if (d.updated_at) {
+        rows.push([tr('Updated', 'Обновлено'), new Date(d.updated_at * 1000).toLocaleString(), 'muted']);
+      }
+      fillKv($('import-detail'), rows);
+      const bw = $('import-bar-wrap'), bf = $('import-bar');
+      if (bw && bf) {
+        bw.style.display = (rawSt === 'running' || rawSt === 'done') ? '' : 'none';
+        bf.style.width = `${pct}%`;
+      }
+      const btn = $('btn-import-start');
+      if (btn) btn.disabled = (rawSt === 'running');
+      const onTab = $('tab-import') && $('tab-import').classList.contains('active');
+      if (rawSt === 'running') {
+        importKickTicks = 0;
+        if (onTab) importPollTimer = setTimeout(refreshImport, 1000);
+      } else if (importKickTicks > 0 && onTab) {
+        importKickTicks--;
+        importPollTimer = setTimeout(refreshImport, 800);
+      }
     } catch (_) {}
   }
   const KORRA_TZS = [
@@ -3409,9 +3443,13 @@
     };
   }
   $('btn-import-start').onclick = async () => {
+    const btn = $('btn-import-start');
+    if (btn) btn.disabled = true;
+    importKickTicks = 6;
     await api('/api/import/start', { method: 'POST' });
-    setTimeout(refreshImport, 500);
+    setTimeout(refreshImport, 400);
   };
+  if ($('btn-import-refresh')) $('btn-import-refresh').onclick = () => refreshImport();
   $('pw-form').onsubmit = async (ev) => {
     ev.preventDefault();
     const res = await api('/api/auth/password', {

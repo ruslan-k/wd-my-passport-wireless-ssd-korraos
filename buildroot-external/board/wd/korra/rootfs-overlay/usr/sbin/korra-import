@@ -3,6 +3,7 @@
 # Stores imports under /mnt/data/Imports/<YYYY-MM-DD>/<label>/
 # Maintains history log in /config/korraos/import-history.jsonl
 set -eu
+umask 0022
 
 DATA_ROOT="${KORRA_DATA_ROOT:-/mnt/data}"
 CFG_DIR="${KORRA_CFG_DIR:-/config/korraos}"
@@ -18,10 +19,11 @@ send_led_progress() {
 }
 
 write_status() {
-    state="$1"; src="$2"; dst="$3"; copied="$4"; skipped="$5"; failed="$6"; pct="$7"
+    state="$1"; src="$2"; dst="$3"; copied="$4"; skipped="$5"; failed="$6"; pct="$7"; total="${8:-0}"
     cat > "${STATUS_FILE}.tmp" <<EOF
-{"state":"${state}","source":"${src}","dest":"${dst}","copied":${copied},"skipped":${skipped},"failed":${failed},"percent":${pct},"updated_at":$(date +%s)}
+{"state":"${state}","source":"${src}","dest":"${dst}","copied":${copied},"skipped":${skipped},"failed":${failed},"total":${total},"percent":${pct},"updated_at":$(date +%s)}
 EOF
+    chmod 0644 "${STATUS_FILE}.tmp" 2>/dev/null || true
     mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
 }
 
@@ -124,7 +126,7 @@ do_import() {
     find "$MNT" -type f > "$FLIST"
     TOTAL="$(wc -l < "$FLIST" | tr -d ' ')"
     COPIED=0; SKIPPED=0; FAILED=0; DONE=0; LAST_PCT=-1; SINCE_SYNC=0
-    write_status "running" "$SRC_DEV" "$DEST" 0 0 0 0
+    write_status "running" "$SRC_DEV" "$DEST" 0 0 0 0 "$TOTAL"
     send_led_progress 0
 
     # Walk files safely via temp list (avoids subshell losing counters)
@@ -144,8 +146,8 @@ do_import() {
                     DONE=$((DONE + 1))
                     PCT=100
                     [ "$TOTAL" -gt 0 ] && PCT=$((DONE * 100 / TOTAL))
+                    write_status "running" "$SRC_DEV" "$DEST" "$COPIED" "$SKIPPED" "$FAILED" "$PCT" "$TOTAL"
                     if [ "$PCT" != "$LAST_PCT" ]; then
-                        write_status "running" "$SRC_DEV" "$DEST" "$COPIED" "$SKIPPED" "$FAILED" "$PCT"
                         send_led_progress "$PCT"
                         LAST_PCT="$PCT"
                     fi
@@ -186,8 +188,8 @@ do_import() {
         else
             PCT=100
         fi
+        write_status "running" "$SRC_DEV" "$DEST" "$COPIED" "$SKIPPED" "$FAILED" "$PCT" "$TOTAL"
         if [ "$PCT" != "$LAST_PCT" ]; then
-            write_status "running" "$SRC_DEV" "$DEST" "$COPIED" "$SKIPPED" "$FAILED" "$PCT"
             send_led_progress "$PCT"
             LAST_PCT="$PCT"
         fi
@@ -196,7 +198,7 @@ do_import() {
 
     sync
     [ "$DID_MOUNT" = "1" ] && umount "$MNT" 2>/dev/null || true
-    write_status "done" "$SRC_DEV" "$DEST" "$COPIED" "$SKIPPED" "$FAILED" 100
+    write_status "done" "$SRC_DEV" "$DEST" "$COPIED" "$SKIPPED" "$FAILED" 100 "$TOTAL"
     touch /run/korra-photos-dirty 2>/dev/null || true
     send_led_progress 125
     cat "$STATUS_FILE" >> "${CFG_DIR}/import-history.jsonl"

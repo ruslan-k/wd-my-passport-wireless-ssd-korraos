@@ -13771,10 +13771,20 @@ static void handle_client(int cfd, uint32_t peer_ip) {
             send_json(cfd, 200, "OK", "{\"state\":\"idle\",\"copied\":0,\"skipped\":0,\"failed\":0,\"percent\":0}");
         }
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/import/start") == 0) {
-        if (access("/usr/sbin/korra-import", X_OK) == 0 && fork() == 0) {
-            close_extra_fds();
-            execl("/usr/sbin/korra-import", "korra-import", "start", (char *)NULL);
-            _exit(127);
+        if (access("/usr/sbin/korra-import", X_OK) == 0) {
+            pid_t p1 = fork();
+            if (p1 == 0) {
+                pid_t p2 = fork();
+                if (p2 == 0) {
+                    (void)setsid();
+                    umask(0022);
+                    close_extra_fds();
+                    execl("/usr/sbin/korra-import", "korra-import", "start", (char *)NULL);
+                    _exit(127);
+                }
+                _exit(0);
+            }
+            if (p1 > 0) (void)waitpid(p1, NULL, 0);
         }
         send_json(cfd, 202, "Accepted", "{\"ok\":true,\"started\":true}");
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/files/list") == 0) {

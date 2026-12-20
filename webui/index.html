@@ -419,9 +419,11 @@
       <div class="card">
         <div class="card-h" data-i18n="import_title">SD / USB Card Import</div>
         <p class="muted" data-i18n="import_hint">Hardware SD Copy button or manual import with SHA-256 deduplication into /mnt/data/Imports.</p>
+        <div id="import-bar-wrap" class="bar" style="display:none"><div id="import-bar" class="fill accent"></div></div>
         <div id="import-detail" class="kv">Idle</div>
         <div class="actions" style="margin-top:8px">
           <button id="btn-import-start" class="btn primary sm" data-i18n="btn_import_now">Start Import Now</button>
+          <button id="btn-import-refresh" type="button" class="btn sm ghost" data-i18n="btn_refresh">Refresh</button>
         </div>
       </div>
     </section>
