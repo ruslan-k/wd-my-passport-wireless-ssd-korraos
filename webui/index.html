@@ -1139,34 +1139,6 @@
           <p class="muted" data-i18n="music_sub_hint">Streams and pins your primary Music folder (excluding Downloads/Soulseek) via OpenSubsonic 1.16.1 (/rest/*) with scoped App Passwords (System → Security → App Passwords → OpenSubsonic).</p>
           <div id="music-sub-url" class="mono muted" style="background:var(--panel-2);padding:8px 10px;border-radius:8px"></div>
         </div>
-        <form id="music-lfm-form" class="card" style="margin-top:12px">
-          <div class="card-h" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-            <span data-i18n="music_lfm_title">Last.fm Scrobbling</span>
-            <span id="mlfm-status-pill" class="pill">Not configured</span>
-          </div>
-          <p class="muted" data-i18n="music_lfm_hint">Scrobbles tracks from your primary Music folder only (never Downloads/Soulseek) directly to Last.fm with an offline queue. Uses official session authorization — your Last.fm password is never stored.</p>
-          <div class="debrid-form-row">
-            <label class="field" style="flex:1;min-width:200px"><span data-i18n="music_lfm_key_lbl">Last.fm API Key (0600, excluded from backups)</span><input id="mlfm-key" type="password" autocomplete="off" placeholder="Paste Last.fm API key"></label>
-            <label class="field" style="flex:1;min-width:200px"><span data-i18n="music_lfm_sec_lbl">Last.fm Shared Secret (0600, excluded from backups)</span><input id="mlfm-secret" type="password" autocomplete="off" placeholder="Paste Last.fm Shared Secret"></label>
-          </div>
-          <div id="mlfm-auth-box" class="hidden" style="background:var(--panel-2);padding:10px 12px;border-radius:8px;margin:8px 0">
-            <div class="muted" style="margin-bottom:8px" data-i18n="music_lfm_auth_step">Step 1: open Last.fm and click "Yes, allow access". Step 2: return here and click "Complete Connection".</div>
-            <div class="actions">
-              <a id="mlfm-auth-link" href="#" target="_blank" rel="noopener noreferrer" class="btn primary sm" data-i18n="btn_lfm_open">1. Approve on Last.fm ↗</a>
-              <button id="btn-mlfm-finish" type="button" class="btn primary sm" data-i18n="btn_lfm_finish">2. Complete Connection</button>
-            </div>
-          </div>
-          <label class="row"><input id="mlfm-enabled" type="checkbox"> <span data-i18n="music_lfm_enable_lbl">Enable Last.fm scrobbling (Music folder only)</span></label>
-          <label class="row"><input id="mlfm-subsonic-fwd" type="checkbox"> <span data-i18n="music_lfm_subfwd_lbl">Also forward OpenSubsonic scrobbles (e.g. FiiO M6 / Symfonium)</span></label>
-          <div class="actions" style="margin-top:8px">
-            <button id="btn-mlfm-auth" type="button" class="btn primary sm" data-i18n="btn_lfm_auth">Authorize on Last.fm</button>
-            <button type="submit" class="btn sm" data-i18n="btn_lfm_save">Save Settings</button>
-            <button id="btn-mlfm-flush" type="button" class="btn sm" data-i18n="btn_lb_flush">Flush Queue</button>
-            <button id="btn-mlfm-clear" type="button" class="btn sm danger" data-i18n="btn_lfm_clear">Disconnect</button>
-            <span id="mlfm-stats" class="muted"></span>
-          </div>
-          <div id="mlfm-msg" class="muted" style="margin-top:4px"></div>
-        </form>
         <form id="music-lb-form" class="card" style="margin-top:12px">
           <div class="card-h" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
             <span data-i18n="music_lb_title">ListenBrainz Scrobbling</span>

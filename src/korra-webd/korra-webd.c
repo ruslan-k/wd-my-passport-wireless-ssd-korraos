@@ -7188,12 +7188,6 @@ typedef struct {
     char lb_user[96];
     bool lb_enabled;
     bool lb_subsonic_fwd;
-    char lfm_api_key[64];
-    char lfm_api_secret[64];
-    char lfm_sk[64];
-    char lfm_user[96];
-    bool lfm_enabled;
-    bool lfm_subsonic_fwd;
 } web_music_cfg_t;
 
 static pid_t g_music_scan_pid = -1;
@@ -7390,12 +7384,6 @@ static void web_music_cfg_load(web_music_cfg_t *c) {
         else if (strcmp(k, "MUSIC_LB_USER") == 0)                 snprintf(c->lb_user, sizeof(c->lb_user), "%.95s", v);
         else if (strcmp(k, "MUSIC_LB_ENABLED") == 0)              c->lb_enabled = (strcmp(v, "1") == 0 || strcasecmp(v, "true") == 0);
         else if (strcmp(k, "MUSIC_LB_SUBSONIC_FWD") == 0)         c->lb_subsonic_fwd = (strcmp(v, "1") == 0 || strcasecmp(v, "true") == 0);
-        else if (strcmp(k, "MUSIC_LFM_API_KEY") == 0)             snprintf(c->lfm_api_key, sizeof(c->lfm_api_key), "%.63s", v);
-        else if (strcmp(k, "MUSIC_LFM_API_SECRET") == 0)          snprintf(c->lfm_api_secret, sizeof(c->lfm_api_secret), "%.63s", v);
-        else if (strcmp(k, "MUSIC_LFM_SK") == 0)                  snprintf(c->lfm_sk, sizeof(c->lfm_sk), "%.63s", v);
-        else if (strcmp(k, "MUSIC_LFM_USER") == 0)                snprintf(c->lfm_user, sizeof(c->lfm_user), "%.95s", v);
-        else if (strcmp(k, "MUSIC_LFM_ENABLED") == 0)             c->lfm_enabled = (strcmp(v, "1") == 0 || strcasecmp(v, "true") == 0);
-        else if (strcmp(k, "MUSIC_LFM_SUBSONIC_FWD") == 0)        c->lfm_subsonic_fwd = (strcmp(v, "1") == 0 || strcasecmp(v, "true") == 0);
     }
     fclose(f);
 }
@@ -7518,16 +7506,11 @@ static bool web_music_cfg_save(const web_music_cfg_t *c) {
     int cfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (cfd < 0) return false;
 
-    char buf[4096];
+    char buf[3072];
     int blen = snprintf(buf, sizeof(buf),
         "MUSIC_DIR=%s\nMUSIC_SLSK_DIR=%s\nMUSIC_DIR_FMT=%s\nMUSIC_FILE_FMT=%s\n"
         "%s%s%s"
         "MUSIC_LB_ENABLED=%d\nMUSIC_LB_SUBSONIC_FWD=%d\n"
-        "%s%s%s"
-        "%s%s%s"
-        "MUSIC_LFM_ENABLED=%d\nMUSIC_LFM_SUBSONIC_FWD=%d\n"
-        "%s%s%s"
-        "%s%s%s"
         "%s%s%s"
         "%s%s%s",
         c->music_dir, c->slsk_dir, c->dir_fmt, c->file_fmt,
@@ -7541,21 +7524,7 @@ static bool web_music_cfg_save(const web_music_cfg_t *c) {
         c->lb_user[0] ? "\n" : "",
         c->lb_token[0] ? "MUSIC_LB_TOKEN=" : "",
         c->lb_token[0] ? c->lb_token : "",
-        c->lb_token[0] ? "\n" : "",
-        c->lfm_enabled ? 1 : 0,
-        c->lfm_subsonic_fwd ? 1 : 0,
-        c->lfm_user[0] ? "MUSIC_LFM_USER=" : "",
-        c->lfm_user[0] ? c->lfm_user : "",
-        c->lfm_user[0] ? "\n" : "",
-        c->lfm_api_key[0] ? "MUSIC_LFM_API_KEY=" : "",
-        c->lfm_api_key[0] ? c->lfm_api_key : "",
-        c->lfm_api_key[0] ? "\n" : "",
-        c->lfm_api_secret[0] ? "MUSIC_LFM_API_SECRET=" : "",
-        c->lfm_api_secret[0] ? c->lfm_api_secret : "",
-        c->lfm_api_secret[0] ? "\n" : "",
-        c->lfm_sk[0] ? "MUSIC_LFM_SK=" : "",
-        c->lfm_sk[0] ? c->lfm_sk : "",
-        c->lfm_sk[0] ? "\n" : "");
+        c->lb_token[0] ? "\n" : "");
     bool wok = (blen > 0 && (size_t)blen < sizeof(buf) && write_all(cfd, buf, (size_t)blen) == blen);
     secure_zero(buf, sizeof(buf));
     (void)fsync(cfd); close(cfd);
@@ -13746,16 +13715,6 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_music_scrobble_flush(cfd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/scrobble") == 0) {
         handle_music_scrobble_submit(cfd, body);
-    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/lastfm/status") == 0) {
-        handle_music_lfm_status(cfd);
-    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/lastfm/auth-start") == 0) {
-        handle_music_lfm_auth_start(cfd, body);
-    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/lastfm/auth-finish") == 0) {
-        handle_music_lfm_auth_finish(cfd, body);
-    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/lastfm/config") == 0) {
-        handle_music_lfm_config(cfd, body);
-    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/lastfm/flush") == 0) {
-        handle_music_lfm_flush(cfd);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/cover") == 0) {
         handle_music_cover(cfd, qs);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/cover-proxy") == 0) {
@@ -14211,7 +14170,6 @@ int main(int argc, char **argv) {
         music_watch_init();
         music_enrich_init_resume();
         music_lb_init();
-        music_lfm_init();
     }
     net_hist_init();
 
@@ -14222,7 +14180,6 @@ int main(int argc, char **argv) {
         (void)music_is_scanning();
         music_enrich_maybe_resume();
         music_lb_poll();
-        music_lfm_poll();
         knowledge_dl_reap();
         photos_scan_reap();
         (void)abs_indexing();
@@ -14301,11 +14258,6 @@ int main(int argc, char **argv) {
         }
         if (g_lb_retry_at > 0) {
             time_t rem = g_lb_retry_at - time(NULL);
-            int dms = (rem <= 0) ? 50 : (int)(rem * 1000);
-            if (poll_ms < 0 || dms < poll_ms) poll_ms = dms;
-        }
-        if (g_lfm_retry_at > 0) {
-            time_t rem = g_lfm_retry_at - time(NULL);
             int dms = (rem <= 0) ? 50 : (int)(rem * 1000);
             if (poll_ms < 0 || dms < poll_ms) poll_ms = dms;
         }
