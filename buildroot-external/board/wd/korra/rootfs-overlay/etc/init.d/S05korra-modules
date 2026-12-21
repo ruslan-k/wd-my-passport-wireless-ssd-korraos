@@ -19,6 +19,38 @@ load_mod() {
     modprobe "$mod" "$@" 2>/dev/null || true
 }
 
+load_rtksd() {
+    # Allow explicit override in korra/ or opt-out to stock SDR104
+    if [ -f "${MODDIR}/korra/rtksd_mod.ko" ] || [ -f /etc/korraos-sd-sdr104 ] || [ -f /config/korraos/sd-sdr104 ]; then
+        load_mod rtksd_mod
+        return $?
+    fi
+    src="${MODDIR}/extra/rtksd_mod.ko"
+    stock_sha="586d5cbe4080c01e80995c52e5106cfd9f429926c7923f9b5e91fdd226ba5ed6"
+    patch_sha="1448ba68eb392a6dc7ef4af9c4c1dd2163edbebae7dab9693bebf79f3421877d"
+    if [ -f "$src" ] && [ "$(sha256sum "$src" 2>/dev/null | awk '{print $1}')" = "$stock_sha" ]; then
+        tmp="/run/rtksd_mod_sdr50.ko"
+        # In-RAM compatibility patch (0 SSD writes, no vendor binary redistributed):
+        # 1) rtk_crsd_probe: drop MMC_CAP_UHS_SDR104 (0x80078007 -> 0x80038007)
+        #    and cap f_max to 100 MHz (keeps 1.8V UHS-I SDR50 + PAD_DRIVE=0x3f + CMD19 phase tuning)
+        # 2) rtk_crsd_plug_timer: raise hotplug debounce from 1 ms to 400 ms
+        if cp "$src" "$tmp" 2>/dev/null && \
+           printf '\000\301\016\343' | dd of="$tmp" bs=1 seek=6928 conv=notrunc 2>/dev/null && \
+           printf '\003\020\110\343' | dd of="$tmp" bs=1 seek=6940 conv=notrunc 2>/dev/null && \
+           printf '\365\305\100\343' | dd of="$tmp" bs=1 seek=6944 conv=notrunc 2>/dev/null && \
+           printf '\144\017\240\343' | dd of="$tmp" bs=1 seek=9952 conv=notrunc 2>/dev/null && \
+           [ "$(sha256sum "$tmp" 2>/dev/null | awk '{print $1}')" = "$patch_sha" ]; then
+            echo "[korra] Loading rtksd_mod (SDR50 100MHz + 400ms debounce RAM patch)..."
+            insmod "$tmp" 2>/dev/null
+            rc=$?
+            rm -f "$tmp"
+            [ "$rc" -eq 0 ] && return 0
+        fi
+        rm -f "$tmp"
+    fi
+    load_mod rtksd_mod
+}
+
 case "$1" in
   start)
     echo "[korra] Loading kernel modules for ${KVER}..."
@@ -26,7 +58,7 @@ case "$1" in
     load_mod ehci-rtk
     load_mod ehci-platform
     load_mod ohci-hcd
-    load_mod rtksd_mod
+    load_rtksd
     load_mod 8811au rtw_vht_enable=2
     load_mod 8189es
     load_mod sha1_generic
@@ -35,10 +67,15 @@ case "$1" in
     load_mod zsmalloc
     load_mod zram num_devices=1
     ;;
+  reload-sd)
+    rmmod rtksd_mod 2>/dev/null || true
+    sleep 1
+    load_rtksd
+    ;;
   stop)
     ;;
   *)
-    echo "Usage: $0 {start|stop}"
+    echo "Usage: $0 {start|stop|reload-sd}"
     exit 1
     ;;
 esac
