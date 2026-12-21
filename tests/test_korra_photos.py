@@ -517,6 +517,8 @@ def main():
         assert req(port, "POST", "/api/import/eject", {})[0] == 401
         st, _, raw = req(port, "POST", "/api/import/stop", {}, headers=auth)
         assert st == 200 and json.loads(raw)["ok"] is True, (st, raw)
+        # Stop must NOT eject/unmount the card — SD remains mounted until explicit Eject
+        assert req(port, "GET", "/api/files/list?path=/&root=sd", headers=auth)[0] == 200
         st, _, raw = req(port, "POST", "/api/import/eject", {}, headers=auth)
         ej = json.loads(raw)
         assert st == 200 and ej["ok"] is True and ej["mounted"] is False, (st, raw)

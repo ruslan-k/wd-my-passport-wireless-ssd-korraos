@@ -13462,7 +13462,6 @@ static void handle_sd_unmount(int fd) {
 }
 
 static void handle_import_stop(int fd) {
-    sd_photos_stop_and_purge();
     if (g_sd_root_override || access("/usr/sbin/korra-import", X_OK) != 0) {
         send_json(fd, 200, "OK", "{\"ok\":true,\"stopped\":false,\"was_running\":false}");
         return;

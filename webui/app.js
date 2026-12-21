@@ -3766,13 +3766,13 @@
       importActionBusy = true;
       if ($('btn-import-stop')) $('btn-import-stop').disabled = true;
       if ($('btn-import-eject')) $('btn-import-eject').disabled = true;
-      setImportMsg(tr('Stopping import and unmounting card…', 'Останавливаем импорт и отмонтируем карту…'), 'warn-txt');
+      setImportMsg(tr('Stopping import…', 'Останавливаем импорт…'), 'warn-txt');
       try {
         const r = await api('/api/import/stop', { method: 'POST', body: '{}' });
         if (r && r.ok) {
           setImportMsg(
             r.was_running
-              ? tr('Import stopped — card unmounted and safe to remove.', 'Импорт остановлен — карта отмонтирована, можно безопасно извлечь.')
+              ? tr('Import stopped. Card stays mounted — click Eject Card before removing.', 'Импорт остановлен. Карта остаётся смонтированной — нажмите «Извлечь карту» перед извлечением.')
               : tr('No active import was running.', 'Активный импорт не запущен.'),
             'ok-txt'
           );

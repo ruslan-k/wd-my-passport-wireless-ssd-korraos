@@ -219,12 +219,6 @@ do_stop() {
         done
         kill -KILL "$pid" 2>/dev/null || true
         sleep 1
-        clear_sd_photos_cache
-        for m in "$SD_MNT" "$USB_MNT"; do
-            if mountpoint -q "$m" 2>/dev/null; then
-                umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null || true
-            fi
-        done
         sync 2>/dev/null || true
         if [ -f "$STATUS_FILE" ]; then
             sed 's/"state":"[^"]*"/"state":"stopped"/' "$STATUS_FILE" > "${STATUS_FILE}.tmp" 2>/dev/null \
@@ -407,11 +401,8 @@ do_import() {
         rm -f "$RC_FILE" 2>/dev/null || true
         if [ "$FINISHED" != "1" ] && is_stop_requested; then
             sync 2>/dev/null || true
-            if [ "$SHOULD_UNMOUNT" = "1" ] && [ -n "$MNT" ]; then
-                [ "$MNT" = "$SD_MNT" ] && clear_sd_photos_cache
-                umount "$MNT" 2>/dev/null || umount -l "$MNT" 2>/dev/null || true
-                SHOULD_UNMOUNT=0
-            fi
+            # Keep card mounted on manual stop; user explicitly clicks Eject Card to unmount
+            SHOULD_UNMOUNT=0
             write_status "stopped" "$SRC_DEV" "$DEST" "$COPIED" "$SKIPPED" "$FAILED" "$PCT" "$TOTAL"
             [ "$COPIED" -gt 0 ] && touch "$PHOTOS_DIRTY" 2>/dev/null || true
             send_led_progress 125
