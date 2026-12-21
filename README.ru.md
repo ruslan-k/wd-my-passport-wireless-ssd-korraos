@@ -28,35 +28,43 @@
   - **Soulseek (`korra-slskd`):** нативный C-демон (~1.5 МиБ RSS) для P2P-поиска музыки, скачивания папок, вишлиста, просмотра шар, раздачи 20K+ файлов, UPnP IGD и автопереподключения.
   - **Консоль:** Midnight Commander (`mc 4.8.33`), собранный с родным бэкендом **`S-Lang 2.3.3`** и локалью **`C.UTF-8`** — ровные UTF-8 рамки, мышь и кириллица по SSH.
 
-## Скриншоты веб-интерфейса (синтетические демо-данные)
+## Скриншоты веб-интерфейса (`v1.7.0`, синтетические демо-данные)
 
-| Панель (тёмная, EN) | Панель (светлая, EN) |
+| Панель (тёмная, EN — графики сети и температур за 24 ч) | Панель (светлая, EN) |
 |---|---|
 | ![Dashboard Dark](docs/screenshots/01-dashboard-dark.png) | ![Dashboard Light](docs/screenshots/02-dashboard-light.png) |
 
-| Панель (русская локализация) | Файлы (сортировка, пагинация, видео) |
+| Панель (русская локализация) | Файлы (переключатель SSD / SD-карта и извлечение) |
 |---|---|
 | ![Dashboard RU](docs/screenshots/03-dashboard-ru.png) | ![Files](docs/screenshots/04-files.png) |
 
-| Syncthing (P2P-синхронизация) | Пароли (KeePass Vault и версии) |
+| Фото (галерея, камерные RAW и просмотр SD-карты) | Музыка (альбомы, папки и OpenSubsonic) |
 |---|---|
-| ![Syncthing](docs/screenshots/05-syncthing.png) | ![Passwords](docs/screenshots/06-passwords.png) |
+| ![Photos](docs/screenshots/05-photos.png) | ![Music](docs/screenshots/06-music.png) |
 
-| Музыка и редактор тегов | Аудиокниги и Audiobookshelf API |
+| Музыка → Радио (Mood, Style и Artist Radio + обогащение) | Аудиокниги и Audiobookshelf API |
 |---|---|
-| ![Music](docs/screenshots/07-music.png) | ![Audiobooks](docs/screenshots/08-audiobooks.png) |
+| ![Music Radio](docs/screenshots/07-music-radio.png) | ![Audiobooks](docs/screenshots/08-audiobooks.png) |
 
-| Книги (OPDS-PSE, Komga и KOReader) | Debrid (встроенный поиск и очередь) |
+| Книги (OPDS-PSE, Komga и KOReader) | Пароли (KeePass Vault и версии) |
 |---|---|
-| ![Books](docs/screenshots/09-books.png) | ![Debrid](docs/screenshots/10-debrid.png) |
+| ![Books](docs/screenshots/09-books.png) | ![Passwords](docs/screenshots/10-passwords.png) |
 
-| База знаний (ZIM, карты и загрузки) | Soulseek (нативный P2P-поиск) |
+| Syncthing (P2P-синхронизация) | Debrid (встроенный поиск и очередь) |
 |---|---|
-| ![Knowledge](docs/screenshots/11-knowledge.png) | ![Soulseek](docs/screenshots/12-soulseek.png) |
+| ![Syncthing](docs/screenshots/11-syncthing.png) | ![Debrid](docs/screenshots/12-debrid.png) |
 
-| Накопитель (8 ТБ EXT4, SMART 24ч, Fsck) | Система (защита батареи MCU, время, службы) |
+| Soulseek (нативный P2P-поиск и шары) | База знаний (ZIM, карты и Lastbook) |
 |---|---|
-| ![Storage](docs/screenshots/13-storage.png) | ![System](docs/screenshots/14-system.png) |
+| ![Soulseek](docs/screenshots/13-soulseek.png) | ![Knowledge](docs/screenshots/14-knowledge.png) |
+
+| Накопитель (8 ТБ EXT4, анализатор диска Sunburst и SMART) | Сеть (двухдиапазонный AP+STA, mDNS и PHY) |
+|---|---|
+| ![Storage](docs/screenshots/15-storage.png) | ![Network](docs/screenshots/16-network.png) |
+
+| Импорт с SD / USB (SHA-256 и авто-извлечение) | Система (защита батареи MCU, SNTP и службы) |
+|---|---|
+| ![SD Import](docs/screenshots/17-import.png) | ![System](docs/screenshots/18-system.png) |
 
 ## Измеренное сравнение: сток WD 1.04.17 vs KorraOS `v1.7.0` (8 ТБ SSD)
 

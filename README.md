@@ -29,35 +29,43 @@
   - **Soulseek (`korra-slskd`):** Native C Soulseek daemon (~1.5 MiB RSS) with search, folder downloads, wishlist, peer share browsing, 20K+ file shares, UPnP IGD, and automatic peer retry recovery.
   - **Console Tools:** Midnight Commander (`mc 4.8.33`) built with native **`S-Lang 2.3.3`** and glibc **`C.UTF-8`** locale for crisp UTF-8 borders, mouse, and Cyrillic filenames over SSH.
 
-## Web UI Screenshots (Synthetic Demo Data)
+## Web UI Screenshots (`v1.7.0`, Synthetic Demo Data)
 
-| Dashboard (Dark, EN) | Dashboard (Light, EN) |
+| Dashboard (Dark, EN — 24h Network & Thermal Charts) | Dashboard (Light, EN) |
 |---|---|
 | ![Dashboard Dark](docs/screenshots/01-dashboard-dark.png) | ![Dashboard Light](docs/screenshots/02-dashboard-light.png) |
 
-| Dashboard (RU) | Files (Server-Side Sort, Pagination & Video) |
+| Dashboard (RU) | Files (SSD / Read-Only SD Card Switcher & Unmount) |
 |---|---|
 | ![Dashboard RU](docs/screenshots/03-dashboard-ru.png) | ![Files](docs/screenshots/04-files.png) |
 
-| Syncthing (P2P Sync) | Passwords (KeePass Vault & Versions) |
+| Photos (Native Gallery, Camera RAW & SD Card) | Music (Albums, Folders & OpenSubsonic) |
 |---|---|
-| ![Syncthing](docs/screenshots/05-syncthing.png) | ![Passwords](docs/screenshots/06-passwords.png) |
+| ![Photos](docs/screenshots/05-photos.png) | ![Music](docs/screenshots/06-music.png) |
 
-| Music Player & Tag Editor | Audiobooks & Audiobookshelf API |
+| Music → Radio (Offline Mood, Style & Artist Radio) | Audiobooks & Audiobookshelf API |
 |---|---|
-| ![Music](docs/screenshots/07-music.png) | ![Audiobooks](docs/screenshots/08-audiobooks.png) |
+| ![Music Radio](docs/screenshots/07-music-radio.png) | ![Audiobooks](docs/screenshots/08-audiobooks.png) |
 
-| Books (OPDS-PSE, Komga & KOReader Sync) | Debrid (Native Indexer Search & Queue) |
+| Books (OPDS-PSE, Komga & KOReader Sync) | Passwords (KeePass Vault & Versions) |
 |---|---|
-| ![Books](docs/screenshots/09-books.png) | ![Debrid](docs/screenshots/10-debrid.png) |
+| ![Books](docs/screenshots/09-books.png) | ![Passwords](docs/screenshots/10-passwords.png) |
 
-| Knowledge (Offline ZIM, Maps & Queue) | Soulseek (Native P2P Search) |
+| Syncthing (P2P Sync) | Debrid (Native Indexer Search & Queue) |
 |---|---|
-| ![Knowledge](docs/screenshots/11-knowledge.png) | ![Soulseek](docs/screenshots/12-soulseek.png) |
+| ![Syncthing](docs/screenshots/11-syncthing.png) | ![Debrid](docs/screenshots/12-debrid.png) |
 
-| Storage (8 TB EXT4, 24h SMART & Fsck) | System (MCU Battery Protect, NTP & Services) |
+| Soulseek (Native P2P Search & Shares) | Knowledge (Offline ZIM, Maps & Lastbook) |
 |---|---|
-| ![Storage](docs/screenshots/13-storage.png) | ![System](docs/screenshots/14-system.png) |
+| ![Soulseek](docs/screenshots/13-soulseek.png) | ![Knowledge](docs/screenshots/14-knowledge.png) |
+
+| Storage (8 TB EXT4, Disk Usage Sunburst & SMART) | Network (Dual-Band AP+STA, mDNS & PHY) |
+|---|---|
+| ![Storage](docs/screenshots/15-storage.png) | ![Network](docs/screenshots/16-network.png) |
+
+| SD / USB Import (Verified SHA-256 & Auto-Unmount) | System (MCU Battery Protect, NTP & Services) |
+|---|---|
+| ![SD Import](docs/screenshots/17-import.png) | ![System](docs/screenshots/18-system.png) |
 
 ## Measured Comparison: Stock WD 1.04.17 vs KorraOS `v1.7.0` (8 TB SSD)
 
