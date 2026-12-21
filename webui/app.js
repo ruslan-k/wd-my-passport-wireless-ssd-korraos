@@ -7081,22 +7081,28 @@
     if ($('btn-radio-enrich')) $('btn-radio-enrich').disabled = active;
     if ($('btn-radio-enrich-force')) $('btn-radio-enrich-force').disabled = active;
     if ($('btn-radio-enrich-stop')) $('btn-radio-enrich-stop').classList.toggle('hidden', !active && !pending);
-    if (st.total > 0 && $('music-enrich-pill')) {
-      $('music-enrich-pill').textContent = `${st.cached_albums || st.enriched || 0} / ${st.total}`;
+    const matched = st.cached_albums || st.enriched || 0;
+    const tot = st.total || 0;
+    const notFound = (tot > matched && (st.done || 0) >= tot) ? (tot - matched) : 0;
+    if (tot > 0 && $('music-enrich-pill')) {
+      $('music-enrich-pill').textContent = `${matched} ${tr('matched', 'найдено')} / ${tot}`;
+      $('music-enrich-pill').title = notFound > 0
+        ? `${matched} ${tr('matched online', 'найдено онлайн')} · ${notFound} ${tr('not found online (using file tags)', 'не найдено онлайн (используются теги файлов)')}`
+        : `${matched} / ${tot} ${tr('matched online', 'найдено онлайн')}`;
     }
     if (prog && bar && cur) {
       prog.classList.toggle('hidden', !active && !pending && !st.reason);
-      const pct = st.total > 0 ? Math.min(100, Math.round(((st.done || 0) / st.total) * 100)) : 0;
+      const pct = tot > 0 ? Math.min(100, Math.round(((st.done || 0) / tot) * 100)) : 0;
       bar.style.width = `${(active || pending) ? pct : 100}%`;
       if (active) {
-        cur.textContent = `${st.done || 0}/${st.total || 0} · ${st.current || '...'}`;
+        cur.textContent = `${st.done || 0}/${tot} · ${st.current || '...'}`;
       } else if (pending) {
         const pmap = {
           paused_battery: tr('Paused on battery — auto-resumes on USB power', 'Пауза на батарее — возобновится при подключении USB'),
           paused_offline: tr('Paused offline — auto-resumes when Wi-Fi connects', 'Пауза без сети — возобновится при появлении Wi-Fi'),
         };
         const lbl = pmap[st.reason] || tr('Resuming interrupted job automatically...', 'Автоматическое возобновление прерванной задачи...');
-        cur.textContent = `${lbl} (${st.done || 0}/${st.total || 0})`;
+        cur.textContent = `${lbl} (${st.done || 0}/${tot})`;
       } else if (st.reason) {
         const rmap = {
           completed: tr('Done', 'Готово'),
@@ -7105,7 +7111,10 @@
           paused_offline: tr('Paused offline (saved progress)', 'Пауза без сети (прогресс сохранён)'),
           empty_library: tr('Library is empty', 'Библиотека пуста'),
         };
-        cur.textContent = `${rmap[st.reason] || st.reason} · +${st.enriched || 0} ${tr('enriched', 'обогащено')}, ${st.skipped || 0} ${tr('cached', 'в кэше')}`;
+        const nfTxt = (st.reason === 'completed' && notFound > 0)
+          ? ` · ${notFound} ${tr('not found online (using file tags)', 'не найдено онлайн (теги файлов)')}`
+          : '';
+        cur.textContent = `${rmap[st.reason] || st.reason} · +${st.enriched || 0} ${tr('enriched', 'обогащено')}, ${st.skipped || 0} ${tr('cached', 'в кэше')}${nfTxt}`;
       }
     }
     if (active) {
@@ -7139,7 +7148,14 @@
   function renderMusicRadioOptions(r) {
     if (!r || !r.ok) return;
     if ($('music-enrich-pill')) {
-      $('music-enrich-pill').textContent = `${r.enriched_albums || 0} / ${r.total_albums || 0}`;
+      const m = r.enriched_albums || 0;
+      const t = r.total_albums || 0;
+      $('music-enrich-pill').textContent = `${m} ${tr('matched', 'найдено')} / ${t}`;
+      if (m > 0 && t > m) {
+        $('music-enrich-pill').title = `${m} ${tr('matched online', 'найдено онлайн')} · ${t - m} ${tr('not found online (using file tags)', 'не найдено онлайн (используются теги файлов)')}`;
+      } else {
+        $('music-enrich-pill').title = `${m} / ${t} ${tr('matched online', 'найдено онлайн')}`;
+      }
     }
     const moodBox = $('music-radio-moods');
     if (moodBox) {
