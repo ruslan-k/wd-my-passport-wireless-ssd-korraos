@@ -82,7 +82,7 @@
       btn_fsck_quick: 'Quick Check Now',
       btn_fsck_full: 'Full Deep Check',
       btn_fsck_sched: 'Schedule Check on Next Reboot',
-      btn_refresh: 'Refresh', btn_scan: 'Scan Wi-Fi', btn_import_now: 'Start Import Now',
+      btn_refresh: 'Refresh', btn_scan: 'Scan Wi-Fi', btn_import_now: 'Start Import Now', btn_import_stop: 'Stop Import', btn_import_eject: '⏏ Eject Card',
       services_title: 'System Services', pw_title: 'Admin Password',
       pw_cur: 'Current Password', pw_new: 'New Password (min 6)', btn_save: 'Save', btn_save_pw: 'Save Password',
       network_title: 'Wi-Fi & Interfaces',
@@ -288,7 +288,7 @@
       btn_fsck_quick: 'Быстрая проверка сейчас',
       btn_fsck_full: 'Полная глубокая проверка',
       btn_fsck_sched: 'Проверить при следующей перезагрузке',
-      btn_refresh: 'Обновить', btn_scan: 'Сканировать Wi-Fi', btn_import_now: 'Запустить импорт',
+      btn_refresh: 'Обновить', btn_scan: 'Сканировать Wi-Fi', btn_import_now: 'Запустить импорт', btn_import_stop: 'Остановить импорт', btn_import_eject: '⏏ Извлечь карту',
       services_title: 'Системные службы', pw_title: 'Пароль администратора',
       pw_cur: 'Текущий пароль', pw_new: 'Новый пароль (мин. 6)', btn_save: 'Сохранить', btn_save_pw: 'Сохранить пароль',
       network_title: 'Wi-Fi и интерфейсы',
@@ -1167,7 +1167,7 @@
   let fmActiveVidSave = null;
   let fmRoot = 'ssd'; // 'ssd' | 'sd'
   let phSource = 'ssd'; // 'ssd' | 'sd'
-  let sdState = { present: false, mounted: false, importing: false, device: '', label: '', size_bytes: 0, used_bytes: 0, avail_bytes: 0 };
+  let sdState = { present: false, mounted: false, importing: false, device: '', label: '', size_bytes: 0, used_bytes: 0, avail_bytes: 0, usb_present: false, usb_mounted: false, usb_device: '' };
   let sdBusy = false;
   let sdNotice = '';
   let sdNoticeTimer = null;
@@ -1243,6 +1243,9 @@
           size_bytes: Number(r.size_bytes || 0),
           used_bytes: Number(r.used_bytes || 0),
           avail_bytes: Number(r.avail_bytes || 0),
+          usb_present: !!r.usb_present,
+          usb_mounted: !!r.usb_mounted,
+          usb_device: r.usb_device || '',
         };
       }
     } catch (_) {}
@@ -1279,6 +1282,9 @@
           size_bytes: Number(r.size_bytes || 0),
           used_bytes: Number(r.used_bytes || 0),
           avail_bytes: Number(r.avail_bytes || 0),
+          usb_present: !!r.usb_present,
+          usb_mounted: !!r.usb_mounted,
+          usb_device: r.usb_device || '',
         };
       }
       if (!r || !r.ok || !sdState.mounted) {
@@ -2126,7 +2132,7 @@
       }
       if (tab === 'storage') { if (lastStorageVol) renderStorageVol(lastStorageVol); refreshStorage(); refreshFsck(); }
       if (tab === 'network') refreshNetwork();
-      if (tab === 'import') refreshImport(); else stopImportPoll();
+      if (tab === 'import') refreshImport(true); else stopImportPoll();
       if (tab === 'slsk') {
         refreshSlsk(); refreshSlskTransfers(); refreshSlskWishlist(); refreshSlskChat();
         startSlskAuto();
@@ -2727,24 +2733,60 @@
   let importPollTimer = null;
   let importKickTicks = 0;
   let lastImportState = '';
+  let importActionBusy = false;
   function stopImportPoll() {
     if (importPollTimer) { clearTimeout(importPollTimer); importPollTimer = null; }
   }
-  async function refreshImport() {
+  function setImportMsg(text, cls) {
+    const el = $('import-msg');
+    if (!el) return;
+    el.textContent = text || '';
+    el.className = cls || 'muted';
+  }
+  async function refreshImport(withMedia) {
     stopImportPoll();
     try {
-      const d = await api('/api/import/status');
+      const wantMedia = withMedia !== false && (withMedia === true || lastImportState !== 'running');
+      const [d] = await Promise.all([
+        api('/api/import/status'),
+        wantMedia ? refreshSdStatus() : Promise.resolve(),
+      ]);
       const rawSt = (d.state || 'idle').toLowerCase();
-      if (lastImportState === 'running' && rawSt !== 'running') refreshSdStatus();
+      if (lastImportState === 'running' && rawSt !== 'running') await refreshSdStatus();
       lastImportState = rawSt;
+      const isRunning = (rawSt === 'running' || !!sdState.importing);
       const st = rawSt.toUpperCase();
       const pct = Math.max(0, Math.min(100, Number(d.percent ?? 0)));
       const tot = Number(d.total || 0);
       const copiedTxt = tot > 0 ? `${d.copied ?? 0} / ${tot}` : String(d.copied ?? 0);
       const stCls = (rawSt === 'done' || rawSt === 'idle') ? 'ok-txt'
-        : (rawSt === 'running' ? 'warn-txt' : 'err-txt');
+        : ((rawSt === 'running' || rawSt === 'stopped') ? 'warn-txt' : 'err-txt');
+      let mediaTxt = tr('Not inserted', 'Не вставлена');
+      let mediaCls = 'muted';
+      if (sdState.present || sdState.mounted) {
+        const devTag = sdState.label && sdState.device && sdState.label !== sdState.device.split('/').pop()
+          ? `${sdState.label} (${sdState.device})`
+          : (sdState.device || sdState.label || 'SD');
+        if (isRunning) {
+          mediaTxt = `${devTag} · ${tr('Importing (mounted)', 'Идёт импорт (смонтирована)')}`;
+          mediaCls = 'warn-txt';
+        } else if (sdState.mounted) {
+          mediaTxt = `${devTag} · ${tr('Mounted', 'Смонтирована')}`;
+          mediaCls = 'ok-txt';
+        } else {
+          mediaTxt = `${devTag} · ${tr('Unmounted — safe to remove', 'Отмонтирована — можно безопасно извлечь')}`;
+          mediaCls = 'muted';
+        }
+      } else if (sdState.usb_present || sdState.usb_mounted) {
+        const uTag = sdState.usb_device || 'USB';
+        mediaTxt = sdState.usb_mounted
+          ? `${uTag} · ${tr('Mounted', 'Смонтирована')}`
+          : `${uTag} · ${tr('Unmounted — safe to remove', 'Отмонтирована — можно безопасно извлечь')}`;
+        mediaCls = sdState.usb_mounted ? 'ok-txt' : 'muted';
+      }
       const rows = [
         [tr('Status', 'Статус'), st, stCls],
+        [tr('Card / Media', 'Карта / носитель'), mediaTxt, mediaCls],
       ];
       if (d.source) rows.push([tr('Source', 'Источник'), d.source, '']);
       rows.push(
@@ -2760,18 +2802,28 @@
       fillKv($('import-detail'), rows);
       const bw = $('import-bar-wrap'), bf = $('import-bar');
       if (bw && bf) {
-        bw.style.display = (rawSt === 'running' || rawSt === 'done') ? '' : 'none';
+        bw.style.display = (rawSt === 'running' || rawSt === 'done' || rawSt === 'stopped') ? '' : 'none';
         bf.style.width = `${pct}%`;
       }
-      const btn = $('btn-import-start');
-      if (btn) btn.disabled = (rawSt === 'running');
+      const btnStart = $('btn-import-start');
+      if (btnStart) btnStart.disabled = importActionBusy || isRunning;
+      const btnStop = $('btn-import-stop');
+      if (btnStop) {
+        btnStop.classList.toggle('hidden', !isRunning);
+        btnStop.disabled = importActionBusy;
+      }
+      const btnEject = $('btn-import-eject');
+      if (btnEject) {
+        const canEject = isRunning || !!sdState.mounted || !!sdState.usb_mounted;
+        btnEject.disabled = importActionBusy || !canEject;
+      }
       const onTab = $('tab-import') && $('tab-import').classList.contains('active');
-      if (rawSt === 'running') {
+      if (isRunning) {
         importKickTicks = 0;
-        if (onTab) importPollTimer = setTimeout(refreshImport, 1000);
+        if (onTab) importPollTimer = setTimeout(() => refreshImport(false), 1000);
       } else if (importKickTicks > 0 && onTab) {
         importKickTicks--;
-        importPollTimer = setTimeout(refreshImport, 800);
+        importPollTimer = setTimeout(() => refreshImport(true), 800);
       }
     } catch (_) {}
   }
@@ -3703,11 +3755,78 @@
   $('btn-import-start').onclick = async () => {
     const btn = $('btn-import-start');
     if (btn) btn.disabled = true;
+    setImportMsg('', 'muted');
     importKickTicks = 6;
     await api('/api/import/start', { method: 'POST' });
-    setTimeout(refreshImport, 400);
+    setTimeout(() => refreshImport(true), 400);
   };
-  if ($('btn-import-refresh')) $('btn-import-refresh').onclick = () => refreshImport();
+  if ($('btn-import-stop')) {
+    $('btn-import-stop').onclick = async () => {
+      if (importActionBusy) return;
+      importActionBusy = true;
+      if ($('btn-import-stop')) $('btn-import-stop').disabled = true;
+      if ($('btn-import-eject')) $('btn-import-eject').disabled = true;
+      setImportMsg(tr('Stopping import and unmounting card…', 'Останавливаем импорт и отмонтируем карту…'), 'warn-txt');
+      try {
+        const r = await api('/api/import/stop', { method: 'POST', body: '{}' });
+        if (r && r.ok) {
+          setImportMsg(
+            r.was_running
+              ? tr('Import stopped — card unmounted and safe to remove.', 'Импорт остановлен — карта отмонтирована, можно безопасно извлечь.')
+              : tr('No active import was running.', 'Активный импорт не запущен.'),
+            'ok-txt'
+          );
+        } else {
+          setImportMsg(`${tr('Failed to stop import: ', 'Не удалось остановить импорт: ')}${(r && r.error) || 'error'}`, 'err-txt');
+        }
+      } catch (_) {
+        setImportMsg(tr('Failed to stop import.', 'Не удалось остановить импорт.'), 'err-txt');
+      } finally {
+        importActionBusy = false;
+        await refreshImport(true);
+      }
+    };
+  }
+  if ($('btn-import-eject')) {
+    $('btn-import-eject').onclick = async () => {
+      if (importActionBusy) return;
+      const isRunning = (lastImportState === 'running' || !!sdState.importing);
+      if (isRunning) {
+        const ok = confirm(tr(
+          'Import is currently running. Stop the import and safely eject the card?',
+          'Сейчас идёт импорт. Остановить импорт и безопасно извлечь карту?'
+        ));
+        if (!ok) return;
+      }
+      importActionBusy = true;
+      if ($('btn-import-eject')) $('btn-import-eject').disabled = true;
+      if ($('btn-import-stop')) $('btn-import-stop').disabled = true;
+      setImportMsg(
+        isRunning
+          ? tr('Stopping import and ejecting card…', 'Останавливаем импорт и извлекаем карту…')
+          : tr('Ejecting card…', 'Извлекаем карту…'),
+        'warn-txt'
+      );
+      try {
+        const r = await api('/api/import/eject', {
+          method: 'POST',
+          body: JSON.stringify(isRunning ? { stop: true } : {}),
+        });
+        if (r && r.ok && !r.mounted && !r.usb_mounted) {
+          setImportMsg(tr('Card ejected — safe to remove.', 'Карта извлечена — можно безопасно вытащить.'), 'ok-txt');
+        } else {
+          const err = (r && r.error) || 'eject_failed';
+          setImportMsg(`${tr('Could not eject card: ', 'Не удалось извлечь карту: ')}${err}`, 'err-txt');
+        }
+      } catch (_) {
+        setImportMsg(tr('Could not eject card.', 'Не удалось извлечь карту.'), 'err-txt');
+      } finally {
+        importActionBusy = false;
+        await refreshImport(true);
+      }
+    };
+  }
+  if ($('btn-import-refresh')) $('btn-import-refresh').onclick = () => { setImportMsg('', 'muted'); refreshImport(true); };
   $('pw-form').onsubmit = async (ev) => {
     ev.preventDefault();
     const res = await api('/api/auth/password', {

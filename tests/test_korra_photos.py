@@ -511,7 +511,51 @@ def main():
         st, _, raw = req(port, "POST", "/api/sd/mount", {}, headers=auth)
         assert st == 200 and json.loads(raw)["mounted"] is True
         assert req(port, "GET", "/api/files/list?path=/&root=sd", headers=auth)[0] == 200
-        print("  [PASS] SD Card Files & Photos (read-only isolation, RAW preview, unmount/remount)")
+
+        # Import stop & eject API endpoints (auth guard + SD DB purge + unmount)
+        assert req(port, "POST", "/api/import/stop", {})[0] == 401
+        assert req(port, "POST", "/api/import/eject", {})[0] == 401
+        st, _, raw = req(port, "POST", "/api/import/stop", {}, headers=auth)
+        assert st == 200 and json.loads(raw)["ok"] is True, (st, raw)
+        st, _, raw = req(port, "POST", "/api/import/eject", {}, headers=auth)
+        ej = json.loads(raw)
+        assert st == 200 and ej["ok"] is True and ej["mounted"] is False, (st, raw)
+        assert req(port, "GET", "/api/files/list?path=/&root=sd", headers=auth)[0] == 409
+
+        # Direct korra-import stop & eject script behavior (descendant kill + stop flag)
+        imp_script = os.path.join(REPO_ROOT, "buildroot-external", "board", "wd", "korra", "rootfs-overlay", "usr", "sbin", "korra-import")
+        assert subprocess.run(["sh", "-n", imp_script]).returncode == 0
+        imp_env = os.environ.copy()
+        imp_env.update({
+            "KORRA_IMPORT_STATUS": os.path.join(tmp, "imp-status.json"),
+            "KORRA_IMPORT_LOCK": os.path.join(tmp, "imp.lock"),
+            "KORRA_IMPORT_STOP": os.path.join(tmp, "imp.stop"),
+            "KORRA_SD_MNT": os.path.join(tmp, "no-sd-mnt"),
+            "KORRA_USB_MNT": os.path.join(tmp, "no-usb-mnt"),
+            "KORRA_SD_PHOTOS_DB": os.path.join(tmp, "sd-photos.sqlite"),
+        })
+        # Idle stop & eject
+        out = subprocess.check_output([imp_script, "stop"], env=imp_env, text=True)
+        assert json.loads(out) == {"ok": True, "stopped": False, "was_running": False}, out
+        # Simulate a live importing parent shell with a blocking child process
+        fake_imp = subprocess.Popen(["sh", "-c", "sleep 30 & wait"], env=imp_env)
+        try:
+            open(imp_env["KORRA_IMPORT_LOCK"], "w").write(f"{fake_imp.pid}\n")
+            open(imp_env["KORRA_IMPORT_STATUS"], "w").write('{"state":"running","copied":1,"skipped":0,"failed":0,"percent":50}\n')
+            # Eject without --stop must refuse while importing
+            out_ref = subprocess.check_output([imp_script, "eject"], env=imp_env, text=True)
+            assert json.loads(out_ref)["ok"] is False and json.loads(out_ref)["error"] == "import_running", out_ref
+            # Eject --stop must stop the running import (killing child too) and succeed
+            out_ej = subprocess.check_output([imp_script, "eject", "--stop"], env=imp_env, text=True)
+            ej_res = json.loads(out_ej)
+            assert ej_res["ok"] is True and ej_res["importing"] is False and ej_res["mounted"] is False, ej_res
+            fake_imp.wait(timeout=3)
+            st_after = json.loads(open(imp_env["KORRA_IMPORT_STATUS"]).read())
+            assert st_after["state"] == "stopped", st_after
+        finally:
+            if fake_imp.poll() is None:
+                fake_imp.kill()
+        print("  [PASS] SD Card Files & Photos (read-only isolation, RAW preview, unmount/remount, import stop/eject)")
 
         print("ALL PHOTOS & ZERO-COPY RAW TESTS PASSED!")
         return 0

@@ -13416,7 +13416,8 @@ static void handle_sd_status_override(int fd) {
     snprintf(out, sizeof(out),
         "{\"ok\":true,\"present\":true,\"mounted\":%s,\"importing\":false,"
         "\"device\":\"/dev/mmcblk0p1\",\"label\":\"SDCARD\",\"mount\":\"%s\","
-        "\"size_bytes\":%llu,\"used_bytes\":%llu,\"avail_bytes\":%llu}",
+        "\"size_bytes\":%llu,\"used_bytes\":%llu,\"avail_bytes\":%llu,"
+        "\"usb_present\":false,\"usb_mounted\":false,\"usb_device\":\"\"}",
         mounted ? "true" : "false", emnt,
         (unsigned long long)total, (unsigned long long)used, (unsigned long long)avail);
     send_json(fd, 200, "OK", out);
@@ -13430,7 +13431,8 @@ static void handle_sd_status(int fd) {
     char *argv[] = { "/usr/sbin/korra-import", "sd-status", NULL };
     handle_exec_json_timeout(fd, argv,
         "{\"ok\":true,\"present\":false,\"mounted\":false,\"importing\":false,"
-        "\"device\":\"\",\"label\":\"\",\"mount\":\"/mnt/sd\",\"size_bytes\":0,\"used_bytes\":0,\"avail_bytes\":0}",
+        "\"device\":\"\",\"label\":\"\",\"mount\":\"/mnt/sd\",\"size_bytes\":0,\"used_bytes\":0,\"avail_bytes\":0,"
+        "\"usb_present\":false,\"usb_mounted\":false,\"usb_device\":\"\"}",
         5000);
 }
 
@@ -13457,6 +13459,40 @@ static void handle_sd_unmount(int fd) {
     handle_exec_json_timeout(fd, argv,
         "{\"ok\":false,\"error\":\"sd_timeout\",\"present\":true,\"mounted\":false,\"importing\":false}",
         10000);
+}
+
+static void handle_import_stop(int fd) {
+    sd_photos_stop_and_purge();
+    if (g_sd_root_override || access("/usr/sbin/korra-import", X_OK) != 0) {
+        send_json(fd, 200, "OK", "{\"ok\":true,\"stopped\":false,\"was_running\":false}");
+        return;
+    }
+    char *argv[] = { "/usr/sbin/korra-import", "stop", NULL };
+    handle_exec_json_timeout(fd, argv,
+        "{\"ok\":false,\"error\":\"stop_timeout\"}",
+        12000);
+}
+
+static void handle_import_eject(int fd, const char *body) {
+    sd_photos_stop_and_purge();
+    if (g_sd_root_override) {
+        g_sd_test_mounted = false;
+        handle_sd_status_override(fd);
+        return;
+    }
+    bool want_stop = false;
+    if (body && body[0]) (void)book_json_get_bool(body, "stop", &want_stop);
+    if (want_stop) {
+        char *argv[] = { "/usr/sbin/korra-import", "eject", "--stop", NULL };
+        handle_exec_json_timeout(fd, argv,
+            "{\"ok\":false,\"error\":\"sd_timeout\",\"present\":true,\"mounted\":false,\"importing\":false}",
+            15000);
+    } else {
+        char *argv[] = { "/usr/sbin/korra-import", "eject", NULL };
+        handle_exec_json_timeout(fd, argv,
+            "{\"ok\":false,\"error\":\"sd_timeout\",\"present\":true,\"mounted\":false,\"importing\":false}",
+            10000);
+    }
 }
 
 /* ---- Smart Disk Usage Analyzer API ---- */
@@ -14067,6 +14103,10 @@ static void handle_client(int cfd, uint32_t peer_ip) {
             if (p1 > 0) (void)waitpid(p1, NULL, 0);
         }
         send_json(cfd, 202, "Accepted", "{\"ok\":true,\"started\":true}");
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/import/stop") == 0) {
+        handle_import_stop(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/import/eject") == 0) {
+        handle_import_eject(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/files/list") == 0) {
         handle_files_list(cfd, qs);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/files/search") == 0) {
