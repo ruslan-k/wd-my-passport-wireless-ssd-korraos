@@ -29,6 +29,9 @@
   - **Soulseek (`korra-slskd`):** Native C Soulseek daemon (~1.5 MiB RSS) with search, folder downloads, wishlist, peer share browsing, 20K+ file shares, UPnP IGD, and automatic peer retry recovery.
   - **Console Tools:** Midnight Commander (`mc 4.8.33`) built with native **`S-Lang 2.3.3`** and glibc **`C.UTF-8`** locale for crisp UTF-8 borders, mouse, and Cyrillic filenames over SSH.
 
+> [!WARNING]
+> **Built-in SD Card Slot Compatibility:** Due to the legacy Realtek RTD1195 SD controller and vendor kernel `3.10.24` driver (`rtksd_mod.ko`), **not all SD/SDXC cards are supported** in the built-in SD slot. Certain newer or high-capacity cards (especially some 256 GB+ UHS-I / UHS-II SDXC models) may fail 1.8 V signal voltage switching, encounter CRC/transfer timeouts, or disconnect under load. This is a hardware/vendor-driver limitation of the WD controller rather than a KorraOS issue. If a card is not recognized or fails to mount in the built-in slot, connect it through an external **USB card reader** in the USB-A port (bypasses `rtksd_mod.ko` and works directly with `korra-import`).
+
 ## Web UI Screenshots (`v1.7.0`, Synthetic Demo Data)
 
 | Dashboard (Dark, EN — 24h Network & Thermal Charts) | Dashboard (Light, EN) |

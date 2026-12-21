@@ -27,6 +27,8 @@ Internal USB 3.0–SATA bridge (`1058:2601`, ASMedia ASM1151W) splits the single
 - **Wi-Fi 2.4 GHz**: Realtek `8189es` (SDIO), module `8189es.ko`, `nl80211` AP + managed (HT20/HT40).
 - **Wi-Fi 5 GHz**: Realtek `8811au` (USB `0bda:a811`), module `8811au.ko`, `nl80211` AP + managed (VHT/HT).
 - **SD Card Reader**: Realtek SD controller, module `rtksd_mod.ko` (`/dev/mmcblk0*`).
+  > [!WARNING]
+  > Not all SD/SDXC cards are supported by the legacy RTD1195 SD controller and vendor `rtksd_mod.ko` (kernel `3.10.24`). Some newer or high-capacity UHS-I / UHS-II cards (e.g. certain 256 GB+ SDXC models) may fail 1.8 V signal voltage switching (`cannot verify signal voltage switch`), hit `CR_TRANSFER_TO` / CRC16 errors, or drop off the bus. For incompatible cards, use an external USB card reader via the USB-A host port (bypasses `rtksd_mod.ko`).
 - **USB Host Port**: USB 2.0/3.0 external storage import (`ehci-hcd`, `ohci-hcd`, `xhci`).
 - **GPIO / LEDs**: SoC GPIOs (`rtk_iso_gpio`: `gpio-78` = SD Copy physical button, `gpio-77` = Power button via `/dev/gpio` ioctl interrupt delivery; `gpio-41` = `crsd_power`), I2C GPIO expander (`i2c-0/0-0030/gpiochip81`), plus MCU-driven battery/status/sync-progress LEDs via `/dev/ttyS1`.
 
@@ -50,7 +52,7 @@ Internal USB 3.0–SATA bridge (`1058:2601`, ASMedia ASM1151W) splits the single
 | Wi-Fi 2.4 GHz AP/STA (`8189es`) | `8189es.ko` (`nl80211`) | **LIVE VERIFIED (PASS)** | `KorraOS-2G` (ch 6) on `hostapd 2.12` |
 | Wi-Fi 5 GHz AP/STA (`8811au`) | `8811au.ko` (`nl80211`) | **LIVE VERIFIED (PASS)** | `KorraOS-5G` (ch 40 HT40) AP + concurrent STA uplink (`wpa_supplicant`) |
 | Internal 8 TB SSD (Samsung 870 QVO) | Patched ASM1151W bridge (`1007`) + `sda` | **LIVE VERIFIED (PASS)** | 7.2 TiB EXT4 (`noatime,nodiratime,commit=60`), SMART (`-d sat`), full TRIM, R/W + `drop_caches` SHA-256 verified up to **6.53 TiB** physical LBA |
-| SD Card reader (`rtksd_mod.ko`) | `/dev/mmcblk0*` + `ufsd.ko` (exFAT/NTFS) / `vfat` | **LIVE VERIFIED (PASS)** | 128 GB UHS-I SDR104 exFAT SDXC mounted read-only via `ufsd`, 42.8 MB RAW SHA-256 match |
+| SD Card reader (`rtksd_mod.ko`) | `/dev/mmcblk0*` + `ufsd.ko` (exFAT/NTFS) / `vfat` | **LIVE VERIFIED (PASS)** | 128 GB UHS-I SDR104 exFAT SDXC mounted read-only via `ufsd`, 42.8 MB RAW SHA-256 match. **Note:** Legacy RTD1195 SD controller does not support all SD/SDXC cards (use external USB reader for incompatible cards) |
 | External USB storage import | `ehci/ohci` + `korra-import` | **LIVE VERIFIED (PASS)** | 8 GB Transcend JetFlash FAT32 (`/dev/sde1`, 222.7 MiB): Pass 1 `copied: 2` SHA-256 PASS, Pass 2 `skipped: 2` dedup PASS |
 | USB Mass Storage (DAS) mode | MCU `0x0A` (`switch_to_das`) + ASM1151W USB 3.0 Micro-B | **LIVE VERIFIED (PASS)** | Hot-plugging USB 3.0 Micro-B cleanly shuts down KorraOS & exposes `1058:2601` 7.3T EXT4 on host PC with 100% SHA-256 match; clean return to KorraOS on unplug |
 | CPU frequency scaling | `cpufreq` (`ondemand`/`performance`, 500–1100 MHz) | VERIFIED | Live sysfs verified (`1099985` kHz) |
