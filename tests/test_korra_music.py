@@ -754,7 +754,54 @@ def main():
         assert st == 403, f"Expected 403 SSRF block, got {st}"
         print("  [PASS] T8: inotify auto-rescan, incremental cache, rename format persistence & cover-proxy")
 
-        print("ALL MUSIC PLAYER TESTS PASSED (8/8)!")
+        # T9: 8-bit ID3v2 (enc=0) Latin-1/Windows-1252 European diacritics vs legacy CP1251 Russian
+        def make_mp3_8bit(path: str, title_b: bytes, artist_b: bytes, album_b: bytes):
+            def f8(fid: str, raw_b: bytes) -> bytes:
+                pl = b"\x00" + raw_b
+                return fid.encode("ascii") + struct.pack(">IH", len(pl), 0) + pl
+            tb = f8("TIT2", title_b) + f8("TPE1", artist_b) + f8("TALB", album_b)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as fp:
+                fp.write(b"ID3\x03\x00\x00" + encode_syncsafe(len(tb)) + tb + make_mp3_audio_frames(40, seed_byte=0x71))
+
+        enc_dir = os.path.join(music_dir, "EncodingTest")
+        make_mp3_8bit(
+            os.path.join(enc_dir, "01 - Backahasten.mp3"),
+            "Bäckahästen".encode("latin-1"),
+            b"Forndom",
+            "Dauðra Dura".encode("latin-1"),
+        )
+        make_mp3_8bit(
+            os.path.join(enc_dir, "02 - For Varldarna.mp3"),
+            "För Världarna Nio".encode("latin-1"),
+            "Röyksopp".encode("latin-1"),
+            "Återkomst — Don’t Stop".encode("cp1252"),
+        )
+        make_mp3_8bit(
+            os.path.join(enc_dir, "03 - CP1251.mp3"),
+            "Ёлка №1 (Remix)".encode("cp1251"),
+            "Би-2".encode("cp1251"),
+            "Ночь и тишина".encode("cp1251"),
+        )
+        assert req(web_port, "POST", "/api/music/rescan")[0] == 200
+        wait_scan_done(web_port)
+        st, _, raw = req(web_port, "GET", "/api/music/tracks?limit=100")
+        assert st == 200
+        by_file = {os.path.basename(t["rel_path"]): t for t in json.loads(raw)["tracks"]}
+        t_se = by_file["01 - Backahasten.mp3"]
+        assert t_se["title"] == "Bäckahästen", f"Latin-1 misdecoded: {t_se}"
+        assert t_se["album"] == "Dauðra Dura", f"Icelandic Latin-1 misdecoded: {t_se}"
+        t_no = by_file["02 - For Varldarna.mp3"]
+        assert t_no["title"] == "För Världarna Nio", f"Swedish Latin-1 misdecoded: {t_no}"
+        assert t_no["artist"] == "Röyksopp", f"Norwegian Latin-1 misdecoded: {t_no}"
+        assert t_no["album"] == "Återkomst — Don’t Stop", f"Windows-1252 misdecoded: {t_no}"
+        t_ru = by_file["03 - CP1251.mp3"]
+        assert t_ru["title"] == "Ёлка №1 (Remix)", f"CP1251 mixed title misdecoded: {t_ru}"
+        assert t_ru["artist"] == "Би-2", f"CP1251 artist misdecoded: {t_ru}"
+        assert t_ru["album"] == "Ночь и тишина", f"CP1251 album misdecoded: {t_ru}"
+        print("  [PASS] T9: 8-bit ID3v2 Latin-1/Windows-1252 diacritics vs legacy CP1251 Russian")
+
+        print("ALL MUSIC PLAYER TESTS PASSED (9/9)!")
     finally:
         if proc:
             proc.terminate()

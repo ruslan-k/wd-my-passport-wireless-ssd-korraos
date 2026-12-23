@@ -268,7 +268,45 @@ static bool is_valid_utf8(const uint8_t *s, size_t n) {
     return true;
 }
 
-/* Decode 8-bit text: valid UTF-8 passes through; high-byte Russian MP3 tags (0xC0..0xFF) decode via CP1251 */
+/* Windows-1251 (0x80..0xFF) -> Unicode */
+static const uint16_t k_music_cp1251[128] = {
+    0x0402,0x0403,0x201A,0x0453,0x201E,0x2026,0x2020,0x2021,
+    0x20AC,0x2030,0x0409,0x2039,0x040A,0x040C,0x040B,0x040F,
+    0x0452,0x2018,0x2019,0x201C,0x201D,0x2022,0x2013,0x2014,
+    0x0020,0x2122,0x0459,0x203A,0x045A,0x045C,0x045B,0x045F,
+    0x00A0,0x040E,0x045E,0x0408,0x00A4,0x0490,0x00A6,0x00A7,
+    0x0401,0x00A9,0x0404,0x00AB,0x00AC,0x00AD,0x00AE,0x0407,
+    0x00B0,0x00B1,0x0406,0x0456,0x0491,0x00B5,0x00B6,0x00B7,
+    0x0451,0x2116,0x0454,0x00BB,0x0458,0x0405,0x0455,0x0457,
+    0x0410,0x0411,0x0412,0x0413,0x0414,0x0415,0x0416,0x0417,
+    0x0418,0x0419,0x041A,0x041B,0x041C,0x041D,0x041E,0x041F,
+    0x0420,0x0421,0x0422,0x0423,0x0424,0x0425,0x0426,0x0427,
+    0x0428,0x0429,0x042A,0x042B,0x042C,0x042D,0x042E,0x042F,
+    0x0430,0x0431,0x0432,0x0433,0x0434,0x0435,0x0436,0x0437,
+    0x0438,0x0439,0x043A,0x043B,0x043C,0x043D,0x043E,0x043F,
+    0x0440,0x0441,0x0442,0x0443,0x0444,0x0445,0x0446,0x0447,
+    0x0448,0x0449,0x044A,0x044B,0x044C,0x044D,0x044E,0x044F
+};
+
+/* Windows-1252 printable 0x80..0x9F -> Unicode (0xA0..0xFF are identical to ISO-8859-1) */
+static const uint16_t k_music_cp1252_80_9f[32] = {
+    0x20AC,0x0020,0x201A,0x0192,0x201E,0x2026,0x2020,0x2021,
+    0x02C6,0x2030,0x0160,0x2039,0x0152,0x0020,0x017D,0x0020,
+    0x0020,0x2018,0x2019,0x201C,0x201D,0x2022,0x2013,0x2014,
+    0x02DC,0x2122,0x0161,0x203A,0x0153,0x0020,0x017E,0x0178
+};
+
+static bool is_ascii_alpha_byte(uint8_t b) {
+    return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z');
+}
+
+static bool is_cp1251_alpha_byte(uint8_t b) {
+    return b >= 0xC0 || b == 0xA8 || b == 0xB8;
+}
+
+/* Decode 8-bit text: valid UTF-8 passes through; distinguishes legacy CP1251 Russian
+ * MP3 tags (whole high-byte Cyrillic words) from ISO-8859-1/Windows-1252 European
+ * diacritics embedded inside Latin words (e.g. "Bäckahästen", "För Världarna", "Dauðra"). */
 static void decode_8bit_smart(const uint8_t *src, size_t len, char *out, size_t osz) {
     while (len > 0 && src[len - 1] == 0) len--;
     if (len == 0) { out[0] = '\0'; return; }
@@ -279,18 +317,52 @@ static void decode_8bit_smart(const uint8_t *src, size_t len, char *out, size_t 
         trim_inplace(out);
         return;
     }
-    size_t hi = 0, cyr = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (src[i] >= 0x80) { hi++; if (src[i] >= 0xC0 || src[i] == 0xA8 || src[i] == 0xB8) cyr++; }
+    size_t pure_hi_words2 = 0, pure_hi_words1 = 0, pure_hi_chars = 0;
+    size_t mixed_words = 0, mixed_hi_chars = 0, pure_asc_words = 0;
+    uint8_t single_hi_byte = 0;
+    size_t i = 0;
+    while (i < len) {
+        if (!is_ascii_alpha_byte(src[i]) && !is_cp1251_alpha_byte(src[i])) {
+            i++;
+            continue;
+        }
+        size_t w_asc = 0, w_hi = 0;
+        uint8_t last_hi = 0;
+        while (i < len && (is_ascii_alpha_byte(src[i]) || is_cp1251_alpha_byte(src[i]))) {
+            if (is_ascii_alpha_byte(src[i])) w_asc++;
+            else { w_hi++; last_hi = src[i]; }
+            i++;
+        }
+        if (w_hi > 0) {
+            if (w_asc == 0) {
+                if (w_hi >= 2) { pure_hi_words2++; pure_hi_chars += w_hi; }
+                else { pure_hi_words1++; single_hi_byte = last_hi; }
+            } else {
+                mixed_words++;
+                mixed_hi_chars += w_hi;
+            }
+        } else if (w_asc > 0) {
+            pure_asc_words++;
+        }
     }
-    bool use_cp1251 = (hi > 0 && cyr * 2 >= hi);
+    bool use_cp1251 = false;
+    if (pure_hi_words2 > 0 && mixed_words == 0) {
+        use_cp1251 = true;
+    } else if (pure_hi_words2 > 0 && pure_hi_chars > mixed_hi_chars * 2) {
+        use_cp1251 = true;
+    } else if (pure_hi_words1 > 0 && mixed_words == 0 && pure_asc_words == 0 &&
+               (single_hi_byte == 0xDF || single_hi_byte == 0xFF ||
+                single_hi_byte == 0xA8 || single_hi_byte == 0xB8)) {
+        use_cp1251 = true;
+    }
     size_t pos = 0;
-    for (size_t i = 0; i < len && pos + 4 < osz; i++) {
+    for (i = 0; i < len && pos + 4 < osz; i++) {
         uint8_t b = src[i];
         uint32_t cp = b;
-        if (use_cp1251 && b >= 0xC0) cp = 0x0410U + (uint32_t)(b - 0xC0);
-        else if (use_cp1251 && b == 0xA8) cp = 0x0401U;
-        else if (use_cp1251 && b == 0xB8) cp = 0x0451U;
+        if (b >= 0x80) {
+            if (use_cp1251) cp = k_music_cp1251[b - 0x80];
+            else if (b < 0xA0) cp = k_music_cp1252_80_9f[b - 0x80];
+        }
         pos = utf8_append_cp(cp, out, pos, osz);
     }
     out[pos] = '\0';
