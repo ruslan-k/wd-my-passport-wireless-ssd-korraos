@@ -132,8 +132,20 @@ def main():
                 except OSError:
                     time.sleep(0.05)
 
-            # Login with proper browser JSON headers
+            # Login with proper browser JSON headers; verify browser text/plain login is blocked
             origin = f"http://127.0.0.1:{port}"
+            with open(os.path.join(WEBUI_DIR, "app.js"), "r", encoding="utf-8") as f:
+                app_js = f.read()
+            login_idx = app_js.index("fetch('/api/auth/login'")
+            assert "application/json" in app_js[login_idx:login_idx + 240], "login-form must send Content-Type: application/json"
+
+            st_bad_login, _, _ = raw_req(
+                port, "POST", "/api/auth/login",
+                body=json.dumps({"username": "admin", "password": "korra"}),
+                headers={"Origin": origin, "Content-Type": "text/plain;charset=UTF-8"},
+            )
+            assert st_bad_login == 403, st_bad_login
+
             st, rh, _ = raw_req(
                 port, "POST", "/api/auth/login",
                 body=json.dumps({"username": "admin", "password": "korra"}),

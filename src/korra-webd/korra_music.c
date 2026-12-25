@@ -1813,6 +1813,10 @@ static bool write_mp3_tags(const char *full_path, const korra_track_t *t,
     free(frames);
 
     if (ok) ok = (lseek(sfd, audio_off, SEEK_SET) == audio_off) && copy_fd_range(sfd, dfd);
+    if (ok) {
+        if (fchown(dfd, st.st_uid, st.st_gid) != 0) { /* best effort */ }
+        if (fchmod(dfd, st.st_mode & 0777) != 0) { /* best effort */ }
+    }
     (void)fsync(dfd);
     close(dfd);
     close(sfd);
@@ -1955,6 +1959,10 @@ static bool write_flac_tags(const char *full_path, const korra_track_t *t,
 
     free(vc); free(pic);
     for (int k = 0; k < nkept; k++) free(kept[k].data);
+    if (ok) {
+        if (fchown(dfd, st.st_uid, st.st_gid) != 0) { /* best effort */ }
+        if (fchmod(dfd, st.st_mode & 0777) != 0) { /* best effort */ }
+    }
     (void)fsync(dfd);
     close(dfd);
     close(sfd);

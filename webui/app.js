@@ -13420,6 +13420,7 @@
     ev.preventDefault();
     const r = await fetch('/api/auth/login', {
       method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username: $('login-user').value, password: $('login-pass').value })
     });
     const d = await r.json();

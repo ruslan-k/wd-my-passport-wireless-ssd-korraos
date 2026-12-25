@@ -193,10 +193,33 @@ static ssize_t net_write_all(int fd, const void *buf, size_t len);
 static size_t web_b64_decode(const char *in, char *out, size_t osz);
 static bool extract_header_val(const char *hdrs, const char *name, char *out, size_t osz);
 
+static bool get_korra_ugid(uid_t *out_uid, gid_t *out_gid) {
+    static int cached = -1;
+    static uid_t s_uid = 0;
+    static gid_t s_gid = 0;
+    if (cached < 0) {
+        struct passwd *pw = getpwnam("korra");
+        if (pw && pw->pw_uid != 0) {
+            s_uid = pw->pw_uid;
+            s_gid = pw->pw_gid;
+            cached = 1;
+        } else {
+            cached = 0;
+        }
+    }
+    if (cached == 1) {
+        if (out_uid) *out_uid = s_uid;
+        if (out_gid) *out_gid = s_gid;
+        return true;
+    }
+    return false;
+}
+
 static void chown_to_korra_user(const char *path) {
-    struct passwd *pw = getpwnam("korra");
-    if (pw) {
-        if (chown(path, pw->pw_uid, pw->pw_gid) != 0) { /* best effort */ }
+    uid_t uid = 0;
+    gid_t gid = 0;
+    if (get_korra_ugid(&uid, &gid)) {
+        if (chown(path, uid, gid) != 0) { /* best effort */ }
     }
 }
 
@@ -2275,10 +2298,21 @@ static bool recv_stream_to_fd(int cfd, int ffd, const uint8_t *initial, size_t i
 }
 
 /* Align created/copied/moved items inside shared group-writable libraries
- * (e.g. Music/Videos/Books/Downloads owned by group korra) so Syncthing,
- * Debrid, Soulseek and SMB always retain group rw/rwx access. Uses openat
- * + O_NOFOLLOW so symlinks are never followed. */
-static bool fm_parent_shared_gid(const char *path, gid_t *out_gid, bool *out_setgid) {
+ * (e.g. /mnt/data, Music/Videos/Books/Downloads owned by group korra) so
+ * Syncthing, Debrid, Soulseek and SMB always retain group rw/rwx access.
+ * When creating/placing normal user entries directly in a sticky shared root
+ * (/mnt/data 3775 root:korra), assign top-level ownership to korra:korra so
+ * UID 200 daemons can move/rename/delete user folders & files while keeping
+ * dot-dirs (.korraos, .korra-vault, .korra-syncthing) and system dirs
+ * (Knowledge, Imports) root-owned and protected by the sticky bit.
+ * Uses openat + O_NOFOLLOW so symlinks are never followed. */
+static bool fm_sticky_child_assignable(const char *leaf) {
+    if (!leaf || !leaf[0] || leaf[0] == '.') return false;
+    if (strcmp(leaf, "Knowledge") == 0 || strcmp(leaf, "Imports") == 0) return false;
+    return true;
+}
+
+static bool fm_parent_shared_gid(const char *path, gid_t *out_gid, bool *out_setgid, bool *out_sticky) {
     char pbuf[PATH_MAX];
     const char *sl = strrchr(path, '/');
     if (!sl || sl == path) return false;
@@ -2292,17 +2326,19 @@ static bool fm_parent_shared_gid(const char *path, gid_t *out_gid, bool *out_set
     if (!(pst.st_mode & S_ISGID) && pst.st_gid == 0) return false;
     if (out_gid) *out_gid = pst.st_gid;
     if (out_setgid) *out_setgid = (pst.st_mode & S_ISGID) != 0;
+    if (out_sticky) *out_sticky = (pst.st_mode & S_ISVTX) != 0;
     return true;
 }
 
-static void fm_align_shared_tree_fd(int dirfd_in, const char *name, gid_t gid, bool setgid, int depth) {
+static void fm_align_shared_tree_fd(int dirfd_in, const char *name, uid_t top_uid, gid_t gid, bool setgid, int depth) {
     if (depth > 24) return;
     int fd = openat(dirfd_in, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return;
     struct stat st;
     if (fstat(fd, &st) != 0 || S_ISLNK(st.st_mode)) { close(fd); return; }
-    if (st.st_gid != gid) {
-        if (fchown(fd, (uid_t)-1, gid) != 0) { /* best effort */ }
+    uid_t want_uid = (depth == 0 && top_uid != (uid_t)-1 && st.st_uid == 0) ? top_uid : (uid_t)-1;
+    if (want_uid != (uid_t)-1 || st.st_gid != gid) {
+        if (fchown(fd, want_uid, gid) != 0) { /* best effort */ }
     }
     if (S_ISDIR(st.st_mode)) {
         mode_t want = (st.st_mode & 07777) | 0070;
@@ -2315,7 +2351,7 @@ static void fm_align_shared_tree_fd(int dirfd_in, const char *name, gid_t gid, b
         struct dirent *de;
         while ((de = readdir(d)) != NULL) {
             if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-            fm_align_shared_tree_fd(dirfd(d), de->d_name, gid, setgid, depth + 1);
+            fm_align_shared_tree_fd(dirfd(d), de->d_name, (uid_t)-1, gid, setgid, depth + 1);
         }
         closedir(d);
     } else if (S_ISREG(st.st_mode)) {
@@ -2331,8 +2367,8 @@ static void fm_align_shared_tree_fd(int dirfd_in, const char *name, gid_t gid, b
 
 static void fm_align_shared_path(const char *dst_full) {
     gid_t gid = 0;
-    bool setgid = false;
-    if (!fm_parent_shared_gid(dst_full, &gid, &setgid)) return;
+    bool setgid = false, sticky = false;
+    if (!fm_parent_shared_gid(dst_full, &gid, &setgid, &sticky)) return;
     const char *sl = strrchr(dst_full, '/');
     if (!sl || !sl[1]) return;
     char pbuf[PATH_MAX];
@@ -2342,7 +2378,13 @@ static void fm_align_shared_path(const char *dst_full) {
     pbuf[plen] = '\0';
     int pfd = open(pbuf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (pfd < 0) return;
-    fm_align_shared_tree_fd(pfd, sl + 1, gid, setgid, 0);
+    uid_t top_uid = (uid_t)-1;
+    if (sticky && fm_sticky_child_assignable(sl + 1)) {
+        uid_t kuid = 0;
+        gid_t kgid = 0;
+        if (get_korra_ugid(&kuid, &kgid) && gid == kgid) top_uid = kuid;
+    }
+    fm_align_shared_tree_fd(pfd, sl + 1, top_uid, gid, setgid, 0);
     close(pfd);
 }
 
@@ -2475,11 +2517,22 @@ static void handle_files_mkdir(int fd, const char *body) {
     mode_t mask = shared ? umask(0007) : 0;
     int rc = mkdirat(dir, leaf, shared ? 0770 : 0755);
     if (shared) umask(mask);
-    if (rc == 0 && shared && !(parent.st_mode & S_ISGID)) {
-        int cfd = openat(dir, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (cfd >= 0) {
-            if (fchown(cfd, (uid_t)-1, parent.st_gid) != 0) { /* best effort */ }
-            close(cfd);
+    if (rc == 0 && shared) {
+        uid_t want_uid = (uid_t)-1;
+        if ((parent.st_mode & S_ISVTX) && fm_sticky_child_assignable(leaf)) {
+            uid_t kuid = 0;
+            gid_t kgid = 0;
+            if (get_korra_ugid(&kuid, &kgid) && parent.st_gid == kgid) want_uid = kuid;
+        }
+        if (want_uid != (uid_t)-1 || !(parent.st_mode & S_ISGID)) {
+            int cfd = openat(dir, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (cfd >= 0) {
+                if (fchown(cfd, want_uid, parent.st_gid) != 0) { /* best effort */ }
+                if (parent.st_mode & S_ISGID) {
+                    if (fchmod(cfd, 02770) != 0) { /* best effort */ }
+                }
+                close(cfd);
+            }
         }
     }
     if (dir >= 0) close(dir);
@@ -4021,6 +4074,7 @@ static void handle_slsk_config(int fd, const char *body) {
     snprintf(dir, sizeof(dir), "%s/slsk", g_cfg_dir);
     mkdir(dir, 0700);
     chmod(dir, 0700);
+    chown_to_korra_user(dir);
     snprintf(path, sizeof(path), "%s/slsk.conf", dir);
     snprintf(tmp, sizeof(tmp), "%s/.slsk.conf.tmp", dir);
     int cfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
@@ -4219,6 +4273,7 @@ static void handle_slsk_wishlist_post(int fd, const char *body) {
     snprintf(dir, sizeof(dir), "%s/slsk", g_cfg_dir);
     mkdir(dir, 0700);
     chmod(dir, 0700);
+    chown_to_korra_user(dir);
     snprintf(path, sizeof(path), "%s/wishlist.conf", dir);
     int wfd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600);
     if (wfd >= 0) {
@@ -4875,6 +4930,7 @@ static void handle_debrid_config(int fd, const char *body) {
     snprintf(dir, sizeof(dir), "%s/debrid", g_cfg_dir);
     mkdir(dir, 0700);
     chmod(dir, 0700);
+    chown_to_korra_user(dir);
     snprintf(path, sizeof(path), "%s/debrid.conf", dir);
     snprintf(tmp, sizeof(tmp), "%s/.debrid.conf.tmp", dir);
     int cfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
@@ -5083,7 +5139,8 @@ static void handle_debrid_upload(int fd, const char *qs, const uint8_t *initial,
     char tmp[360];
     int ffd = -1;
     if (c.incomplete_dir[0] == '/') {
-        mkdir_p_simple(c.incomplete_dir, 0755);
+        mkdir_p_simple(c.incomplete_dir, 0775);
+        fm_align_shared_path(c.incomplete_dir);
         snprintf(tmp, sizeof(tmp), "%.300s/.upload-XXXXXX", c.incomplete_dir);
         ffd = mkstemp(tmp);
     }
@@ -5093,6 +5150,13 @@ static void handle_debrid_upload(int fd, const char *qs, const uint8_t *initial,
     }
     if (ffd < 0) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"tmp_failed\"}"); return; }
     fchmod(ffd, 0600);
+    {
+        uid_t kuid = 0;
+        gid_t kgid = 0;
+        if (get_korra_ugid(&kuid, &kgid)) {
+            if (fchown(ffd, kuid, kgid) != 0) { /* best effort */ }
+        }
+    }
 
     int64_t written = 0;
     if (init_len > 0) {
@@ -6888,6 +6952,7 @@ static void handle_books_upload(int fd, const char *qs, const uint8_t *initial, 
     web_books_cfg_t c;
     web_books_cfg_load(&c);
     mkdir(c.books_dir, 0755);
+    fm_align_shared_path(c.books_dir);
     char full[PATH_MAX];
     if (!resolve_jailed_path(c.books_dir, name, full, sizeof(full), true)) {
         send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
@@ -6912,6 +6977,7 @@ static void handle_books_upload(int fd, const char *qs, const uint8_t *initial, 
     free(io);
     (void)fsync(ffd);
     close(ffd);
+    fm_align_shared_path(full);
     books_trigger_scan();
     send_json(fd, 200, "OK", "{\"ok\":true,\"scanning\":true}");
 }
