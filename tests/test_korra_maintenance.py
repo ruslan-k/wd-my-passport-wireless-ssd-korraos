@@ -64,6 +64,60 @@ def main():
         assert int(last.read_text()) > 0 and (root/'trim.log').read_text() == 'trim\n'
         print('Boot health refusal/success, power, fsck, failure, dry run and TRIM cooldown: PASS')
 
+        # Hardware button combo recovery (korra-net-reset): resets auth.hash, restarts webd,
+        # unlocks STA firewall, restores default AP, deduplicates concurrent triggers, preserves other data.
+        reset_log = root / 'reset.log'
+        for rel, label in (
+            ('etc/init.d/S50korra-webd', 'webd'),
+            ('usr/sbin/korra-fw', 'fw'),
+            ('usr/sbin/korra-net', 'net'),
+        ):
+            stub_bin = save(rel, f'#!/bin/sh\necho "{label}:$*" >> "$RESET_LOG"\n')
+            stub_bin.chmod(0o755)
+        cfg_dir = root / 'config/korraos'
+        auth_hash = save('config/korraos/auth.hash', '$6$dummy$hash\n')
+        auth_tmp = save('config/korraos/.auth.hash.tmp', 'partial\n')
+        ssh_key = save('config/korraos/ssh/authorized_keys', 'ssh-ed25519 AAAA test\n')
+        app_tok = save('config/korraos/app_tokens.conf', 'token_entry\n')
+        user_file = save('mnt/data/photo.jpg', 'keep-me')
+
+        def run_reset():
+            text = (OVERLAY / 'usr/sbin/korra-net-reset').read_text()
+            for path in ('/run/', '/config/', '/etc/init.d/S50korra-webd', '/usr/sbin/korra-fw', '/usr/sbin/korra-net'):
+                text = text.replace(path, tmp + path)
+            stub = 'sync(){ :; }; logger(){ :; };\n'
+            env = {**os.environ, 'KORRA_CFG_DIR': str(cfg_dir), 'RESET_LOG': str(reset_log)}
+            return subprocess.run(['sh', '-s'], input=stub + text, text=True, capture_output=True, env=env)
+
+        # Held lock ignores duplicate trigger without wiping auth.hash or restarting daemons
+        lockdir = root / 'run/korra-net-reset.lock'
+        lockdir.mkdir(parents=True)
+        assert not run_reset().returncode
+        assert auth_hash.exists() and not reset_log.exists()
+        lockdir.rmdir()
+
+        # Normal trigger deletes auth.hash + .tmp, runs webd -> fw -> net, preserves user & SSH/app-token files
+        assert not run_reset().returncode
+        assert not auth_hash.exists() and not auth_tmp.exists() and not lockdir.exists()
+        assert ssh_key.read_text() == 'ssh-ed25519 AAAA test\n'
+        assert app_tok.read_text() == 'token_entry\n'
+        assert user_file.read_text() == 'keep-me'
+        assert reset_log.read_text().splitlines() == [
+            'webd:restart',
+            'fw:set enabled=1 sta_http=1 sta_https=1 sta_ssh=1 sta_smb=1',
+            'net:reset',
+        ]
+
+        # Running again with auth.hash already absent still restarts webd and restores fw/net
+        reset_log.unlink()
+        assert not run_reset().returncode
+        assert reset_log.read_text().splitlines() == [
+            'webd:restart',
+            'fw:set enabled=1 sta_http=1 sta_https=1 sta_ssh=1 sta_smb=1',
+            'net:reset',
+        ]
+        print('Hardware reset combo (password + firewall + AP, lock guard, zero data loss): PASS')
+
 
 if __name__ == '__main__':
     main()

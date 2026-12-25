@@ -26,7 +26,7 @@ KorraOS uses **only** verified commands documented below — never blind command
 | `0x04` | 3 bytes (`maj, min, chr`) | MCU firmware version (`"%d.%02d%c"`) |
 | `0x05` | 1 byte (`b0`) | Battery: `charging = (b0 & 0x80) != 0`, `percent = b0 & 0x7F`; critical shutdown if `!charging && percent <= 5` |
 | `0x06` | 1 byte | MCU debug byte |
-| `0x07` | 0 bytes | Factory reset button combo |
+| `0x07` | 0 bytes | Factory reset button combo (**Power + SD Copy** ~10 s) → runs `/usr/sbin/korra-net-reset` (resets Web UI password to `korra`, unlocks STA firewall & restores default Wi-Fi AP; preserves `/mnt/data`, SSH keys, and App Passwords) |
 | `0x08` | 0 bytes | NAS mode only event |
 | `0x09` | 0 bytes | WPS button press |
 | `0x0A` | 0 bytes | USB host connected (switch to DAS mode) -> sync & poweroff |

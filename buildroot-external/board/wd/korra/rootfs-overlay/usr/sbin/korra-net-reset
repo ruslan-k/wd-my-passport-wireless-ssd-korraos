@@ -1,13 +1,40 @@
 #!/bin/sh
-# korra-net-reset — Hardware button combo recovery: restore default Wi-Fi AP & unlock STA firewall
+# korra-net-reset — Hardware button combo recovery (MCU 0x07: Power + SD Copy):
+# resets the Web UI admin password to default ("korra"), unlocks STA firewall access,
+# and restores the default Wi-Fi AP without touching user files on /mnt/data.
 set -eu
 
-logger -t korra-net-reset "Hardware network reset combo triggered — restoring default AP and firewall access" 2>/dev/null || true
+CFG_DIR="${KORRA_CFG_DIR:-/config/korraos}"
+AUTH_HASH="${CFG_DIR}/auth.hash"
+AUTH_TMP="${CFG_DIR}/.auth.hash.tmp"
+LOCKDIR="/run/korra-net-reset.lock"
 
-if [ -x /usr/sbin/korra-fw ]; then
-    /usr/sbin/korra-fw set enabled=1 sta_http=1 sta_https=1 sta_ssh=1 sta_smb=1 >/dev/null 2>&1 || true
+if ! mkdir "$LOCKDIR" 2>/dev/null; then
+    logger -t korra-net-reset "Hardware reset already in progress — ignoring duplicate trigger" 2>/dev/null || true
+    exit 0
+fi
+trap 'rmdir "$LOCKDIR" 2>/dev/null || true' EXIT INT TERM
+
+logger -t korra-net-reset "Hardware reset combo triggered — resetting Web UI password, firewall, and Wi-Fi AP (user data preserved)" 2>/dev/null || true
+
+# 1. Reset Web UI admin password to default ("korra") and invalidate active sessions.
+#    Restarting korra-webd clears g_auth_ever_configured, sessions, Basic Auth cache, and login rate-limits.
+if [ -f "$AUTH_HASH" ] || [ -L "$AUTH_HASH" ] || [ -f "$AUTH_TMP" ] || [ -L "$AUTH_TMP" ]; then
+    if ! rm -f "$AUTH_HASH" "$AUTH_TMP"; then
+        logger -t korra-net-reset "WARN: failed to remove ${AUTH_HASH}" 2>/dev/null || true
+    fi
+fi
+sync
+if [ -x /etc/init.d/S50korra-webd ]; then
+    /etc/init.d/S50korra-webd restart </dev/null >/dev/null 2>&1 || true
 fi
 
+# 2. Restore firewall access (keep default-deny active while allowing Web UI, SSH, and SMB on STA)
+if [ -x /usr/sbin/korra-fw ]; then
+    /usr/sbin/korra-fw set enabled=1 sta_http=1 sta_https=1 sta_ssh=1 sta_smb=1 </dev/null >/dev/null 2>&1 || true
+fi
+
+# 3. Restore default Wi-Fi AP (KorraOS / korraos1234, 192.168.60.1) and clear saved STA credentials
 if [ -x /usr/sbin/korra-net ]; then
-    exec /usr/sbin/korra-net reset
+    /usr/sbin/korra-net reset </dev/null >/dev/null 2>&1 || true
 fi

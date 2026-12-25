@@ -44,7 +44,7 @@ Internal USB 3.0–SATA bridge (`1058:2601`, ASMedia ASM1151W) splits the single
 |---|---|---|---|
 | Power button (on/off, short/long) | STM32F0 MCU (`/dev/ttyS1`) + `/dev/gpio` (`gpio-77`) | **LIVE VERIFIED (PASS)** | Short press battery LED; long press triggers `power_button_off` + `MCU_CMD_SW_POWEROFF (0x19)` clean rail cut with 0 EXT4 recovery across 10/10 cold cycles |
 | SD Copy button | `/dev/gpio` (`gpio-78`, `SIGUSR2`) + MCU `0x15` | **LIVE VERIFIED (PASS)** | Physical press launches `korra-import --button` via `korra-hwd` (`SIGUSR2`), verified on 128 GB exFAT SDXC |
-| Factory reset combo | STM32F0 MCU `0x07` -> `korra-net-reset` | IMPLEMENTED | MCU RX `0x07` parsed & dispatched in `korra-hwd` |
+| Factory reset combo | STM32F0 MCU `0x07` -> `korra-net-reset` | IMPLEMENTED (script tested) | MCU RX `0x07` (Power + SD Copy ~10 s) dispatched by `korra-hwd` to `korra-net-reset`: resets Web UI password (`korra`), unlocks STA firewall & restores default AP (`KorraOS` / `korraos1234`) with zero data loss |
 | Battery level / mV / charging / cycle count / chem ID | STM32F0 MCU (`/dev/ttyS1`) -> `/run/korra-hwd.json` | **LIVE VERIFIED (PASS)** | Live MCU `5.19`: %, charging true/false transition, mV (`3978–4198 mV`), cycles (`0`), Chemical ID (`0014`) |
 | Critical battery shutdown (<=5%) | STM32F0 MCU `0x05` -> `korra-hwd` | UNIT TESTED | `korra-hwd` unit test #4 verified (`!charging && percent <= 5` -> `battery_critical` -> `poweroff` + `0x19`) |
 | Thermal sensors (4 channels) & overheat protection | STM32F0 MCU `0x0F` / `0x12` -> `korra-hwd` | **LIVE VERIFIED (PASS)** | 4 live channels (`[33..37, 34..36, 25..26, 26..36] °C`), warn/crit thresholds active |

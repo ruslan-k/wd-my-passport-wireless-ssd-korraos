@@ -52,3 +52,33 @@ Before installing KorraOS, keep private offline backups (outside git) of:
 - `sdc1-boot-files.tar.gz` (`normal.knl`, `normal.dtb`, `rescue.knl`, `rescue.dtb`, `bluecore.audio`)
 
 Never flash official WD `.bin` update bundles onto an 8 TB-upgraded unit without stripping `asmfw/`, because stock updates include ASM1151W firmware `1006` which enforces the original SED/vendor drive lock.
+
+## 5. Password & Network Recovery Without Data Loss
+
+User files on `/mnt/data` (`/dev/sda2`) are completely separate from system configuration on `/config` (`/dev/sdb1`) and are **never deleted** when resetting the password or network settings.
+
+### Option A — Hardware Button Combo (No SSH or Disassembly Required)
+
+Matches the stock WD My Passport Wireless SSD recovery combo: while the device is powered **ON**, press and hold both **Power** and **SD Copy** buttons together for ~10 seconds. The STM32F0 MCU emits event `0x07` (`factory_reset_combo`) to `korra-hwd`, which runs `/usr/sbin/korra-net-reset` (serialized with a lock in `/run/korra-net-reset.lock`).
+
+| Reset | Preserved (Untouched) |
+|---|---|
+| Web UI admin password → back to default **`korra`** (`/config/korraos/auth.hash` and `.auth.hash.tmp` removed, `korra-webd` restarted to clear `g_auth_ever_configured`, active sessions, Basic Auth cache, and HTTP `429` rate-limits) | All user files & media libraries on `/mnt/data` (Photos, Music, Audiobooks, Books, Knowledge, Imports, Syncthing folders) |
+| Firewall STA access rules → `enabled=1`, HTTP/HTTPS/SSH/SMB allowed (default-deny remains active) | SSH authorized keys (`/config/korraos/ssh/authorized_keys`) |
+| Wi-Fi AP → `KorraOS` / `korraos1234` at `192.168.60.1` (`5g`, saved upstream STA credentials cleared) | App Passwords (`app_tokens.conf`), Samba DB, TLS cert/key, Syncthing/Soulseek/Debrid/ListenBrainz configs, and power/battery-protection settings |
+
+After the reset completes, connect to the `KorraOS` Wi-Fi network, open `https://192.168.60.1/` (or `https://korraos.local/`), sign in with **`korra`**, and immediately set a new admin password and Wi-Fi AP passphrase (the Web UI shows a default-credential warning banner until changed).
+
+> **Note:** On units without an `auth.hash` file, `korra-webd` only accepts the default password `korra` after a clean daemon start (`g_auth_ever_configured == false`). Deleting `auth.hash` at runtime without restarting `korra-webd` intentionally fails closed.
+
+### Option B — Via SSH (Keeps Wi-Fi Settings Intact)
+
+If you still have SSH key access and only want to reset the Web UI password without resetting Wi-Fi:
+```sh
+rm -f /config/korraos/auth.hash /config/korraos/.auth.hash.tmp && sync && /etc/init.d/S50korra-webd restart
+```
+Samba passwords can be updated over SSH via `smbpasswd -a korra`, and scoped App Passwords (WebDAV, OPDS, Audiobookshelf, Komga, OpenSubsonic) can be regenerated in **System → Security**.
+
+### Option C — USB 3.0 DAS Mode (Read Files Only)
+
+Plugging the device into a computer over the USB 3.0 Micro-B port switches it into DAS (external drive) mode, exposing `/mnt/data` directly with no KorraOS login required. The hidden `/config` partition containing `auth.hash` is not exposed by the ASM1151W bridge over USB.

@@ -42,5 +42,5 @@ Scope: `korra-webd`, `korra-hwd`, `webui/`, `korra-ota`, `korra-net`, `korra-ssh
 ## Remaining Inherent Platform Limitations (Documented)
 
 - **Self-signed default certificate on local IP:** Public CAs (e.g. Let's Encrypt) cannot issue certificates for private LAN IPs (`192.168.60.1`) offline. Users can trust the displayed SHA-256 fingerprint or drop a custom cert/key into `/config/korraos/tls/`.
-- **First-boot default credentials:** Admin Web UI password defaults to `korra` and fallback AP passphrase defaults to `korraos1234` until changed by the user after initial setup.
+- **First-boot default credentials:** Admin Web UI password defaults to `korra` and fallback AP passphrase defaults to `korraos1234` until changed by the user after initial setup. Physical-presence recovery (MCU `0x07`, holding **Power + SD Copy** ~10 s) runs `/usr/sbin/korra-net-reset` to reset `auth.hash` (restarting `korra-webd`), unlock STA firewall access, and restore the default AP without deleting `/mnt/data`, SSH keys, or App Passwords — see [`UART_AND_RECOVERY.md`](UART_AND_RECOVERY.md#5-password--network-recovery-without-data-loss).
 - **Vendor Linux 3.10.24 kernel:** Retained for RTD1195PN hardware/Wi-Fi/SD/USB compatibility; modern kernel hardening features (e.g., newer seccomp/landlock) are unavailable on 3.10.
