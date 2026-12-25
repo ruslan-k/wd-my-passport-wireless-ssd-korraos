@@ -107,59 +107,38 @@ def _can_start_regex(prev_kind: str, prev_val: str) -> bool:
     return False
 
 
-def _scan_template(src: str, start: int) -> int:
-    """Scan a JS template literal starting at opening backtick, returning index after closing backtick."""
+def _minify_template(src: str, start: int) -> tuple[str, int]:
+    """Scan and preserve a JS template literal starting at opening backtick,
+    recursively minifying ${...} expressions with full regex/comment/string awareness."""
     n = len(src)
+    out = ["`"]
     i = start + 1
     while i < n:
         c = src[i]
         if c == "\\":
+            out.append(src[i:i + 2])
             i += 2
             continue
         if c == "`":
-            return i + 1
+            out.append("`")
+            return "".join(out), i + 1
         if c == "$" and i + 1 < n and src[i + 1] == "{":
-            i += 2
-            depth = 1
-            while i < n and depth > 0:
-                ch = src[i]
-                if ch in ("'", '"'):
-                    q = ch
-                    i += 1
-                    while i < n:
-                        if src[i] == "\\":
-                            i += 2
-                        elif src[i] == q:
-                            i += 1
-                            break
-                        else:
-                            i += 1
-                elif ch == "`":
-                    i = _scan_template(src, i)
-                elif ch == "/" and i + 1 < n and src[i + 1] == "/":
-                    nl = src.find("\n", i + 2)
-                    i = n if nl < 0 else nl + 1
-                elif ch == "/" and i + 1 < n and src[i + 1] == "*":
-                    end = src.find("*/", i + 2)
-                    i = n if end < 0 else end + 2
-                elif ch == "{":
-                    depth += 1
-                    i += 1
-                elif ch == "}":
-                    depth -= 1
-                    i += 1
-                else:
-                    i += 1
+            expr, next_i = _minify_js_span(src, i + 2, stop_at_brace=True)
+            out.append("${" + expr + "}")
+            i = next_i
             continue
+        out.append(c)
         i += 1
-    return n
+    return "".join(out), n
 
 
-def minify_js(src: str) -> str:
-    """Strip comments and redundant whitespace while keeping newlines for safe ASI."""
+def _minify_js_span(src: str, start: int = 0, stop_at_brace: bool = False) -> tuple[str, int]:
+    """Strip comments and redundant whitespace while keeping newlines for safe ASI.
+    When stop_at_brace=True, stops at the matching '}' of a template ${...} expression."""
     out = []
-    i = 0
+    i = start
     n = len(src)
+    brace_depth = 1 if stop_at_brace else 0
     prev_kind = ""
     prev_val = ""
     pending_space = False
@@ -247,8 +226,7 @@ def minify_js(src: str) -> str:
         # Template literals
         if c == "`":
             emit_sep(c, "str")
-            j = _scan_template(src, i)
-            tok = src[i:j]
+            tok, j = _minify_template(src, i)
             out.append(tok)
             prev_kind, prev_val = "str", tok
             i = j
@@ -323,13 +301,26 @@ def minify_js(src: str) -> str:
             i += 2
             continue
 
+        if stop_at_brace:
+            if c == "{":
+                brace_depth += 1
+            elif c == "}":
+                brace_depth -= 1
+                if brace_depth == 0:
+                    return "".join(out).strip(), i + 1
+
         # Punctuators / single-char operators
         emit_sep(c, "punct")
         out.append(c)
         prev_kind, prev_val = "punct", c
         i += 1
 
-    return "".join(out).strip() + "\n"
+    return "".join(out).strip(), n
+
+
+def minify_js(src: str) -> str:
+    body, _ = _minify_js_span(src, 0, stop_at_brace=False)
+    return body + "\n"
 
 
 def validate_js(code: str, node_bin: str) -> bool:
@@ -373,8 +364,8 @@ def main() -> int:
         else:
             mini = minify_js(orig)
             if not validate_js(mini, node_bin):
-                print(f"[minify-webui] WARN: node --check failed on {name}, keeping original", file=sys.stderr)
-                continue
+                print(f"[minify-webui] ERROR: node --check failed on {name}", file=sys.stderr)
+                return 1
         if len(mini.encode("utf-8")) < len(orig.encode("utf-8")):
             with open(path, "w", encoding="utf-8") as f:
                 f.write(mini)

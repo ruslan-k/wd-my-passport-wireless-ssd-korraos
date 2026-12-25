@@ -2283,10 +2283,17 @@ static uint8_t *http_req_raw(const char *method, const char *url, const char *ex
             memcpy(host, p, hl); host[hl] = '\0';
         }
 
-        if (is_https && time(NULL) < 1735689600 && access("/usr/sbin/korra-timesync", X_OK) == 0) {
-            pid_t pid = fork();
-            if (pid == 0) { execl("/usr/sbin/korra-timesync", "korra-timesync", (char *)NULL); _exit(127); }
-            else if (pid > 0) (void)waitpid(pid, NULL, 0);
+        if (is_https && time(NULL) < 1735689600) {
+            static time_t s_last_ts_mono = 0;
+            struct timespec ts_m = {0, 0};
+            (void)clock_gettime(CLOCK_MONOTONIC, &ts_m);
+            if ((s_last_ts_mono == 0 || ts_m.tv_sec - s_last_ts_mono >= 300) &&
+                access("/usr/sbin/korra-timesync", X_OK) == 0) {
+                s_last_ts_mono = ts_m.tv_sec ? ts_m.tv_sec : 1;
+                pid_t pid = fork();
+                if (pid == 0) { execl("/usr/sbin/korra-timesync", "korra-timesync", (char *)NULL); _exit(127); }
+                else if (pid > 0) (void)waitpid(pid, NULL, 0);
+            }
         }
 
         struct addrinfo hints, *res = NULL;

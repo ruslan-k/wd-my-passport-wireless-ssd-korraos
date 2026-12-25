@@ -144,7 +144,7 @@ static void st_cfg_defaults(st_cfg_t *c) {
 }
 
 static void st_cfg_clamp(st_cfg_t *c) {
-    if (c->mem_limit_mib < 48) c->mem_limit_mib = 48;
+    if (c->mem_limit_mib < 32) c->mem_limit_mib = 32;
     if (c->mem_limit_mib > 256) c->mem_limit_mib = 256;
     if (c->cpu_procs != 1 && c->cpu_procs != 2) c->cpu_procs = 1;
     if (c->nice_level < 0) c->nice_level = 0;
@@ -330,7 +330,14 @@ static int st_get_pid_and_rss(long *rss_kb) {
     if (kill((pid_t)pid, 0) != 0) { s_cached_mon = 0; s_cached_wrk = 0; return 0; }
     if (rss_kb) {
         /* Fast path: reuse cached worker PID without scanning /proc on every 5s UI poll */
-        if (s_cached_mon == pid && s_cached_wrk > 1) {
+        if (s_cached_mon == pid && s_cached_wrk == -1) {
+            long mrss = proc_read_rss_kb(pid, NULL);
+            if (mrss > 0) {
+                *rss_kb = mrss;
+                return (int)pid;
+            }
+            s_cached_wrk = 0;
+        } else if (s_cached_mon == pid && s_cached_wrk > 1) {
             long wppid = 0;
             long wrss = proc_read_rss_kb(s_cached_wrk, &wppid);
             if (wppid == pid && wrss > 0) {
@@ -341,7 +348,7 @@ static int st_get_pid_and_rss(long *rss_kb) {
         }
         long mon_rss = proc_read_rss_kb(pid, NULL);
         long worker_rss = 0, worker_pid = 0;
-        /* Syncthing v2 runs monitor (pid) -> worker (ppid == pid); report worker RSS when present */
+        /* Syncthing v2 runs either single-process (STMONITORED=1) or monitor (pid) -> worker (ppid == pid) */
         DIR *d = opendir("/proc");
         if (d) {
             struct dirent *de;
@@ -359,7 +366,7 @@ static int st_get_pid_and_rss(long *rss_kb) {
             closedir(d);
         }
         s_cached_mon = pid;
-        s_cached_wrk = worker_pid;
+        s_cached_wrk = worker_pid > 1 ? worker_pid : -1;
         *rss_kb = worker_rss > 0 ? worker_rss : mon_rss;
     }
     return (int)pid;

@@ -13,7 +13,7 @@ case "$1" in
     fi
     mkdir -p /run /config/korraos/debrid
     chmod 0700 /config/korraos/debrid
-    [ -x /usr/sbin/korra-timesync ] && (/usr/sbin/korra-timesync --wait >/dev/null 2>&1 &)
+    [ -x /usr/sbin/korra-timesync ] && (/usr/sbin/korra-timesync --wait </dev/null >/dev/null 2>&1 &)
     umask 002
     USER_ARG=""
     if id korra >/dev/null 2>&1; then
@@ -32,7 +32,7 @@ case "$1" in
     fi
     echo "[korra] Starting korra-debridd (${USER_ARG:-root})..."
     # shellcheck disable=SC2086
-    korra-debridd --config "$CFG" --sock "$SOCK" $USER_ARG >/tmp/korra-debridd.log 2>&1 &
+    korra-debridd --config "$CFG" --sock "$SOCK" $USER_ARG </dev/null >/tmp/korra-debridd.log 2>&1 &
     echo $! > "$PIDFILE"
     ;;
   stop)

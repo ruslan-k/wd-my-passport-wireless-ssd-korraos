@@ -544,6 +544,59 @@ static uint8_t *zip_extract(const zip_ctx_t *z, const zip_ent_t *e, size_t max_b
     return obuf;
 }
 
+/* Extract up to want_bytes from the start of a ZIP entry (for image header dimension probes)
+ * without requiring Z_STREAM_END on large deflate-compressed comic pages. */
+static uint8_t *zip_extract_prefix(const zip_ctx_t *z, const zip_ent_t *e, size_t want_bytes, size_t *out_len) {
+    *out_len = 0;
+    if (!e || e->comp_size == 0 || want_bytes == 0) return NULL;
+    uint8_t lfh[30];
+    if ((uint64_t)e->lfh_off + 30 > z->fsize) return NULL;
+    if (pread(z->fd, lfh, 30, (off_t)e->lfh_off) != 30) return NULL;
+    if (rd32(lfh) != 0x04034b50U) return NULL;
+    uint16_t nlen = rd16(lfh + 26);
+    uint16_t elen = rd16(lfh + 28);
+    uint64_t data_off = (uint64_t)e->lfh_off + 30 + nlen + elen;
+    if (data_off + e->comp_size > z->fsize) return NULL;
+
+    size_t read_comp = e->comp_size < 65536 ? (size_t)e->comp_size : 65536;
+    if (e->method == 0 && read_comp > want_bytes) read_comp = want_bytes;
+    uint8_t *cbuf = malloc(read_comp + 1);
+    if (!cbuf) return NULL;
+    if (pread(z->fd, cbuf, read_comp, (off_t)data_off) != (ssize_t)read_comp) {
+        free(cbuf);
+        return NULL;
+    }
+    if (e->method == 0) {
+        cbuf[read_comp] = '\0';
+        *out_len = read_comp;
+        return cbuf;
+    }
+    if (e->method != 8) { free(cbuf); return NULL; }
+
+    uint8_t *obuf = malloc(want_bytes + 1);
+    if (!obuf) { free(cbuf); return NULL; }
+    z_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
+        free(cbuf); free(obuf); return NULL;
+    }
+    zs.next_in = cbuf;
+    zs.avail_in = (uInt)read_comp;
+    zs.next_out = obuf;
+    zs.avail_out = (uInt)want_bytes;
+    int rc = inflate(&zs, Z_NO_FLUSH);
+    size_t got = (size_t)zs.total_out;
+    inflateEnd(&zs);
+    free(cbuf);
+    if ((rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) || got == 0) {
+        free(obuf);
+        return NULL;
+    }
+    obuf[got] = '\0';
+    *out_len = got;
+    return obuf;
+}
+
 /* ---- Lightweight XML Tag & Attribute Extractors ---- */
 
 static bool xml_tag_text(const char *xml, const char *tag, char *out, size_t osz) {
@@ -1070,7 +1123,8 @@ static int64_t kb_mono_ms(void) {
 }
 
 /* Spawn unrar without shell, with strict timeout (ms) and output cap (max_bytes). */
-static uint8_t *run_unrar_capture(char *const argv[], size_t max_bytes, int timeout_ms, size_t *out_len) {
+static uint8_t *run_unrar_capture_ex(char *const argv[], size_t max_bytes, int timeout_ms,
+                                     bool prefix_only, size_t *out_len) {
     *out_len = 0;
     int pfd[2];
     if (pipe(pfd) < 0) return NULL;
@@ -1097,7 +1151,7 @@ static uint8_t *run_unrar_capture(char *const argv[], size_t max_bytes, int time
     int fl = fcntl(pfd[0], F_GETFL, 0);
     if (fl >= 0) (void)fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
 
-    size_t cap = 4096, len = 0;
+    size_t cap = prefix_only && max_bytes < 4096 ? max_bytes : 4096, len = 0;
     uint8_t *buf = malloc(cap + 1);
     if (!buf) {
         close(pfd[0]);
@@ -1107,7 +1161,7 @@ static uint8_t *run_unrar_capture(char *const argv[], size_t max_bytes, int time
     }
 
     int64_t deadline = kb_mono_ms() + timeout_ms;
-    bool aborted = false;
+    bool aborted = false, got_prefix = false;
     for (;;) {
         int64_t rem = deadline - kb_mono_ms();
         if (rem <= 0) { aborted = true; break; }
@@ -1121,7 +1175,11 @@ static uint8_t *run_unrar_capture(char *const argv[], size_t max_bytes, int time
         if (pr == 0) continue;
         if (pf.revents & (POLLIN | POLLHUP)) {
             if (len >= cap) {
-                if (cap >= max_bytes) { aborted = true; break; }
+                if (cap >= max_bytes) {
+                    if (prefix_only) { got_prefix = true; break; }
+                    aborted = true;
+                    break;
+                }
                 size_t ncap = (cap <= max_bytes / 2) ? cap * 2 : max_bytes;
                 uint8_t *nb = realloc(buf, ncap + 1);
                 if (!nb) { aborted = true; break; }
@@ -1131,6 +1189,7 @@ static uint8_t *run_unrar_capture(char *const argv[], size_t max_bytes, int time
             ssize_t r = read(pfd[0], buf + len, cap - len);
             if (r > 0) {
                 len += (size_t)r;
+                if (prefix_only && len >= max_bytes) { got_prefix = true; break; }
                 if (len > max_bytes) { aborted = true; break; }
             } else if (r == 0) {
                 break;
@@ -1143,16 +1202,20 @@ static uint8_t *run_unrar_capture(char *const argv[], size_t max_bytes, int time
         }
     }
     close(pfd[0]);
-    if (aborted) kill(pid, SIGKILL);
+    if (aborted || got_prefix) kill(pid, SIGKILL);
     int st = 0;
     (void)waitpid(pid, &st, 0);
-    if (aborted || !WIFEXITED(st) || WEXITSTATUS(st) != 0 || len == 0) {
+    if (aborted || len == 0 || (!got_prefix && (!WIFEXITED(st) || WEXITSTATUS(st) != 0))) {
         free(buf);
         return NULL;
     }
     buf[len] = '\0';
     *out_len = len;
     return buf;
+}
+
+static uint8_t *run_unrar_capture(char *const argv[], size_t max_bytes, int timeout_ms, size_t *out_len) {
+    return run_unrar_capture_ex(argv, max_bytes, timeout_ms, false, out_len);
 }
 
 static int cmp_str_natural_ptr(const void *a, const void *b) {
@@ -2968,14 +3031,11 @@ void korra_books_page_sizes(const char *path, char **names, size_t count, korra_
         uint8_t *data;
         if (rar) {
             char *args[] = { "unrar", "p", "-inul", "-p-", "--", (char *)path, names[i], NULL };
-            data = run_unrar_capture(args, KBOOK_MAX_ASSET, (int)left, &n);
+            data = run_unrar_capture_ex(args, 32768, (int)left, true, &n);
         } else {
             const zip_ent_t *e = zip_find(&z, names[i]);
             if (!e || e->uncomp_size > KBOOK_MAX_ASSET) continue;
-            zip_ent_t prefix = *e;
-            if (prefix.comp_size > 65536) prefix.comp_size = 65536;
-            if (prefix.uncomp_size > 65536) prefix.uncomp_size = 65536;
-            data = zip_extract(&z, &prefix, 65536, &n);
+            data = zip_extract_prefix(&z, e, 32768, &n);
         }
         if (data) { page_size(data, n, &sizes[i]); free(data); }
     }

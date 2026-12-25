@@ -10,7 +10,7 @@ healthy() {
         [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = "$name" ] || return 1
     done
     # No dependency on upstream Wi-Fi, optional services or the data partition.
-    for url in https://127.0.0.1 http://127.0.0.1; do
+    for url in http://127.0.0.1 https://127.0.0.1; do
         if curl -kfs --max-time 2 "$url/api/auth/status" | grep -q '"authenticated":false'; then return 0; fi
     done
     return 1
@@ -34,20 +34,25 @@ case "$1" in
     # A failed write must not leave an empty success marker for the boot selector.
     date -u +"%Y-%m-%dT%H:%M:%SZ" > "$cfg/boot-ok.new" &&
         [ -s "$cfg/boot-ok.new" ] && mv -f "$cfg/boot-ok.new" "$cfg/boot-ok" || exit 1
+    if [ "$(cat "$cfg/boot-mode" 2>/dev/null || true)" = "try" ]; then
+        printf 'korra\n' > "$cfg/boot-mode.new" &&
+            [ -s "$cfg/boot-mode.new" ] && mv -f "$cfg/boot-mode.new" "$cfg/boot-mode" || true
+    fi
     rm -f "$cfg/boot-pending"
     sync
-    # Switch CPU scaling from boot 'performance' to responsive 'ondemand' (500-1100 MHz)
-    # so idle stays cool/low-power while bursting immediately on CPU or I/O load.
+    # Switch CPU scaling from boot 'performance' to dampened 'ondemand' (300-1100 MHz)
+    # avoiding hair-trigger I2C0 PMIC voltage chatter on idle background wakeups.
     for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
         [ -w "$g" ] || continue
         grep -qw ondemand "$(dirname "$g")/scaling_available_governors" 2>/dev/null || continue
         echo ondemand > "$g" 2>/dev/null || true
     done
     if [ -d /sys/devices/system/cpu/cpufreq/ondemand ]; then
-        [ -w /sys/devices/system/cpu/cpufreq/ondemand/sampling_rate ] && echo 50000 > /sys/devices/system/cpu/cpufreq/ondemand/sampling_rate 2>/dev/null || true
-        [ -w /sys/devices/system/cpu/cpufreq/ondemand/up_threshold ] && echo 45 > /sys/devices/system/cpu/cpufreq/ondemand/up_threshold 2>/dev/null || true
-        [ -w /sys/devices/system/cpu/cpufreq/ondemand/sampling_down_factor ] && echo 10 > /sys/devices/system/cpu/cpufreq/ondemand/sampling_down_factor 2>/dev/null || true
-        [ -w /sys/devices/system/cpu/cpufreq/ondemand/io_is_busy ] && echo 1 > /sys/devices/system/cpu/cpufreq/ondemand/io_is_busy 2>/dev/null || true
+        [ -w /sys/devices/system/cpu/cpufreq/ondemand/sampling_rate ] && echo 100000 > /sys/devices/system/cpu/cpufreq/ondemand/sampling_rate 2>/dev/null || true
+        [ -w /sys/devices/system/cpu/cpufreq/ondemand/up_threshold ] && echo 80 > /sys/devices/system/cpu/cpufreq/ondemand/up_threshold 2>/dev/null || true
+        [ -w /sys/devices/system/cpu/cpufreq/ondemand/sampling_down_factor ] && echo 20 > /sys/devices/system/cpu/cpufreq/ondemand/sampling_down_factor 2>/dev/null || true
+        [ -w /sys/devices/system/cpu/cpufreq/ondemand/io_is_busy ] && echo 0 > /sys/devices/system/cpu/cpufreq/ondemand/io_is_busy 2>/dev/null || true
+        [ -w /sys/devices/system/cpu/cpufreq/ondemand/ignore_nice_load ] && echo 1 > /sys/devices/system/cpu/cpufreq/ondemand/ignore_nice_load 2>/dev/null || true
     fi
     echo "=========================================="
     cat /etc/korraos-release 2>/dev/null || true

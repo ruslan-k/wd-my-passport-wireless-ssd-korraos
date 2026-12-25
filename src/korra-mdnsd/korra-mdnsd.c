@@ -619,19 +619,25 @@ int main(int argc, char **argv) {
         }
     }
 
-    time_t last_if_check = time(NULL);
-    time_t last_announce = last_if_check;
+    struct timespec ts0;
+    clock_gettime(CLOCK_MONOTONIC, &ts0);
+    int64_t boot_ms = (int64_t)ts0.tv_sec * 1000 + ts0.tv_nsec / 1000000;
+    int64_t last_if_ms = boot_ms;
+    bool did_followup_announce = false;
 
     while (g_running) {
-        time_t cur_t = time(NULL);
+        struct timespec tsn;
+        clock_gettime(CLOCK_MONOTONIC, &tsn);
+        int64_t now_ms = (int64_t)tsn.tv_sec * 1000 + tsn.tv_nsec / 1000000;
         int wait_ms;
-        if (nl_fd >= 0) {
-            time_t rem = 60 - (cur_t - last_announce);
-            if (rem < 1) rem = 1;
-            if (rem > 60) rem = 60;
-            wait_ms = (int)(rem * 1000);
+        if (!did_followup_announce) {
+            /* RFC 6762 §8.3: second startup announcement after ~2s, then purely event/query-driven */
+            int64_t rem = (boot_ms + 2000) - now_ms;
+            wait_ms = rem > 0 ? (int)rem : 10;
+        } else if (nl_fd >= 0) {
+            wait_ms = -1; /* 0 unsolicited multicast wakeups when Netlink tracks link/IP events */
         } else {
-            wait_ms = 5000;
+            wait_ms = 10000;
         }
         struct pollfd pfds[2];
         int nfds = 0;
@@ -642,33 +648,40 @@ int main(int argc, char **argv) {
             pfds[nfds].fd = nl_fd; pfds[nfds].events = POLLIN; nfds++;
         }
         int rc = poll(pfds, (nfds_t)nfds, wait_ms);
-        time_t now = time(NULL);
+        clock_gettime(CLOCK_MONOTONIC, &tsn);
+        now_ms = (int64_t)tsn.tv_sec * 1000 + tsn.tv_nsec / 1000000;
 
         if (rc > 0 && (pfds[0].revents & POLLIN)) {
-            uint8_t buf[MAX_PKT];
-            struct sockaddr_in src;
-            char cbuf[128];
-            struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) };
-            struct msghdr msg;
-            memset(&msg, 0, sizeof(msg));
-            msg.msg_name = &src;
-            msg.msg_namelen = sizeof(src);
-            msg.msg_iov = &iov;
-            msg.msg_iovlen = 1;
-            msg.msg_control = cbuf;
-            msg.msg_controllen = sizeof(cbuf);
+            for (int pkt_i = 0; pkt_i < 32; pkt_i++) {
+                uint8_t buf[MAX_PKT];
+                struct sockaddr_in src;
+                char cbuf[128];
+                struct iovec iov = { .iov_base = buf, .iov_len = sizeof(buf) };
+                struct msghdr msg;
+                memset(&msg, 0, sizeof(msg));
+                msg.msg_name = &src;
+                msg.msg_namelen = sizeof(src);
+                msg.msg_iov = &iov;
+                msg.msg_iovlen = 1;
+                msg.msg_control = cbuf;
+                msg.msg_controllen = sizeof(cbuf);
 
-            ssize_t n = recvmsg(fd, &msg, 0);
-            if (n >= 12) {
-                int in_ifindex = 0;
-                for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
-                    if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_PKTINFO) {
-                        struct in_pktinfo *pi = (struct in_pktinfo *)CMSG_DATA(cm);
-                        in_ifindex = pi->ipi_ifindex;
-                        break;
-                    }
+                ssize_t n = recvmsg(fd, &msg, 0);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    break;
                 }
-                handle_query(fd, buf, (size_t)n, &src, in_ifindex, ifaces, n_ifaces, port);
+                if (n >= 12) {
+                    int in_ifindex = 0;
+                    for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+                        if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_PKTINFO) {
+                            struct in_pktinfo *pi = (struct in_pktinfo *)CMSG_DATA(cm);
+                            in_ifindex = pi->ipi_ifindex;
+                            break;
+                        }
+                    }
+                    handle_query(fd, buf, (size_t)n, &src, in_ifindex, ifaces, n_ifaces, port);
+                }
             }
         }
 
@@ -678,16 +691,15 @@ int main(int argc, char **argv) {
             while (recv(nl_fd, nlbuf, sizeof(nlbuf), MSG_DONTWAIT) > 0) { nl_changed = true; }
         }
 
-        if (nl_changed || (nl_fd < 0 && now - last_if_check >= 10)) {
-            last_if_check = now;
+        if (nl_changed || (nl_fd < 0 && now_ms - last_if_ms >= 10000)) {
+            last_if_ms = now_ms;
             n_ifaces = refresh_ifaces(fd, ifaces, n_ifaces, &changed);
             if (changed) {
                 for (int i = 0; i < n_ifaces; i++) announce_iface(fd, &ifaces[i], port, MDNS_TTL);
-                last_announce = now;
             }
         }
-        if (now - last_announce >= 60) {
-            last_announce = now;
+        if (!did_followup_announce && now_ms >= boot_ms + 2000) {
+            did_followup_announce = true;
             for (int i = 0; i < n_ifaces; i++) announce_iface(fd, &ifaces[i], port, MDNS_TTL);
         }
     }

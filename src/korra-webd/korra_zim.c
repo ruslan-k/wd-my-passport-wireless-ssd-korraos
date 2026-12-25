@@ -80,6 +80,9 @@ struct korra_zim {
 
     zim_cluster_slot_t cache[ZIM_CLUSTER_CACHE_SLOTS];
     uint64_t  lru_clock;
+#ifdef KORRA_ZSTD
+    ZSTD_DStream *zstd_ds;
+#endif
 };
 
 typedef struct {
@@ -253,20 +256,22 @@ static bool zim_format_canonical_url(const korra_zim_t *z, const zim_dirent_t *d
     return true;
 }
 
-static bool zim_decompress_zstd(const korra_zim_t *z, uint64_t comp_off,
+static bool zim_decompress_zstd(korra_zim_t *z, uint64_t comp_off,
                                 uint8_t **out_buf, size_t *out_len) {
 #ifdef KORRA_ZSTD
-    ZSTD_DStream *ds = ZSTD_createDStream();
-    if (!ds) return false;
+    if (!z->zstd_ds) {
+        z->zstd_ds = ZSTD_createDStream();
+        if (!z->zstd_ds) return false;
+    }
+    ZSTD_DStream *ds = z->zstd_ds;
     if (ZSTD_isError(ZSTD_initDStream(ds))) {
-        ZSTD_freeDStream(ds);
         return false;
     }
     uint8_t in_chunk[32768];
     size_t cap = 65536;
     size_t len = 0;
     uint8_t *out = malloc(cap);
-    if (!out) { ZSTD_freeDStream(ds); return false; }
+    if (!out) return false;
 
     uint64_t pos = comp_off;
     size_t total_in = 0;
@@ -300,7 +305,6 @@ static bool zim_decompress_zstd(const korra_zim_t *z, uint64_t comp_off,
         }
     }
 done:
-    ZSTD_freeDStream(ds);
     if (!ok) { free(out); return false; }
     *out_buf = out;
     *out_len = len;
@@ -315,7 +319,7 @@ static bool zim_decompress_lzma(const korra_zim_t *z, uint64_t comp_off,
                                 uint8_t **out_buf, size_t *out_len) {
 #ifdef KORRA_LZMA
     lzma_stream strm = LZMA_STREAM_INIT;
-    if (lzma_stream_decoder(&strm, 32U * 1024U * 1024U, 0) != LZMA_OK)
+    if (lzma_stream_decoder(&strm, 16U * 1024U * 1024U, 0) != LZMA_OK)
         return false;
 
     uint8_t in_chunk[32768];
@@ -683,6 +687,9 @@ void korra_zim_close(korra_zim_t *z) {
         free(z->mimes);
     }
     free(z->title_mem);
+#ifdef KORRA_ZSTD
+    if (z->zstd_ds) ZSTD_freeDStream(z->zstd_ds);
+#endif
     if (z->fd >= 0) close(z->fd);
     free(z);
 }
@@ -1117,11 +1124,19 @@ size_t korra_zim_search(korra_zim_t *z, const char *query,
     size_t seen_cnt = 0;
 
     if (z->title_count > 0) {
-        char v_up[256], v_lo[256];
+        char v_up[256], v_lo[256], v_all[256];
         utf8_capitalize_first(query, v_up, sizeof(v_up), true);
         utf8_capitalize_first(query, v_lo, sizeof(v_lo), false);
+        size_t qn = strlen(query);
+        if (qn >= sizeof(v_all)) qn = sizeof(v_all) - 1;
+        for (size_t k = 0; k < qn; k++) {
+            unsigned char ch = (unsigned char)query[k];
+            v_all[k] = (ch >= 'a' && ch <= 'z') ? (char)(ch - 32) : (char)ch;
+        }
+        v_all[qn] = '\0';
 
-        /* Try exact query, capitalized-first, lowercased-first, and case-insensitive order */
+        /* Monotonic UTF-8 strcmp lower-bounds (exact, UpperFirst, lowerFirst, ALLCAPS),
+         * falling back to legacy case-insensitive probe only when 0 hits were found. */
         zim_collect_prefix_variant(z, query, query, false, out, &cnt, max_hits, seen_idx, &seen_cnt);
         if (cnt < max_hits && strcmp(v_up, query) != 0) {
             zim_collect_prefix_variant(z, v_up, query, false, out, &cnt, max_hits, seen_idx, &seen_cnt);
@@ -1129,7 +1144,10 @@ size_t korra_zim_search(korra_zim_t *z, const char *query,
         if (cnt < max_hits && strcmp(v_lo, query) != 0 && strcmp(v_lo, v_up) != 0) {
             zim_collect_prefix_variant(z, v_lo, query, false, out, &cnt, max_hits, seen_idx, &seen_cnt);
         }
-        if (cnt < max_hits) {
+        if (cnt < max_hits && qn <= 12 && strcmp(v_all, query) != 0 && strcmp(v_all, v_up) != 0) {
+            zim_collect_prefix_variant(z, v_all, query, false, out, &cnt, max_hits, seen_idx, &seen_cnt);
+        }
+        if (cnt == 0) {
             zim_collect_prefix_variant(z, query, query, true, out, &cnt, max_hits, seen_idx, &seen_cnt);
         }
     }

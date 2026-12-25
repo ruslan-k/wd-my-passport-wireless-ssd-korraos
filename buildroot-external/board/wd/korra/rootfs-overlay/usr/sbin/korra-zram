@@ -14,7 +14,7 @@ SWAPFILE_DEFAULT="/mnt/data/.korra-swapfile"
 ZRAM_ENABLED=1
 ZRAM_SIZE_MB=256
 ZRAM_ALGO=lzo
-SWAPPINESS=60
+SWAPPINESS=40
 ZRAM_PRIORITY=100
 DISK_SWAP_ENABLED=0
 DISK_SWAP_SIZE_MB=0
@@ -66,7 +66,7 @@ cmd_status() {
             zram_algo="$(cat /sys/block/zram0/comp_algorithm 2>/dev/null | tr -d '[]' | awk '{print $1}')"
         fi
     fi
-    swappiness_cur="$(cat /proc/sys/vm/swappiness 2>/dev/null || echo 60)"
+    swappiness_cur="$(cat /proc/sys/vm/swappiness 2>/dev/null || echo 40)"
     zram_used_kb="$(swap_used_kb /dev/zram0)"
     disk_used_kb="$(swap_used_kb "$DISK_SWAP_PATH")"
     cat <<EOF
@@ -88,6 +88,9 @@ cmd_apply() {
     # 1. ZRAM
     if [ "$ZRAM_ENABLED" = "1" ] && [ "$ZRAM_SIZE_MB" -gt 0 ]; then
         if [ -e /dev/zram0 ] && [ -d /sys/block/zram0 ]; then
+            [ -w /sys/block/zram0/queue/rotational ] && echo 0 > /sys/block/zram0/queue/rotational 2>/dev/null || true
+            [ -w /sys/block/zram0/queue/add_random ] && echo 0 > /sys/block/zram0/queue/add_random 2>/dev/null || true
+            [ -w /sys/block/zram0/queue/read_ahead_kb ] && echo 0 > /sys/block/zram0/queue/read_ahead_kb 2>/dev/null || true
             cur_sz="$(cat /sys/block/zram0/disksize 2>/dev/null || echo 0)"
             want_sz=$((ZRAM_SIZE_MB * 1024 * 1024))
             if [ "$cur_sz" -ne "$want_sz" ]; then
@@ -121,7 +124,10 @@ cmd_apply() {
         if [ -d "$mnt" ] && mountpoint -q /mnt/data 2>/dev/null; then
             want_bytes=$((DISK_SWAP_SIZE_MB * 1024 * 1024))
             cur_bytes=0
-            [ -f "$DISK_SWAP_PATH" ] && cur_bytes="$(stat -c %s "$DISK_SWAP_PATH" 2>/dev/null || echo 0)"
+            if [ -f "$DISK_SWAP_PATH" ]; then
+                # BusyBox on WD omits stat(1); ls -ln uses lstat() and works everywhere
+                cur_bytes="$(ls -ln -- "$DISK_SWAP_PATH" 2>/dev/null | awk 'NR==1 && $5 ~ /^[0-9]+$/ {print $5; ok=1} END {if (!ok) print 0}')"
+            fi
             if [ "$cur_bytes" -ne "$want_bytes" ]; then
                 if grep -q "^${DISK_SWAP_PATH} " /proc/swaps 2>/dev/null; then
                     safe_swapoff "$DISK_SWAP_PATH"

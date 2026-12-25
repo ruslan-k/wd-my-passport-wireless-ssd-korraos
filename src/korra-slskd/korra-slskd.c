@@ -24,6 +24,9 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <linux/falloc.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -1605,6 +1608,9 @@ static void handle_peer_p_msg(peer_conn_t *p, uint32_t code, const uint8_t *payl
         g_browse.ready = true;
         slsk_log("Shares received from %s: %u dirs, %u files (cached %zu)", g_browse.user, g_browse.total_dirs, g_browse.total_files, g_browse.file_cnt);
         free(raw);
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__)
+        (void)malloc_trim(0);
+#endif
     } else if (code == SLSK_PEER_USER_INFO_REQ) {
         slsk_wbuf_t wb;
         slsk_wbuf_init(&wb, 128);
@@ -1911,14 +1917,28 @@ static bool peer_process_read(peer_conn_t *p) {
                 to_write = (size_t)(x->size - x->done);
             }
             if (to_write > 0) {
-                ssize_t wn = write(p->stream_fd, p->rbuf, to_write);
-                if (wn <= 0) {
-                    x->state = XFER_FAILED;
-                    snprintf(x->error, sizeof(x->error), "disk_write_failed");
-                    return false;
+                uint64_t prev_done = x->done;
+                size_t written = 0;
+                while (written < to_write) {
+                    ssize_t wn = write(p->stream_fd, p->rbuf + written, to_write - written);
+                    if (wn < 0) {
+                        if (errno == EINTR) continue;
+                        x->state = XFER_FAILED;
+                        snprintf(x->error, sizeof(x->error), "disk_write_failed");
+                        return false;
+                    }
+                    if (wn == 0) {
+                        x->state = XFER_FAILED;
+                        snprintf(x->error, sizeof(x->error), "disk_write_failed");
+                        return false;
+                    }
+                    written += (size_t)wn;
                 }
-                x->done += (uint64_t)wn;
-                x->speed_bytes += (uint64_t)wn;
+                x->done += (uint64_t)written;
+                x->speed_bytes += (uint64_t)written;
+                if ((x->done >> 22) != (prev_done >> 22)) {
+                    (void)posix_fadvise(p->stream_fd, 0, (off_t)x->done, POSIX_FADV_DONTNEED);
+                }
                 time_t now = time(NULL);
                 if (now > x->speed_tick) {
                     x->speed_bps = (uint32_t)(x->speed_bytes / (uint64_t)(now - x->speed_tick));
@@ -2759,17 +2779,26 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
         json_append_fmt(&out, ",\"share_dir\":"); json_append_esc(&out, g_cfg.share_dir);
         json_append_fmt(&out, ",\"download_dir\":"); json_append_esc(&out, g_cfg.download_dir);
         json_append_fmt(&out, ",\"incomplete_dir\":"); json_append_esc(&out, g_cfg.incomplete_dir);
-        int wcnt = 0;
+        int wcnt = 0, act_xfers = 0, q_xfers = 0;
         for (int i = 0; i < MAX_WISHLIST; i++) if (g_wishlist[i].used) wcnt++;
+        for (int i = 0; i < MAX_TRANSFERS; i++) {
+            if (!g_xfers[i].used) continue;
+            if (g_xfers[i].state == XFER_ACTIVE || g_xfers[i].state == XFER_CONNECTING)
+                act_xfers++;
+            else if (g_xfers[i].state == XFER_QUEUED)
+                q_xfers++;
+        }
         time_t now_s = time(NULL);
         long reconn_in = (g_cfg.enabled && g_srv_fd < 0 && g_next_reconnect > now_s)
                          ? (long)(g_next_reconnect - now_s) : 0;
         snprintf(buf, sizeof(buf),
-                 ",\"upload_slots\":%d,\"pause_on_battery\":%s,\"battery_paused\":%s,"
+                 ",\"active_transfers\":%d,\"queued_transfers\":%d,"
+                 "\"upload_slots\":%d,\"pause_on_battery\":%s,\"battery_paused\":%s,"
                  "\"shared_dirs\":%u,\"shared_files\":%u,\"shared_bytes\":%llu,\"shares_zlib_bytes\":%llu,"
                  "\"wishlist_count\":%d,\"wishlist_interval\":%u,\"pm_count\":%zu,"
                  "\"rapid_disconnects\":%d,\"reconnect_in\":%ld,"
                  "\"rss_kb\":%ld,\"last_error\":",
+                 act_xfers, q_xfers,
                  g_cfg.upload_slots,
                  g_cfg.pause_on_battery ? "true" : "false",
                  uploads_paused_battery() ? "true" : "false",
@@ -3365,6 +3394,9 @@ static bool drop_privileges(const char *user, const char *sock_path) {
 }
 
 int main(int argc, char **argv) {
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__)
+    (void)mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+#endif
     cfg_defaults();
     const char *cli_cmd = NULL;
     const char *drop_user = NULL;
@@ -3522,7 +3554,7 @@ int main(int argc, char **argv) {
         if (g_ctrl_fd >= 0) { pfds[nfds].fd = g_ctrl_fd; pfds[nfds].events = POLLIN; map[nfds++] = -1; }
         if (g_listen_fd >= 0) { pfds[nfds].fd = g_listen_fd; pfds[nfds].events = POLLIN; map[nfds++] = -2; }
         /* Poll peers before server fd so peer EOF/RST is reaped before new server search/connect messages */
-        int n_peers = 0;
+        int n_peers = 0, active_peers = 0;
         for (int i = 0; i < MAX_PEERS; i++) {
             if (!g_peers[i].used || g_peers[i].fd < 0) continue;
             n_peers++;
@@ -3531,10 +3563,13 @@ int main(int argc, char **argv) {
             bool want_out = p->connecting || (p->wpos < p->wlen) ||
                             (p->stream_fd >= 0 && (p->role == ROLE_P || (p->role == ROLE_F_UL && p->f_got_offset)));
             if (want_out) ev |= POLLOUT;
+            /* Idle ROLE_D distributed parent connection must not force 500ms 2Hz CPU wakeups */
+            if (p->role != ROLE_D || want_out) active_peers++;
             pfds[nfds].fd = p->fd;
             pfds[nfds].events = ev;
             map[nfds++] = i;
         }
+        (void)n_peers;
         if (g_srv_fd >= 0) {
             pfds[nfds].fd = g_srv_fd;
             pfds[nfds].events = POLLIN | ((g_srv_connecting || g_srv_wpos < g_srv_wlen) ? POLLOUT : 0);
@@ -3543,7 +3578,7 @@ int main(int argc, char **argv) {
 
         /* Adaptive poll timeout: 0 Hz when disabled & idle, 0.2 Hz when enabled & idle, 2 Hz when active */
         int poll_ms = 500;
-        if (!g_scanning && n_peers == 0 && !g_srv_connecting && g_srv_wpos == g_srv_wlen) {
+        if (!g_scanning && active_peers == 0 && !g_srv_connecting && g_srv_wpos == g_srv_wlen) {
             if (!g_cfg.enabled && g_srv_fd < 0) poll_ms = -1;
             else poll_ms = 5000;
         }

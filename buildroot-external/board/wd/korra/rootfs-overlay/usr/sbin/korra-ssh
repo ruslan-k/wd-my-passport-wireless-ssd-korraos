@@ -26,8 +26,10 @@ sync_keys() {
         chmod 0600 "$CFG_KEYS"
     fi
     if [ -f "$CFG_KEYS" ]; then
-        cp "$CFG_KEYS" "$ROOT_KEYS"
-        chmod 0600 "$ROOT_KEYS"
+        if ! cmp -s "$CFG_KEYS" "$ROOT_KEYS" 2>/dev/null; then
+            cp "$CFG_KEYS" "$ROOT_KEYS"
+            chmod 0600 "$ROOT_KEYS"
+        fi
     fi
 }
 

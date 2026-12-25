@@ -66,6 +66,13 @@ case "$1" in
     # Out-of-tree ZRAM for Linux 3.10.24-rtk-nas (squashfs not mounted anywhere -> skip)
     load_mod zsmalloc
     load_mod zram num_devices=1
+    # Steer SDXC (rtksd) and 2.4 GHz SDIO Wi-Fi (mmc0) IRQs onto CPU1 so CPU0 stays dedicated to xhci-hcd USB3
+    if [ -d /sys/devices/system/cpu/cpu1 ] && [ -r /proc/interrupts ]; then
+        awk '/[[:space:]](rtksd|mmc0)$/ { sub(/:/, "", $1); if ($1 ~ /^[0-9]+$/) print $1 }' /proc/interrupts 2>/dev/null | \
+        while read -r irq; do
+            [ -w "/proc/irq/${irq}/smp_affinity" ] && echo 2 > "/proc/irq/${irq}/smp_affinity" 2>/dev/null || true
+        done
+    fi
     ;;
   reload-sd)
     rmmod rtksd_mod 2>/dev/null || true

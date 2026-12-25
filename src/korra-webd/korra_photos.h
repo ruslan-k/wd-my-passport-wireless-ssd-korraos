@@ -87,4 +87,10 @@ bool korra_photos_delete_row(const char *db_path, int64_t id);
 /* Delete all photo records in a folder (and nested subfolders when recursive=true). */
 int korra_photos_delete_folder_rows(const char *db_path, const char *folder, bool recursive);
 
+/* Close any cached read-only SQLite handle / prepared statement (safe before fork/unlink/write). */
+void korra_photos_close_cache(void);
+
+/* Reap cached read-only SQLite handle after max_idle_sec of inactivity. */
+bool korra_photos_reap_idle(int max_idle_sec);
+
 #endif /* KORRA_PHOTOS_H */

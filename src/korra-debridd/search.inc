@@ -484,8 +484,15 @@ out:
 
 /* The main loop owns the child and reaps it. No cron or separate service. */
 static pid_t cache_pid;
-struct index_cache { const char *type, *dir, *state; time_t due; };
-static struct index_cache ru={"rutracker",RU_DIR,"disabled",0}, jac={"jacred",JAC_DIR,"disabled",0};
+struct index_cache {
+    const char *type, *dir, *state;
+    time_t due;
+    const char *cached_state;
+    time_t cached_mtime;
+    off_t  cached_size;
+    char   cached_json[1024];
+};
+static struct index_cache ru={"rutracker",RU_DIR,"disabled",0,NULL,-1,-1,""}, jac={"jacred",JAC_DIR,"disabled",0,NULL,-1,-1,""};
 static struct index_cache *running;
 static int cache_tick(struct index_cache *job, g_br_ctx_t *s, bool stopping) {
     bool enabled = false;
@@ -514,6 +521,10 @@ static int cache_tick(struct index_cache *job, g_br_ctx_t *s, bool stopping) {
     }
     if (ts.tv_sec >= job->due) {
         if (running) return 3000;
+        /* Defer multi-GB download & FTS5 rebuild while running on battery */
+        if (access("/run/korra-on-battery", F_OK) == 0 || access("/run/korra-pause-low", F_OK) == 0) {
+            return 60000;
+        }
         cache_pid=fork();
         if (!cache_pid) {
             for (int fd=3;fd<1024;fd++) close(fd);
@@ -531,22 +542,34 @@ static int caches_tick(g_br_ctx_t *s, bool stopping) {
     return j<0 || (r>=0 && r<j) ? r : j;
 }
 
-static void cache_status(const struct index_cache *job, char *out, size_t cap) {
-    sqlite3 *db=NULL; sqlite3_stmt *st=NULL;
+static void cache_status(struct index_cache *job, char *out, size_t cap) {
+    const char *path=job==&jac ? JAC_DIR "/search.db" : RU_DIR "/search.db";
+    struct stat st;
+    bool have_db = (strcmp(job->state,"disabled") != 0 && stat(path, &st) == 0);
+    time_t mt = have_db ? st.st_mtime : 0;
+    off_t  sz = have_db ? st.st_size  : 0;
+    if (job->cached_state == job->state && job->cached_mtime == mt && job->cached_size == sz && job->cached_json[0]) {
+        snprintf(out, cap, "%s", job->cached_json);
+        return;
+    }
+    sqlite3 *db=NULL; sqlite3_stmt *qst=NULL;
     int rows=0, date=0;
     const char *counts=job==&jac ? "null" : "{}";
     const char *sql=job==&jac ? "SELECT rows,substr(name,5,8),(SELECT json_group_object(slug,n) FROM (" JR_SOURCES ")) FROM version" :
                                "SELECT rows,substr(name,5,8) FROM version";
-    const char *path=job==&jac ? JAC_DIR "/search.db" : RU_DIR "/search.db";
-    if (strcmp(job->state,"disabled") && !sqlite3_open_v2(path,&db,SQLITE_OPEN_READONLY|SQLITE_OPEN_NOFOLLOW,NULL) &&
-        !sqlite3_prepare_v2(db,sql,-1,&st,NULL) && sqlite3_step(st)==SQLITE_ROW) {
-        rows=sqlite3_column_int(st,0); date=sqlite3_column_int(st,1);
-        if (job==&jac && sqlite3_column_bytes(st,2)>0 && sqlite3_column_bytes(st,2)<(int)cap-100)
-            counts=(const char *)sqlite3_column_text(st,2);
+    if (have_db && !sqlite3_open_v2(path,&db,SQLITE_OPEN_READONLY|SQLITE_OPEN_NOFOLLOW,NULL) &&
+        !sqlite3_prepare_v2(db,sql,-1,&qst,NULL) && sqlite3_step(qst)==SQLITE_ROW) {
+        rows=sqlite3_column_int(qst,0); date=sqlite3_column_int(qst,1);
+        if (job==&jac && sqlite3_column_bytes(qst,2)>0 && sqlite3_column_bytes(qst,2)<(int)sizeof(job->cached_json)-100)
+            counts=(const char *)sqlite3_column_text(qst,2);
     }
-    snprintf(out,cap,"\"%s\":{%s\"state\":\"%s\",\"version\":%d,\"rows\":%d,\"sources\":%s}",job->type,
+    snprintf(job->cached_json,sizeof(job->cached_json),"\"%s\":{%s\"state\":\"%s\",\"version\":%d,\"rows\":%d,\"sources\":%s}",job->type,
              job==&jac ? "\"dynamic\":true," : "",job->state,date,rows,counts);
-    sqlite3_finalize(st); sqlite3_close(db);
+    sqlite3_finalize(qst); sqlite3_close(db);
+    job->cached_state = job->state;
+    job->cached_mtime = mt;
+    job->cached_size  = sz;
+    snprintf(out, cap, "%s", job->cached_json);
 }
 
 /* Reopen counts per request so an atomic snapshot replacement needs no config reload. */
@@ -603,13 +626,14 @@ static int sr_sources(g_br_ctx_t *s, search_indexer_t *out, const search_indexer
 static void sr_query(g_br_ctx_t *s, int fd, const char *t, const char *q, const char *cat, const char *imdb, const char *season, const char *ep, const char *off, const char *lim, const char *indexer, const sr_filters_t *f, const search_indexer_t *probe) {
     int maxlim = lim && *lim ? atoi(lim) : 50; if (maxlim < 1) maxlim = 50; if (maxlim > 100) maxlim = 100;
     int start = off && *off ? atoi(off) : 0; if (start < 0) start = 0;
-    sr_result_t *all = calloc(512, sizeof(*all)); if (!all) { sr_err(fd, 500, "Error", 201, "out_of_memory"); return; }
+    sr_result_t *all = calloc(512, sizeof(*all));
+    search_indexer_t *idx = calloc(2 * SI_MAX, sizeof(*idx));
+    if (!all || !idx) { free(all); free(idx); sr_err(fd, 500, "Error", 201, "out_of_memory"); return; }
     int nall = 0;
-    search_indexer_t idx[2*SI_MAX];
     int nidx=sr_sources(s,idx,probe,indexer);
     if (probe && !nidx) {
         const char msg[]="{\"ok\":false,\"error\":\"cache_not_ready\"}";
-        sr_reply(fd,200,"OK","application/json",msg,sizeof(msg)-1); free(all); return;
+        sr_reply(fd,200,"OK","application/json",msg,sizeof(msg)-1); free(all); free(idx); return;
     }
     if (probe) maxlim = 1;
     else {
@@ -645,9 +669,9 @@ static void sr_query(g_br_ctx_t *s, int fd, const char *t, const char *q, const 
             bool ok = sr_local(s,ix,probe ? (jac ? "" : "ubuntu") : q,all,&nall,stop<500 ? stop : 500,f,cat);
             if (probe) {
                 const char *msg = ok && !nall && jac ? "{\"ok\":false,\"error\":\"empty_snapshot\"}" : ok && nall ? "{\"ok\":true,\"status\":200}" : "{\"ok\":false,\"error\":\"cache_not_ready\"}";
-                sr_reply(fd,200,"OK","application/json",msg,strlen(msg)); free(all); return;
+                sr_reply(fd,200,"OK","application/json",msg,strlen(msg)); free(all); free(idx); return;
             }
-            if (!ok && nidx==1) { free(all); sr_err(fd,503,"Unavailable",100,"cache_not_ready"); return; }
+            if (!ok && nidx==1) { free(all); free(idx); sr_err(fd,503,"Unavailable",100,"cache_not_ready"); return; }
             if (ok) any_ok=true;
             continue;
         }
@@ -687,6 +711,7 @@ static void sr_query(g_br_ctx_t *s, int fd, const char *t, const char *q, const 
             sr_reply(fd, 200, "OK", "application/json", msg, strlen(msg));
             free(body);
             free(all);
+            free(idx);
             return;
         }
         if (!body) { dlog("Search indexer '%s' failed (ok=%d status=%d)", ix->id, ok, st); continue; }
@@ -718,6 +743,8 @@ static void sr_query(g_br_ctx_t *s, int fd, const char *t, const char *q, const 
             nall++;
         }
     }
+    free(idx);
+    idx = NULL;
     if (nidx && !any_ok) { free(all); sr_err(fd, 502, "Bad Gateway", 100, "upstream_unreachable"); return; }
     /* Torrents by seeders; usenet stays in source order. Feed insertion sort preserves source order for ties. */
     for (int i = 0; i < nall; i++) for (int k = i + 1; k < nall; k++) if (!strcmp(all[i].dl, all[k].dl) && !strcmp(all[i].title, all[k].title)) { memmove(&all[k], &all[k+1], (size_t)(nall - k - 1) * sizeof(*all)); nall--; k--; }
@@ -760,18 +787,22 @@ static bool sr_urldec(const char *in, size_t n, char *out, size_t osz) {
 
 static void sr_caps(g_br_ctx_t *s, int fd, const char *v, const char *key, const char *indexer) {
     (void)v; (void)key;
-    char b[65536]; size_t w = 0;
-    w += (size_t)snprintf(b + w, sizeof(b) - w, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<caps><server title=\"KorraOS Search\" version=\"1.0\"/><limits max=\"100\" default=\"50\"/><searching><search available=\"yes\" supportedParams=\"q,cat,limit,offset\"/><tv-search available=\"yes\" supportedParams=\"q,cat,season,ep,imdbid\"/><movie-search available=\"yes\" supportedParams=\"q,cat,imdbid\"/><music-search available=\"yes\" supportedParams=\"q,cat\"/><book-search available=\"yes\" supportedParams=\"q,cat\"/></searching><categories><category id=\"2000\" name=\"Movies\"><subcat id=\"2040\" name=\"HD\"/><subcat id=\"2045\" name=\"UHD\"/><subcat id=\"2044\" name=\"SD\"/></category><category id=\"5000\" name=\"TV\"><subcat id=\"5040\" name=\"HD\"/><subcat id=\"5045\" name=\"UHD\"/><subcat id=\"5030\" name=\"SD\"/></category><category id=\"3000\" name=\"Audio\"><subcat id=\"3010\" name=\"MP3\"/><subcat id=\"3040\" name=\"Lossless\"/></category><category id=\"7000\" name=\"Books\"><subcat id=\"7020\" name=\"EBook\"/><subcat id=\"7030\" name=\"Comics\"/></category><category id=\"4000\" name=\"PC\"/><category id=\"6000\" name=\"Console\"/></categories>");
-    search_indexer_t idx[2*SI_MAX];
+    char *b = malloc(65536);
+    search_indexer_t *idx = calloc(2 * SI_MAX, sizeof(*idx));
+    if (!b || !idx) { free(b); free(idx); sr_err(fd, 500, "Error", 201, "out_of_memory"); return; }
+    size_t w = 0;
+    w += (size_t)snprintf(b + w, 65536 - w, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<caps><server title=\"KorraOS Search\" version=\"1.0\"/><limits max=\"100\" default=\"50\"/><searching><search available=\"yes\" supportedParams=\"q,cat,limit,offset\"/><tv-search available=\"yes\" supportedParams=\"q,cat,season,ep,imdbid\"/><movie-search available=\"yes\" supportedParams=\"q,cat,imdbid\"/><music-search available=\"yes\" supportedParams=\"q,cat\"/><book-search available=\"yes\" supportedParams=\"q,cat\"/></searching><categories><category id=\"2000\" name=\"Movies\"><subcat id=\"2040\" name=\"HD\"/><subcat id=\"2045\" name=\"UHD\"/><subcat id=\"2044\" name=\"SD\"/></category><category id=\"5000\" name=\"TV\"><subcat id=\"5040\" name=\"HD\"/><subcat id=\"5045\" name=\"UHD\"/><subcat id=\"5030\" name=\"SD\"/></category><category id=\"3000\" name=\"Audio\"><subcat id=\"3010\" name=\"MP3\"/><subcat id=\"3040\" name=\"Lossless\"/></category><category id=\"7000\" name=\"Books\"><subcat id=\"7020\" name=\"EBook\"/><subcat id=\"7030\" name=\"Comics\"/></category><category id=\"4000\" name=\"PC\"/><category id=\"6000\" name=\"Console\"/></categories>");
     int n=sr_sources(s,idx,NULL,indexer);
     for (int i = 0; i < n; i++) {
         if (indexer && *indexer && strcasecmp(indexer, idx[i].id) != 0) continue;
-        if (sizeof(b)-w < 720) { sr_err(fd,500,"Error",201,"caps_too_large"); return; }
+        if (65536 - w < 720) { free(b); free(idx); sr_err(fd,500,"Error",201,"caps_too_large"); return; }
         char ei[180], en[300], ep[80]; sr_esc(idx[i].id, ei, sizeof(ei)); sr_esc(idx[i].name, en, sizeof(en)); sr_esc(idx[i].protocol, ep, sizeof(ep));
-        w += (size_t)snprintf(b + w, sizeof(b) - w, "<indexer id=\"%s\" name=\"%s\" protocol=\"%s\" type=\"%s\"/>", ei, en, ep, idx[i].type);
+        w += (size_t)snprintf(b + w, 65536 - w, "<indexer id=\"%s\" name=\"%s\" protocol=\"%s\" type=\"%s\"/>", ei, en, ep, idx[i].type);
     }
-    w += (size_t)snprintf(b + w, sizeof(b) - w, "</caps>\n");
+    w += (size_t)snprintf(b + w, 65536 - w, "</caps>\n");
     sr_reply(fd, 200, "OK", "application/xml; charset=utf-8", b, w);
+    free(b);
+    free(idx);
 }
 
 static void sr_handle(g_br_ctx_t *s, int fd) {
@@ -879,8 +910,10 @@ void *sr_main(void *arg) {
     g_br_ctx_t *s = arg;
     while (!s->stop) {
         struct pollfd pf = { .fd = s->fd, .events = POLLIN };
-        int rc = poll(&pf, 1, 500);
-        if (rc <= 0) continue;
+        /* shutdown(s->fd, 2) in search_stop() wakes poll(-1) immediately -> 0 idle CPU wakeups */
+        int rc = poll(&pf, 1, -1);
+        if (rc < 0) { if (errno == EINTR) continue; break; }
+        if (s->stop || !(pf.revents & POLLIN)) continue;
         int cfd = accept(s->fd, NULL, NULL);
         if (cfd < 0) continue;
         struct timeval tv = { 8, 0 }; setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)); setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -947,7 +980,12 @@ int search_start(g_br_ctx_t *s) {
     }
     memcpy(s->socket_path, a.sun_path, sizeof(a.sun_path));
     s->fd = fd;
-    if (pthread_create(&s->thr, NULL, sr_main, s) != 0) { close(fd); s->fd = -1; return -1; }
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    (void)pthread_attr_setstacksize(&attr, 512 * 1024);
+    int prc = pthread_create(&s->thr, &attr, sr_main, s);
+    pthread_attr_destroy(&attr);
+    if (prc != 0) { close(fd); s->fd = -1; return -1; }
     return 0;
 }
 void search_stop(g_br_ctx_t *s) { if (s && s->thr) { s->stop = true; shutdown(s->fd, 2); pthread_join(s->thr, NULL); s->thr = 0; } }

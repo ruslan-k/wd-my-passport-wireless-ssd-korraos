@@ -157,6 +157,19 @@ static int cmd_sync(const char *server, const char *port_str, bool dry_run, uint
         uint8_t req[48];
         memset(req, 0, sizeof(req));
         req[0] = 0x23; /* LI=0, VN=4, Mode=3 (client) */
+        /* Populate 64-bit Transmit Timestamp with random nonce for RFC 4330 §5 anti-spoofing */
+        {
+            int rfd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+            ssize_t rn = (rfd >= 0) ? read(rfd, req + 40, 8) : -1;
+            if (rfd >= 0) close(rfd);
+            if (rn != 8) {
+                struct timeval tvn;
+                gettimeofday(&tvn, NULL);
+                put_be32(req + 40, (uint32_t)tvn.tv_sec ^ (uint32_t)getpid());
+                put_be32(req + 44, (uint32_t)tvn.tv_usec ^ 0xA55A9669U);
+            }
+            if (get_be32(req + 40) == 0 && get_be32(req + 44) == 0) req[47] = 1;
+        }
 
         if (sendto(fd, req, sizeof(req), 0, ai->ai_addr, ai->ai_addrlen) != (ssize_t)sizeof(req)) {
             close(fd);
@@ -188,11 +201,15 @@ static int cmd_sync(const char *server, const char *port_str, bool dry_run, uint
         uint8_t stratum = rsp[1];
         if ((mode != 4 && mode != 5) || stratum == 0 || stratum > 15) continue;
 
+        /* Verify Originate Timestamp matches our random Transmit Timestamp nonce */
+        if (memcmp(rsp + 24, req + 40, 8) != 0) continue;
+
         uint32_t ntp_sec = get_be32(rsp + 40);
         uint32_t ntp_frac = get_be32(rsp + 44);
         if ((uint64_t)ntp_sec < NTP_UNIX_OFFSET) continue;
         uint64_t epoch = (uint64_t)ntp_sec - NTP_UNIX_OFFSET;
-        if (epoch < MIN_VALID_EPOCH || epoch > MAX_VALID_EPOCH) continue;
+        uint64_t max_valid_epoch = (sizeof(time_t) == 4) ? 2147483647ULL : MAX_VALID_EPOCH;
+        if (epoch < MIN_VALID_EPOCH || epoch > max_valid_epoch) continue;
         uint32_t usec = (uint32_t)(((uint64_t)ntp_frac * 1000000ULL) >> 32);
 
         /* MITM clock-jump guard: when clock is already valid, bound step delta */

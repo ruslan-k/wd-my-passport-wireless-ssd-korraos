@@ -29,9 +29,19 @@ ensure_ufsd() {
 }
 
 tune_ssd_queues() {
-    for q in /sys/block/sd*/queue; do
-        [ -d "$q" ] || continue
-        [ "$(cat "$q/rotational" 2>/dev/null)" = "0" ] || continue
+    # sda..sdd are LUNs on the same internal ASM1151W SATA SSD bridge (LUNs 1..3 report rotational=1 by default)
+    for b in /sys/block/sd*; do
+        [ -d "$b/queue" ] || continue
+        bn="$(basename "$b")"
+        q="$b/queue"
+        case "$bn" in
+            sda|sdb|sdc|sdd)
+                [ -w "$q/rotational" ] && echo 0 > "$q/rotational" 2>/dev/null || true
+                ;;
+            *)
+                [ "$(cat "$q/rotational" 2>/dev/null)" = "0" ] || continue
+                ;;
+        esac
         if grep -qw noop "$q/scheduler" 2>/dev/null; then
             echo noop > "$q/scheduler" 2>/dev/null || true
         elif grep -qw deadline "$q/scheduler" 2>/dev/null; then
@@ -40,6 +50,13 @@ tune_ssd_queues() {
         [ -w "$q/add_random" ] && echo 0 > "$q/add_random" 2>/dev/null || true
         if [ -w "$q/rq_affinity" ]; then
             echo 2 > "$q/rq_affinity" 2>/dev/null || echo 1 > "$q/rq_affinity" 2>/dev/null || true
+        fi
+        if [ -w "$q/read_ahead_kb" ]; then
+            if [ "$bn" = "sda" ]; then
+                echo 256 > "$q/read_ahead_kb" 2>/dev/null || true
+            else
+                echo 128 > "$q/read_ahead_kb" 2>/dev/null || true
+            fi
         fi
     done
 }
@@ -74,6 +91,11 @@ case "$1" in
                 chgrp korra "${DATA_MNT}/${d}" 2>/dev/null || true
                 chmod 2775 "${DATA_MNT}/${d}" 2>/dev/null || true
             done
+        fi
+        # Activate optional persistent disk swap now that /mnt/data is mounted (S12korra-zram ran earlier)
+        if mountpoint -q "$DATA_MNT" && [ -x /usr/sbin/korra-zram ] && \
+           grep -q '^DISK_SWAP_ENABLED=1' /config/korraos/memory.conf 2>/dev/null; then
+            /usr/sbin/korra-zram apply >/dev/null 2>&1 || true
         fi
         ;;
       exfat)

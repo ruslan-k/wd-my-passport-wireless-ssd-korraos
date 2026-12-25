@@ -37,6 +37,7 @@ static bool photos_body_is_sd(const char *body) {
 }
 
 static void sd_photos_unlink_db(void) {
+    korra_photos_close_cache();
     char db_path[640], aux[660];
     web_photos_sd_db_path(db_path, sizeof(db_path));
     unlink(db_path);
@@ -486,6 +487,40 @@ static void handle_photos_media(int fd, const char *qs, const char *hdrs, int ki
             "X-Content-Type-Options: nosniff\r\n"
             "Connection: close\r\n\r\n",
             mime, fsize, safe_fn);
+        if (fsize > 262144ULL && fd == g_client_conn.fd) {
+            reap_workers();
+            if (g_active_workers >= MAX_STREAM_WORKERS) {
+                close(ffd);
+                send_http(fd, 503, "Service Unavailable", "text/plain", "Retry-After: 5\r\n", "Server busy\n", 12);
+                return;
+            }
+            pid_t pid = fork();
+            if (pid == 0) {
+                close_worker_inherited_fds();
+                struct timeval tv = { .tv_sec = 20, .tv_usec = 0 };
+                setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                if (hn > 0 && (size_t)hn < sizeof(hdr) && net_write_all(fd, hdr, (size_t)hn) == hn) {
+                    stream_fd_to_client(fd, ffd, 0, (int64_t)fsize);
+                }
+                close(ffd);
+#ifdef KORRA_TLS
+                if (g_client_conn.is_tls && g_client_conn.tls) {
+                    (void)gnutls_bye(g_client_conn.tls, GNUTLS_SHUT_WR);
+                    gnutls_deinit(g_client_conn.tls);
+                }
+#endif
+                graceful_close_fd(fd);
+                _exit(0);
+            } else if (pid > 0) {
+                register_worker_pid(pid);
+                close(ffd);
+                g_client_conn.handed_off = true;
+                return;
+            }
+            close(ffd);
+            send_http(fd, 503, "Service Unavailable", "text/plain", "Retry-After: 5\r\n", "Server busy\n", 12);
+            return;
+        }
         g_client_conn.keep_alive = false;
         if (hn > 0 && (size_t)hn < sizeof(hdr) && net_write_all(fd, hdr, (size_t)hn) == hn) {
             stream_fd_to_client(fd, ffd, 0, (int64_t)fsize);

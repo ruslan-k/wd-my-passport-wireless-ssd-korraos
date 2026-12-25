@@ -38,9 +38,13 @@ typedef struct {
     sub_star_rec_t *items;
     size_t          len;
     size_t          cap;
+    int32_t        *htab;
+    size_t          hcap;
     ino_t           ino;
     time_t          mtime;
     off_t           sz;
+    int64_t         last_stat_ms;
+    int64_t         last_use_ms;
     bool            loaded;
 } sub_star_store_t;
 
@@ -48,14 +52,152 @@ typedef struct {
     sub_scrob_rec_t *items;
     size_t           len;
     size_t           cap;
+    int32_t         *htab;
+    size_t           hcap;
     ino_t            ino;
     time_t           mtime;
     off_t            sz;
+    int64_t          last_stat_ms;
+    int64_t          last_use_ms;
     bool             loaded;
 } sub_scrob_store_t;
 
 static sub_star_store_t  g_sub_stars  = {0};
 static sub_scrob_store_t g_sub_scrobs = {0};
+
+static uint64_t sub_star_hash(char kind, const char *id) {
+    uint64_t h = 1469598103934665603ULL;
+    h ^= (uint8_t)kind; h *= 1099511628211ULL;
+    h ^= 0xFFU;         h *= 1099511628211ULL;
+    for (const unsigned char *p = (const unsigned char *)id; *p; p++) {
+        h ^= *p; h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t sub_str_hash(const char *s) {
+    uint64_t h = 1469598103934665603ULL;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= *p; h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void sub_stars_rebuild_hash(void) {
+    if (g_sub_stars.len == 0) {
+        if (g_sub_stars.htab && g_sub_stars.hcap > 0)
+            memset(g_sub_stars.htab, 0xFF, g_sub_stars.hcap * sizeof(int32_t));
+        return;
+    }
+    size_t want = 128;
+    while (want < g_sub_stars.len * 2 + 16) want *= 2;
+    if (want != g_sub_stars.hcap || !g_sub_stars.htab) {
+        int32_t *nh = realloc(g_sub_stars.htab, want * sizeof(int32_t));
+        if (!nh) {
+            free(g_sub_stars.htab);
+            g_sub_stars.htab = NULL;
+            g_sub_stars.hcap = 0;
+            return;
+        }
+        g_sub_stars.htab = nh;
+        g_sub_stars.hcap = want;
+    }
+    memset(g_sub_stars.htab, 0xFF, g_sub_stars.hcap * sizeof(int32_t));
+    size_t mask = g_sub_stars.hcap - 1;
+    for (size_t i = 0; i < g_sub_stars.len; i++) {
+        size_t slot = (size_t)(sub_star_hash(g_sub_stars.items[i].kind, g_sub_stars.items[i].id) & mask);
+        while (g_sub_stars.htab[slot] >= 0) slot = (slot + 1) & mask;
+        g_sub_stars.htab[slot] = (int32_t)i;
+    }
+}
+
+static ssize_t sub_stars_find_idx(char kind, const char *id) {
+    if (g_sub_stars.len == 0) return -1;
+    if (g_sub_stars.htab && g_sub_stars.hcap > 0) {
+        size_t mask = g_sub_stars.hcap - 1;
+        size_t slot = (size_t)(sub_star_hash(kind, id) & mask);
+        while (g_sub_stars.htab[slot] >= 0) {
+            size_t idx = (size_t)g_sub_stars.htab[slot];
+            if (idx < g_sub_stars.len && g_sub_stars.items[idx].kind == kind &&
+                strcmp(g_sub_stars.items[idx].id, id) == 0) return (ssize_t)idx;
+            slot = (slot + 1) & mask;
+        }
+        return -1;
+    }
+    for (size_t i = 0; i < g_sub_stars.len; i++) {
+        if (g_sub_stars.items[i].kind == kind && strcmp(g_sub_stars.items[i].id, id) == 0)
+            return (ssize_t)i;
+    }
+    return -1;
+}
+
+static void sub_scrobs_rebuild_hash(void) {
+    if (g_sub_scrobs.len == 0) {
+        if (g_sub_scrobs.htab && g_sub_scrobs.hcap > 0)
+            memset(g_sub_scrobs.htab, 0xFF, g_sub_scrobs.hcap * sizeof(int32_t));
+        return;
+    }
+    size_t want = 256;
+    while (want < g_sub_scrobs.len * 2 + 16) want *= 2;
+    if (want != g_sub_scrobs.hcap || !g_sub_scrobs.htab) {
+        int32_t *nh = realloc(g_sub_scrobs.htab, want * sizeof(int32_t));
+        if (!nh) {
+            free(g_sub_scrobs.htab);
+            g_sub_scrobs.htab = NULL;
+            g_sub_scrobs.hcap = 0;
+            return;
+        }
+        g_sub_scrobs.htab = nh;
+        g_sub_scrobs.hcap = want;
+    }
+    memset(g_sub_scrobs.htab, 0xFF, g_sub_scrobs.hcap * sizeof(int32_t));
+    size_t mask = g_sub_scrobs.hcap - 1;
+    for (size_t i = 0; i < g_sub_scrobs.len; i++) {
+        size_t slot = (size_t)(sub_str_hash(g_sub_scrobs.items[i].id) & mask);
+        while (g_sub_scrobs.htab[slot] >= 0) slot = (slot + 1) & mask;
+        g_sub_scrobs.htab[slot] = (int32_t)i;
+    }
+}
+
+static ssize_t sub_scrobs_find_idx(const char *track_id) {
+    if (g_sub_scrobs.len == 0) return -1;
+    if (g_sub_scrobs.htab && g_sub_scrobs.hcap > 0) {
+        size_t mask = g_sub_scrobs.hcap - 1;
+        size_t slot = (size_t)(sub_str_hash(track_id) & mask);
+        while (g_sub_scrobs.htab[slot] >= 0) {
+            size_t idx = (size_t)g_sub_scrobs.htab[slot];
+            if (idx < g_sub_scrobs.len && strcmp(g_sub_scrobs.items[idx].id, track_id) == 0)
+                return (ssize_t)idx;
+            slot = (slot + 1) & mask;
+        }
+        return -1;
+    }
+    for (size_t i = 0; i < g_sub_scrobs.len; i++) {
+        if (strcmp(g_sub_scrobs.items[i].id, track_id) == 0) return (ssize_t)i;
+    }
+    return -1;
+}
+
+static bool korra_subsonic_reap_idle(int max_idle_sec) {
+    int64_t now_ms = mono_now_ms();
+    int64_t max_ms = (int64_t)max_idle_sec * 1000LL;
+    bool freed = false;
+    if ((g_sub_stars.items || g_sub_stars.htab) &&
+        (max_idle_sec <= 0 || now_ms - g_sub_stars.last_use_ms >= max_ms)) {
+        free(g_sub_stars.items);
+        free(g_sub_stars.htab);
+        memset(&g_sub_stars, 0, sizeof(g_sub_stars));
+        freed = true;
+    }
+    if ((g_sub_scrobs.items || g_sub_scrobs.htab) &&
+        (max_idle_sec <= 0 || now_ms - g_sub_scrobs.last_use_ms >= max_ms)) {
+        free(g_sub_scrobs.items);
+        free(g_sub_scrobs.htab);
+        memset(&g_sub_scrobs, 0, sizeof(g_sub_scrobs));
+        freed = true;
+    }
+    return freed;
+}
 
 static void sub_state_path(const char *name, char *out, size_t osz) {
     char cdir[540];
@@ -72,11 +214,17 @@ static void sub_ensure_cache_dir(void) {
 }
 
 static void sub_stars_load(void) {
+    int64_t now_ms = mono_now_ms();
+    g_sub_stars.last_use_ms = now_ms;
+    if (g_sub_stars.loaded && now_ms - g_sub_stars.last_stat_ms < 2000) return;
+    g_sub_stars.last_stat_ms = now_ms;
+
     char path[600];
     sub_state_path("starred.tsv", path, sizeof(path));
     struct stat st;
     if (stat(path, &st) != 0) {
         g_sub_stars.len = 0; g_sub_stars.ino = 0; g_sub_stars.mtime = 0; g_sub_stars.sz = 0;
+        sub_stars_rebuild_hash();
         g_sub_stars.loaded = true;
         return;
     }
@@ -85,9 +233,9 @@ static void sub_stars_load(void) {
 
     g_sub_stars.len = 0;
     int fd = open(path, O_RDONLY | O_NOFOLLOW);
-    if (fd < 0) { g_sub_stars.loaded = true; return; }
+    if (fd < 0) { sub_stars_rebuild_hash(); g_sub_stars.loaded = true; return; }
     FILE *f = fdopen(fd, "r");
-    if (!f) { close(fd); g_sub_stars.loaded = true; return; }
+    if (!f) { close(fd); sub_stars_rebuild_hash(); g_sub_stars.loaded = true; return; }
     char line[128];
     while (g_sub_stars.len < SUB_MAX_STARRED && fgets(line, sizeof(line), f)) {
         line[strcspn(line, "\r\n")] = '\0';
@@ -112,6 +260,7 @@ static void sub_stars_load(void) {
         g_sub_stars.len++;
     }
     fclose(f);
+    sub_stars_rebuild_hash();
     g_sub_stars.ino = st.st_ino; g_sub_stars.mtime = st.st_mtime; g_sub_stars.sz = st.st_size;
     g_sub_stars.loaded = true;
 }
@@ -138,6 +287,7 @@ static bool sub_stars_save(void) {
     struct stat st;
     if (stat(path, &st) == 0) {
         g_sub_stars.ino = st.st_ino; g_sub_stars.mtime = st.st_mtime; g_sub_stars.sz = st.st_size;
+        g_sub_stars.last_stat_ms = mono_now_ms();
     }
     return true;
 }
@@ -145,10 +295,8 @@ static bool sub_stars_save(void) {
 static int64_t sub_star_ts(char kind, const char *id) {
     if (!id || !id[0]) return 0;
     sub_stars_load();
-    for (size_t i = 0; i < g_sub_stars.len; i++) {
-        if (g_sub_stars.items[i].kind == kind && strcmp(g_sub_stars.items[i].id, id) == 0)
-            return g_sub_stars.items[i].ts ? g_sub_stars.items[i].ts : 1;
-    }
+    ssize_t idx = sub_stars_find_idx(kind, id);
+    if (idx >= 0) return g_sub_stars.items[idx].ts ? g_sub_stars.items[idx].ts : 1;
     return 0;
 }
 
@@ -159,16 +307,16 @@ static bool sub_is_song_starred(const char *track_id) {
 static void sub_star_set(char kind, const char *id, bool on) {
     if (!id || !id[0] || strlen(id) >= 24) return;
     sub_stars_load();
-    for (size_t i = 0; i < g_sub_stars.len; i++) {
-        if (g_sub_stars.items[i].kind == kind && strcmp(g_sub_stars.items[i].id, id) == 0) {
-            if (!on) {
-                g_sub_stars.items[i] = g_sub_stars.items[--g_sub_stars.len];
-            } else {
-                g_sub_stars.items[i].ts = (int64_t)time(NULL);
-            }
-            sub_stars_save();
-            return;
+    ssize_t idx = sub_stars_find_idx(kind, id);
+    if (idx >= 0) {
+        if (!on) {
+            g_sub_stars.items[idx] = g_sub_stars.items[--g_sub_stars.len];
+            sub_stars_rebuild_hash();
+        } else {
+            g_sub_stars.items[idx].ts = (int64_t)time(NULL);
         }
+        sub_stars_save();
+        return;
     }
     if (!on || g_sub_stars.len >= SUB_MAX_STARRED) return;
     if (g_sub_stars.len >= g_sub_stars.cap) {
@@ -182,15 +330,22 @@ static void sub_star_set(char kind, const char *id, bool on) {
     snprintf(g_sub_stars.items[g_sub_stars.len].id, 24, "%s", id);
     g_sub_stars.items[g_sub_stars.len].ts = (int64_t)time(NULL);
     g_sub_stars.len++;
+    sub_stars_rebuild_hash();
     sub_stars_save();
 }
 
 static void sub_scrobs_load(void) {
+    int64_t now_ms = mono_now_ms();
+    g_sub_scrobs.last_use_ms = now_ms;
+    if (g_sub_scrobs.loaded && now_ms - g_sub_scrobs.last_stat_ms < 2000) return;
+    g_sub_scrobs.last_stat_ms = now_ms;
+
     char path[600];
     sub_state_path("scrobbles.tsv", path, sizeof(path));
     struct stat st;
     if (stat(path, &st) != 0) {
         g_sub_scrobs.len = 0; g_sub_scrobs.ino = 0; g_sub_scrobs.mtime = 0; g_sub_scrobs.sz = 0;
+        sub_scrobs_rebuild_hash();
         g_sub_scrobs.loaded = true;
         return;
     }
@@ -199,9 +354,9 @@ static void sub_scrobs_load(void) {
 
     g_sub_scrobs.len = 0;
     int fd = open(path, O_RDONLY | O_NOFOLLOW);
-    if (fd < 0) { g_sub_scrobs.loaded = true; return; }
+    if (fd < 0) { sub_scrobs_rebuild_hash(); g_sub_scrobs.loaded = true; return; }
     FILE *f = fdopen(fd, "r");
-    if (!f) { close(fd); g_sub_scrobs.loaded = true; return; }
+    if (!f) { close(fd); sub_scrobs_rebuild_hash(); g_sub_scrobs.loaded = true; return; }
     char line[128];
     while (g_sub_scrobs.len < SUB_MAX_SCROBBLES && fgets(line, sizeof(line), f)) {
         line[strcspn(line, "\r\n")] = '\0';
@@ -225,6 +380,7 @@ static void sub_scrobs_load(void) {
         g_sub_scrobs.len++;
     }
     fclose(f);
+    sub_scrobs_rebuild_hash();
     g_sub_scrobs.ino = st.st_ino; g_sub_scrobs.mtime = st.st_mtime; g_sub_scrobs.sz = st.st_size;
     g_sub_scrobs.loaded = true;
 }
@@ -251,6 +407,7 @@ static bool sub_scrobs_save(void) {
     struct stat st;
     if (stat(path, &st) == 0) {
         g_sub_scrobs.ino = st.st_ino; g_sub_scrobs.mtime = st.st_mtime; g_sub_scrobs.sz = st.st_size;
+        g_sub_scrobs.last_stat_ms = mono_now_ms();
     }
     return true;
 }
@@ -258,17 +415,15 @@ static bool sub_scrobs_save(void) {
 static uint32_t sub_scrob_count(const char *track_id) {
     if (!track_id || strlen(track_id) != 16) return 0;
     sub_scrobs_load();
-    for (size_t i = 0; i < g_sub_scrobs.len; i++)
-        if (strcmp(g_sub_scrobs.items[i].id, track_id) == 0) return g_sub_scrobs.items[i].count;
-    return 0;
+    ssize_t idx = sub_scrobs_find_idx(track_id);
+    return (idx >= 0) ? g_sub_scrobs.items[idx].count : 0;
 }
 
 static int64_t sub_scrob_last_played(const char *track_id) {
     if (!track_id || strlen(track_id) != 16) return 0;
     sub_scrobs_load();
-    for (size_t i = 0; i < g_sub_scrobs.len; i++)
-        if (strcmp(g_sub_scrobs.items[i].id, track_id) == 0) return g_sub_scrobs.items[i].last_played;
-    return 0;
+    ssize_t idx = sub_scrobs_find_idx(track_id);
+    return (idx >= 0) ? g_sub_scrobs.items[idx].last_played : 0;
 }
 
 static void sub_scrob_record(const char *track_id, int64_t when) {
@@ -277,13 +432,12 @@ static void sub_scrob_record(const char *track_id, int64_t when) {
     /* Subsonic time parameter is often in milliseconds */
     if (when > 100000000000LL) when /= 1000;
     sub_scrobs_load();
-    for (size_t i = 0; i < g_sub_scrobs.len; i++) {
-        if (strcmp(g_sub_scrobs.items[i].id, track_id) == 0) {
-            g_sub_scrobs.items[i].count++;
-            if (when > g_sub_scrobs.items[i].last_played) g_sub_scrobs.items[i].last_played = when;
-            sub_scrobs_save();
-            return;
-        }
+    ssize_t idx = sub_scrobs_find_idx(track_id);
+    if (idx >= 0) {
+        g_sub_scrobs.items[idx].count++;
+        if (when > g_sub_scrobs.items[idx].last_played) g_sub_scrobs.items[idx].last_played = when;
+        sub_scrobs_save();
+        return;
     }
     if (g_sub_scrobs.len >= SUB_MAX_SCROBBLES) return;
     if (g_sub_scrobs.len >= g_sub_scrobs.cap) {
@@ -297,6 +451,7 @@ static void sub_scrob_record(const char *track_id, int64_t when) {
     g_sub_scrobs.items[g_sub_scrobs.len].count = 1;
     g_sub_scrobs.items[g_sub_scrobs.len].last_played = when;
     g_sub_scrobs.len++;
+    sub_scrobs_rebuild_hash();
     sub_scrobs_save();
 }
 
@@ -776,23 +931,75 @@ static size_t sub_read_m3u_tracks(const char *m3u_path, const korra_track_t *tra
     if (fd < 0) return 0;
     FILE *f = fdopen(fd, "r");
     if (!f) { close(fd); return 0; }
+
+    int32_t *id_ht = NULL, *path_ht = NULL;
+    size_t hcap = 0;
+    bool ht_tried = false;
+
     char line[600];
     size_t cnt = 0;
     while (fgets(line, sizeof(line), f)) {
         line[strcspn(line, "\r\n")] = '\0';
         if (!line[0] || line[0] == '#') continue;
-        /* Match by 16-hex track ID or by rel_path suffix (Music root only) */
-        size_t hit = n;
-        if (strlen(line) == 16) {
-            for (size_t i = 0; i < n; i++) {
-                if (tracks[i].root_idx != 0) continue;
-                if (strcmp(tracks[i].id, line) == 0) { hit = i; break; }
+
+        if (!ht_tried && n > 64) {
+            ht_tried = true;
+            size_t hc = 128;
+            while (hc < n * 2 + 16) hc *= 2;
+            id_ht = malloc(hc * sizeof(int32_t));
+            path_ht = malloc(hc * sizeof(int32_t));
+            if (id_ht && path_ht) {
+                hcap = hc;
+                memset(id_ht, 0xFF, hc * sizeof(int32_t));
+                memset(path_ht, 0xFF, hc * sizeof(int32_t));
+                size_t mask = hc - 1;
+                for (size_t i = 0; i < n; i++) {
+                    if (tracks[i].root_idx != 0) continue;
+                    size_t s1 = (size_t)(sub_str_hash(tracks[i].id) & mask);
+                    while (id_ht[s1] >= 0) s1 = (s1 + 1) & mask;
+                    id_ht[s1] = (int32_t)i;
+                    size_t s2 = (size_t)(sub_str_hash(tracks[i].rel_path) & mask);
+                    while (path_ht[s2] >= 0) s2 = (s2 + 1) & mask;
+                    path_ht[s2] = (int32_t)i;
+                }
+            } else {
+                free(id_ht); free(path_ht);
+                id_ht = path_ht = NULL;
             }
         }
-        if (hit == n) {
-            for (size_t i = 0; i < n; i++) {
-                if (tracks[i].root_idx != 0) continue;
-                if (strcmp(tracks[i].rel_path, line) == 0) { hit = i; break; }
+
+        /* Match by 16-hex track ID or by rel_path suffix (Music root only) */
+        size_t hit = n;
+        if (hcap > 0) {
+            size_t mask = hcap - 1;
+            if (strlen(line) == 16) {
+                size_t s1 = (size_t)(sub_str_hash(line) & mask);
+                while (id_ht[s1] >= 0) {
+                    size_t idx = (size_t)id_ht[s1];
+                    if (strcmp(tracks[idx].id, line) == 0) { hit = idx; break; }
+                    s1 = (s1 + 1) & mask;
+                }
+            }
+            if (hit == n) {
+                size_t s2 = (size_t)(sub_str_hash(line) & mask);
+                while (path_ht[s2] >= 0) {
+                    size_t idx = (size_t)path_ht[s2];
+                    if (strcmp(tracks[idx].rel_path, line) == 0) { hit = idx; break; }
+                    s2 = (s2 + 1) & mask;
+                }
+            }
+        } else {
+            if (strlen(line) == 16) {
+                for (size_t i = 0; i < n; i++) {
+                    if (tracks[i].root_idx != 0) continue;
+                    if (strcmp(tracks[i].id, line) == 0) { hit = i; break; }
+                }
+            }
+            if (hit == n) {
+                for (size_t i = 0; i < n; i++) {
+                    if (tracks[i].root_idx != 0) continue;
+                    if (strcmp(tracks[i].rel_path, line) == 0) { hit = i; break; }
+                }
             }
         }
         if (hit < n) {
@@ -803,6 +1010,8 @@ static size_t sub_read_m3u_tracks(const char *m3u_path, const korra_track_t *tra
             cnt++;
         }
     }
+    free(id_ht);
+    free(path_ht);
     fclose(f);
     return cnt;
 }

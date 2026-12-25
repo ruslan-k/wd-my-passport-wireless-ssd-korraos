@@ -25,6 +25,7 @@ def test_sntp_mock():
         rsp = bytearray(48)
         rsp[0] = (0 << 6) | (4 << 3) | 4  # LI=0, VN=4, Mode=4 (server)
         rsp[1] = 2  # stratum 2
+        rsp[24:32] = data[40:48]  # echo Originate Timestamp
         struct.pack_into("!II", rsp, 40, target_epoch + NTP_UNIX_OFFSET, 0x80000000)
         srv.sendto(bytes(rsp), addr)
 
@@ -48,6 +49,7 @@ def test_sntp_mock():
         rsp = bytearray(48)
         rsp[0] = (0 << 6) | (4 << 3) | 4
         rsp[1] = 2
+        rsp[24:32] = data[40:48]
         struct.pack_into("!II", rsp, 40, far_epoch + NTP_UNIX_OFFSET, 0)
         srv2.sendto(bytes(rsp), addr)
 
@@ -59,6 +61,29 @@ def test_sntp_mock():
     srv2.close()
     assert p2.returncode != 0 and "ntp_step_too_large" in p2.stderr, (p2.returncode, p2.stderr)
     print("1b. SNTPv4 --max-step MITM clock-jump guard: PASS")
+
+    # 1c. Spoofed Originate Timestamp rejected
+    srv3 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    srv3.bind(("127.0.0.1", 0))
+    port3 = srv3.getsockname()[1]
+
+    def serve3():
+        data, addr = srv3.recvfrom(128)
+        rsp = bytearray(48)
+        rsp[0] = (0 << 6) | (4 << 3) | 4
+        rsp[1] = 2
+        rsp[24:32] = b"\xde\xad\xbe\xef" * 2  # mismatched nonce
+        struct.pack_into("!II", rsp, 40, target_epoch + NTP_UNIX_OFFSET, 0)
+        srv3.sendto(bytes(rsp), addr)
+
+    t3 = threading.Thread(target=serve3, daemon=True)
+    t3.start()
+    p3 = subprocess.run([BIN, "sync", "127.0.0.1", "--port", str(port3), "--dry-run"],
+                        capture_output=True, text=True)
+    t3.join(timeout=2)
+    srv3.close()
+    assert p3.returncode != 0, "Spoofed SNTP response with wrong Originate Timestamp was accepted!"
+    print("1c. SNTPv4 Originate Timestamp anti-spoofing check: PASS")
 
 
 def test_tzif2_writer():

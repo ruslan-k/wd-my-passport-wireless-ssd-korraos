@@ -47,11 +47,26 @@ read_meta_key() {
 
 apply_tz() {
     tzp="${TZ_POSIX:-UTC0}"
-    printf '%s\n' "$tzp" > /etc/TZ.tmp
-    chmod 0644 /etc/TZ.tmp
-    mv /etc/TZ.tmp /etc/TZ
-    if [ -x /usr/sbin/korra-sntp ]; then
-        /usr/sbin/korra-sntp write-tzif "$tzp" /etc/localtime >/dev/null 2>&1 || true
+    if [ -d /run ] && [ -w /run ]; then
+        printf '%s\n' "$tzp" > /run/TZ.tmp
+        chmod 0644 /run/TZ.tmp
+        mv -f /run/TZ.tmp /run/TZ
+        if [ "$(readlink /etc/TZ 2>/dev/null || true)" != "/run/TZ" ]; then
+            ln -sf /run/TZ /etc/TZ 2>/dev/null || true
+        fi
+        if [ -x /usr/sbin/korra-sntp ]; then
+            /usr/sbin/korra-sntp write-tzif "$tzp" /run/localtime >/dev/null 2>&1 || true
+            if [ -f /run/localtime ] && [ "$(readlink /etc/localtime 2>/dev/null || true)" != "/run/localtime" ]; then
+                ln -sf /run/localtime /etc/localtime 2>/dev/null || true
+            fi
+        fi
+    else
+        printf '%s\n' "$tzp" > /etc/TZ.tmp
+        chmod 0644 /etc/TZ.tmp
+        mv /etc/TZ.tmp /etc/TZ
+        if [ -x /usr/sbin/korra-sntp ]; then
+            /usr/sbin/korra-sntp write-tzif "$tzp" /etc/localtime >/dev/null 2>&1 || true
+        fi
     fi
 }
 

@@ -520,6 +520,9 @@ static bool sha256_file(const char *path, uint8_t out[32], uint64_t *size_out) {
     if (fd < 0) return false;
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
+#ifdef POSIX_FADV_SEQUENTIAL
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
     sha256_ctx_t ctx;
     sha256_init(&ctx);
     uint8_t buf[65536];
@@ -529,8 +532,19 @@ static bool sha256_file(const char *path, uint8_t out[32], uint64_t *size_out) {
         if (n < 0) { if (errno == EINTR) continue; close(fd); return false; }
         if (n == 0) break;
         sha256_update(&ctx, buf, (size_t)n);
+        uint64_t prev = total;
         total += (uint64_t)n;
+#ifdef POSIX_FADV_DONTNEED
+        if ((total >> 22) != (prev >> 22)) {
+            (void)posix_fadvise(fd, 0, (off_t)total, POSIX_FADV_DONTNEED);
+        }
+#else
+        (void)prev;
+#endif
     }
+#ifdef POSIX_FADV_DONTNEED
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
     close(fd);
     sha256_final(&ctx, out);
     if (size_out) *size_out = total;

@@ -496,7 +496,25 @@ static void bat_hist_sample(const korra_hw_state_t *st) {
     }
 }
 
-/* Syncthing's pidfile names its monitor, not the Go worker. */
+/* Syncthing runs either directly as PID in /run/korra-syncthing.pid (STMONITORED=1)
+ * or as a child worker of the monitor PID. Pin background threads to CPU1 on battery
+ * so CPU0 stays dedicated to xhci-hcd USB3 SSD + Wi-Fi hardirqs. */
+static bool read_syncthing_stat(int pid, int *ppid_out, unsigned long long *u_out, unsigned long long *s_out) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    FILE *fp = fopen(path, "r");
+    if (!fp) return false;
+    int ppid = 0;
+    unsigned long long u = 0, s = 0;
+    int got = fscanf(fp, "%*d (syncthing) %*c %d %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu %llu", &ppid, &u, &s);
+    fclose(fp);
+    if (got != 3) return false;
+    if (ppid_out) *ppid_out = ppid;
+    if (u_out) *u_out = u;
+    if (s_out) *s_out = s;
+    return true;
+}
+
 static bool sync_profile(bool battery) {
     static int last_pid;
     static unsigned long long last_ticks;
@@ -504,45 +522,62 @@ static bool sync_profile(bool battery) {
     if (!battery && !pinned) return false;
     int mon = 0, worker = 0;
     FILE *fp = fopen("/run/korra-syncthing.pid", "r");
-    if (!fp) return false;
+    if (!fp) { last_pid = 0; pinned = false; return false; }
     if (fscanf(fp, "%d", &mon) != 1) mon = 0;
     fclose(fp);
-    if (mon <= 1) return false;
-    char path[96];
-    DIR *d = opendir("/proc");
-    if (!d) return false;
-    struct dirent *e;
+    if (mon <= 1) { last_pid = 0; pinned = false; return false; }
+
     unsigned long long u = 0, s = 0;
-    while ((e = readdir(d))) {
-        int pid = atoi(e->d_name), ppid = 0;
-        if (pid <= 1) continue;
-        snprintf(path, sizeof(path), "/proc/%d/stat", pid);
-        fp = fopen(path, "r");
-        if (!fp) continue;
-        int got = fscanf(fp, "%*d (syncthing) %*c %d %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu %llu", &ppid, &u, &s);
-        fclose(fp);
-        if (got == 3 && ppid == mon) { worker = pid; break; }
+    int ppid = 0;
+    /* O(1) fast path: reuse cached worker PID (or direct STMONITORED=1 mon PID) */
+    if (last_pid > 1 && last_pid != mon && read_syncthing_stat(last_pid, &ppid, &u, &s) && ppid == mon) {
+        worker = last_pid;
+    } else if (last_pid == mon && read_syncthing_stat(mon, NULL, &u, &s)) {
+        worker = mon;
+    } else {
+        DIR *d = opendir("/proc");
+        if (d) {
+            struct dirent *e;
+            while ((e = readdir(d))) {
+                int pid = atoi(e->d_name);
+                if (pid <= 1 || pid == mon) continue;
+                if (read_syncthing_stat(pid, &ppid, &u, &s) && ppid == mon) {
+                    worker = pid;
+                    break;
+                }
+            }
+            closedir(d);
+        }
+        if (!worker && read_syncthing_stat(mon, NULL, &u, &s)) {
+            worker = mon;
+        }
     }
-    closedir(d);
-    if (!worker) return false;
+    if (!worker) { last_pid = 0; pinned = false; return false; }
     if (last_pid != worker) pinned = false;
     bool busy = last_pid == worker && u + s > last_ticks + (unsigned long long)sysconf(_SC_CLK_TCK);
     last_pid = worker;
     last_ticks = u + s;
-    if (battery || pinned) {
+    if (battery != pinned) {
+        char path[96];
         snprintf(path, sizeof(path), "/proc/%d/task", worker);
-        d = opendir(path);
+        DIR *d = opendir(path);
         if (!d) return busy;
         cpu_set_t mask;
-        CPU_ZERO(&mask); CPU_SET(0, &mask);
-        if (!battery) CPU_SET(1, &mask);
+        CPU_ZERO(&mask);
+        if (sysconf(_SC_NPROCESSORS_ONLN) >= 2) {
+            CPU_SET(1, &mask);
+            if (!battery) CPU_SET(0, &mask);
+        } else {
+            CPU_SET(0, &mask);
+        }
         bool retry = false;
+        struct dirent *e;
         while ((e = readdir(d))) {
             int tid = atoi(e->d_name);
             if (tid > 1 && sched_setaffinity(tid, sizeof(mask), &mask) && errno != ESRCH) retry = true;
         }
         closedir(d);
-        pinned = battery || retry;
+        pinned = retry ? !battery : battery;
     }
     return busy;
 }
@@ -565,10 +600,20 @@ static bool apply_profile(const korra_hw_state_t *st) {
     const char *rate = "/sys/devices/system/cpu/cpufreq/ondemand/sampling_rate";
     FILE *f = fopen(rate, "r");
     if (f) {
-        int cur, want = battery ? 150000 : 50000;
-        bool change = fscanf(f, "%d", &cur) == 1 && cur != want && (cur == 50000 || cur == 150000);
+        int cur, want = battery ? 200000 : 100000;
+        bool change = fscanf(f, "%d", &cur) == 1 && cur != want &&
+                      (cur == 50000 || cur == 100000 || cur == 150000 || cur == 200000);
         fclose(f);
         if (change && (f = fopen(rate, "w"))) { fprintf(f, "%d\n", want); fclose(f); }
+    }
+    const char *upth = "/sys/devices/system/cpu/cpufreq/ondemand/up_threshold";
+    f = fopen(upth, "r");
+    if (f) {
+        int cur, want_up = battery ? 85 : 80;
+        bool change = fscanf(f, "%d", &cur) == 1 && cur != want_up &&
+                      (cur == 45 || cur == 80 || cur == 85);
+        fclose(f);
+        if (change && (f = fopen(upth, "w"))) { fprintf(f, "%d\n", want_up); fclose(f); }
     }
     return sync_profile(battery);
 }
@@ -704,24 +749,30 @@ static void dispatch_hw_event(void *ctx, const char *event, const korra_hw_state
 }
 
 static int open_uart(const char *dev) {
-    int fd = open(dev, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    int fd = open(dev, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return -1;
     struct termios tio;
-    memset(&tio, 0, sizeof(tio));
-    tio.c_cflag = B115200 | CS8 | CREAD | CLOCAL;
-    tio.c_iflag = 0;
-    tio.c_oflag = 0;
-    tio.c_lflag = 0;
+    if (tcgetattr(fd, &tio) != 0) {
+        memset(&tio, 0, sizeof(tio));
+    }
+    cfmakeraw(&tio);
+    tio.c_cflag &= ~(PARENB | PARODD | CSTOPB | CSIZE);
+#ifdef CRTSCTS
+    tio.c_cflag &= ~CRTSCTS;
+#endif
+    tio.c_cflag |= (B115200 | CS8 | CREAD | CLOCAL);
+    cfsetispeed(&tio, B115200);
+    cfsetospeed(&tio, B115200);
     tio.c_cc[VMIN] = 1;
     tio.c_cc[VTIME] = 0;
     tcflush(fd, TCIFLUSH);
-    tcsetattr(fd, TCSANOW, &tio);
+    (void)tcsetattr(fd, TCSANOW, &tio);
     return fd;
 }
 
 static int open_control_socket(const char *sock_path) {
     unlink(sock_path);
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) return -1;
     struct sockaddr_un sun;
     memset(&sun, 0, sizeof(sun));
@@ -869,8 +920,18 @@ static void detect_system_activity(char *reason, size_t rsz) {
         }
     }
 
-    /* Active Soulseek downloads/uploads */
-    if (query_unix_sock("/run/korra-slskd.sock", "transfers\n", qbuf, sizeof(qbuf)) > 0) {
+    /* Active Soulseek downloads/uploads (use compact status counters to avoid 4 KiB truncation) */
+    if (query_unix_sock("/run/korra-slskd.sock", "status\n", qbuf, sizeof(qbuf)) > 0 &&
+        strstr(qbuf, "\"active_transfers\":") != NULL) {
+        const char *pa = strstr(qbuf, "\"active_transfers\":");
+        const char *pq = strstr(qbuf, "\"queued_transfers\":");
+        int act = pa ? atoi(pa + 19) : 0;
+        int qd  = pq ? atoi(pq + 19) : 0;
+        if (act > 0 || (qd > 0 && access("/run/korra-pause-low", F_OK) != 0)) {
+            snprintf(reason, rsz, "soulseek");
+            return;
+        }
+    } else if (query_unix_sock("/run/korra-slskd.sock", "transfers\n", qbuf, sizeof(qbuf)) > 0) {
         if (strstr(qbuf, "\"state\":\"active\"") != NULL ||
             strstr(qbuf, "\"state\":\"connecting\"") != NULL ||
             (strstr(qbuf, "\"state\":\"queued\"") != NULL && access("/run/korra-pause-low", F_OK))) {
@@ -893,20 +954,32 @@ static void detect_system_activity(char *reason, size_t rsz) {
             fclose(pf);
         }
         if (st_alive) {
-            char akey[96] = "";
-            FILE *cf = fopen("/config/korraos/syncthing/korra.conf", "r");
-            if (cf) {
-                char line[160];
-                while (fgets(line, sizeof(line), cf)) {
-                    if (strncmp(line, "API_KEY=", 8) == 0) {
-                        size_t l = strlen(line + 8);
-                        while (l > 0 && (line[8 + l - 1] == '\n' || line[8 + l - 1] == '\r')) l--;
-                        if (l < sizeof(akey)) { memcpy(akey, line + 8, l); akey[l] = '\0'; }
-                        break;
+            static char s_cached_akey[96] = "";
+            static time_t s_cached_akey_mt = 0;
+            struct stat cst;
+            if (stat("/config/korraos/syncthing/korra.conf", &cst) == 0) {
+                if (cst.st_mtime != s_cached_akey_mt || !s_cached_akey[0]) {
+                    s_cached_akey[0] = '\0';
+                    FILE *cf = fopen("/config/korraos/syncthing/korra.conf", "r");
+                    if (cf) {
+                        char line[160];
+                        while (fgets(line, sizeof(line), cf)) {
+                            if (strncmp(line, "API_KEY=", 8) == 0) {
+                                size_t l = strlen(line + 8);
+                                while (l > 0 && (line[8 + l - 1] == '\n' || line[8 + l - 1] == '\r')) l--;
+                                if (l < sizeof(s_cached_akey)) {
+                                    memcpy(s_cached_akey, line + 8, l);
+                                    s_cached_akey[l] = '\0';
+                                }
+                                break;
+                            }
+                        }
+                        fclose(cf);
+                        s_cached_akey_mt = cst.st_mtime;
                     }
                 }
-                fclose(cf);
             }
+            const char *akey = s_cached_akey;
             if (akey[0]) {
                 int sfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
                 if (sfd >= 0) {
@@ -1187,8 +1260,11 @@ int main(int argc, char **argv) {
             continue;
         }
         if (pfds[0].revents & POLLIN) {
-            int cfd = accept(sock_fd, NULL, NULL);
+            int cfd = accept4(sock_fd, NULL, NULL, SOCK_CLOEXEC);
             if (cfd >= 0) {
+                struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+                (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
                 handle_client_cmd(cfd, &st, &ops, state_path);
                 close(cfd);
             }

@@ -59,13 +59,25 @@ has_iptables() {
     command -v iptables >/dev/null 2>&1 && [ -r /proc/net/ip_tables_names ]
 }
 
+has_ip6tables() {
+    command -v ip6tables >/dev/null 2>&1 && [ -r /proc/net/ip6_tables_names ]
+}
+
 flush_accept() {
-    has_iptables || return 0
-    iptables -P INPUT ACCEPT 2>/dev/null || true
-    iptables -P FORWARD DROP 2>/dev/null || true
-    iptables -P OUTPUT ACCEPT 2>/dev/null || true
-    iptables -F INPUT 2>/dev/null || true
-    iptables -F FORWARD 2>/dev/null || true
+    if has_iptables; then
+        iptables -P INPUT ACCEPT 2>/dev/null || true
+        iptables -P FORWARD DROP 2>/dev/null || true
+        iptables -P OUTPUT ACCEPT 2>/dev/null || true
+        iptables -F INPUT 2>/dev/null || true
+        iptables -F FORWARD 2>/dev/null || true
+    fi
+    if has_ip6tables; then
+        ip6tables -P INPUT ACCEPT 2>/dev/null || true
+        ip6tables -P FORWARD DROP 2>/dev/null || true
+        ip6tables -P OUTPUT ACCEPT 2>/dev/null || true
+        ip6tables -F INPUT 2>/dev/null || true
+        ip6tables -F FORWARD 2>/dev/null || true
+    fi
 }
 
 apply_rules() {
@@ -138,8 +150,67 @@ apply_rules() {
         iptables -A INPUT -p udp --dport 21027 -j ACCEPT
     fi
 
-    # 6. Default deny all other inbound packets
+    # 6. Default deny all other inbound packets (IPv4)
     iptables -P INPUT DROP
+
+    # Mirror default-deny policy onto IPv6 when ip6_tables is active in kernel
+    if has_ip6tables; then
+        ip6tables -P INPUT ACCEPT 2>/dev/null || true
+        ip6tables -P OUTPUT ACCEPT 2>/dev/null || true
+        ip6tables -P FORWARD DROP 2>/dev/null || true
+        ip6tables -F INPUT 2>/dev/null || true
+        ip6tables -F FORWARD 2>/dev/null || true
+
+        ip6tables -A INPUT -i lo -j ACCEPT
+        if ip6tables -A INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT 2>/dev/null; then
+            ip6tables -A INPUT -m state --state INVALID -j DROP 2>/dev/null || true
+        else
+            # Linux 3.10.24-rtk-nas omits nf_conntrack_ipv6: enforce stateless default-deny
+            # (allow non-SYN TCP replies + DNS/NTP/DHCPv6 client UDP replies)
+            ip6tables -A INPUT -p tcp ! --syn -j ACCEPT
+            ip6tables -A INPUT -p udp --sport 53 --dport 1024:65535 -j ACCEPT
+            ip6tables -A INPUT -p udp --sport 123 --dport 1024:65535 -j ACCEPT
+            ip6tables -A INPUT -p udp --sport 547 --dport 546 -j ACCEPT
+        fi
+        # Allow ICMPv6 (Neighbor Discovery / SLAAC / echo)
+        ip6tables -A INPUT -p ipv6-icmp -j ACCEPT
+
+        ip6tables -A INPUT -i br0 -p udp --dport 546:547 -j ACCEPT
+        ip6tables -A INPUT -i br0 -p udp --dport 53 -j ACCEPT
+        ip6tables -A INPUT -i br0 -p tcp --dport 53 -j ACCEPT
+        ip6tables -A INPUT -i br0 -p udp --dport 5353 -j ACCEPT
+        ip6tables -A INPUT -i br0 -p tcp --dport 80 -j ACCEPT
+        ip6tables -A INPUT -i br0 -p tcp --dport 443 -j ACCEPT
+        [ "$ssh_en" != "0" ] && ip6tables -A INPUT -i br0 -p tcp --dport 22 -j ACCEPT
+        [ "$smb_en" != "0" ] && ip6tables -A INPUT -i br0 -p tcp --dport 445 -j ACCEPT
+
+        ip6tables -A INPUT ! -i br0 -p udp --dport 5353 -j ACCEPT
+        [ "$FW_STA_ALLOW_HTTP" != "0" ]  && ip6tables -A INPUT ! -i br0 -p tcp --dport 80 -j ACCEPT
+        [ "$FW_STA_ALLOW_HTTPS" != "0" ] && ip6tables -A INPUT ! -i br0 -p tcp --dport 443 -j ACCEPT
+        if [ "$ssh_en" != "0" ] && [ "$FW_STA_ALLOW_SSH" != "0" ]; then
+            ip6tables -A INPUT ! -i br0 -p tcp --dport 22 -j ACCEPT
+        fi
+        if [ "$smb_en" != "0" ] && [ "$FW_STA_ALLOW_SMB" != "0" ]; then
+            ip6tables -A INPUT ! -i br0 -p tcp --dport 445 -j ACCEPT
+        fi
+
+        if [ "$slsk_en" = "1" ]; then
+            case "$slsk_port" in
+                *[!0-9]*|"") ;;
+                *)
+                    if [ "$slsk_port" -ge 1024 ] && [ "$slsk_port" -le 65535 ]; then
+                        ip6tables -A INPUT -p tcp --dport "$slsk_port" -j ACCEPT
+                    fi
+                    ;;
+            esac
+        fi
+        if [ "$sync_en" = "1" ]; then
+            ip6tables -A INPUT -p tcp --dport 22000 -j ACCEPT
+            ip6tables -A INPUT -p udp --dport 22000 -j ACCEPT
+            ip6tables -A INPUT -p udp --dport 21027 -j ACCEPT
+        fi
+        ip6tables -P INPUT DROP 2>/dev/null || true
+    fi
 }
 
 cmd_status() {

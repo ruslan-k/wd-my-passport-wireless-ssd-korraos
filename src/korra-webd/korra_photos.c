@@ -1056,15 +1056,60 @@ static sqlite3 *photos_open_db(const char *db_path, bool readonly) {
 }
 
 typedef struct {
-    sqlite3      *db;
-    sqlite3_stmt *st_check;
-    sqlite3_stmt *st_touch;
-    sqlite3_stmt *st_upsert;
-    const char   *data_root;
-    size_t        root_len;
-    int64_t       gen;
-    int           files_seen;
+    int64_t  id;
+    int64_t  mtime;
+    int64_t  size;
+    uint64_t hash;
+    size_t   path_off;
+    int16_t  rating;
+    uint8_t  seen;
+} photo_old_rec_t;
+
+typedef struct {
+    sqlite3         *db;
+    sqlite3_stmt    *st_upsert;
+    const char      *data_root;
+    size_t           root_len;
+    int64_t          gen;
+    int              files_seen;
+    bool             in_tx;
+    bool             tx_err;
+    photo_old_rec_t *old_recs;
+    size_t           old_len;
+    char            *old_paths;
+    int32_t         *old_htab;
+    size_t           old_hcap;
 } scan_ctx_t;
+
+static uint64_t photo_fnv1a(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (; *s; s++) { h ^= (uint8_t)*s; h *= 1099511628211ULL; }
+    return h;
+}
+
+static photo_old_rec_t *photo_old_lookup(scan_ctx_t *sc, const char *rel) {
+    if (!sc->old_htab || sc->old_len == 0) return NULL;
+    uint64_t h = photo_fnv1a(rel);
+    size_t mask = sc->old_hcap - 1;
+    size_t slot = (size_t)(h & mask);
+    while (sc->old_htab[slot] >= 0) {
+        photo_old_rec_t *r = &sc->old_recs[sc->old_htab[slot]];
+        if (r->hash == h && strcmp(sc->old_paths + r->path_off, rel) == 0) return r;
+        slot = (slot + 1) & mask;
+    }
+    return NULL;
+}
+
+static bool photo_ensure_tx(scan_ctx_t *sc) {
+    if (sc->tx_err) return false;
+    if (sc->in_tx) return true;
+    if (sqlite3_exec(sc->db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) != SQLITE_OK) {
+        sc->tx_err = true;
+        return false;
+    }
+    sc->in_tx = true;
+    return true;
+}
 
 static bool skip_dir_name(const char *name) {
     if (!name || name[0] == '.') return true;
@@ -1077,7 +1122,7 @@ static bool skip_dir_name(const char *name) {
 }
 
 static void scan_dir_rec(scan_ctx_t *sc, const char *dir_path, int depth) {
-    if (depth > 16 || sc->files_seen >= 250000) return;
+    if (depth > 16 || sc->files_seen >= 250000 || sc->tx_err) return;
     DIR *d = opendir(dir_path);
     if (!d) return;
     struct dirent *e;
@@ -1100,29 +1145,20 @@ static void scan_dir_rec(scan_ctx_t *sc, const char *dir_path, int depth) {
         if (strlen(rel) >= 510) continue;
         sc->files_seen++;
 
-        /* Incremental fast path: skip probe if (rel_path, mtime, size) is unchanged */
-        sqlite3_reset(sc->st_check);
-        sqlite3_bind_text(sc->st_check, 1, rel, -1, SQLITE_STATIC);
-        bool unchanged = false;
+        /* O(1) RAM lookup: 0 SQLite queries and 0 dirty B-tree writes when unchanged! */
         int existing_rating = 0;
-        if (sqlite3_step(sc->st_check) == SQLITE_ROW) {
-            int64_t old_mt = sqlite3_column_int64(sc->st_check, 0);
-            int64_t old_sz = sqlite3_column_int64(sc->st_check, 1);
-            existing_rating = sqlite3_column_int(sc->st_check, 2);
-            if (old_mt == (int64_t)st.st_mtime && old_sz == (int64_t)st.st_size) {
-                unchanged = true;
+        photo_old_rec_t *old = photo_old_lookup(sc, rel);
+        if (old) {
+            old->seen = 1;
+            existing_rating = old->rating;
+            if (old->mtime == (int64_t)st.st_mtime && old->size == (int64_t)st.st_size) {
+                continue;
             }
-        }
-        if (unchanged) {
-            sqlite3_reset(sc->st_touch);
-            sqlite3_bind_int64(sc->st_touch, 1, sc->gen);
-            sqlite3_bind_text(sc->st_touch, 2, rel, -1, SQLITE_STATIC);
-            (void)sqlite3_step(sc->st_touch);
-            continue;
         }
 
         korra_photo_meta_t m;
         if (!korra_photos_probe_file(full, e->d_name, &m)) continue;
+        if (!photo_ensure_tx(sc)) break;
 
         char folder[384] = "";
         const char *sl = strrchr(rel, '/');
@@ -1170,6 +1206,7 @@ static void scan_dir_rec(scan_ctx_t *sc, const char *dir_path, int depth) {
 bool korra_photos_scan_db(const char *db_path, const char *data_root, const char *roots_csv,
                           korra_photos_stats_t *stats_out) {
     if (!db_path || !data_root || !roots_csv) return false;
+    korra_photos_close_cache();
     sqlite3 *db = photos_open_db(db_path, false);
     if (!db) return false;
 
@@ -1186,8 +1223,57 @@ bool korra_photos_scan_db(const char *db_path, const char *data_root, const char
     sc.gen = (int64_t)time(NULL);
     if (sc.gen <= 0) sc.gen = 1;
 
-    static const char *sql_check  = "SELECT mtime, size, rating FROM photos WHERE rel_path=?1;";
-    static const char *sql_touch  = "UPDATE photos SET scan_gen=?1 WHERE rel_path=?2;";
+    /* Preload existing index into RAM once so unchanged rescans write 0 WAL pages to SSD */
+    {
+        sqlite3_stmt *st_load = NULL;
+        size_t rcap = 0, pcap = 0, plen = 0;
+        if (sqlite3_prepare_v2(db, "SELECT id, rel_path, mtime, size, rating FROM photos;", -1, &st_load, NULL) == SQLITE_OK) {
+            while (sqlite3_step(st_load) == SQLITE_ROW) {
+                const char *rp = (const char *)sqlite3_column_text(st_load, 1);
+                if (!rp || !rp[0]) continue;
+                size_t rl = strlen(rp) + 1;
+                if (sc.old_len >= rcap) {
+                    size_t nc = rcap ? rcap * 2 : 256;
+                    photo_old_rec_t *nr = realloc(sc.old_recs, nc * sizeof(*nr));
+                    if (!nr) break;
+                    sc.old_recs = nr; rcap = nc;
+                }
+                if (plen + rl > pcap) {
+                    size_t nc = pcap ? pcap * 2 : 16384;
+                    while (nc < plen + rl) nc *= 2;
+                    char *np = realloc(sc.old_paths, nc);
+                    if (!np) break;
+                    sc.old_paths = np; pcap = nc;
+                }
+                memcpy(sc.old_paths + plen, rp, rl);
+                photo_old_rec_t *r = &sc.old_recs[sc.old_len++];
+                r->id       = sqlite3_column_int64(st_load, 0);
+                r->mtime    = sqlite3_column_int64(st_load, 2);
+                r->size     = sqlite3_column_int64(st_load, 3);
+                r->rating   = (int16_t)sqlite3_column_int(st_load, 4);
+                r->hash     = photo_fnv1a(rp);
+                r->path_off = plen;
+                r->seen     = 0;
+                plen += rl;
+            }
+            sqlite3_finalize(st_load);
+        }
+        if (sc.old_len > 0) {
+            size_t hc = 256;
+            while (hc < sc.old_len * 2 + 16) hc *= 2;
+            sc.old_htab = malloc(hc * sizeof(int32_t));
+            if (sc.old_htab) {
+                sc.old_hcap = hc;
+                memset(sc.old_htab, 0xFF, hc * sizeof(int32_t));
+                for (size_t i = 0; i < sc.old_len; i++) {
+                    size_t slot = (size_t)(sc.old_recs[i].hash & (hc - 1));
+                    while (sc.old_htab[slot] >= 0) slot = (slot + 1) & (hc - 1);
+                    sc.old_htab[slot] = (int32_t)i;
+                }
+            }
+        }
+    }
+
     static const char *sql_upsert =
         "INSERT INTO photos(rel_path,folder,filename,mtime,size,fmt,is_raw,width,height,orient,"
         "taken_at,rating,thumb_off,thumb_len,prev_off,prev_len,camera,lens,iso,f_num_x10,"
@@ -1202,10 +1288,7 @@ bool korra_photos_scan_db(const char *db_path, const char *data_root, const char
         "expo_us=excluded.expo_us,focal_x10=excluded.focal_x10,has_gps=excluded.has_gps,"
         "lat_e6=excluded.lat_e6,lon_e6=excluded.lon_e6,scan_gen=excluded.scan_gen;";
 
-    bool ok = (sqlite3_prepare_v2(db, sql_check, -1, &sc.st_check, NULL) == SQLITE_OK &&
-               sqlite3_prepare_v2(db, sql_touch, -1, &sc.st_touch, NULL) == SQLITE_OK &&
-               sqlite3_prepare_v2(db, sql_upsert, -1, &sc.st_upsert, NULL) == SQLITE_OK &&
-               sqlite3_exec(db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) == SQLITE_OK);
+    bool ok = (sqlite3_prepare_v2(db, sql_upsert, -1, &sc.st_upsert, NULL) == SQLITE_OK);
 
     if (ok) {
         char copy[1024];
@@ -1229,21 +1312,35 @@ bool korra_photos_scan_db(const char *db_path, const char *data_root, const char
             }
         }
 
-        sqlite3_stmt *st_prune = NULL;
-        if (sqlite3_prepare_v2(db, "DELETE FROM photos WHERE scan_gen != ?1;", -1, &st_prune, NULL) == SQLITE_OK) {
-            sqlite3_bind_int64(st_prune, 1, sc.gen);
-            (void)sqlite3_step(st_prune);
-            sqlite3_finalize(st_prune);
+        sqlite3_stmt *st_del = NULL;
+        for (size_t i = 0; i < sc.old_len && !sc.tx_err; i++) {
+            if (sc.old_recs[i].seen) continue;
+            if (!photo_ensure_tx(&sc)) break;
+            if (!st_del && sqlite3_prepare_v2(db, "DELETE FROM photos WHERE id=?1;", -1, &st_del, NULL) != SQLITE_OK) {
+                sc.tx_err = true;
+                break;
+            }
+            sqlite3_reset(st_del);
+            sqlite3_bind_int64(st_del, 1, sc.old_recs[i].id);
+            (void)sqlite3_step(st_del);
         }
-        if (sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) {
-            (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+        if (st_del) sqlite3_finalize(st_del);
+
+        if (sc.tx_err) {
+            if (sc.in_tx) (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
             ok = false;
+        } else if (sc.in_tx) {
+            if (sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) {
+                (void)sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+                ok = false;
+            }
         }
     }
 
-    if (sc.st_check)  sqlite3_finalize(sc.st_check);
-    if (sc.st_touch)  sqlite3_finalize(sc.st_touch);
     if (sc.st_upsert) sqlite3_finalize(sc.st_upsert);
+    free(sc.old_recs);
+    free(sc.old_paths);
+    free(sc.old_htab);
     sqlite3_close(db);
 
     if (ok && stats_out) korra_photos_get_stats(db_path, stats_out);
@@ -1277,57 +1374,114 @@ bool korra_photos_get_stats(const char *db_path, korra_photos_stats_t *out) {
     return ok;
 }
 
+static sqlite3      *s_ro_db = NULL;
+static sqlite3_stmt *s_ro_by_id = NULL;
+static char          s_ro_path[640] = "";
+static ino_t         s_ro_ino = 0;
+static time_t        s_ro_last_mono = 0;
+static time_t        s_ro_last_stat = 0;
+
+static time_t photos_mono_sec(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) return ts.tv_sec;
+    return time(NULL);
+}
+
+void korra_photos_close_cache(void) {
+    if (s_ro_by_id) { sqlite3_finalize(s_ro_by_id); s_ro_by_id = NULL; }
+    if (s_ro_db)    { sqlite3_close(s_ro_db); s_ro_db = NULL; }
+    s_ro_path[0] = '\0';
+    s_ro_ino = 0;
+    s_ro_last_mono = 0;
+    s_ro_last_stat = 0;
+}
+
+bool korra_photos_reap_idle(int max_idle_sec) {
+    if (!s_ro_db) return false;
+    if (max_idle_sec <= 0 || photos_mono_sec() - s_ro_last_mono >= (time_t)max_idle_sec) {
+        korra_photos_close_cache();
+        return true;
+    }
+    return false;
+}
+
 bool korra_photos_get_by_id(const char *db_path, int64_t id, korra_photo_row_t *out) {
     memset(out, 0, sizeof(*out));
-    if (id <= 0) return false;
-    sqlite3 *db = photos_open_db(db_path, true);
-    if (!db) return false;
-    static const char *sql =
-        "SELECT id,rel_path,folder,filename,mtime,size,fmt,is_raw,width,height,orient,"
-        "taken_at,rating,thumb_off,thumb_len,prev_off,prev_len,camera,lens,iso,f_num_x10,"
-        "expo_us,focal_x10,has_gps,lat_e6,lon_e6 FROM photos WHERE id=?1;";
-    sqlite3_stmt *st = NULL;
-    bool ok = false;
-    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK) {
-        sqlite3_bind_int64(st, 1, id);
-        if (sqlite3_step(st) == SQLITE_ROW) {
-            out->id = sqlite3_column_int64(st, 0);
-            const char *s1 = (const char *)sqlite3_column_text(st, 1);
-            const char *s2 = (const char *)sqlite3_column_text(st, 2);
-            const char *s3 = (const char *)sqlite3_column_text(st, 3);
-            const char *s6 = (const char *)sqlite3_column_text(st, 6);
-            const char *s17 = (const char *)sqlite3_column_text(st, 17);
-            const char *s18 = (const char *)sqlite3_column_text(st, 18);
-            snprintf(out->rel_path, sizeof(out->rel_path), "%.511s", s1 ? s1 : "");
-            snprintf(out->folder, sizeof(out->folder), "%.383s", s2 ? s2 : "");
-            snprintf(out->filename, sizeof(out->filename), "%.255s", s3 ? s3 : "");
-            out->mtime = sqlite3_column_int64(st, 4);
-            out->size  = (uint64_t)sqlite3_column_int64(st, 5);
-            snprintf(out->m.fmt, sizeof(out->m.fmt), "%.11s", s6 ? s6 : "");
-            out->m.is_raw    = sqlite3_column_int(st, 7) != 0;
-            out->m.width     = (uint32_t)sqlite3_column_int(st, 8);
-            out->m.height    = (uint32_t)sqlite3_column_int(st, 9);
-            out->m.orient    = (uint8_t)sqlite3_column_int(st, 10);
-            out->m.taken_at  = sqlite3_column_int64(st, 11);
-            out->rating      = sqlite3_column_int(st, 12);
-            out->m.thumb_off = (uint64_t)sqlite3_column_int64(st, 13);
-            out->m.thumb_len = (uint64_t)sqlite3_column_int64(st, 14);
-            out->m.prev_off  = (uint64_t)sqlite3_column_int64(st, 15);
-            out->m.prev_len  = (uint64_t)sqlite3_column_int64(st, 16);
-            snprintf(out->m.camera, sizeof(out->m.camera), "%.95s", s17 ? s17 : "");
-            snprintf(out->m.lens, sizeof(out->m.lens), "%.95s", s18 ? s18 : "");
-            out->m.iso       = (uint32_t)sqlite3_column_int(st, 19);
-            out->m.f_num_x10 = (uint32_t)sqlite3_column_int(st, 20);
-            out->m.expo_us   = (uint32_t)sqlite3_column_int(st, 21);
-            out->m.focal_x10 = (uint32_t)sqlite3_column_int(st, 22);
-            out->m.has_gps   = sqlite3_column_int(st, 23) != 0;
-            out->m.lat_e6    = sqlite3_column_int(st, 24);
-            out->m.lon_e6    = sqlite3_column_int(st, 25);
-            ok = true;
+    if (id <= 0 || !db_path || !db_path[0]) return false;
+
+    time_t now_s = photos_mono_sec();
+    if (s_ro_db && strcmp(s_ro_path, db_path) != 0) {
+        korra_photos_close_cache();
+    } else if (s_ro_db && now_s - s_ro_last_stat >= 2) {
+        struct stat st_chk;
+        if (stat(db_path, &st_chk) != 0 || st_chk.st_ino != s_ro_ino) {
+            korra_photos_close_cache();
+        } else {
+            s_ro_last_stat = now_s;
         }
-        sqlite3_finalize(st);
     }
-    sqlite3_close(db);
+
+    if (!s_ro_db) {
+        struct stat st_init;
+        if (stat(db_path, &st_init) != 0) return false;
+        s_ro_db = photos_open_db(db_path, true);
+        if (!s_ro_db) return false;
+        (void)sqlite3_exec(s_ro_db, "PRAGMA cache_size=-512; PRAGMA temp_store=MEMORY;", NULL, NULL, NULL);
+        static const char *sql =
+            "SELECT id,rel_path,folder,filename,mtime,size,fmt,is_raw,width,height,orient,"
+            "taken_at,rating,thumb_off,thumb_len,prev_off,prev_len,camera,lens,iso,f_num_x10,"
+            "expo_us,focal_x10,has_gps,lat_e6,lon_e6 FROM photos WHERE id=?1;";
+        if (sqlite3_prepare_v2(s_ro_db, sql, -1, &s_ro_by_id, NULL) != SQLITE_OK) {
+            korra_photos_close_cache();
+            return false;
+        }
+        snprintf(s_ro_path, sizeof(s_ro_path), "%s", db_path);
+        s_ro_ino = st_init.st_ino;
+        s_ro_last_stat = now_s;
+    }
+
+    s_ro_last_mono = now_s;
+    sqlite3_stmt *st = s_ro_by_id;
+    sqlite3_reset(st);
+    sqlite3_clear_bindings(st);
+    sqlite3_bind_int64(st, 1, id);
+    bool ok = false;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        out->id = sqlite3_column_int64(st, 0);
+        const char *s1 = (const char *)sqlite3_column_text(st, 1);
+        const char *s2 = (const char *)sqlite3_column_text(st, 2);
+        const char *s3 = (const char *)sqlite3_column_text(st, 3);
+        const char *s6 = (const char *)sqlite3_column_text(st, 6);
+        const char *s17 = (const char *)sqlite3_column_text(st, 17);
+        const char *s18 = (const char *)sqlite3_column_text(st, 18);
+        snprintf(out->rel_path, sizeof(out->rel_path), "%.511s", s1 ? s1 : "");
+        snprintf(out->folder, sizeof(out->folder), "%.383s", s2 ? s2 : "");
+        snprintf(out->filename, sizeof(out->filename), "%.255s", s3 ? s3 : "");
+        out->mtime = sqlite3_column_int64(st, 4);
+        out->size  = (uint64_t)sqlite3_column_int64(st, 5);
+        snprintf(out->m.fmt, sizeof(out->m.fmt), "%.11s", s6 ? s6 : "");
+        out->m.is_raw    = sqlite3_column_int(st, 7) != 0;
+        out->m.width     = (uint32_t)sqlite3_column_int(st, 8);
+        out->m.height    = (uint32_t)sqlite3_column_int(st, 9);
+        out->m.orient    = (uint8_t)sqlite3_column_int(st, 10);
+        out->m.taken_at  = sqlite3_column_int64(st, 11);
+        out->rating      = sqlite3_column_int(st, 12);
+        out->m.thumb_off = (uint64_t)sqlite3_column_int64(st, 13);
+        out->m.thumb_len = (uint64_t)sqlite3_column_int64(st, 14);
+        out->m.prev_off  = (uint64_t)sqlite3_column_int64(st, 15);
+        out->m.prev_len  = (uint64_t)sqlite3_column_int64(st, 16);
+        snprintf(out->m.camera, sizeof(out->m.camera), "%.95s", s17 ? s17 : "");
+        snprintf(out->m.lens, sizeof(out->m.lens), "%.95s", s18 ? s18 : "");
+        out->m.iso       = (uint32_t)sqlite3_column_int(st, 19);
+        out->m.f_num_x10 = (uint32_t)sqlite3_column_int(st, 20);
+        out->m.expo_us   = (uint32_t)sqlite3_column_int(st, 21);
+        out->m.focal_x10 = (uint32_t)sqlite3_column_int(st, 22);
+        out->m.has_gps   = sqlite3_column_int(st, 23) != 0;
+        out->m.lat_e6    = sqlite3_column_int(st, 24);
+        out->m.lon_e6    = sqlite3_column_int(st, 25);
+        ok = true;
+    }
+    sqlite3_reset(st);
     return ok;
 }
 
@@ -1547,6 +1701,7 @@ bool korra_photos_set_rating(const char *db_path, const char *data_root, int64_t
     if (id <= 0 || rating < -1 || rating > 5) return false;
     korra_photo_row_t row;
     if (!korra_photos_get_by_id(db_path, id, &row)) return false;
+    korra_photos_close_cache();
 
     sqlite3 *db = photos_open_db(db_path, false);
     if (!db) return false;
@@ -1570,6 +1725,7 @@ bool korra_photos_set_rating(const char *db_path, const char *data_root, int64_t
 
 bool korra_photos_delete_row(const char *db_path, int64_t id) {
     if (id <= 0) return false;
+    korra_photos_close_cache();
     sqlite3 *db = photos_open_db(db_path, false);
     if (!db) return false;
     sqlite3_stmt *st = NULL;
@@ -1585,6 +1741,7 @@ bool korra_photos_delete_row(const char *db_path, int64_t id) {
 
 int korra_photos_delete_folder_rows(const char *db_path, const char *folder, bool recursive) {
     if (!folder || !folder[0]) return -1;
+    korra_photos_close_cache();
     sqlite3 *db = photos_open_db(db_path, false);
     if (!db) return -1;
     sqlite3_stmt *st = NULL;
@@ -1641,5 +1798,7 @@ bool korra_photos_delete_row(const char *db_path, int64_t id) {
 int korra_photos_delete_folder_rows(const char *db_path, const char *folder, bool recursive) {
     (void)db_path; (void)folder; (void)recursive; return -1;
 }
+void korra_photos_close_cache(void) {}
+bool korra_photos_reap_idle(int max_idle_sec) { (void)max_idle_sec; return false; }
 
 #endif /* KORRA_SQLITE */

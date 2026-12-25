@@ -108,10 +108,18 @@ EOF
 
 tune_wifi_rps() {
     [ -w /proc/sys/net/core/rps_sock_flow_entries ] && echo 2048 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || true
-    for q in /sys/class/net/wlan*/queues/rx-*; do
+    for q in /sys/class/net/wlan*/queues/rx-* /sys/class/net/br0/queues/rx-*; do
         [ -d "$q" ] || continue
         [ -w "$q/rps_cpus" ] && echo 2 > "$q/rps_cpus" 2>/dev/null || true
         [ -w "$q/rps_flow_cnt" ] && echo 512 > "$q/rps_flow_cnt" 2>/dev/null || true
+    done
+    for tq in /sys/class/net/wlan*/queues/tx-*; do
+        [ -d "$tq" ] || continue
+        [ -w "$tq/xps_cpus" ] && echo 2 > "$tq/xps_cpus" 2>/dev/null || true
+    done
+    for wd in /sys/class/net/wlan*; do
+        [ -d "$wd" ] || continue
+        ip link set "$(basename "$wd")" txqueuelen 250 2>/dev/null || true
     done
 }
 
@@ -187,8 +195,12 @@ start_ap_only() {
         cat > /run/dnsmasq.conf <<EOF
 interface=br0
 bind-interfaces
+no-poll
+domain-needed
+bogus-priv
+address=/korraos.local/${AP_IP}
 dhcp-range=192.168.60.50,192.168.60.150,255.255.255.0,12h
-dhcp-option=3,${AP_IP}
+dhcp-option=3
 dhcp-option=6,${AP_IP}
 dhcp-leasefile=/run/dnsmasq.leases
 EOF

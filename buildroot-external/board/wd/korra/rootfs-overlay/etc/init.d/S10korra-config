@@ -14,7 +14,8 @@ case "$1" in
         if [ -x /usr/sbin/korra-fsck ]; then
             /usr/sbin/korra-fsck boot-check-config "$CFG_DEV" || true
         fi
-        mount -t ext4 -o noatime,nodiratime "$CFG_DEV" "$CFG_MNT" 2>/dev/null || \
+        mount -t ext4 -o noatime,nodiratime,nosuid,nodev,noexec,commit=30 "$CFG_DEV" "$CFG_MNT" 2>/dev/null || \
+            mount -t ext4 -o noatime,nodiratime "$CFG_DEV" "$CFG_MNT" 2>/dev/null || \
             echo "[korra] WARN: failed to mount ${CFG_DEV} on ${CFG_MNT}"
     fi
     if mountpoint -q "$CFG_MNT"; then
@@ -41,11 +42,13 @@ case "$1" in
         # Persist Dropbear host keys
         rm -rf /etc/dropbear
         ln -s "${CFG_DIR}/dropbear" /etc/dropbear
-        # Install persistent authorized_keys if present
+        # Install persistent authorized_keys if present (skip write if unchanged)
         if [ -f "${CFG_DIR}/ssh/authorized_keys" ]; then
             mkdir -p /root/.ssh
             chmod 700 /root/.ssh
-            cp "${CFG_DIR}/ssh/authorized_keys" /root/.ssh/authorized_keys
+            if ! cmp -s "${CFG_DIR}/ssh/authorized_keys" /root/.ssh/authorized_keys 2>/dev/null; then
+                cp "${CFG_DIR}/ssh/authorized_keys" /root/.ssh/authorized_keys
+            fi
             chmod 600 /root/.ssh/authorized_keys
         fi
     else

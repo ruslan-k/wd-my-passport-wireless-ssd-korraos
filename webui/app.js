@@ -1,211 +1,5 @@
 (() => {
   const I18N = {
-    en: {
-      login_sub: 'Portable NAS · WD My Passport Wireless SSD', sign_in: 'Sign In',
-      nav_dashboard: 'Dashboard', nav_files: 'Files', nav_sync: 'Syncthing', nav_vault: 'Passwords', nav_storage: 'Storage',
-      vault_save: 'Save Vault', vault_lock: 'Lock', vault_tab_vault: 'KeePass Vault', vault_tab_gen: 'Generator', vault_tab_sync: 'WebDAV & Apps',
-      vault_files_title: 'KeePass Databases (.kdbx)', vault_new: '+ New Vault', vault_unlock_title: 'Unlock Vault (Zero-Knowledge)',
-      vault_zk_hint: 'KDBX 3.1 & 4.x (Argon2id / Argon2d / AES-KDF) decrypted 100% locally in your browser. Your master password is never sent to the WD.',
-      vault_path_lbl: 'Vault Path (/mnt/data/...)', vault_pass_lbl: 'Master Password', vault_pass2_lbl: 'Confirm Master Password',
-      vault_keyfile_lbl: 'Key File (optional .keyx / .key)', vault_unlock_btn: 'Unlock', vault_groups: 'Groups', vault_add_entry: '+ Add Entry',
-      vault_gen_title: 'Password Generator', vault_regen: 'Generate', vault_noamb: 'Exclude ambiguous (0O1lI)',
-      vault_dav_title: 'WebDAV Sync Endpoint (HTTPS)', vault_dav_hint: 'Built directly into korra-webd (0 extra RAM) with atomic writes & ETag conflict protection. Use your KorraOS admin credentials.',
-      vault_copy_url: 'Copy WebDAV URL', vault_apps_title: 'Recommended KeePass Clients',
-      vault_group_lbl: 'Group', vault_entry_title: 'Title', vault_entry_user: 'Username / Email', vault_entry_pass: 'Password',
-      vault_entry_url: 'URL', vault_entry_totp: '2FA TOTP Secret or otpauth:// URI (optional)', vault_entry_notes: 'Notes',
-      vault_name_lbl: 'Database Name', vault_create_btn: 'Create Vault',
-      dav_title: 'WebDAV File Server (/dav/)', dav_hint: 'RFC 4918 WebDAV over HTTPS for KeePassium, Strongbox, macOS Finder & FolderSync (0 extra RAM, atomic writes).',
-      dav_enable_lbl: 'Enable WebDAV (/dav/)', btn_dav_save: 'Save WebDAV Settings',
-      sync_title: 'Syncthing P2P Sync', sync_sub: 'Continuous P2P folder sync over LAN & Internet · Low-RAM & SSD-safe',
-      sync_tab_folders: 'Folders', sync_tab_devices: 'Devices & QR',
-      sync_enable: 'Enable & Start', sync_disable: 'Stop & Disable', sync_ram: 'RAM Usage', sync_peers: 'Peers Online',
-      sync_traffic: 'Traffic (↓ / ↑)', sync_mode: 'Network Mode', sync_dev_id: 'This Device ID (scan or paste on phone / PC)',
-      sync_copy: 'Copy', sync_qr: 'QR Code', sync_pending_title: 'Incoming Pairing Requests',
-      sync_folders_title: 'Synchronized Folders', sync_add_folder: '+ Add Folder',
-      sync_devices_title: 'Remote Devices', sync_add_device: '+ Add Device',
-      sync_cfg_title: 'Performance & SSD Protection',
-      sync_ssd_note: 'SQLite index is stored strictly on /mnt/data/.korra-syncthing and logs stay in RAM — internal flash is never worn down.',
-      sync_lan_only: 'LAN Only (disable Global Discovery & Internet Relays)',
-      sync_mem_lim: 'RAM Limit (GOMEMLIMIT)', sync_cpu_procs: 'CPU Threads (GOMAXPROCS)',
-      sync_rescan: 'Full Rescan Interval', sync_watch_delay: 'Watcher Batch Delay',
-      sync_max_recv: 'Max Download (KiB/s, 0=unlim)', sync_max_send: 'Max Upload (KiB/s, 0=unlim)',
-      sync_logs_title: 'Syncthing Logs (RAM)', sync_fld_label: 'Label', sync_fld_id: 'Folder ID (must match remote peer)',
-      sync_fld_path: 'Path on SSD (/mnt/data/...)', sync_fld_type: 'Sync Mode',
-      sync_scan_progress: 'Hash progress (uses extra RAM)', sync_ignore_perms: 'Ignore permission changes', sync_fld_watch: 'Watch for Changes (inotify)', sync_fld_share: 'Share With Devices',
-      sync_dev_id_lbl: 'Remote Device ID', sync_dev_name: 'Device Name',
-      sync_dev_auto: 'Auto-accept folders shared by this device', btn_cancel: 'Cancel',
-      nav_network: 'Network', nav_import: 'SD / USB Import', nav_slsk: 'Soulseek', nav_debrid: 'Debrid', nav_music: 'Music', nav_audiobooks: 'Audiobooks', nav_books: 'Books', nav_photos: 'Photos', nav_knowledge: 'Knowledge', nav_system: 'System',
-      ph_tab_timeline: 'Timeline', ph_tab_folders: 'Folders',
-      ph_rescan: 'Rescan', ph_cfg_title: 'Photos Library Settings',
-      ph_cfg_roots: 'Photo Folders (comma-separated)', ph_filter_title: 'Search & Filter',
-      ph_search_lbl: 'Search (filename, folder, camera, lens)', ph_camera_lbl: 'Camera',
-      ph_empty_title: 'No photos indexed yet', ph_empty_hint: 'Place JPEG, PNG, WebP, HEIC or camera RAW (.ARW, .NEF, .CR2, .CR3, .RAF, .DNG, .ORF, .RW2) files in /mnt/data/Photos or import from an SD card.',
-      ph_load_more: 'Load more',
-      col_type: 'Format', debrid_dest_lbl: 'Download Folder',
-      fw_title: 'Firewall (iptables Default-Deny)',
-      fw_hint: 'Blocks all unexpected inbound ports. Local AP (br0) stays accessible; control upstream STA/LAN exposure below.',
-      fw_en_lbl: 'Enable Default-Deny Firewall',
-      fw_sta_http_lbl: 'Allow HTTP (80) on STA/LAN', fw_sta_https_lbl: 'Allow HTTPS (443) on STA/LAN',
-      fw_sta_ssh_lbl: 'Allow SSH (22) on STA/LAN', fw_sta_smb_lbl: 'Allow SMB (445) on STA/LAN',
-      ota_manifest: 'Signed Manifest (.manifest, Ed25519)',
-      vault_add_grp: 'New Group', vault_grp_parent: 'Parent Group', vault_grp_name: 'Group Name', vault_create_grp: 'Create',
-      sys_ui_title: 'Interface & Language',
-      sys_ui_hint: 'Choose Web UI language and color theme (saved per browser).',
-      sys_lang_lbl: 'Language', sys_theme_lbl: 'Theme',
-      theme_dark: 'Dark', theme_light: 'Light',
-      kn_tab_wiki: 'Wiki (ZIM)', kn_tab_map: 'World Map', kn_tab_lastbook: 'Survival / Lastbook', kn_tab_packs: 'Packs & Downloads',
-      kn_cfg_title: 'Offline Knowledge Directories', kn_cfg_kdir: 'Knowledge Directory (ZIM/ & Maps/)', kn_cfg_ldir: 'Lastbook Directory (LastbookData)',
-      kn_random: 'Random', kn_map_none_title: 'No Offline World Map Installed',
-      kn_map_none_hint: 'Download the Protomaps Full World Planet (.pmtiles, 130.8 GiB, zoom 0–15) or place any .pmtiles archive in /mnt/data/Knowledge/Maps/.',
-      kn_dl_world_btn: 'Download World Planet (130.8 GiB)', kn_open_packs: 'Open Pack Catalog',
-      kn_pin: 'Pin', kn_saved_pins: 'Saved Pins', kn_lb_title: 'Lastbook Survival Library (SQLite FTS5)', kn_search: 'Search',
-      kn_cat_all: 'All Packs', kn_cat_maps: 'World Maps', kn_cat_zim: 'Wikipedia & ZIM', kn_cat_lastbook: 'Lastbook',
-      kn_custom_dl_title: 'Custom HTTPS Pack Download (.zim / .pmtiles / .zip)', kn_c_target: 'Category', kn_c_fname: 'Filename',
-      kn_q_resume: 'Resume Queue', kn_q_clear: 'Clear Queue',
-      ab_nothing: 'Select an audiobook folder to play', ab_repeat_one: 'Repeat track', ab_btn_back: '← All Audiobooks', ab_btn_play: '▶ Play', ab_btn_resume: '▶ Resume', ab_btn_restart: '↺ From Start', ab_col_track: 'Track / Chapter',
-      apw_title: 'App Passwords', apw_hint: 'Use a separate password for each app. In Audiobookshelf clients, enter this server’s HTTPS address without /api.', apw_create: 'Create',
-      sys_tab_general: 'Power & Time', sys_tab_interface: 'Interface', sys_tab_memory: 'Memory & ZRAM', sys_tab_services: 'SSH, SMB & WebDAV', sys_tab_security: 'Security & TLS', sys_tab_ota: 'Backup & OTA', sys_tab_logs: 'Logs',
-      sys_logs_title: 'System & Kernel Logs', sys_logs_noise: 'Hide DVFS/I2C noise', sys_logs_auto: 'Auto (5s)', sys_logs_dl: 'Download',
-      theme_toggle: 'Theme', card_cpu: 'CPU & Load', card_ram: 'Memory (RAM)',
-      card_storage: 'SSD Storage', card_power: 'Battery & Thermal', card_zram: 'ZRAM & Swap',
-      card_net: 'Network I/O', card_net_24h: 'Network Speed · 24 h', card_temps_24h: 'Temperatures · 24 h', btn_up: 'Up', btn_mkdir: 'New Folder', btn_upload: 'Upload', fm_show_hidden: 'Hidden', btn_cut: 'Cut', btn_copy: 'Copy', btn_paste: 'Paste', btn_rename: 'Rename', btn_info: 'Info', btn_download: 'Download', btn_delete: 'Delete', btn_open_tab: 'Open',
-      fm_t_all: 'All types', fm_t_dir: 'Folders', fm_t_img: 'Photos', fm_t_aud: 'Audio', fm_t_vid: 'Video', fm_t_doc: 'Documents', fm_t_arc: 'Archives',
-      fm_root_ssd: 'SSD', fm_root_sd: 'SD Card', sd_read_only: 'Read-only', btn_sd_mount: 'Mount SD', btn_sd_unmount: '⏏ Unmount SD',
-      fm_recursive: 'Subfolders', fm_exit_search: 'Back to folder', fm_drop_hint: 'Drop files here to upload', col_mtime: 'Modified',
-      col_name: 'Name', col_size: 'Size', col_actions: 'Actions',
-      storage_title: 'Internal SSD & Filesystem', smart_title: 'SMART Health & Endurance',
-      du_title: 'Disk Usage Analyzer', du_rescan: 'Rescan', du_col_folder: 'Folder', du_col_items: 'Items',
-      disks_title: 'Block Devices & Multi-LUN Layout', col_dev: 'Device', col_role: 'Role', col_model: 'Model', col_sectors: 'Sectors',
-      fsck_title: 'Filesystem Check & Unclean Shutdown Recovery (EXT4)',
-      fsck_hint: 'Automatically checks and repairs EXT4 volumes before mount after a sudden power loss or hard reset. Manual check temporarily pauses Samba, Soulseek & Debrid while checking /mnt/data.',
-      fsck_auto_lbl: 'Auto-check /mnt/data & /config on boot after non-graceful shutdown',
-      btn_fsck_quick: 'Quick Check Now',
-      btn_fsck_full: 'Full Deep Check',
-      btn_fsck_sched: 'Schedule Check on Next Reboot',
-      btn_refresh: 'Refresh', btn_scan: 'Scan Wi-Fi', btn_import_now: 'Start Import Now', btn_import_stop: 'Stop Import', btn_import_eject: '⏏ Eject Card',
-      services_title: 'System Services', pw_title: 'Admin Password',
-      pw_cur: 'Current Password', pw_new: 'New Password (min 6)', btn_save: 'Save', btn_save_pw: 'Save Password',
-      network_title: 'Wi-Fi & Interfaces',
-      network_hint: 'Dual-band 5 GHz (8811au) + 2.4 GHz (8189es). Persistent profiles live in /config/korraos/network/.',
-      wifi_join_title: 'Connect to Wi-Fi (Client Uplink)',
-      wifi_join_hint: 'Connects one radio to your router while keeping the other band active as fallback AP (192.168.60.1).',
-      wifi_ssid: 'Network Name (SSID)', wifi_pass: 'Wi-Fi Password', wifi_band: 'Radio Band',
-      btn_connect: 'Connect', btn_disconnect: 'Disconnect',
-      net_ap_auto_off: 'Disable local Access Point when connected to home Wi-Fi',
-      net_ap_auto_off_hint: 'Automatically turns off KorraOS AP while home Wi-Fi is connected and re-enables fallback AP (192.168.60.1) if connection is lost.',
-      import_title: 'SD / USB Card Import', import_hint: 'Hardware SD Copy button or manual import into /mnt/data/Imports.',
-      zram_title: 'ZRAM & Swap Configuration', zram_enable: 'Enable ZRAM', zram_size: 'ZRAM Size (MiB)',
-      dswap_enable: 'Enable SSD Swap File', dswap_size: 'SSD Swap Size (MiB)', btn_apply: 'Apply',
-      ssh_title: 'SSH & SFTP Access',
-      ssh_hint: 'Connect: ssh root@192.168.60.1 (port 22). Keys are saved persistently on /config.',
-      ssh_enable: 'Enable SSH & SFTP (port 22)', ssh_pw_auth: 'Allow password authentication',
-      btn_ssh_save: 'Save SSH Settings', ssh_add_key: 'Add Public Key (ssh-ed25519 / ssh-rsa)', btn_add_key: 'Add Key',
-      tls_title: 'HTTPS / TLS Encryption',
-      tls_hint: 'Native GnuTLS TLS 1.2/1.3 on port 443. Custom cert/key supported in /config/korraos/tls/.',
-      tls_force_lbl: 'Redirect HTTP (80) → HTTPS (443)', btn_tls_save: 'Save TLS Settings',
-      smb_title: 'SMB3 File Server (Samba)',
-      smb_hint: 'SMB2/SMB3 only on port 445 (SMB1 and guest disabled). Disable when using SFTP/Web UI only.',
-      batp_title: 'Battery Protection (Hardware MCU)',
-      batp_hint: 'Stops Li-Ion charging via TI BQ2419x NVDC Power Path while keeping USB wall power active to extend battery lifespan.',
-      batp_mode_lbl: 'Protection Mode',
-      batp_off: 'Off — Charge to 100%',
-      batp_basic: 'Basic — Stop at 100%, resume at 95%',
-      batp_max: 'Maximum — Stop at 80%, resume at 75% (Recommended 24/7)',
-      batp_custom: 'Custom limit (50–99%)',
-      batp_custom_lbl: 'Stop Charging At (%) — resumes at −5%',
-      smb_enable_lbl: 'Enable SMB3 File Sharing (port 445)', smb_encrypt_lbl: 'SMB3 Transport Encryption (disable on trusted home Wi-Fi for 2–3× faster transfers)', btn_smb_save: 'Save SMB Settings',
-      slsk_status_title: 'Soulseek Status & Shared Library',
-      slsk_hint: 'Ultra-lightweight native C daemon (~2 MiB RAM) with on-disk index for 250–500 GB libraries.',
-      btn_slsk_rescan: 'Rescan Library', btn_slsk_portchk: 'Check Port', slsk_cfg_title: 'Soulseek Connection & Sharing',
-      slsk_enable: 'Enable Soulseek Daemon (korra-slskd)', slsk_user: 'Username', slsk_pass: 'Password',
-      slsk_srv: 'Server', slsk_srv_port: 'Port',
-      slsk_share: 'Shared Folder', slsk_dl: 'Download Folder', slsk_inc: 'Incomplete Folder', slsk_port: 'Listen Port (forward on router for sharing)', slsk_upnp: 'Auto port forwarding (UPnP IGD)',
-      slsk_slots: 'Upload Slots (0–8)', slsk_pause_bat: 'Pause uploads on battery', btn_slsk_save: 'Save & Apply',
-      slsk_search_title: 'Search Soulseek Network', btn_slsk_search: 'Search',
-      slsk_col_user: 'Peer', slsk_col_qual: 'Quality', slsk_xfer_title: 'Downloads & Uploads',
-      btn_slsk_clear: 'Clear Finished', btn_slsk_clear_fail: 'Clear Failed', slsk_col_dir: 'Dir', slsk_col_prog: 'Progress',
-      slsk_tab_search: 'Search', slsk_tab_dl: 'Downloads', slsk_tab_ul: 'Uploads',
-      slsk_tab_browse: 'Browse Shares', slsk_tab_wish: 'Wishlist', slsk_tab_pm: 'Messages', slsk_tab_logs: 'Logs', slsk_tab_cfg: 'Settings',
-      slsk_logs_title: 'Daemon Logs', btn_slsk_logs_clr: 'Clear',
-      slsk_dl_title: 'Downloads', slsk_ul_title: 'Uploads',
-      slsk_wish_title: 'Wishlist Search (Auto-Polling)', btn_slsk_wish_add: 'Add to Wishlist',
-      slsk_browse_title: 'Browse User Shares', btn_slsk_browse: 'Browse Shares',
-      slsk_pm_title: 'Private Messages (User-to-User)', slsk_pm_user: 'Recipient Username', btn_send: 'Send',
-      debrid_tab_dl: 'Downloads', debrid_tab_cfg: 'Settings', debrid_tab_logs: 'Logs',
-      debrid_add_title: 'Add Download', debrid_service: 'Debrid Service',
-      debrid_dest_dir: 'Download Folder', debrid_magnet_lbl: 'Link (Magnet, File Hoster, Direct URL, NZB)',
-      debrid_file_lbl: 'Or Attach File (.torrent / .nzb)', btn_debrid_add: 'Download via Debrid',
-      sf_all: 'All', sf_protocol: 'Protocol', sf_indexer: 'Indexer',
-      sf_category: 'Category', sf_quality: 'Resolution in title', sf_minsize: 'Min size, GiB',
-      sf_maxsize: 'Max size, GiB', sf_seeds: 'Min seeders', sf_sort: 'Sort by',
-      sf_reset: 'Reset filters', sf_movie: 'Movies', sf_tv: 'TV series',
-      sf_audio: 'Audio', sf_book: 'Books', sf_default: 'Default',
-      sf_small: 'Smallest first', sf_large: 'Largest first', sf_most: 'Most seeders',
-      sf_title: 'Title A–Z', sf_name: 'Name or type', sf_connection: 'Connection',
-      sf_direct: 'Direct', sf_noix: 'No matching indexers',
-      debrid_search_title: 'Search Indexers', debrid_search_lbl: 'Query (movies, TV, music, books)', btn_debrid_search: 'Search',
-      debrid_ix_hdr: 'Search indexers', debrid_pick_add: '+ Add', btn_debrid_ix_add: '+ Add indexer', ix_test: 'Test',
-      debrid_ix_name: 'Name', debrid_ix_url: 'API URL', debrid_ix_key: 'API Key',
-      debrid_search_none: 'No results (or no indexers configured: DEBRID_SEARCH_INDEXERS in debrid.conf).',
-      btn_debrid_search_dl: 'Download via Debrid',
-      debrid_queue_title: 'Debrid Downloads', debrid_col_svc: 'Service',
-      debrid_cfg_title: 'Debrid Providers & Download Paths',
-      debrid_cfg_hint: 'API keys are stored with 0600 permissions in /config/korraos/debrid/ and excluded from backups. Partial files stream to .incomplete and move atomically upon completion.',
-      debrid_default_prov: 'Default Debrid Service', debrid_default_dl: 'Default Download Folder',
-      debrid_inc_dir: 'Incomplete Folder', debrid_pause_bat: 'Pause local downloads on low battery',
-      debrid_provs_hdr: 'Supported Debrid Services',
-      debrid_logs_title: 'Debrid Daemon Logs (korra-debridd)',
-      btn_books_upload: 'Upload Book', btn_books_rescan: 'Rescan', btn_books_settings: 'OPDS & Settings',
-      btn_move_to: 'Move to folder', fm_move_lbl: 'Target Folder',
-      music_nothing: 'Select a track or shuffle your library', btn_music_edit_tags: 'Edit Tags', btn_music_artist_radio: 'Artist Radio',
-      music_tab_folders: 'Albums & Folders', music_tab_tracks: 'All Tracks', music_tab_radio: 'Radio', music_tab_tags: 'Tag Editor & Rename',
-      music_radio_mood_hdr: 'Mood Radio', music_radio_mix: 'Library Mix',
-      music_radio_artist_hdr: 'Artist Radio', music_radio_similar: 'Similar Artists', music_radio_style_hdr: 'Style / Genre & Era Radio',
-      btn_radio_start: '▶ Start Radio', btn_radio_reroll: '↻ New Mix',
-      music_sub_title: 'OpenSubsonic API (DAPs, GabagoolOS, Symfonium, Feishin)',
-      music_sub_hint: 'Streams and pins your primary Music folder (excluding Downloads/Soulseek) via OpenSubsonic 1.16.1 (/rest/*) with scoped App Passwords (System → Security → App Passwords → OpenSubsonic).',
-      music_lb_title: 'ListenBrainz Scrobbling',
-      music_lb_hint: 'Scrobbles tracks from your primary Music folder only (never Downloads/Soulseek) directly to ListenBrainz with an offline queue.',
-      music_lb_token_lbl: 'ListenBrainz User Token (0600, excluded from backups — listenbrainz.org/settings/)',
-      music_lb_enable_lbl: 'Enable ListenBrainz scrobbling (Music folder only)',
-      music_lb_subfwd_lbl: 'Also forward OpenSubsonic scrobbles (leave off if your DAP scrobbles directly)',
-      btn_lb_save: 'Save & Test', btn_lb_flush: 'Flush Queue', btn_lb_clear: 'Clear Token',
-      music_enrich_hdr: 'Album-First Radio Metadata (Homonym-Safe)',
-      music_enrich_hint: 'Enriches Music-folder albums with styles, moods, BPM & similar artists using free keyless sources (Deezer · MusicBrainz · ListenBrainz · Bandcamp · TheAudioDB) plus optional Discogs — without modifying audio files.',
-      btn_radio_enrich: 'Enrich Metadata', btn_radio_enrich_force: 'Re-enrich All',
-      btn_back: '← Back', btn_play_folder: '▶ Play Folder', btn_tag_album: '✎ Tag / Rename Album',
-      music_col_dur: 'Time', music_col_album: 'Album / Folder', music_src_all: 'All (Music + Soulseek)',
-      music_lookup_title: 'Online Metadata Lookup (Bandcamp · Deezer · iTunes · MusicBrainz · FreeDB · Discogs)',
-      music_mode_album: 'Album',
-      music_mode_track: 'Track',
-      music_tag_pick: 'Click ✎ on any track or album folder to edit its tags and rename files.',
-      btn_music_lookup: 'Search Metadata', music_tag_edit_hdr: 'Audio Tags (MP3 ID3v2.4 / FLAC Vorbis Comments)',
-      music_f_title: 'Title', music_f_artist: 'Artist', music_f_aa: 'Album Artist', music_f_album: 'Album',
-      music_f_genre: 'Genre', music_f_year: 'Year', music_f_track: 'Track #', music_f_disc: 'Disc #',
-      music_f_cover: 'Cover Art URL (optional — fetches & embeds into file)', btn_music_save_tags: 'Save Tags to File',
-      music_ren_hdr: 'Rename Files & Folders by Tags', music_dir_fmt: 'Folder Format', music_file_fmt: 'File Format',
-      btn_music_preview: 'Preview Rename', btn_music_rename: 'Rename Now',
-      music_cfg_title: 'Music Library Folders & Rename Format',
-      music_cfg_hint: 'Hidden files and folders (.*) are always excluded. Placeholders: {artist}, {album_artist}, {album}, {title}, {year}, {track}, {track:02d}, {disc}, {genre}.',
-      music_dir_lbl: 'Primary Music Folder', music_slsk_lbl: 'Soulseek Downloads Folder',
-      music_discogs_lbl: 'Discogs Personal Access Token (free, optional, 0600, excluded from backups)',
-      books_cfg_title: 'OPDS 1.2 Catalog & KOReader Sync', books_dir_lbl: 'Books Folder',
-      books_opds_lbl: 'Enable OPDS-PSE (/opds) and Komga API',
-      books_ks_lbl: 'Enable KOReader Progress Sync Server (/koreader)',
-      ota_title: 'Backup & Firmware Update (OTA)',
-      ota_hint: 'Download /config/korraos backup or stage a verified rootfs.tar.gz for transactional Slot-B update.',
-      btn_backup: 'Download Config Backup (.tar.gz)', ota_file: 'Firmware Image (rootfs.tar.gz)',
-      ota_sha: 'Expected SHA-256 (optional)', btn_ota_stage: 'Upload & Stage OTA',
-      power_title: 'Device Power Control', power_hint: 'Safe sync + MCU power rail control.',
-      idle_po_title: 'Battery Idle Auto-Poweroff',
-      idle_po_hint: 'Safely unmounts SSD and powers off when running on battery with no active SMB, SSH, Web, Music, Debrid, or Soulseek sessions. Never triggers while on USB power.',
-      idle_po_off: 'Disabled', idle_po_15: '15 minutes', idle_po_30: '30 minutes', idle_po_60: '60 minutes', idle_po_120: '2 hours',
-      time_title: 'Date, Time & Timezone',
-      time_hint: 'Syncs via SNTP (UDP 123) with HTTP fallback every 6 hours, or set directly from your browser when offline.',
-      time_tz_lbl: 'Timezone', time_ntp_lbl: 'NTP Server', time_ntp_en_lbl: 'Auto-sync time via NTP / HTTP (every 6h)',
-      btn_time_save: 'Save Time Settings', btn_time_sync: 'Sync Now (NTP)', btn_time_browser: 'Use Browser Time',
-      btn_reboot: 'Reboot', btn_poweroff: 'Power Off'
-    },
     ru: {
       login_sub: 'Портативный NAS · WD My Passport Wireless SSD', sign_in: 'Войти',
       nav_dashboard: 'Панель', nav_files: 'Файлы', nav_sync: 'Syncthing', nav_vault: 'Пароли', nav_storage: 'Накопитель',
@@ -222,10 +16,8 @@
       vault_name_lbl: 'Название базы', vault_create_btn: 'Создать базу',
       dav_title: 'WebDAV Сервер (/dav/)', dav_hint: 'RFC 4918 WebDAV поверх HTTPS для KeePassium, Strongbox, macOS Finder и FolderSync (0 лишней RAM, атомарная запись).',
       dav_enable_lbl: 'Включить WebDAV (/dav/)', btn_dav_save: 'Сохранить настройки WebDAV',
-      sync_title: 'Syncthing P2P Синхронизация', sync_sub: 'Непрерывная P2P синхронизация папок в LAN и через интернет · Low-RAM и защита SSD',
       sync_tab_folders: 'Папки', sync_tab_devices: 'Устройства и QR',
-      sync_enable: 'Включить и запустить', sync_disable: 'Остановить и выключить', sync_ram: 'Память RAM', sync_peers: 'Устройств онлайн',
-      sync_traffic: 'Трафик (↓ / ↑)', sync_mode: 'Режим сети', sync_dev_id: 'ID этого устройства (отсканируйте или скопируйте на телефон / ПК)',
+      sync_enable: 'Включить и запустить', sync_dev_id: 'ID этого устройства (отсканируйте или скопируйте на телефон / ПК)',
       sync_copy: 'Копировать', sync_qr: 'QR-код', sync_pending_title: 'Входящие запросы на подключение',
       sync_folders_title: 'Синхронизируемые папки', sync_add_folder: '+ Добавить папку',
       sync_devices_title: 'Удалённые устройства', sync_add_device: '+ Добавить устройство',
@@ -268,13 +60,13 @@
       kn_cat_all: 'Все паки', kn_cat_maps: 'Карты мира', kn_cat_zim: 'Википедия и ZIM', kn_cat_lastbook: 'Lastbook',
       kn_custom_dl_title: 'Загрузка своего пака по HTTPS (.zim / .pmtiles / .zip)', kn_c_target: 'Категория', kn_c_fname: 'Имя файла',
       kn_q_resume: 'Продолжить очередь', kn_q_clear: 'Очистить очередь',
-      ab_nothing: 'Выберите папку аудиокниги для воспроизведения', ab_repeat_one: 'Повтор трека', ab_btn_back: '← Все аудиокниги', ab_btn_play: '▶ Слушать', ab_btn_resume: '▶ Продолжить', ab_btn_restart: '↺ Сначала', ab_col_track: 'Трек / Глава',
+      ab_nothing: 'Выберите папку аудиокниги для воспроизведения', ab_repeat_one: 'Повтор трека', ab_btn_back: '← Все аудиокниги', ab_btn_play: '▶ Слушать', ab_btn_restart: '↺ Сначала', ab_col_track: 'Трек / Глава',
       apw_title: 'Пароли приложений', apw_hint: 'Создайте отдельный пароль для каждого приложения. В клиентах Audiobookshelf укажите HTTPS-адрес этого сервера без /api.', apw_create: 'Создать',
       sys_tab_general: 'Питание и время', sys_tab_interface: 'Интерфейс', sys_tab_memory: 'Память и ZRAM', sys_tab_services: 'SSH, SMB и WebDAV', sys_tab_security: 'Безопасность и TLS', sys_tab_ota: 'Бэкап и OTA', sys_tab_logs: 'Логи',
       sys_logs_title: 'Системные логи и ядро', sys_logs_noise: 'Скрыть шум DVFS/I2C', sys_logs_auto: 'Авто (5с)', sys_logs_dl: 'Скачать',
-      theme_toggle: 'Тема', card_cpu: 'Процессор и нагрузка', card_ram: 'Оперативная память',
+      card_cpu: 'Процессор и нагрузка', card_ram: 'Оперативная память',
       card_storage: 'SSD Накопитель', card_power: 'Батарея и температура', card_zram: 'ZRAM и Swap',
-      card_net: 'Сетевой трафик', card_net_24h: 'Скорость сети · 24 ч', card_temps_24h: 'Температуры · 24 ч', btn_up: 'Наверх', btn_mkdir: 'Новая папка', btn_upload: 'Загрузить', fm_show_hidden: 'Скрытые', btn_cut: 'Вырезать', btn_copy: 'Копировать', btn_paste: 'Вставить', btn_rename: 'Переименовать', btn_info: 'Инфо', btn_download: 'Скачать', btn_delete: 'Удалить', btn_open_tab: 'Открыть',
+      card_net_24h: 'Скорость сети · 24 ч', card_temps_24h: 'Температуры · 24 ч', btn_mkdir: 'Новая папка', btn_upload: 'Загрузить', fm_show_hidden: 'Скрытые', btn_cut: 'Вырезать', btn_copy: 'Копировать', btn_paste: 'Вставить', btn_rename: 'Переименовать', btn_info: 'Инфо', btn_download: 'Скачать', btn_delete: 'Удалить', btn_open_tab: 'Открыть',
       fm_t_all: 'Все типы', fm_t_dir: 'Папки', fm_t_img: 'Фото', fm_t_aud: 'Аудио', fm_t_vid: 'Видео', fm_t_doc: 'Документы', fm_t_arc: 'Архивы',
       fm_root_ssd: 'SSD', fm_root_sd: 'SD-карта', sd_read_only: 'Только чтение', btn_sd_mount: 'Подключить SD', btn_sd_unmount: '⏏ Извлечь SD',
       fm_recursive: 'Подпапки', fm_exit_search: 'Назад в папку', fm_drop_hint: 'Перетащите файлы сюда для загрузки', col_mtime: 'Изменён',
@@ -328,8 +120,8 @@
       slsk_share: 'Папка для раздачи (Share)', slsk_dl: 'Папка загрузок', slsk_inc: 'Папка незавершённых (.incomplete)', slsk_port: 'Порт прослушивания (пробросьте на роутере)', slsk_upnp: 'Автопроброс порта на роутере (UPnP)',
       slsk_slots: 'Слоты отдачи (0–8)', slsk_pause_bat: 'Паузить раздачу от батареи', btn_slsk_save: 'Сохранить и применить',
       slsk_search_title: 'Поиск в сети Soulseek', btn_slsk_search: 'Искать',
-      slsk_col_user: 'Пир', slsk_col_qual: 'Качество', slsk_xfer_title: 'Загрузки и раздачи',
-      btn_slsk_clear: 'Очистить скачанные', btn_slsk_clear_fail: 'Очистить ошибки', slsk_col_dir: 'Тип', slsk_col_prog: 'Прогресс',
+      slsk_col_user: 'Пир', slsk_col_qual: 'Качество',
+      btn_slsk_clear: 'Очистить скачанные', btn_slsk_clear_fail: 'Очистить ошибки', slsk_col_prog: 'Прогресс',
       slsk_tab_search: 'Поиск', slsk_tab_dl: 'Загрузки', slsk_tab_ul: 'Раздачи',
       slsk_tab_browse: 'Шары', slsk_tab_wish: 'Wishlist', slsk_tab_pm: 'Сообщения', slsk_tab_logs: 'Логи', slsk_tab_cfg: 'Настройки',
       slsk_logs_title: 'Логи демона (korra-slskd)', btn_slsk_logs_clr: 'Очистить',
@@ -352,8 +144,6 @@
       debrid_search_title: 'Поиск по индексаторам', debrid_search_lbl: 'Запрос (фильмы, сериалы, музыка, книги)', btn_debrid_search: 'Искать',
       debrid_ix_hdr: 'Индексеры поиска', debrid_pick_add: '+ Добавить', btn_debrid_ix_add: '+ Добавить индексер', ix_test: 'Проверить',
       debrid_ix_name: 'Название', debrid_ix_url: 'Адрес API', debrid_ix_key: 'API-ключ',
-      debrid_search_none: 'Ничего не найдено (или индексаторы не заданы: DEBRID_SEARCH_INDEXERS в debrid.conf).',
-      btn_debrid_search_dl: 'Скачать через Debrid',
       debrid_queue_title: 'Загрузки Debrid', debrid_col_svc: 'Сервис',
       debrid_cfg_title: 'Сервисы Debrid и папки загрузок',
       debrid_cfg_hint: 'API-ключи хранятся с правами 0600 в /config/korraos/debrid/ и не попадают в бэкапы. Незавершённые файлы скачиваются в .incomplete и переносятся после завершения.',
@@ -431,17 +221,34 @@
   };
 
   function applyI18n() {
-    const d = I18N[lang] || I18N.en;
+    const isRu = lang === 'ru';
+    const d = I18N.ru;
     document.querySelectorAll('[data-i18n]').forEach((el) => {
+      if (el._en === undefined) el._en = el.textContent;
       const k = el.getAttribute('data-i18n');
-      if (d[k]) el.textContent = d[k];
+      if (isRu && d[k]) el.textContent = d[k];
+      else if (!isRu) el.textContent = el._en;
     });
+  }
+
+  const apiAborts = new Map();
+  function abortableSignal(key) {
+    const prev = apiAborts.get(key);
+    if (prev) { try { prev.abort(); } catch (_) {} }
+    const ac = new AbortController();
+    apiAborts.set(key, ac);
+    return ac.signal;
   }
 
   async function api(url, opts = {}) {
     const r = await fetch(url, opts);
     if (r.status === 401) { showLogin(); throw new Error('auth'); }
-    return r.json();
+    const txt = await r.text();
+    try {
+      return txt ? JSON.parse(txt) : { ok: r.ok, status: r.status };
+    } catch (_) {
+      return { ok: false, status: r.status, error: (txt || r.statusText || 'http_error').slice(0, 160).trim() };
+    }
   }
 
   let slskAutoTimer = null;
@@ -474,6 +281,12 @@
     stopSlskAuto();
     stopDebridAuto();
     stopSyncAuto();
+    stopSysLogsAuto();
+    stopImportPoll();
+    duStopPoll();
+    stopKnowledgeDlPoll();
+    if (musicEnrichTimer) { clearTimeout(musicEnrichTimer); musicEnrichTimer = null; }
+    if (musicScanTimer) { clearTimeout(musicScanTimer); musicScanTimer = null; }
     if (fsckTimer) { clearInterval(fsckTimer); fsckTimer = null; }
     if (booksScanPoll) { clearInterval(booksScanPoll); booksScanPoll = null; }
     if (vaultState && vaultState.open) lockVault();
@@ -500,10 +313,11 @@
     fetch('/api/auth/status').then((r) => r.json()).then(updateDefaultCredBanner).catch(() => {});
   }
 
-  function showApp() {
+  function showApp(initAuthStatus) {
     $('login-screen').classList.add('hidden');
     $('app').classList.remove('hidden');
-    checkDefaultCredStatus();
+    if (initAuthStatus) updateDefaultCredBanner(initAuthStatus);
+    else checkDefaultCredStatus();
     refreshOverview(true);
     refreshMemory();
     sbPlayerRestore();
@@ -512,7 +326,11 @@
   }
 
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden || $('app').classList.contains('hidden')) return;
+    if (document.hidden) {
+      if (typeof br !== 'undefined' && br.open && (br.dirty || br.saveTimer)) brSaveProgress(true);
+      return;
+    }
+    if ($('app').classList.contains('hidden')) return;
     refreshOverview(true);
     if ($('tab-debrid') && $('tab-debrid').classList.contains('active')) {
       if (debridTab === 'downloads') refreshDebridTasks();
@@ -520,6 +338,10 @@
     }
     if ($('tab-slsk') && $('tab-slsk').classList.contains('active')) refreshSlskTransfers();
     if ($('tab-sync') && $('tab-sync').classList.contains('active')) refreshSyncStatus(false);
+    if ($('tab-import') && $('tab-import').classList.contains('active')) refreshImport(false);
+  });
+  window.addEventListener('pagehide', () => {
+    if (typeof br !== 'undefined' && br.open && (br.dirty || br.saveTimer)) brSaveProgress(true);
   });
 
   async function refreshOverview(force = false) {
@@ -574,7 +396,15 @@
     }
   }
 
-  let lastSample, batterySamples = [];
+  let lastSample, lastProcRows = [], batterySamples = [];
+  const procDetails = $('process-list') ? $('process-list').closest('details') : null;
+  if (procDetails) {
+    procDetails.addEventListener('toggle', () => {
+      if (procDetails.open && lastProcRows.length) {
+        fillKv($('process-list'), lastProcRows.map(p => [`${p.name} · ${p.pid}`, `${p.cpu == null ? '—' : p.cpu.toFixed(1)+'%'} / ${fmtBytes(p.rss*1024)}`]));
+      }
+    });
+  }
   $('pause-low').onchange = async () => {
     const box = $('pause-low');
     box.disabled = true;
@@ -596,11 +426,16 @@
       const cpu = dt > 0 && old && p.ticks >= old.ticks ? 100*(p.ticks-old.ticks)/r.hz/dt : null;
       return {...p, cpu};
     }).sort((a,b) => b.cpu-a.cpu || b.rss-a.rss);
+    lastProcRows = rows;
     $('process-title').textContent = tr('Processes · CPU per core / RSS', 'Процессы · CPU на ядро / RSS');
-    fillKv($('process-list'), rows.map(p => [`${p.name} · ${p.pid}`, `${p.cpu == null ? '—' : p.cpu.toFixed(1)+'%'} / ${fmtBytes(p.rss*1024)}`]));
+    const onDash = $('tab-dashboard') && $('tab-dashboard').classList.contains('active');
+    if (onDash && (!procDetails || procDetails.open)) {
+      fillKv($('process-list'), rows.map(p => [`${p.name} · ${p.pid}`, `${p.cpu == null ? '—' : p.cpu.toFixed(1)+'%'} / ${fmtBytes(p.rss*1024)}`]));
+    }
     const box = $('pause-low');
     if (!box.disabled || !prev) { box.checked = r.pause_low; box.disabled = false; }
     $('pause-label').textContent = tr('Hold new Debrid downloads and Soulseek requests at ≤20% on battery', 'При заряде ≤20% отложить новые загрузки Debrid и запросы Soulseek');
+    if (!onDash) return;
     const level = hw.battery_percent;
     if (Array.isArray(r.battery_history) && r.battery_history.length > 0) {
       batterySamples = r.battery_history.map(([t, v, mv]) => ({ t, v, mv, power: r.battery }));
@@ -795,34 +630,49 @@
       }
     });
 
-    const tip = $('net-tip');
-    if (netHoverX !== null && pts.length) {
-      const clampedX = Math.max(padL, Math.min(W - padR, netHoverX));
-      const targetTs = tMin + ((clampedX - padL) / pw) * (tMax - tMin);
-      let best = pts[0], bestDist = Math.abs(pts[0][0] - targetTs);
-      for (let i = 1; i < pts.length; i++) {
-        const dist = Math.abs(pts[i][0] - targetTs);
-        if (dist < bestDist) { best = pts[i]; bestDist = dist; }
-      }
-      const bx = xOf(best[0]);
-      const vline = document.createElementNS(NS, 'line');
-      vline.setAttribute('x1', bx.toFixed(1));
-      vline.setAttribute('x2', bx.toFixed(1));
-      vline.setAttribute('y1', String(padT));
-      vline.setAttribute('y2', String(padT + ph));
-      vline.setAttribute('stroke', 'var(--text)');
-      vline.setAttribute('stroke-opacity', '0.45');
-      vline.setAttribute('stroke-width', '1');
-      svg.appendChild(vline);
+    const vline = document.createElementNS(NS, 'line');
+    vline.setAttribute('y1', String(padT));
+    vline.setAttribute('y2', String(padT + ph));
+    vline.setAttribute('stroke', 'var(--text)');
+    vline.setAttribute('stroke-opacity', '0.45');
+    vline.setAttribute('stroke-width', '1');
+    vline.style.display = 'none';
+    svg.appendChild(vline);
+    svg._vline = vline;
+    updateNetHover();
+  }
 
-      const dtStr = new Date(best[0] * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      const parts = [];
-      if (!netHidden.rx) parts.push(`↓ ${fmtRateShort(best[1])}`);
-      if (!netHidden.tx) parts.push(`↑ ${fmtRateShort(best[2])}`);
-      if (tip) tip.textContent = `${dtStr} · ${parts.join(' · ')}`;
-    } else if (tip) {
-      tip.textContent = '';
+  let netHoverRaf = 0;
+  function updateNetHover() {
+    netHoverRaf = 0;
+    const svg = $('net-svg');
+    const tip = $('net-tip');
+    const vline = svg && svg._vline;
+    const pts = netLastPts;
+    if (!svg || !vline || netHoverX === null || !pts.length) {
+      if (vline) vline.style.display = 'none';
+      if (tip) tip.textContent = '';
+      return;
     }
+    const nowTs = netLastNow || Math.floor(Date.now() / 1000);
+    const tMin = nowTs - 86400, tMax = nowTs;
+    const W = 520, padL = 34, padR = 8, pw = W - padL - padR;
+    const clampedX = Math.max(padL, Math.min(W - padR, netHoverX));
+    const targetTs = tMin + ((clampedX - padL) / pw) * (tMax - tMin);
+    let best = pts[0], bestDist = Math.abs(pts[0][0] - targetTs);
+    for (let i = 1; i < pts.length; i++) {
+      const dist = Math.abs(pts[i][0] - targetTs);
+      if (dist < bestDist) { best = pts[i]; bestDist = dist; }
+    }
+    const bx = (padL + Math.max(0, Math.min(1, (best[0] - tMin) / (tMax - tMin))) * pw).toFixed(1);
+    vline.setAttribute('x1', bx);
+    vline.setAttribute('x2', bx);
+    vline.style.display = '';
+    const dtStr = new Date(best[0] * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const parts = [];
+    if (!netHidden.rx) parts.push(`↓ ${fmtRateShort(best[1])}`);
+    if (!netHidden.tx) parts.push(`↑ ${fmtRateShort(best[2])}`);
+    if (tip) tip.textContent = `${dtStr} · ${parts.join(' · ')}`;
   }
 
   function renderNet24h(r) {
@@ -881,12 +731,12 @@
         const rect = svg.getBoundingClientRect();
         if (rect.width > 0) {
           netHoverX = ((ev.clientX - rect.left) / rect.width) * 520;
-          drawNetSvg();
+          if (!netHoverRaf) netHoverRaf = requestAnimationFrame(updateNetHover);
         }
       });
       svg.addEventListener('mouseleave', () => {
         netHoverX = null;
-        drawNetSvg();
+        if (!netHoverRaf) netHoverRaf = requestAnimationFrame(updateNetHover);
       });
     }
 
@@ -1016,40 +866,55 @@
       }
     });
 
-    const tip = $('th-tip');
-    if (thHoverX !== null && pts.length) {
-      const clampedX = Math.max(padL, Math.min(W - padR, thHoverX));
-      const targetTs = tMin + ((clampedX - padL) / pw) * (tMax - tMin);
-      let best = pts[0], bestDist = Math.abs(pts[0][0] - targetTs);
-      for (let i = 1; i < pts.length; i++) {
-        const dist = Math.abs(pts[i][0] - targetTs);
-        if (dist < bestDist) { best = pts[i]; bestDist = dist; }
-      }
-      const bx = xOf(best[0]);
-      const vline = document.createElementNS(NS, 'line');
-      vline.setAttribute('x1', bx.toFixed(1));
-      vline.setAttribute('x2', bx.toFixed(1));
-      vline.setAttribute('y1', String(padT));
-      vline.setAttribute('y2', String(padT + ph));
-      vline.setAttribute('stroke', 'var(--text)');
-      vline.setAttribute('stroke-opacity', '0.45');
-      vline.setAttribute('stroke-width', '1');
-      svg.appendChild(vline);
+    const vline = document.createElementNS(NS, 'line');
+    vline.setAttribute('y1', String(padT));
+    vline.setAttribute('y2', String(padT + ph));
+    vline.setAttribute('stroke', 'var(--text)');
+    vline.setAttribute('stroke-opacity', '0.45');
+    vline.setAttribute('stroke-width', '1');
+    vline.style.display = 'none';
+    svg.appendChild(vline);
+    svg._vline = vline;
+    updateThermalHover();
+  }
 
-      const dtStr = new Date(best[0] * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      const parts = [];
-      series.forEach((s) => {
-        if (thHidden[s.key]) return;
-        const raw = best[s.idx];
-        if (raw != null && raw > 0) {
-          const v = raw * s.scale;
-          if (v > 5 && v < 120) parts.push(`${s.label} ${v.toFixed(s.dec)}°`);
-        }
-      });
-      if (tip) tip.textContent = `${dtStr} · ${parts.join(' · ')}`;
-    } else if (tip) {
-      tip.textContent = '';
+  let thHoverRaf = 0;
+  function updateThermalHover() {
+    thHoverRaf = 0;
+    const svg = $('th-svg');
+    const tip = $('th-tip');
+    const vline = svg && svg._vline;
+    const pts = thLastPts;
+    if (!svg || !vline || thHoverX === null || !pts.length) {
+      if (vline) vline.style.display = 'none';
+      if (tip) tip.textContent = '';
+      return;
     }
+    const nowTs = thLastNow || Math.floor(Date.now() / 1000);
+    const tMin = nowTs - 86400, tMax = nowTs;
+    const W = 520, padL = 30, padR = 8, pw = W - padL - padR;
+    const clampedX = Math.max(padL, Math.min(W - padR, thHoverX));
+    const targetTs = tMin + ((clampedX - padL) / pw) * (tMax - tMin);
+    let best = pts[0], bestDist = Math.abs(pts[0][0] - targetTs);
+    for (let i = 1; i < pts.length; i++) {
+      const dist = Math.abs(pts[i][0] - targetTs);
+      if (dist < bestDist) { best = pts[i]; bestDist = dist; }
+    }
+    const bx = (padL + Math.max(0, Math.min(1, (best[0] - tMin) / (tMax - tMin))) * pw).toFixed(1);
+    vline.setAttribute('x1', bx);
+    vline.setAttribute('x2', bx);
+    vline.style.display = '';
+    const dtStr = new Date(best[0] * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const parts = [];
+    getThermalSeriesMeta().forEach((s) => {
+      if (thHidden[s.key]) return;
+      const raw = best[s.idx];
+      if (raw != null && raw > 0) {
+        const v = raw * s.scale;
+        if (v > 5 && v < 120) parts.push(`${s.label} ${v.toFixed(s.dec)}°`);
+      }
+    });
+    if (tip) tip.textContent = `${dtStr} · ${parts.join(' · ')}`;
   }
 
   function renderThermal24h(r, hw) {
@@ -1121,12 +986,12 @@
         const rect = svg.getBoundingClientRect();
         if (rect.width > 0) {
           thHoverX = ((ev.clientX - rect.left) / rect.width) * 520;
-          drawThermalSvg();
+          if (!thHoverRaf) thHoverRaf = requestAnimationFrame(updateThermalHover);
         }
       });
       svg.addEventListener('mouseleave', () => {
         thHoverX = null;
-        drawThermalSvg();
+        if (!thHoverRaf) thHoverRaf = requestAnimationFrame(updateThermalHover);
       });
     }
 
@@ -2056,30 +1921,37 @@
     }
   }
 
+  let fmLoadSeq = 0;
   async function loadFiles(path, offset) {
     if (curPath) fmScrollMap[curPath] = window.scrollY;
     const nextPath = path || '/';
     const samePath = nextPath === curPath;
-    curPath = nextPath;
-    fmOffset = typeof offset === 'number' ? Math.max(0, offset) : (samePath ? fmOffset : 0);
-    fmSelected.clear();
-    fmLastClickedIdx = -1;
-    const fetchPage = () => api(`/api/files/list?path=${encodeURIComponent(curPath)}&offset=${fmOffset}&limit=${FM_PAGE_SIZE}&sort=${encodeURIComponent(fmSortKey)}&dir=${encodeURIComponent(fmSortDir)}&hidden=${showHiddenFiles ? 1 : 0}${fmRootQs('&')}`);
-    let d = await fetchPage();
+    let nextOff = typeof offset === 'number' ? Math.max(0, offset) : (samePath ? fmOffset : 0);
+    const mySeq = ++fmLoadSeq;
+    const sig = abortableSignal('files-list');
+    const fetchPage = (off) => api(`/api/files/list?path=${encodeURIComponent(nextPath)}&offset=${off}&limit=${FM_PAGE_SIZE}&sort=${encodeURIComponent(fmSortKey)}&dir=${encodeURIComponent(fmSortDir)}&hidden=${showHiddenFiles ? 1 : 0}${fmRootQs('&')}`, { signal: sig });
+    let d;
+    try { d = await fetchPage(nextOff); } catch (e) { if (e && e.name === 'AbortError') return; throw e; }
+    if (mySeq !== fmLoadSeq) return;
     if (!d || !d.ok) {
       if (d && d.error === 'sd_not_mounted' && fmRoot === 'sd') refreshSdStatus();
       return;
     }
-    fmTotal = d.total || 0;
-    if (fmOffset > 0 && fmOffset >= fmTotal) {
-      fmOffset = Math.max(0, Math.floor((Math.max(1, fmTotal) - 1) / FM_PAGE_SIZE) * FM_PAGE_SIZE);
-      d = await fetchPage();
-      if (!d || !d.ok) return;
-      fmTotal = d.total || 0;
+    let tot = d.total || 0;
+    if (nextOff > 0 && nextOff >= tot) {
+      nextOff = Math.max(0, Math.floor((Math.max(1, tot) - 1) / FM_PAGE_SIZE) * FM_PAGE_SIZE);
+      try { d = await fetchPage(nextOff); } catch (e) { if (e && e.name === 'AbortError') return; throw e; }
+      if (mySeq !== fmLoadSeq || !d || !d.ok) return;
+      tot = d.total || 0;
     }
-    fmLastEntries = ((d && d.entries) || []).map((e) => ({ ...e, path: curPath === '/' ? `/${e.name}` : `${curPath}/${e.name}` }));
+    curPath = nextPath;
+    fmOffset = nextOff;
+    fmTotal = tot;
+    fmSelected.clear();
+    fmLastClickedIdx = -1;
+    fmLastEntries = ((d && d.entries) || []).map((e) => ({ ...e, path: nextPath === '/' ? `/${e.name}` : `${nextPath}/${e.name}` }));
     renderFilesTable();
-    const savedY = (samePath || typeof offset === 'number') ? 0 : (fmScrollMap[curPath] || 0);
+    const savedY = (samePath || typeof offset === 'number') ? 0 : (fmScrollMap[nextPath] || 0);
     if (savedY > 0) requestAnimationFrame(() => window.scrollTo(0, savedY));
   }
 
@@ -2116,7 +1988,11 @@
       btn.classList.add('active');
       const tab = btn.dataset.tab;
       $(`tab-${tab}`).classList.add('active');
-      $('page-title').textContent = btn.textContent;
+      const pt = $('page-title');
+      pt.dataset.i18n = btn.dataset.i18n || '';
+      pt._en = btn._en !== undefined ? btn._en : btn.textContent;
+      pt.textContent = btn.textContent;
+      if (tab === 'dashboard' && lastOverviewHw) refreshResources(lastOverviewHw);
       if (tab === 'files') { refreshSdStatus(); loadFiles(curPath); }
       if (tab === 'sync') {
         refreshSyncStatus(true); refreshSyncLogs();
@@ -2130,7 +2006,8 @@
         const activeVSub = document.querySelector('#vault-subtabs .subtab.active');
         if (activeVSub && activeVSub.dataset.vaultTab === 'gen') runVaultGen();
       }
-      if (tab === 'storage') { if (lastStorageVol) renderStorageVol(lastStorageVol); refreshStorage(); refreshFsck(); }
+      if (tab === 'storage') { if (lastStorageVol) renderStorageVol(lastStorageVol); refreshStorage(); refreshFsck(); refreshDiskUsage(false); }
+      else { duStopPoll(); }
       if (tab === 'network') refreshNetwork();
       if (tab === 'import') refreshImport(true); else stopImportPoll();
       if (tab === 'slsk') {
@@ -2153,7 +2030,7 @@
       if (tab === 'audiobooks') loadAudiobooks();
       if (tab === 'books') { refreshBooksStatus(); loadBooks(0); }
       if (tab === 'photos') { initPhotosTab(); }
-      if (tab === 'knowledge') { initKnowledgeTab(); } else { stopKnowledgeDlPoll(); }
+      if (tab === 'knowledge') { initKnowledgeTab(); } else { stopKnowledgeDlPoll(); cleanupKnowledgeMedia(); }
       if (tab === 'system') {
         if (lastOverviewHw) { renderBatProtect(lastOverviewHw); refreshResources(lastOverviewHw); }
         const activeSys = document.querySelector('#sys-subtabs .subtab.active');
@@ -2672,7 +2549,9 @@
       duData = res;
       duRender();
       if (res.scanning && $('tab-storage') && $('tab-storage').classList.contains('active')) {
-        duPollTimer = setTimeout(() => refreshDiskUsage(false), 1500);
+        duPollTimer = setTimeout(() => {
+          if (!document.hidden && $('tab-storage').classList.contains('active')) refreshDiskUsage(false);
+        }, 1500);
       }
     } catch (_) {}
   }
@@ -2817,7 +2696,7 @@
         const canEject = isRunning || !!sdState.mounted || !!sdState.usb_mounted;
         btnEject.disabled = importActionBusy || !canEject;
       }
-      const onTab = $('tab-import') && $('tab-import').classList.contains('active');
+      const onTab = $('tab-import') && $('tab-import').classList.contains('active') && !document.hidden;
       if (isRunning) {
         importKickTicks = 0;
         if (onTab) importPollTimer = setTimeout(() => refreshImport(false), 1000);
@@ -3314,57 +3193,76 @@
     try {
       const flt = ($('slsk-browse-filter').value || '').trim();
       const qs = flt ? `?filter=${encodeURIComponent(flt)}` : '';
-      const d = await api(`/api/slsk/browse${qs}`);
-      if (!d.user) return;
+      const d = await api(`/api/slsk/browse${qs}`, { signal: abortableSignal('slsk-browse') });
+      if (!d || !d.user) return;
       if (d.ready && browseTimer) { clearInterval(browseTimer); browseTimer = null; }
       $('slsk-browse-meta').textContent = d.loading
         ? `${tr('Loading shares from', 'Загрузка шары')} ${d.user}...`
         : `${d.user}: ${d.total_files || 0} ${tr('files', 'файлов')} / ${d.total_dirs || 0} ${tr('folders', 'папок')}`;
       const tb = $('slsk-browse-body');
       tb.textContent = '';
+      const allFiles = d.files || [];
+      let rendered = 0;
       let lastDir = null;
-      (d.files || []).forEach((f) => {
-        if (f.dir !== lastDir) {
-          lastDir = f.dir;
-          const dtr = document.createElement('tr');
-          const dtd = document.createElement('td'); dtd.colSpan = 3;
-          dtd.style.fontWeight = '600';
-          dtd.textContent = `📁 ${f.dir}`;
-          const dact = document.createElement('td');
-          const dlDir = document.createElement('button');
-          dlDir.className = 'btn sm'; dlDir.textContent = tr('Download Folder', 'Скачать папку');
-          dlDir.onclick = async () => {
-            dlDir.disabled = true;
-            const res = await api('/api/slsk/download/dir', { method: 'POST', body: JSON.stringify({ user: d.user, dir: f.dir }) });
-            if (res.ok) {
-              const q = res.queued || 0, sk = res.skipped || 0;
-              dlDir.textContent = (!q && sk)
-                ? `${tr('Already exists', 'Уже скачано')} (${sk})`
-                : sk ? `${tr('Queued', 'В очереди')} (${q}), ${tr('skip', 'проп.')} (${sk})`
-                     : `${tr('Queued', 'В очереди')} (${q})`;
-            } else {
-              dlDir.textContent = tr('Err', 'Ош.');
-            }
+      const BATCH = 600;
+      const appendBatch = () => {
+        const frag = document.createDocumentFragment();
+        const end = Math.min(allFiles.length, rendered + BATCH);
+        for (; rendered < end; rendered++) {
+          const f = allFiles[rendered];
+          if (f.dir !== lastDir) {
+            lastDir = f.dir;
+            const dtr = document.createElement('tr');
+            const dtd = document.createElement('td'); dtd.colSpan = 3;
+            dtd.style.fontWeight = '600';
+            dtd.textContent = `📁 ${f.dir}`;
+            const dact = document.createElement('td');
+            const dlDir = document.createElement('button');
+            dlDir.className = 'btn sm'; dlDir.textContent = tr('Download Folder', 'Скачать папку');
+            dlDir.onclick = async () => {
+              dlDir.disabled = true;
+              const res = await api('/api/slsk/download/dir', { method: 'POST', body: JSON.stringify({ user: d.user, dir: f.dir }) });
+              if (res.ok) {
+                const q = res.queued || 0, sk = res.skipped || 0;
+                dlDir.textContent = (!q && sk)
+                  ? `${tr('Already exists', 'Уже скачано')} (${sk})`
+                  : sk ? `${tr('Queued', 'В очереди')} (${q}), ${tr('skip', 'проп.')} (${sk})`
+                       : `${tr('Queued', 'В очереди')} (${q})`;
+              } else {
+                dlDir.textContent = tr('Err', 'Ош.');
+              }
+              refreshSlskTransfers();
+            };
+            dact.appendChild(dlDir); dtr.append(dtd, dact); frag.appendChild(dtr);
+          }
+          const trEl = document.createElement('tr');
+          const qual = [f.bitrate ? `${f.bitrate}k` : '', f.duration ? `${Math.floor(f.duration / 60)}:${String(f.duration % 60).padStart(2, '0')}` : ''].filter(Boolean).join(' · ');
+          [`  🎵 ${f.name}`, fmtBytes(f.size), qual].forEach((val) => {
+            const td = document.createElement('td'); td.textContent = val; trEl.appendChild(td);
+          });
+          const tdA = document.createElement('td');
+          const btn = document.createElement('button');
+          btn.className = 'btn primary sm'; btn.textContent = tr('Download', 'Скачать');
+          btn.onclick = async () => {
+            btn.disabled = true;
+            const res = await api('/api/slsk/download', { method: 'POST', body: JSON.stringify({ user: d.user, size: f.size, path: f.path }) });
+            btn.textContent = !res.ok ? tr('Err', 'Ош.') : res.skipped ? tr('Exists', 'Уже есть') : tr('Queued', 'В очереди');
             refreshSlskTransfers();
           };
-          dact.appendChild(dlDir); dtr.append(dtd, dact); tb.appendChild(dtr);
+          tdA.appendChild(btn); trEl.appendChild(tdA); frag.appendChild(trEl);
         }
-        const trEl = document.createElement('tr');
-        const qual = [f.bitrate ? `${f.bitrate}k` : '', f.duration ? `${Math.floor(f.duration / 60)}:${String(f.duration % 60).padStart(2, '0')}` : ''].filter(Boolean).join(' · ');
-        [`  🎵 ${f.name}`, fmtBytes(f.size), qual].forEach((val) => {
-          const td = document.createElement('td'); td.textContent = val; trEl.appendChild(td);
-        });
-        const tdA = document.createElement('td');
-        const btn = document.createElement('button');
-        btn.className = 'btn primary sm'; btn.textContent = tr('Download', 'Скачать');
-        btn.onclick = async () => {
-          btn.disabled = true;
-          const res = await api('/api/slsk/download', { method: 'POST', body: JSON.stringify({ user: d.user, size: f.size, path: f.path }) });
-          btn.textContent = !res.ok ? tr('Err', 'Ош.') : res.skipped ? tr('Exists', 'Уже есть') : tr('Queued', 'В очереди');
-          refreshSlskTransfers();
-        };
-        tdA.appendChild(btn); trEl.appendChild(tdA); tb.appendChild(trEl);
-      });
+        if (rendered < allFiles.length) {
+          const mtr = document.createElement('tr');
+          const mtd = document.createElement('td'); mtd.colSpan = 4; mtd.style.textAlign = 'center';
+          const mbtn = document.createElement('button');
+          mbtn.type = 'button'; mbtn.className = 'btn sm';
+          mbtn.textContent = `${tr('Show more', 'Показать ещё')} (${allFiles.length - rendered})`;
+          mbtn.onclick = () => { mtr.remove(); appendBatch(); };
+          mtd.appendChild(mbtn); mtr.appendChild(mtd); frag.appendChild(mtr);
+        }
+        tb.appendChild(frag);
+      };
+      appendBatch();
     } catch (_) {}
   }
   function renderSlskResultRows(box, list, filterText = '') {
@@ -4126,8 +4024,12 @@
     await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ clear: 1, scope: 'ul_failed' }) });
     refreshSlskTransfers();
   };
+  let slskSearchFilterTimer = null;
   $('slsk-search-filter').oninput = () => {
-    renderSlskResultRows($('slsk-res-body'), slskLastResults, $('slsk-search-filter').value);
+    clearTimeout(slskSearchFilterTimer);
+    slskSearchFilterTimer = setTimeout(() => {
+      renderSlskResultRows($('slsk-res-body'), slskLastResults, $('slsk-search-filter').value);
+    }, 180);
   };
   $('slsk-search-form').onsubmit = async (ev) => {
     ev.preventDefault();
@@ -5554,6 +5456,7 @@
 
   function closeBookReader() {
     if (!br.open) return;
+    const wasReadonly = !!(br.book && br.book.readonly);
     if (br.dirty || br.saveTimer) brSaveProgress(true);
     br.open = false;
     if (document.fullscreenElement === $('book-reader-modal')) brToggleFullscreen();
@@ -5561,12 +5464,17 @@
     if (br.webtoonObs) { br.webtoonObs.disconnect(); br.webtoonObs = null; }
     if (br.pdfRenderTask) { try { br.pdfRenderTask.cancel(); } catch (_) {} br.pdfRenderTask = null; }
     if (br.pdfDoc) { try { br.pdfDoc.destroy(); } catch (_) {} br.pdfDoc = null; }
+    br.fb2Sections = []; br.fb2Binaries = {}; br.fb2Notes = {};
+    br.mobiSections = []; br.epubChapters = []; br.epubToc = []; br.comicPages = [];
+    if ($('br-toc-list')) $('br-toc-list').textContent = '';
     $('br-stage').onscroll = null;
     $('br-stage').textContent = '';
     $('book-reader-modal').classList.add('hidden');
     document.body.style.overflow = '';
     br.book = null;
-    setTimeout(() => loadBooks(booksOffset), 180);
+    if (!wasReadonly && $('tab-books') && $('tab-books').classList.contains('active')) {
+      setTimeout(() => loadBooks(booksOffset), 180);
+    }
   }
 
   /* Reader UI controls wiring */
@@ -6712,7 +6620,7 @@
   function resetMusicScrob(t) {
     musicScrob = {
       id: (t && t.id) || '',
-      root: t ? (t.root === undefined ? 0 : t.root) : -1,
+      root: (t && t.root === 0) ? 0 : -1,
       startedAt: Math.floor(Date.now() / 1000),
       duration: (t && t.duration) || 0,
       accumSec: 0,
@@ -6937,7 +6845,7 @@
   });
 
   $('music-seek').addEventListener('mousedown', () => { musicSeeking = true; });
-  $('music-seek').addEventListener('touchstart', () => { musicSeeking = true; });
+  $('music-seek').addEventListener('touchstart', () => { musicSeeking = true; }, { passive: true });
   $('music-seek').addEventListener('change', () => {
     musicSeeking = false;
     const dur = isFinite(mAudio.duration) ? mAudio.duration : 0;
@@ -7065,6 +6973,7 @@
   $('mr-dir-fmt').onchange = persistMusicRenameFmt;
   $('mr-file-fmt').onchange = persistMusicRenameFmt;
 
+  let musicScanTimer = null;
   async function refreshMusicStatus() {
     const st = await api('/api/music/status');
     if (!st || !st.ok) return;
@@ -7090,8 +6999,9 @@
       ? tr('Discogs token (saved — leave blank to keep)', 'Токен Discogs (сохранён — оставьте пустым)')
       : tr('Optional Discogs token', 'Опциональный токен Discogs');
     updateFmtExample();
+    clearTimeout(musicScanTimer);
     if (st.scanning) {
-      setTimeout(() => {
+      musicScanTimer = setTimeout(() => {
         if (!document.hidden && $('tab-music').classList.contains('active')) {
           refreshMusicStatus();
           if (musicTab === 'folders') loadMusicFolders(musicFldOffset);
@@ -7238,7 +7148,9 @@
     }
     if (active) {
       clearTimeout(musicEnrichTimer);
-      musicEnrichTimer = setTimeout(pollMusicRadioEnrich, 1200);
+      musicEnrichTimer = setTimeout(() => {
+        if (!document.hidden && $('tab-music').classList.contains('active')) pollMusicRadioEnrich();
+      }, 1200);
     } else if (pending) {
       clearTimeout(musicEnrichTimer);
       musicEnrichTimer = setTimeout(() => {
@@ -10709,7 +10621,11 @@
   });
 
   $('ab-seek').addEventListener('mousedown', () => { abSeeking = true; });
-  $('ab-seek').addEventListener('touchstart', () => { abSeeking = true; });
+  $('ab-seek').addEventListener('touchstart', () => { abSeeking = true; }, { passive: true });
+  const clearSeekFlags = () => { musicSeeking = false; abSeeking = false; };
+  window.addEventListener('mouseup', clearSeekFlags);
+  window.addEventListener('touchend', clearSeekFlags, { passive: true });
+  window.addEventListener('touchcancel', clearSeekFlags, { passive: true });
   $('ab-seek').addEventListener('change', () => {
     abSeeking = false;
     const dur = isFinite(abAudio.duration) ? abAudio.duration : 0;
@@ -11046,11 +10962,11 @@
         pos: Math.round(pos * 100) / 100,
         dur: Math.round(dur * 100) / 100,
         track: {
-          id: t.id, title: t.title || '', artist: t.artist || '', album: t.album || '',
+          id: t.id, title: t.title || '', artist: t.artist || '', album_artist: t.album_artist || '', album: t.album || '',
           folder: t.folder || '', folder_id: t.folder_id || '', rel_path: t.rel_path || '',
           fmt: t.fmt || '', sample_rate: t.sample_rate || 0, bitrate: t.bitrate || 0,
           duration: t.duration || 0, has_cover: !!t.has_cover, cover_id: t.cover_id || '',
-          root_name: t.root_name || ''
+          root: t.root === undefined ? -1 : t.root, root_name: t.root_name || ''
         }
       };
     } else if (kind === 'audiobooks' && abCurBook && abIdx >= 0 && abQueue[abIdx]) {
@@ -11298,6 +11214,7 @@
   let knMapLibrePromise = null;
   let knPmtilesProto = null;
   let knMap = null;
+  let knSavedView = null;
   let knMapDark = localStorage.getItem('korra_map_theme') !== 'light';
   let knPinMode = false;
   let knRulerMode = false;
@@ -11353,7 +11270,25 @@
 
   function startKnowledgeDlPoll() {
     if (knDlTimer) return;
-    knDlTimer = setInterval(() => { refreshKnowledgePacks(true); }, 2000);
+    knDlTimer = setInterval(() => {
+      if (document.hidden || !$('tab-knowledge') || !$('tab-knowledge').classList.contains('active')) return;
+      refreshKnowledgePacks(true);
+    }, 2000);
+  }
+
+  function cleanupKnowledgeMedia() {
+    const vid = $('kn-lb-video');
+    if (vid && !vid.paused) vid.pause();
+    if (knMap) {
+      try {
+        const c = knMap.getCenter();
+        knSavedView = { center: [c.lng, c.lat], zoom: knMap.getZoom(), mapId: knCurMapId };
+        knMapMarkers.forEach((m) => m.remove()); knMapMarkers = [];
+        knRulerMarkers.forEach((m) => m.remove()); knRulerMarkers = [];
+        knMap.remove();
+      } catch (_) {}
+      knMap = null;
+    }
   }
 
   function switchKnowledgeTab(name) {
@@ -11902,9 +11837,11 @@
       return;
     }
 
-    const startCenter = (mapInfo.center && (mapInfo.center[0] !== 0 || mapInfo.center[1] !== 0))
-      ? mapInfo.center : [37.6173, 48.0];
-    const startZoom = Math.max(mapInfo.min_zoom || 1, Math.min(mapInfo.center_zoom || 3, 12));
+    const useSaved = knSavedView && knSavedView.mapId === mapInfo.id;
+    const startCenter = useSaved ? knSavedView.center
+      : ((mapInfo.center && (mapInfo.center[0] !== 0 || mapInfo.center[1] !== 0)) ? mapInfo.center : [37.6173, 48.0]);
+    const startZoom = useSaved ? knSavedView.zoom
+      : Math.max(mapInfo.min_zoom || 1, Math.min(mapInfo.center_zoom || 3, 12));
 
     knMap = new window.maplibregl.Map({
       container: 'kn-map-canvas',
@@ -13379,8 +13316,16 @@
         io.observe($('ph-more-wrap'));
       }
 
+      function closePhotoLightbox() {
+        $('ph-lb').classList.add('hidden');
+        const img = $('ph-lb-img');
+        if (img) { img.onload = null; img.removeAttribute('src'); }
+        const zcv = $('ph-zebra-cv');
+        if (zcv) { zcv.width = 0; zcv.height = 0; zcv.classList.add('hidden'); }
+      }
+
       /* Lightbox controls, rotation & keyboard shortcuts */
-      $('ph-lb-close').onclick = () => $('ph-lb').classList.add('hidden');
+      $('ph-lb-close').onclick = closePhotoLightbox;
       $('ph-lb-prev').onclick = () => openPhotoLightbox(phLbIdx - 1);
       $('ph-lb-next').onclick = () => openPhotoLightbox(phLbIdx + 1);
       $('ph-lb-rotl').onclick = () => phRotateCurrent(-90);
@@ -13405,7 +13350,7 @@
           phItems.splice(phLbIdx, 1);
           const card = $('ph-grid').querySelector(`.ph-card[data-pid="${it.id}"]`);
           if (card) card.remove();
-          if (!phItems.length) $('ph-lb').classList.add('hidden');
+          if (!phItems.length) closePhotoLightbox();
           else openPhotoLightbox(Math.min(phLbIdx, phItems.length - 1));
           refreshPhotosStatus(); loadPhotosBuckets();
         }
@@ -13415,16 +13360,26 @@
           phApplyLbRotation(phGetRot(phItems[phLbIdx].id));
         }
       });
-      let sx = 0;
-      $('ph-lb-stage').addEventListener('touchstart', (e) => { sx = e.touches[0].clientX; }, { passive: true });
+      let sx = 0, sy = 0, multiTouch = false;
+      $('ph-lb-stage').addEventListener('touchstart', (e) => {
+        multiTouch = e.touches.length > 1;
+        if (!multiTouch) { sx = e.touches[0].clientX; sy = e.touches[0].clientY; }
+      }, { passive: true });
+      $('ph-lb-stage').addEventListener('touchmove', (e) => {
+        if (e.touches.length > 1) multiTouch = true;
+      }, { passive: true });
       $('ph-lb-stage').addEventListener('touchend', (e) => {
+        if (multiTouch) return;
         const dx = e.changedTouches[0].clientX - sx;
-        if (Math.abs(dx) > 50) openPhotoLightbox(dx < 0 ? phLbIdx + 1 : phLbIdx - 1);
+        const dy = e.changedTouches[0].clientY - sy;
+        if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+          openPhotoLightbox(dx < 0 ? phLbIdx + 1 : phLbIdx - 1);
+        }
       }, { passive: true });
       document.addEventListener('keydown', (e) => {
         if ($('ph-lb').classList.contains('hidden')) return;
         if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
-        if (e.key === 'Escape') $('ph-lb').classList.add('hidden');
+        if (e.key === 'Escape') closePhotoLightbox();
         else if (e.key === 'ArrowRight') openPhotoLightbox(phLbIdx + 1);
         else if (e.key === 'ArrowLeft') openPhotoLightbox(phLbIdx - 1);
         else if (e.key === 'l' || e.key === 'L' || e.key === '[') phRotateCurrent(-90);
@@ -13470,7 +13425,7 @@
   }
   applyI18n();
   fetch('/api/auth/status').then((r) => r.json()).then((d) => {
-    if (d.authenticated) { showApp(); updateDefaultCredBanner(d); }
+    if (d.authenticated) showApp(d);
     else showLogin();
   }).catch(showLogin);
 })();

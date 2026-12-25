@@ -11,13 +11,42 @@ if [ -x "${TARGET_DIR}/usr/libexec/gesftpserver" ]; then
 fi
 
 # Remove stock Buildroot daemon init scripts that conflict with KorraOS scripts
-rm -f "${TARGET_DIR}/etc/init.d/S80dnsmasq" "${TARGET_DIR}/etc/init.d/S91smb" "${TARGET_DIR}/etc/init.d/S50dropbear" "${TARGET_DIR}/etc/init.d/S35iptables" "${TARGET_DIR}/etc/iptables.conf"
+# (S02klogd is omitted because vendor i2c-rtk DVFS emits KERN_WARNING spam every few seconds;
+#  korra-webd reads kernel logs directly via klogctl without klogd.)
+rm -f "${TARGET_DIR}/etc/init.d/S02klogd" "${TARGET_DIR}/etc/init.d/S80dnsmasq" "${TARGET_DIR}/etc/init.d/S91smb" "${TARGET_DIR}/etc/init.d/S50dropbear" "${TARGET_DIR}/etc/init.d/S35iptables" "${TARGET_DIR}/etc/iptables.conf"
 chmod +x "${TARGET_DIR}"/etc/init.d/S* "${TARGET_DIR}"/usr/sbin/korra-* 2>/dev/null || true
 
 # Limit syslogd ring buffer / file rotation and skip kern.debug PMIC spam to preserve daemon history in RAM
 if [ -f "${TARGET_DIR}/etc/init.d/S01syslogd" ]; then
     sed -i 's/SYSLOGD_ARGS=.*/SYSLOGD_ARGS="-s 256 -b 2 -l 7"/' "${TARGET_DIR}/etc/init.d/S01syslogd" || true
 fi
+
+# Prune unused target CLI/daemon bloat while keeping shared libs (.so*) and active SMB/SMART tools
+rm -f "${TARGET_DIR}/usr/sbin/smartd" \
+      "${TARGET_DIR}/usr/sbin/nmbd" \
+      "${TARGET_DIR}/usr/sbin/winbindd" \
+      "${TARGET_DIR}/usr/sbin/samba-gpupdate" \
+      "${TARGET_DIR}/usr/sbin/eventlogadm" \
+      "${TARGET_DIR}/usr/bin/rpcclient" \
+      "${TARGET_DIR}/usr/bin/smbclient" \
+      "${TARGET_DIR}/usr/bin/smbcacls" \
+      "${TARGET_DIR}/usr/bin/smbcquotas" \
+      "${TARGET_DIR}/usr/bin/smbget" \
+      "${TARGET_DIR}/usr/bin/smbspool" \
+      "${TARGET_DIR}/usr/bin/smbtar" \
+      "${TARGET_DIR}/usr/bin/smbtree" \
+      "${TARGET_DIR}/usr/bin/nmblookup" \
+      "${TARGET_DIR}/usr/bin/net" \
+      "${TARGET_DIR}/usr/bin/ntlm_auth" \
+      "${TARGET_DIR}/usr/bin/wbinfo" \
+      "${TARGET_DIR}/usr/bin/oLschema2ldif" \
+      "${TARGET_DIR}/usr/bin/cifsdd" \
+      "${TARGET_DIR}/usr/bin/mvxattr" \
+      "${TARGET_DIR}/usr/bin/sharesec" \
+      "${TARGET_DIR}/usr/bin/profiles" \
+      "${TARGET_DIR}/usr/bin/sqlite3" \
+      "${TARGET_DIR}/usr/bin/zstd" "${TARGET_DIR}/usr/bin/unzstd" "${TARGET_DIR}/usr/bin/zstdcat" "${TARGET_DIR}/usr/bin/zstdgrep" "${TARGET_DIR}/usr/bin/zstdless" "${TARGET_DIR}/usr/bin/zstdmt"
+rm -rf "${TARGET_DIR}/usr/share/man" "${TARGET_DIR}/usr/share/doc" "${TARGET_DIR}/usr/share/gtk-doc" "${TARGET_DIR}/usr/include"
 
 # Minify and pre-compress static Web UI assets at gzip -9 so korra-webd caches them in RAM with zero runtime deflate CPU
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"

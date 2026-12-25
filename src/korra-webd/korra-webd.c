@@ -22,6 +22,9 @@
 #include <ifaddrs.h>
 #include <limits.h>
 #include <linux/falloc.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -102,7 +105,7 @@ typedef struct {
 static volatile sig_atomic_t g_running = 1;
 static int  g_sigchld_pipe[2]      = { -1, -1 };
 static int  g_active_workers       = 0;
-#define MAX_STREAM_WORKERS 8
+#define MAX_STREAM_WORKERS 12
 static pid_t g_worker_pids[MAX_STREAM_WORKERS];
 static bool g_auth_ever_configured = false;
 static char g_web_root[512]   = "/usr/share/korraos/webui";
@@ -173,7 +176,10 @@ static void register_worker_pid(pid_t pid) {
     g_active_workers++;
 }
 
+#include "korra_photos.h"
+
 static void close_worker_inherited_fds(void) {
+    korra_photos_close_cache();
     if (g_http_sfd >= 0) close(g_http_sfd);
     if (g_tls_sfd >= 0) close(g_tls_sfd);
     if (g_sigchld_pipe[0] >= 0) close(g_sigchld_pipe[0]);
@@ -3708,32 +3714,11 @@ static void serve_static(int fd, const char *url_path, const char *hdrs) {
         return;
     }
 
-    /* Fast path: serve gzipped static Web UI assets directly from in-RAM cache (includes lazy PDF.js worker) */
+    /* Fast path: serve small hot gzipped Web UI assets (index.html, app.css, kdbx.js) from RAM,
+     * and stream large lazy bundles (app.js, pdf.worker, maplibre) directly from build-time .gz
+     * without pinning ~900 KiB permanently in korra-webd private heap. */
     if (want_gz && st.st_size <= 2 * 1024 * 1024) {
         static_gz_slot_t *hit = static_gz_lookup(full, &st);
-        if (!hit) {
-            /* Prefer build-time pre-compressed <file>.gz (gzip -9) if present and up to date */
-            char gz_path[PATH_MAX + 8];
-            int gn = snprintf(gz_path, sizeof(gz_path), "%s.gz", full);
-            struct stat gz_st;
-            if (gn > 0 && (size_t)gn < sizeof(gz_path) &&
-                lstat(gz_path, &gz_st) == 0 && S_ISREG(gz_st.st_mode) &&
-                gz_st.st_mtime >= st.st_mtime && gz_st.st_size > 0 && gz_st.st_size < st.st_size) {
-                int gfd = open(gz_path, O_RDONLY | O_NOFOLLOW);
-                if (gfd >= 0) {
-                    uint8_t *gbuf = malloc((size_t)gz_st.st_size);
-                    if (gbuf) {
-                        ssize_t nr = read(gfd, gbuf, (size_t)gz_st.st_size);
-                        if (nr == gz_st.st_size) {
-                            hit = static_gz_store(full, &st, etag, gbuf, (size_t)nr);
-                        } else {
-                            free(gbuf);
-                        }
-                    }
-                    close(gfd);
-                }
-            }
-        }
         if (hit) {
             char extra[300];
             snprintf(extra, sizeof(extra),
@@ -3741,6 +3726,38 @@ static void serve_static(int fd, const char *url_path, const char *hdrs) {
                      hit->etag_gz);
             send_http(fd, 200, "OK", mime_for(full), extra, hit->gz_data, hit->gz_len);
             return;
+        }
+        char gz_path[PATH_MAX + 8];
+        int gn = snprintf(gz_path, sizeof(gz_path), "%s.gz", full);
+        struct stat gz_st;
+        if (gn > 0 && (size_t)gn < sizeof(gz_path) &&
+            lstat(gz_path, &gz_st) == 0 && S_ISREG(gz_st.st_mode) &&
+            gz_st.st_mtime >= st.st_mtime && gz_st.st_size > 0 && gz_st.st_size < st.st_size) {
+            int gfd = open(gz_path, O_RDONLY | O_NOFOLLOW);
+            if (gfd >= 0) {
+                uint8_t *gbuf = malloc((size_t)gz_st.st_size);
+                if (gbuf) {
+                    ssize_t nr = read(gfd, gbuf, (size_t)gz_st.st_size);
+                    close(gfd);
+                    gfd = -1;
+                    if (nr == gz_st.st_size) {
+                        char extra[300];
+                        snprintf(extra, sizeof(extra),
+                                 "Content-Encoding: gzip\r\nETag: %s\r\nCache-Control: no-cache\r\nVary: Accept-Encoding\r\n",
+                                 etag);
+                        if (gz_st.st_size <= 49152) {
+                            hit = static_gz_store(full, &st, etag, gbuf, (size_t)nr);
+                            send_http(fd, 200, "OK", mime_for(full), extra, hit->gz_data, hit->gz_len);
+                        } else {
+                            send_http(fd, 200, "OK", mime_for(full), extra, gbuf, (size_t)nr);
+                            free(gbuf);
+                        }
+                        return;
+                    }
+                    free(gbuf);
+                }
+                if (gfd >= 0) close(gfd);
+            }
         }
     }
 
@@ -3760,7 +3777,7 @@ static void serve_static(int fd, const char *url_path, const char *hdrs) {
                      "Content-Encoding: gzip\r\nETag: %s\r\nCache-Control: no-cache\r\nVary: Accept-Encoding\r\n",
                      etag);
             send_http(fd, 200, "OK", mime_for(full), extra, gz, gz_len);
-            if (st.st_size <= 2 * 1024 * 1024) {
+            if (st.st_size <= 98304 && gz_len <= 49152) {
                 (void)static_gz_store(full, &st, etag, gz, gz_len);
             } else {
                 free(gz);
@@ -4440,20 +4457,46 @@ static void handle_debrid_search(int fd, const char *qs, const char *probe) {
         send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"bad_socket_path\"}");
         return;
     }
+
+    bool in_worker = false;
+    if (fd == g_client_conn.fd) {
+        reap_workers();
+        if (g_active_workers >= MAX_STREAM_WORKERS) {
+            send_json(fd, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"server_busy\"}");
+            return;
+        }
+        pid_t pid = fork();
+        if (pid > 0) {
+            register_worker_pid(pid);
+            g_client_conn.handed_off = true;
+            return;
+        } else if (pid < 0) {
+            send_json(fd, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"server_busy\"}");
+            return;
+        }
+        close_worker_inherited_fds();
+        g_client_conn.allow_keep_alive = false;
+        g_client_conn.keep_alive = false;
+        in_worker = true;
+    }
+
     int sfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (sfd < 0) { send_json(fd, 200, "OK", "{\"ok\":false,\"error\":\"search_unavailable\"}"); return; }
+    if (sfd < 0) {
+        send_json(fd, 200, "OK", "{\"ok\":false,\"error\":\"search_unavailable\"}");
+        goto search_done;
+    }
     struct timeval tv2 = { 90, 0 };
     setsockopt(sfd, SOL_SOCKET, SO_RCVTIMEO, &tv2, sizeof(tv2));
     setsockopt(sfd, SOL_SOCKET, SO_SNDTIMEO, &tv2, sizeof(tv2));
     if (connect(sfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
         close(sfd);
         send_json(fd, 200, "OK", "{\"ok\":false,\"error\":\"daemon_not_running\"}");
-        return;
+        goto search_done;
     }
     if (write_all(sfd, req, (size_t)rl) != rl) {
         close(sfd);
         send_json(fd, 200, "OK", "{\"ok\":false,\"error\":\"search_unavailable\"}");
-        return;
+        goto search_done;
     }
     size_t cap = 128 * 1024, len = 0;
     char *buf = malloc(cap);
@@ -4464,7 +4507,8 @@ static void handle_debrid_search(int fd, const char *qs, const char *probe) {
             if (!nb) break;
             buf = nb; cap *= 2;
         }
-        ssize_t n = net_read(sfd, buf + len, cap - len - 1);
+        ssize_t n = read(sfd, buf + len, cap - len - 1);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         len += (size_t)n;
     }
@@ -4472,7 +4516,7 @@ static void handle_debrid_search(int fd, const char *qs, const char *probe) {
     if (!buf || len == 0) {
         free(buf);
         send_json(fd, 200, "OK", "{\"ok\":false,\"error\":\"search_unavailable\"}");
-        return;
+        goto search_done;
     }
     buf[len] = 0;
     char *body = strstr(buf, "\r\n\r\n");
@@ -4480,7 +4524,7 @@ static void handle_debrid_search(int fd, const char *qs, const char *probe) {
     if (!body) {
         free(buf);
         send_json(fd, 200, "OK", "{\"ok\":false,\"error\":\"bad_search_response\"}");
-        return;
+        goto search_done;
     }
     if (sscanf(buf, "HTTP/%*f %d", &code) != 1 && sscanf(buf, "HTTP/%*d.%*d %d", &code) != 1) code = 200;
     if (code < 200 || code > 599) code = 200;
@@ -4489,6 +4533,18 @@ static void handle_debrid_search(int fd, const char *qs, const char *probe) {
     size_t blen = len - (size_t)(body - buf);
     send_http(fd, code, code == 200 ? "OK" : "Error", probe ? "application/json" : "application/xml; charset=utf-8", NULL, body, blen);
     free(buf);
+
+search_done:
+    if (in_worker) {
+#ifdef KORRA_TLS
+        if (g_client_conn.is_tls && g_client_conn.tls) {
+            (void)gnutls_bye(g_client_conn.tls, GNUTLS_SHUT_WR);
+            gnutls_deinit(g_client_conn.tls);
+        }
+#endif
+        graceful_close_fd(fd);
+        _exit(0);
+    }
 }
 
 static void handle_debrid_status(int fd) {
@@ -4799,6 +4855,34 @@ static void handle_debrid_verify(int fd, const char *body) {
     }
     char cmd[64];
     snprintf(cmd, sizeof(cmd), "verify %s\n", prov);
+    if (fd == g_client_conn.fd) {
+        reap_workers();
+        if (g_active_workers >= MAX_STREAM_WORKERS) {
+            send_json(fd, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"server_busy\"}");
+            return;
+        }
+        pid_t pid = fork();
+        if (pid > 0) {
+            register_worker_pid(pid);
+            g_client_conn.handed_off = true;
+            return;
+        } else if (pid < 0) {
+            send_json(fd, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"server_busy\"}");
+            return;
+        }
+        close_worker_inherited_fds();
+        g_client_conn.allow_keep_alive = false;
+        g_client_conn.keep_alive = false;
+        handle_debrid_proxy_simple(fd, cmd, 20, "{\"ok\":false,\"error\":\"daemon_not_running\"}");
+#ifdef KORRA_TLS
+        if (g_client_conn.is_tls && g_client_conn.tls) {
+            (void)gnutls_bye(g_client_conn.tls, GNUTLS_SHUT_WR);
+            gnutls_deinit(g_client_conn.tls);
+        }
+#endif
+        graceful_close_fd(fd);
+        _exit(0);
+    }
     handle_debrid_proxy_simple(fd, cmd, 20, "{\"ok\":false,\"error\":\"daemon_not_running\"}");
 }
 
@@ -5936,7 +6020,13 @@ static bool books_prog_save(void) {
 
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
     if (fd < 0) { free(out); return false; }
-    bool ok = write_all(fd, out, olen) == (ssize_t)olen && fsync(fd) == 0;
+    static int64_t s_last_bprog_sync_ms = 0;
+    int64_t now_bms = mono_now_ms();
+    bool ok = write_all(fd, out, olen) == (ssize_t)olen;
+    if (ok && now_bms - s_last_bprog_sync_ms >= 60000) {
+        if (fsync(fd) != 0) ok = false;
+        else s_last_bprog_sync_ms = now_bms;
+    }
     if (close(fd) != 0) ok = false;
     free(out);
     if (!ok || rename(tmp, path) != 0) { unlink(tmp); return false; }
@@ -8161,6 +8251,28 @@ static void handle_music_lookup(int fd, const char *body) {
     (void)json_get_str(body, "album", album, sizeof(album));
     (void)json_get_str(body, "title", title, sizeof(title));
 
+    bool in_worker = false;
+    if (fd == g_client_conn.fd) {
+        reap_workers();
+        if (g_active_workers >= MAX_STREAM_WORKERS) {
+            send_json(fd, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"server_busy\",\"matches\":[]}");
+            return;
+        }
+        pid_t pid = fork();
+        if (pid > 0) {
+            register_worker_pid(pid);
+            g_client_conn.handed_off = true;
+            return;
+        } else if (pid < 0) {
+            send_json(fd, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"server_busy\",\"matches\":[]}");
+            return;
+        }
+        close_worker_inherited_fds();
+        g_client_conn.allow_keep_alive = false;
+        g_client_conn.keep_alive = false;
+        in_worker = true;
+    }
+
     web_music_cfg_t c;
     web_music_cfg_load(&c);
     korra_meta_match_t matches[8];
@@ -8173,12 +8285,12 @@ static void handle_music_lookup(int fd, const char *body) {
         json_escape(err, ee, sizeof(ee));
         snprintf(out, sizeof(out), "{\"ok\":false,\"error\":\"%s\",\"matches\":[]}", ee);
         send_json(fd, 200, "OK", out);
-        return;
+        goto lookup_done;
     }
 
     size_t cap = 8192, len = 0;
     char *buf = malloc(cap);
-    if (!buf) { send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    if (!buf) { send_json(fd, 500, "Error", "{\"ok\":false}"); goto lookup_done; }
     len = (size_t)snprintf(buf, cap, "{\"ok\":true,\"matches\":[");
     for (size_t i = 0; i < cnt; i++) {
         char et[380], ea[270], eaa[270], eal[340], eg[140], ec[1040], row[2600];
@@ -8200,6 +8312,18 @@ static void handle_music_lookup(int fd, const char *body) {
     memcpy(buf + len, "]}", 3); len += 2;
     send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, buf, len);
     free(buf);
+
+lookup_done:
+    if (in_worker) {
+#ifdef KORRA_TLS
+        if (g_client_conn.is_tls && g_client_conn.tls) {
+            (void)gnutls_bye(g_client_conn.tls, GNUTLS_SHUT_WR);
+            gnutls_deinit(g_client_conn.tls);
+        }
+#endif
+        graceful_close_fd(fd);
+        _exit(0);
+    }
 }
 
 /* ---- Audiobooks Player (/api/audiobooks/...) ---- */
@@ -8949,7 +9073,12 @@ static bool ab_state_save(const ab_state_t *st) {
     }
     int ferr = ferror(f);
     if (fflush(f) != 0) ferr = 1;
-    (void)fsync(fileno(f));
+    static int64_t s_last_ab_sync_ms = 0;
+    int64_t now_abms = mono_now_ms();
+    if (now_abms - s_last_ab_sync_ms >= 60000) {
+        (void)fsync(fileno(f));
+        s_last_ab_sync_ms = now_abms;
+    }
     if (fclose(f) != 0) ferr = 1;
     if (ferr || rename(tmp, fin) != 0) { unlink(tmp); return false; }
     chmod(fin, 0600);
@@ -9507,7 +9636,12 @@ static bool vid_state_save(const vid_prog_t *arr, size_t cnt) {
     }
     int ferr = ferror(f);
     if (fflush(f) != 0) ferr = 1;
-    (void)fsync(fileno(f));
+    static int64_t s_last_ab_sync_ms = 0;
+    int64_t now_abms = mono_now_ms();
+    if (now_abms - s_last_ab_sync_ms >= 60000) {
+        (void)fsync(fileno(f));
+        s_last_ab_sync_ms = now_abms;
+    }
     if (fclose(f) != 0) ferr = 1;
     if (ferr || rename(tmp, fin) != 0) { unlink(tmp); return false; }
     chmod(fin, 0600);
@@ -14409,6 +14543,10 @@ int main(int argc, char **argv) {
     (void)tls_port;
 #endif
     fprintf(stderr, "[korra-webd] Listening on :%d (web=%s data=%s)\n", port, g_web_root, g_data_root);
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__)
+    (void)mallopt(M_ARENA_MAX, 2);
+    (void)mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+#endif
 
     vault_in_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     char vault_root[PATH_MAX];
@@ -14449,7 +14587,15 @@ int main(int argc, char **argv) {
 
     while (g_running) {
         if (mono_now_ms() - g_net_last_ms >= 30000) net_hist_sample();
-        (void)korra_knowledge_zim_reap_idle(60);
+        bool reaped_mem = korra_knowledge_zim_reap_idle(60);
+        if (korra_radio_meta_reap_idle(180)) reaped_mem = true;
+        if (korra_subsonic_reap_idle(180)) reaped_mem = true;
+        if (korra_photos_reap_idle(60)) reaped_mem = true;
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__)
+        if (reaped_mem) (void)malloc_trim(0);
+#else
+        (void)reaped_mem;
+#endif
         (void)books_is_scanning();
         (void)music_is_scanning();
         music_enrich_maybe_resume();
@@ -14666,6 +14812,8 @@ int main(int argc, char **argv) {
     music_watch_free();
     /* The transfer supervisor survives webd. The active row is already durable. */
     korra_knowledge_zim_cache_clear();
+    korra_photos_close_cache();
+    (void)korra_subsonic_reap_idle(0);
     if (tls_sfd >= 0) close(tls_sfd);
     close(http_sfd);
 #ifdef KORRA_TLS

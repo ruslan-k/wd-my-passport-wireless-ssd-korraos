@@ -5,7 +5,10 @@ CFG="/config/korraos/slsk/slsk.conf"
 PIDFILE="/run/korra-slskd.pid"
 SOCK="/run/korra-slskd.sock"
 SLSK_ENABLED=0
-[ -f "$CFG" ] && . "$CFG"
+if [ -f "$CFG" ]; then
+    _en="$(awk -F= '$1 == "SLSK_ENABLED" { sub(/^[^=]*=/, ""); gsub(/['\''"\r\t ]/, ""); print; exit }' "$CFG" 2>/dev/null || true)"
+    [ "$_en" = "1" ] && SLSK_ENABLED=1
+fi
 
 case "$1" in
   start)
@@ -30,7 +33,7 @@ case "$1" in
     fi
     echo "[korra] Starting korra-slskd (${USER_ARG:-root})..."
     # shellcheck disable=SC2086
-    korra-slskd --config "$CFG" --sock "$SOCK" $USER_ARG >/tmp/korra-slskd.log 2>&1 &
+    korra-slskd --config "$CFG" --sock "$SOCK" $USER_ARG </dev/null >/tmp/korra-slskd.log 2>&1 &
     echo $! > "$PIDFILE"
     [ -x /usr/sbin/korra-fw ] && /usr/sbin/korra-fw reload >/dev/null 2>&1 || true
     ;;

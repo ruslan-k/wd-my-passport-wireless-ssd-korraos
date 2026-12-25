@@ -61,12 +61,20 @@ EOF
 }
 
 tune_wifi_rps() {
-    # Steer Wi-Fi NET_RX softirqs onto CPU1 (bitmask 2) so CPU0 stays dedicated to USB/SSD IRQ 53
+    # Steer Wi-Fi/bridge NET_RX & TX queues onto CPU1 (bitmask 2) so CPU0 stays dedicated to USB/SSD IRQ 53
     [ -w /proc/sys/net/core/rps_sock_flow_entries ] && echo 2048 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || true
-    for q in /sys/class/net/wlan*/queues/rx-*; do
+    for q in /sys/class/net/wlan*/queues/rx-* /sys/class/net/br0/queues/rx-*; do
         [ -d "$q" ] || continue
         [ -w "$q/rps_cpus" ] && echo 2 > "$q/rps_cpus" 2>/dev/null || true
         [ -w "$q/rps_flow_cnt" ] && echo 512 > "$q/rps_flow_cnt" 2>/dev/null || true
+    done
+    for tq in /sys/class/net/wlan*/queues/tx-*; do
+        [ -d "$tq" ] || continue
+        [ -w "$tq/xps_cpus" ] && echo 2 > "$tq/xps_cpus" 2>/dev/null || true
+    done
+    for wd in /sys/class/net/wlan*; do
+        [ -d "$wd" ] || continue
+        ip link set "$(basename "$wd")" txqueuelen 250 2>/dev/null || true
     done
 }
 
@@ -79,26 +87,29 @@ start_ap() {
     fi
 
     if [ -n "$STA_SSID" ] && [ "${AP_AUTO_OFF:-0}" = "1" ] && [ -x /usr/sbin/korra-net ]; then
-        echo "[korra] AP auto-off enabled; connecting STA (${STA_BAND:-5g}) to ${STA_SSID} first..."
+        echo "[korra] AP auto-off enabled; connecting STA (${STA_BAND:-5g}) to ${STA_SSID} in background..."
         /usr/sbin/korra-net start-sta || echo "[korra] WARN: STA connect failed"
-        sta_if="$(cat /run/korra-sta-iface 2>/dev/null || true)"
-        w=0
-        got_ip=""
-        while [ $w -lt 15 ]; do
-            if [ -n "$sta_if" ]; then
-                got_ip="$(ip -4 addr show dev "$sta_if" 2>/dev/null | awk '/inet /{sub(/\/.*/, "", $2); print $2; exit}')"
-                [ -n "$got_ip" ] && break
+        (
+            exec </dev/null >/dev/null 2>&1
+            sta_if="$(cat /run/korra-sta-iface 2>/dev/null || true)"
+            w=0
+            got_ip=""
+            while [ $w -lt 15 ]; do
+                if [ -n "$sta_if" ]; then
+                    got_ip="$(ip -4 addr show dev "$sta_if" 2>/dev/null | awk '/inet /{sub(/\/.*/, "", $2); print $2; exit}')"
+                    [ -n "$got_ip" ] && break
+                fi
+                sleep 1
+                w=$((w + 1))
+            done
+            if [ -n "$got_ip" ]; then
+                /usr/sbin/korra-net stop-ap || true
+            else
+                /usr/sbin/korra-net start-ap || true
             fi
-            sleep 1
-            w=$((w + 1))
-        done
-        if [ -n "$got_ip" ]; then
-            echo "[korra] STA connected (${got_ip}) — keeping local AP disabled (watchdog active)"
-            /usr/sbin/korra-net stop-ap || true
             /usr/sbin/korra-net watch || true
-            return 0
-        fi
-        echo "[korra] WARN: STA did not obtain IP within 15s — starting fallback AP"
+        ) &
+        return 0
     fi
 
     # Create bridge br0 with AP_IP (always keep fallback AP reachable!)
@@ -128,12 +139,17 @@ start_ap() {
     cat > /run/dnsmasq.conf <<EOF
 interface=br0
 bind-interfaces
+no-poll
+domain-needed
+bogus-priv
+address=/korraos.local/${AP_IP}
 dhcp-range=192.168.60.50,192.168.60.150,255.255.255.0,12h
-dhcp-option=3,${AP_IP}
+dhcp-option=3
 dhcp-option=6,${AP_IP}
 dhcp-leasefile=/run/dnsmasq.leases
 EOF
     dnsmasq -C /run/dnsmasq.conf -x /run/dnsmasq.pid || echo "[korra] WARN: dnsmasq failed"
+    tune_wifi_rps
 
     if [ -n "$STA_SSID" ] && [ -x /usr/sbin/korra-net ]; then
         if [ "${AP_AUTO_OFF:-0}" = "1" ]; then
@@ -150,9 +166,13 @@ case "$1" in
     ip link set lo up || true
     # Wait up to 8s for USB 8811au + SDIO 8189es interfaces to appear
     i=0
-    while [ $i -lt 8 ]; do
-        [ -d /sys/class/net/wlan0 ] && [ -d /sys/class/net/wlan2 ] && break
-        sleep 1
+    while [ $i -lt 40 ]; do
+        wcnt=0
+        for wd in /sys/class/net/wlan*; do
+            [ -d "$wd" ] && wcnt=$((wcnt + 1))
+        done
+        [ "$wcnt" -ge 2 ] && break
+        usleep 200000 2>/dev/null || { sleep 1; i=$((i + 4)); }
         i=$((i + 1))
     done
     tune_wifi_rps

@@ -5,26 +5,45 @@ set -eu
 history=/run/korra-smart-history
 thistory=/run/korra-thermal-history
 sample() {
+    # Cap volatile daemon logs in 32 MiB /tmp RAM tmpfs so long uptimes never exhaust tmpfs
+    for lf in /tmp/korra-slskd.log /tmp/korra-debridd.log /tmp/syncthing.log; do
+        [ -f "$lf" ] || continue
+        lsz="$(ls -ln -- "$lf" 2>/dev/null | awk 'NR==1 && $5 ~ /^[0-9]+$/ {print $5; ok=1} END {if (!ok) print 0}')"
+        if [ "${lsz:-0}" -gt 262144 ]; then
+            tail -c 131072 "$lf" > "${lf}.tmp" 2>/dev/null && cat "${lf}.tmp" > "$lf" 2>/dev/null || true
+            rm -f "${lf}.tmp" 2>/dev/null || true
+        fi
+    done
+
     [ -b /dev/sda ] && [ -r /run/korra-time-sync ] && [ ! -e /run/korra-fsck/running.pid ] || return 0
     grep -q '"das_locked":false' /run/korra-hwd.json || return 0
     ts="$(date +%s)"
-    sm="$(smartctl -d sat -A /dev/sda 2>/dev/null || true)"
-    row=$(printf '%s\n' "$sm" | awk -v ts="$ts" '
-        $1==190 || $1==194 {temp=$10+0} $1==177 {wear=$4+0} $1==241 {lba=$10}
-        END {if(lba~/^[0-9]+$/ && temp!="") printf "%s %d %d %s",ts,temp,wear,lba}')
-    [ -n "$row" ] || return 0
-
-    # Keep /run/korra-smart-history hourly (25 samples = 24h) for 24h TBW delta
     last_sm_ts="$(tail -n 1 "$history" 2>/dev/null | awk '{print $1+0}' || echo 0)"
     case "$last_sm_ts" in ''|*[!0-9]*) last_sm_ts=0 ;; esac
-    if [ "$last_sm_ts" -eq 0 ] || [ $((ts - last_sm_ts)) -ge 3300 ]; then
-        { tail -n 24 "$history" 2>/dev/null || true; echo "$row"; } > "$history.new"
-        mv -f "$history.new" "$history"
-    fi
 
-    # Record 10-min 24h multi-sensor thermal history (145 samples = 24h):
-    # format: ts cpu_mc ssd_c t0 t1 t2 t3
-    ssd_t="$(printf '%s' "$row" | awk '{print $2}')"
+    # On battery, throttle USB-SATA SMART passthrough to hourly while still sampling RAM SoC/MCU temps every 10m
+    need_smart=1
+    if [ -f /run/korra-on-battery ] && [ "$last_sm_ts" -gt 0 ] && [ $((ts - last_sm_ts)) -lt 3300 ]; then
+        need_smart=0
+    fi
+    row=""
+    if [ "$need_smart" = "1" ]; then
+        sm="$(smartctl -P ignore -d sat -A /dev/sda 2>/dev/null || true)"
+        row=$(printf '%s\n' "$sm" | awk -v ts="$ts" '
+            $1==190 || $1==194 {temp=$10+0} $1==177 {wear=$4+0} $1==241 {lba=$10}
+            END {if(lba~/^[0-9]+$/ && temp!="") printf "%s %d %d %s",ts,temp,wear,lba}')
+    fi
+    if [ -n "$row" ]; then
+        if [ "$last_sm_ts" -eq 0 ] || [ $((ts - last_sm_ts)) -ge 3300 ]; then
+            { tail -n 24 "$history" 2>/dev/null || true; echo "$row"; } > "$history.new"
+            mv -f "$history.new" "$history"
+        fi
+        ssd_t="$(printf '%s' "$row" | awk '{print $2}')"
+    else
+        [ "$need_smart" = "1" ] && return 0
+        ssd_t="$(tail -n 1 "$history" 2>/dev/null | awk '{print $2+0}' || echo -1)"
+        [ -n "$ssd_t" ] || ssd_t="-1"
+    fi
     cpu_mc="$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo -1)"
     case "$cpu_mc" in ''|*[!0-9-]*) cpu_mc=-1 ;; esac
     mcu_t="$(sed -n 's/.*"temp_c":\[\([-0-9]*\),\([-0-9]*\),\([-0-9]*\),\([-0-9]*\)\].*/\1 \2 \3 \4/p' /run/korra-hwd.json 2>/dev/null | head -n 1)"
@@ -44,7 +63,13 @@ cmd_info() {
         [ -d "$d" ] || continue
         name="$(basename "$d")"
         sz="$(cat "$d/size" 2>/dev/null || echo 0)"
-        model="$(tr -d '\r\n"\\' < "$d/device/model" 2>/dev/null | sed 's/[[:space:]]*$//' || echo "unknown")"
+        model="unknown"
+        if [ -r "$d/device/model" ]; then
+            model="$(tr -d '\r\n"\\' < "$d/device/model" | sed 's/[[:space:]]*$//')"
+        elif [ -r "$d/device/name" ]; then
+            model="$(tr -d '\r\n"\\' < "$d/device/name" | sed 's/[[:space:]]*$//')"
+        fi
+        [ -n "$model" ] || model="unknown"
         [ "$first" = "1" ] && first=0 || printf ','
         printf '{"name":"%s","sectors":%s,"bytes":%s,"model":"%s"}' "$name" "$sz" "$((sz * 512))" "$model"
     done
@@ -56,7 +81,7 @@ cmd_info() {
     smart_poh="null"
     smart_realloc="null"
     if command -v smartctl >/dev/null 2>&1 && [ -b /dev/sda ]; then
-        sm="$(smartctl -d sat -H -A /dev/sda 2>/dev/null || true)"
+        sm="$(smartctl -P ignore -d sat -H -A /dev/sda 2>/dev/null || true)"
         echo "$sm" | grep -qi "overall-health.*PASSED" && smart_health="PASSED"
         echo "$sm" | grep -qi "overall-health.*FAILED" && smart_health="FAILED"
         t="$(echo "$sm" | awk '/Temperature_Cel|Airflow_Temperature/ {print $10+0; exit}')"
@@ -70,7 +95,10 @@ cmd_info() {
     fi
 
     trim_supported=false
-    if command -v hdparm >/dev/null 2>&1 && [ -b /dev/sda ]; then
+    if [ -r /sys/block/sda/queue/discard_max_bytes ] && \
+       [ "$(cat /sys/block/sda/queue/discard_max_bytes 2>/dev/null || echo 0)" -gt 0 ]; then
+        trim_supported=true
+    elif command -v hdparm >/dev/null 2>&1 && [ -b /dev/sda ]; then
         hdparm -I /dev/sda 2>/dev/null | grep -qi "TRIM supported" && trim_supported=true
     fi
 

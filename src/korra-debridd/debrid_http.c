@@ -268,15 +268,27 @@ resolve:
     c->fd = fd;
     if (u->is_https) {
 #ifdef KORRA_TLS
-        /* If device RTC is unset (e.g. cold boot before background sync), sync clock once before TLS verify */
-        if (time(NULL) < 1735689600 && access("/usr/sbin/korra-timesync", X_OK) == 0) {
-            pid_t pid = fork();
-            if (pid == 0) {
-                execl("/usr/sbin/korra-timesync", "korra-timesync", (char *)NULL);
-                _exit(127);
-            } else if (pid > 0) {
-                (void)waitpid(pid, NULL, 0);
+        /* If device RTC is unset (e.g. cold boot before background sync), sync clock at most once per 300s */
+        if (time(NULL) < 1735689600) {
+            static pthread_mutex_t s_ts_mu = PTHREAD_MUTEX_INITIALIZER;
+            static time_t s_last_ts_mono = 0;
+            struct timespec ts_m = {0, 0};
+            (void)clock_gettime(CLOCK_MONOTONIC, &ts_m);
+            pthread_mutex_lock(&s_ts_mu);
+            bool do_sync = (time(NULL) < 1735689600) &&
+                           (s_last_ts_mono == 0 || ts_m.tv_sec - s_last_ts_mono >= 300) &&
+                           access("/usr/sbin/korra-timesync", X_OK) == 0;
+            if (do_sync) {
+                s_last_ts_mono = ts_m.tv_sec ? ts_m.tv_sec : 1;
+                pid_t pid = fork();
+                if (pid == 0) {
+                    execl("/usr/sbin/korra-timesync", "korra-timesync", (char *)NULL);
+                    _exit(127);
+                } else if (pid > 0) {
+                    (void)waitpid(pid, NULL, 0);
+                }
             }
+            pthread_mutex_unlock(&s_ts_mu);
         }
         if (!g_tls_inited && !dhttp_global_init()) {
             conn_close(c);

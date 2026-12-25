@@ -103,57 +103,109 @@ static const char *const k_korra_macro_kw[10] = {
 #define RADIO_META_MAX 8192
 
 typedef struct {
-    char     folder_id[17];
-    uint64_t folder_h;
-    char     artist_key[48];
-    char     artist_label[48];
-    char     styles[256];
-    char     moods[160];
-    char     similar[512];
-    uint16_t bpm_avg;
-    char     sources[32];
+    char        folder_id[17];
+    uint16_t    bpm_avg;
+    uint64_t    folder_h;
+    const char *artist_key;
+    const char *artist_label;
+    const char *styles;
+    const char *moods;
+    const char *similar;
+    const char *sources;
 } radio_meta_rec_t;
 
 typedef struct {
     radio_meta_rec_t *items;
     size_t            len;
     size_t            cap;
+    char             *arena;
+    size_t            arena_sz;
     int32_t          *htab;
     size_t            hcap;
     ino_t             ino;
     time_t            mtime;
     off_t             sz;
+    int64_t           last_used_ms;
     bool              loaded;
 } radio_meta_store_t;
 
 static radio_meta_store_t g_radio_meta = {0};
 
+static void korra_radio_meta_free(void) {
+    free(g_radio_meta.items); g_radio_meta.items = NULL;
+    free(g_radio_meta.arena); g_radio_meta.arena = NULL;
+    free(g_radio_meta.htab);  g_radio_meta.htab = NULL;
+    g_radio_meta.len = g_radio_meta.cap = g_radio_meta.arena_sz = g_radio_meta.hcap = 0;
+    g_radio_meta.ino = 0; g_radio_meta.mtime = 0; g_radio_meta.sz = 0;
+    g_radio_meta.loaded = false;
+}
+
+static bool korra_radio_meta_reap_idle(int64_t max_idle_sec) {
+    if (!g_radio_meta.items && !g_radio_meta.arena) return false;
+    int64_t now_ms = mono_now_ms();
+    if (g_radio_meta.last_used_ms > 0 && now_ms - g_radio_meta.last_used_ms < max_idle_sec * 1000LL)
+        return false;
+    korra_radio_meta_free();
+    return true;
+}
+
+static const char *radio_cap_col(char *s, size_t max_len, const char *empty) {
+    if (!s || !s[0]) return empty;
+    size_t n = strlen(s);
+    if (n > max_len) s[max_len] = '\0';
+    return s;
+}
+
 static void korra_radio_meta_load(void) {
+    g_radio_meta.last_used_ms = mono_now_ms();
     char cdir[540], path[600];
     web_music_cache_dir(cdir, sizeof(cdir));
     snprintf(path, sizeof(path), "%.540s/radio-meta.tsv", cdir);
     struct stat st;
-    if (stat(path, &st) != 0) {
-        if (g_radio_meta.len > 0) {
-            free(g_radio_meta.items); g_radio_meta.items = NULL;
-            free(g_radio_meta.htab);  g_radio_meta.htab = NULL;
-            g_radio_meta.len = g_radio_meta.cap = g_radio_meta.hcap = 0;
-        }
-        g_radio_meta.ino = 0; g_radio_meta.mtime = 0; g_radio_meta.sz = 0;
+    if (stat(path, &st) != 0 || st.st_size <= 0 || st.st_size > 16 * 1024 * 1024) {
+        korra_radio_meta_free();
         g_radio_meta.loaded = true;
         return;
     }
     if (g_radio_meta.loaded && g_radio_meta.ino == st.st_ino &&
         g_radio_meta.mtime == st.st_mtime && g_radio_meta.sz == st.st_size) return;
 
-    g_radio_meta.len = 0;
     int fd = open(path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) { g_radio_meta.loaded = true; return; }
-    FILE *f = fdopen(fd, "r");
-    if (!f) { close(fd); g_radio_meta.loaded = true; return; }
-    char line[2048];
-    while (g_radio_meta.len < RADIO_META_MAX && fgets(line, sizeof(line), f)) {
-        line[strcspn(line, "\r\n")] = '\0';
+    size_t fsz = (size_t)st.st_size;
+    /* arena[0] == '\0' serves as the shared empty string for all missing columns */
+    char *arena = malloc(fsz + 2);
+    if (!arena) { close(fd); return; }
+    arena[0] = '\0';
+    size_t got = 0;
+    while (got < fsz) {
+        ssize_t n = read(fd, arena + 1 + got, fsz - got);
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    arena[1 + got] = '\0';
+
+    korra_radio_meta_free();
+    g_radio_meta.arena = arena;
+    g_radio_meta.arena_sz = fsz + 2;
+    const char *empty = &arena[0];
+
+    char *cur = arena + 1;
+    char *end = arena + 1 + got;
+    while (cur < end && g_radio_meta.len < RADIO_META_MAX) {
+        char *nl = memchr(cur, '\n', (size_t)(end - cur));
+        char *line = cur;
+        if (nl) {
+            *nl = '\0';
+            if (nl > line && nl[-1] == '\r') nl[-1] = '\0';
+            cur = nl + 1;
+        } else {
+            size_t rl = (size_t)(end - line);
+            if (rl > 0 && line[rl - 1] == '\r') line[rl - 1] = '\0';
+            cur = end;
+        }
         if (!line[0] || line[0] == '#') continue;
         char *cols[9] = {0};
         char *p = line;
@@ -174,17 +226,21 @@ static void korra_radio_meta_load(void) {
         }
         radio_meta_rec_t *r = &g_radio_meta.items[g_radio_meta.len++];
         memset(r, 0, sizeof(*r));
-        snprintf(r->folder_id, sizeof(r->folder_id), "%.16s", cols[0]);
+        memcpy(r->folder_id, cols[0], 16);
+        r->folder_id[16] = '\0';
         r->folder_h = korra_music_fnv1a(r->folder_id, 16);
-        if (cols[1]) snprintf(r->artist_key, sizeof(r->artist_key), "%.47s", cols[1]);
-        if (cols[2]) snprintf(r->artist_label, sizeof(r->artist_label), "%.47s", cols[2]);
-        if (cols[3]) snprintf(r->styles, sizeof(r->styles), "%.255s", cols[3]);
-        if (cols[4]) snprintf(r->moods, sizeof(r->moods), "%.159s", cols[4]);
-        if (cols[5]) snprintf(r->similar, sizeof(r->similar), "%.511s", cols[5]);
-        if (cols[6]) r->bpm_avg = (uint16_t)atoi(cols[6]);
-        if (cols[7]) snprintf(r->sources, sizeof(r->sources), "%.31s", cols[7]);
+        r->artist_key   = radio_cap_col(cols[1], 47, empty);
+        r->artist_label = radio_cap_col(cols[2], 47, empty);
+        r->styles       = radio_cap_col(cols[3], 255, empty);
+        r->moods        = radio_cap_col(cols[4], 159, empty);
+        r->similar     = radio_cap_col(cols[5], 511, empty);
+        r->bpm_avg      = cols[6] ? (uint16_t)atoi(cols[6]) : 0;
+        r->sources      = radio_cap_col(cols[7], 31, empty);
     }
-    fclose(f);
+    if (g_radio_meta.len > 0 && g_radio_meta.len < g_radio_meta.cap) {
+        radio_meta_rec_t *sh = realloc(g_radio_meta.items, g_radio_meta.len * sizeof(radio_meta_rec_t));
+        if (sh) { g_radio_meta.items = sh; g_radio_meta.cap = g_radio_meta.len; }
+    }
 
     /* Rebuild open-addressing hash index by folder_id */
     size_t hc = 128;
@@ -204,11 +260,13 @@ static void korra_radio_meta_load(void) {
     g_radio_meta.ino = st.st_ino;
     g_radio_meta.mtime = st.st_mtime;
     g_radio_meta.sz = st.st_size;
+    g_radio_meta.last_used_ms = mono_now_ms();
     g_radio_meta.loaded = true;
 }
 
 static const radio_meta_rec_t *korra_radio_meta_get(const char *folder_id) {
     if (!folder_id || !folder_id[0] || !g_radio_meta.htab || g_radio_meta.len == 0) return NULL;
+    g_radio_meta.last_used_ms = mono_now_ms();
     uint64_t fh = korra_music_fnv1a(folder_id, strlen(folder_id));
     size_t mask = g_radio_meta.hcap - 1;
     size_t slot = (size_t)(fh & mask);

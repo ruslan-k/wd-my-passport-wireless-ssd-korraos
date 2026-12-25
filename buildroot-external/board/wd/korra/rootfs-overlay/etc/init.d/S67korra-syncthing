@@ -186,38 +186,47 @@ case "$1" in
         RUN_USER="korra:korra"
     fi
     echo "[korra] Starting syncthing (user=${RUN_USER:-root}, GOMEMLIMIT=${MEM_LIMIT_MIB}MiB, GOMAXPROCS=${CPU_PROCS}, LAN_ONLY=${LAN_ONLY})..."
+    IONICE_CMD=""
+    if command -v ionice >/dev/null 2>&1; then
+        IONICE_CMD="ionice -c 3"
+    fi
     if [ -n "$RUN_USER" ]; then
+        touch "$LOGFILE" 2>/dev/null || true
+        chown "$RUN_USER" "$LOGFILE" 2>/dev/null || true
+        # shellcheck disable=SC2086
         STCONFDIR="$CFG_DIR" \
         STDATADIR="$DATA_DIR" \
         STGUIAPIKEY="$API_KEY" \
         STNODEFAULTFOLDER=1 \
         STNOBROWSER=1 \
         STNORESTART=1 \
+        STMONITORED=1 \
         STNOUPGRADE=1 \
         GOMEMLIMIT="${MEM_LIMIT_MIB}MiB" \
-        GOGC=100 \
+        GOGC=40 \
         GOMAXPROCS="$CPU_PROCS" \
-        start-stop-daemon -S -b -m -p "$PIDFILE" -c "$RUN_USER" -N "$NICE_LEVEL" -O "$LOGFILE" -x "$BIN" -- serve \
+        $IONICE_CMD start-stop-daemon -S -b -m -p "$PIDFILE" -c "$RUN_USER" -N "$NICE_LEVEL" -x "$BIN" -- serve \
             --config="$CFG_DIR" \
             --data="$DATA_DIR" \
             --no-browser \
             --no-restart \
             --no-upgrade \
+            --logfile="$LOGFILE" \
+            --log-max-size=262144 \
+            --log-max-old-files=1 \
             --gui-address="$API_ADDR"
     else
-        IONICE_CMD=""
-        if command -v ionice >/dev/null 2>&1; then
-            IONICE_CMD="ionice -c 3"
-        fi
+        # shellcheck disable=SC2086
         STCONFDIR="$CFG_DIR" \
         STDATADIR="$DATA_DIR" \
         STGUIAPIKEY="$API_KEY" \
         STNODEFAULTFOLDER=1 \
         STNOBROWSER=1 \
         STNORESTART=1 \
+        STMONITORED=1 \
         STNOUPGRADE=1 \
         GOMEMLIMIT="${MEM_LIMIT_MIB}MiB" \
-        GOGC=100 \
+        GOGC=40 \
         GOMAXPROCS="$CPU_PROCS" \
         $IONICE_CMD nice -n "$NICE_LEVEL" "$BIN" serve \
             --config="$CFG_DIR" \
@@ -225,11 +234,14 @@ case "$1" in
             --no-browser \
             --no-restart \
             --no-upgrade \
+            --logfile="$LOGFILE" \
+            --log-max-size=262144 \
+            --log-max-old-files=1 \
             --gui-address="$API_ADDR" \
-            >>"$LOGFILE" 2>&1 &
+            </dev/null >/dev/null 2>&1 &
         echo $! > "$PIDFILE"
     fi
-    (apply_tuning) >/dev/null 2>&1 &
+    (apply_tuning) </dev/null >/dev/null 2>&1 &
     [ -x /usr/sbin/korra-fw ] && /usr/sbin/korra-fw reload >/dev/null 2>&1 || true
     ;;
   stop)

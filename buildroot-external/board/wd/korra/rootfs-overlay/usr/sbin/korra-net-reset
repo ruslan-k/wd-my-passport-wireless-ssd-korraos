@@ -1,0 +1,13 @@
+#!/bin/sh
+# korra-net-reset — Hardware button combo recovery: restore default Wi-Fi AP & unlock STA firewall
+set -eu
+
+logger -t korra-net-reset "Hardware network reset combo triggered — restoring default AP and firewall access" 2>/dev/null || true
+
+if [ -x /usr/sbin/korra-fw ]; then
+    /usr/sbin/korra-fw set enabled=1 sta_http=1 sta_https=1 sta_ssh=1 sta_smb=1 >/dev/null 2>&1 || true
+fi
+
+if [ -x /usr/sbin/korra-net ]; then
+    exec /usr/sbin/korra-net reset
+fi

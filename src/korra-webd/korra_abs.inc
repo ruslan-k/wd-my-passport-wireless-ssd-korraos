@@ -1101,7 +1101,12 @@ static bool abs_progs_save(const abs_progs_t *ps) {
     }
     bool ok = !ferror(f);
     if (fflush(f) != 0) ok = false;
-    (void)fsync(fileno(f));
+    static int64_t s_last_abs_sync_ms = 0;
+    int64_t now_ms = mono_now_ms();
+    if (now_ms - s_last_abs_sync_ms >= 60000) {
+        (void)fsync(fileno(f));
+        s_last_abs_sync_ms = now_ms;
+    }
     if (fclose(f) != 0) ok = false;
     if (!ok || rename(tmp, path) != 0) { unlink(tmp); return false; }
     return true;
@@ -1145,6 +1150,28 @@ static size_t abs_track_at(const abs_book_t *b, double t, double *pos_in_track, 
 
 /* Web player -> ABS: import web positions that are newer than the ABS record */
 static void abs_merge_web_state(abs_progs_t *ps) {
+    static ino_t  s_merged_ino  = 0;
+    static time_t s_merged_sec  = 0;
+    static long   s_merged_nsec = 0;
+    static off_t  s_merged_sz   = 0;
+
+    char sdir[540], spath[600], ppath[600];
+    web_audiobooks_state_dir(sdir, sizeof(sdir));
+    snprintf(spath, sizeof(spath), "%s/state.conf", sdir);
+    struct stat sst;
+    if (stat(spath, &sst) != 0) {
+        s_merged_ino = 0;
+        return;
+    }
+    abs_state_path("abs-progress.tsv", ppath, sizeof(ppath));
+    struct stat pst;
+    bool has_prog_file = (stat(ppath, &pst) == 0);
+    if (has_prog_file && sst.st_ino == s_merged_ino &&
+        sst.st_mtim.tv_sec == s_merged_sec && sst.st_mtim.tv_nsec == s_merged_nsec &&
+        sst.st_size == s_merged_sz) {
+        return;
+    }
+
     ab_state_t *st = malloc(sizeof(*st));
     if (!st) return;
     ab_state_load(st);
@@ -1180,7 +1207,12 @@ static void abs_merge_web_state(abs_progs_t *ps) {
         abs_book_free(&b);
     }
     free(st);
-    if (changed) (void)abs_progs_save(ps);
+    if (!changed || abs_progs_save(ps)) {
+        s_merged_ino  = sst.st_ino;
+        s_merged_sec  = sst.st_mtim.tv_sec;
+        s_merged_nsec = sst.st_mtim.tv_nsec;
+        s_merged_sz   = sst.st_size;
+    }
 }
 
 /* ABS -> web player: write track/position into state.conf so the web UI resumes at the same spot */
