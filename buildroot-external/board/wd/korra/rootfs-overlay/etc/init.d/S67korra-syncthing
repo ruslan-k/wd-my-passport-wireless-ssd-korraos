@@ -2,11 +2,14 @@
 # KorraOS Syncthing P2P synchronization daemon (low-RAM & SSD-friendly)
 
 BIN="/usr/bin/syncthing"
+ROOT_CFG_DIR="/config/korraos"
 CFG_DIR="/config/korraos/syncthing"
-KORRA_CFG="$CFG_DIR/korra.conf"
+KORRA_CFG="${ROOT_CFG_DIR}/syncthing.conf"
+LEGACY_CFG="${CFG_DIR}/korra.conf"
 DATA_DIR="/mnt/data/.korra-syncthing"
 PIDFILE="/run/korra-syncthing.pid"
-LOGFILE="/tmp/syncthing.log"
+LOGDIR="/run/korra-logs"
+LOGFILE="${LOGDIR}/syncthing.log"
 API_ADDR="127.0.0.1:8384"
 
 ENABLED=0
@@ -21,7 +24,15 @@ MAX_RECV_KIBS=0
 API_KEY=""
 
 load_cfg() {
-    if [ -f "$KORRA_CFG" ]; then
+    if [ ! -e "$KORRA_CFG" ] && [ -f "$LEGACY_CFG" ] && [ ! -L "$LEGACY_CFG" ]; then
+        umask 077
+        cp "$LEGACY_CFG" "${KORRA_CFG}.mig" 2>/dev/null && \
+            chown root:root "${KORRA_CFG}.mig" 2>/dev/null && \
+            chmod 0600 "${KORRA_CFG}.mig" 2>/dev/null && \
+            mv -f "${KORRA_CFG}.mig" "$KORRA_CFG" 2>/dev/null && \
+            rm -f "$LEGACY_CFG" 2>/dev/null || rm -f "${KORRA_CFG}.mig" 2>/dev/null
+    fi
+    if [ -f "$KORRA_CFG" ] && [ ! -L "$KORRA_CFG" ]; then
         while IFS='=' read -r k v; do
             case "$k" in
                 ENABLED) ENABLED="$v" ;;
@@ -56,9 +67,17 @@ load_cfg() {
 }
 
 save_cfg() {
-    mkdir -p "$CFG_DIR"
-    chmod 0700 "$CFG_DIR"
+    if [ ! -d "$ROOT_CFG_DIR" ]; then
+        mkdir -p "$ROOT_CFG_DIR"
+        if grep -q '^korra:' /etc/group 2>/dev/null; then
+            chgrp -h korra "$ROOT_CFG_DIR" 2>/dev/null || true
+            chmod 0710 "$ROOT_CFG_DIR"
+        else
+            chmod 0700 "$ROOT_CFG_DIR"
+        fi
+    fi
     umask 077
+    rm -f "${KORRA_CFG}.tmp" 2>/dev/null || true
     cat > "${KORRA_CFG}.tmp" <<EOF
 ENABLED=$ENABLED
 MEM_LIMIT_MIB=$MEM_LIMIT_MIB
@@ -71,8 +90,10 @@ MAX_SEND_KIBS=$MAX_SEND_KIBS
 MAX_RECV_KIBS=$MAX_RECV_KIBS
 API_KEY=$API_KEY
 EOF
+    chown root:root "${KORRA_CFG}.tmp" 2>/dev/null || true
     chmod 0600 "${KORRA_CFG}.tmp"
     mv -f "${KORRA_CFG}.tmp" "$KORRA_CFG"
+    rm -f "$LEGACY_CFG" 2>/dev/null || true
 }
 
 ensure_api_key() {
@@ -140,13 +161,18 @@ case "$1" in
         exit 0
     fi
     # Never write Syncthing's SQLite index onto internal system flash!
+    mkdir -p /run "$LOGDIR"
+    chown -h root:root "$LOGDIR" 2>/dev/null || true
+    chmod 0755 "$LOGDIR" 2>/dev/null || true
     if ! mountpoint -q /mnt/data 2>/dev/null; then
+        rm -f "$LOGFILE" 2>/dev/null || true
         echo "[korra] WARN: /mnt/data not mounted; skipping syncthing to protect internal flash" > "$LOGFILE"
         exit 0
     fi
     ensure_api_key
-    mkdir -p /run "$CFG_DIR" "$DATA_DIR"
-    chmod 0700 "$CFG_DIR" "$DATA_DIR"
+    mkdir -p "$CFG_DIR" "$DATA_DIR"
+    [ ! -L "$CFG_DIR" ] && chmod 0700 "$CFG_DIR" 2>/dev/null || true
+    [ ! -L "$DATA_DIR" ] && chmod 0700 "$DATA_DIR" 2>/dev/null || true
     if [ -w /proc/sys/fs/inotify/max_user_watches ]; then
         cur_w="$(cat /proc/sys/fs/inotify/max_user_watches 2>/dev/null || echo 0)"
         [ "$cur_w" -lt 65536 ] 2>/dev/null && echo 65536 > /proc/sys/fs/inotify/max_user_watches 2>/dev/null || true
@@ -154,35 +180,14 @@ case "$1" in
     # Ensure NTP sync has run in background so TLS certs & mtimes are sane
     [ -x /usr/sbin/korra-timesync ] && (/usr/sbin/korra-timesync --wait >/dev/null 2>&1 &)
     umask 002
+    rm -f "$LOGFILE" 2>/dev/null || true
     : > "$LOGFILE"
+    chmod 0640 "$LOGFILE" 2>/dev/null || true
     RUN_USER=""
     if id korra >/dev/null 2>&1; then
-        chown -R korra:korra "$CFG_DIR" "$DATA_DIR" 2>/dev/null || true
-        chown korra:korra "$LOGFILE" 2>/dev/null || true
-        # Ensure synced folder roots (and their ancestor dirs under /mnt/data) are accessible by korra
-        # Legacy migration only. Config timestamps change on every tuning PATCH.
-        if [ -f "${CFG_DIR}/config.xml" ] && [ ! -f "${DATA_DIR}/.korra-group-ok" ]; then
-            sed -n 's/.*path="\([^"]*\)".*/\1/p' "${CFG_DIR}/config.xml" 2>/dev/null | while IFS= read -r fp; do
-                case "$fp" in
-                    /mnt/data/*)
-                        case "$fp" in */.*|*//*) continue ;; esac
-                        [ -d "$fp" ] && [ "$(readlink -f "$fp")" = "$fp" ] || continue
-                        # Ensure all ancestor dirs between /mnt/data and $fp are traversable by korra
-                        anc="$(dirname "$fp")"
-                        while [ "$anc" != "/mnt/data" ] && [ "$anc" != "/" ]; do
-                            chgrp korra "$anc" 2>/dev/null || true
-                            chmod g+rx "$anc" 2>/dev/null || true
-                            anc="$(dirname "$anc")"
-                        done
-                        # Permissions on regular files are synchronized metadata.
-                        find "$fp" -xdev -type d -exec chgrp korra '{}' + || exit 1
-                        find "$fp" -xdev -type d -exec chmod g+rwx,g+s '{}' + || exit 1
-                        ;;
-                esac
-            done &&
-            touch "${DATA_DIR}/.korra-group-ok" 2>/dev/null || true
-            chown korra:korra "${DATA_DIR}/.korra-group-ok" 2>/dev/null || true
-        fi
+        [ -d "$CFG_DIR" ] && [ ! -L "$CFG_DIR" ] && chown -Rh korra:korra "$CFG_DIR" 2>/dev/null || true
+        [ -d "$DATA_DIR" ] && [ ! -L "$DATA_DIR" ] && chown -Rh korra:korra "$DATA_DIR" 2>/dev/null || true
+        chown -h korra:korra "$LOGFILE" 2>/dev/null || true
         RUN_USER="korra:korra"
     fi
     echo "[korra] Starting syncthing (user=${RUN_USER:-root}, GOMEMLIMIT=${MEM_LIMIT_MIB}MiB, GOMAXPROCS=${CPU_PROCS}, LAN_ONLY=${LAN_ONLY})..."
@@ -191,8 +196,6 @@ case "$1" in
         IONICE_CMD="ionice -c 3"
     fi
     if [ -n "$RUN_USER" ]; then
-        touch "$LOGFILE" 2>/dev/null || true
-        chown "$RUN_USER" "$LOGFILE" 2>/dev/null || true
         # shellcheck disable=SC2086
         STCONFDIR="$CFG_DIR" \
         STDATADIR="$DATA_DIR" \
@@ -212,8 +215,8 @@ case "$1" in
             --no-restart \
             --no-upgrade \
             --logfile="$LOGFILE" \
-            --log-max-size=262144 \
-            --log-max-old-files=1 \
+            --log-max-size=0 \
+            --log-max-old-files=0 \
             --gui-address="$API_ADDR"
     else
         # shellcheck disable=SC2086
@@ -235,8 +238,8 @@ case "$1" in
             --no-restart \
             --no-upgrade \
             --logfile="$LOGFILE" \
-            --log-max-size=262144 \
-            --log-max-old-files=1 \
+            --log-max-size=0 \
+            --log-max-old-files=0 \
             --gui-address="$API_ADDR" \
             </dev/null >/dev/null 2>&1 &
         echo $! > "$PIDFILE"

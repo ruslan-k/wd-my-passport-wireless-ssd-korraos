@@ -86,9 +86,18 @@ case "$1" in
         mount -t ext4 -o noatime,nodiratime,nosuid,nodev,noexec,commit=15 "$DEV" "$DATA_MNT" || \
             echo "[korra] WARN: ext4 mount failed on ${DEV}"
         if mountpoint -q "$DATA_MNT" && grep -q '^korra:' /etc/group 2>/dev/null; then
-            for d in Downloads Downloads/Debrid Downloads/Soulseek Music Books Audiobooks Videos .korraos; do
-                [ -d "${DATA_MNT}/${d}" ] || continue
-                chgrp korra "${DATA_MNT}/${d}" 2>/dev/null || true
+            # 3775 (sticky + setgid korra): SMB/Syncthing/korra can create new top-level folders,
+            # while sticky bit prevents unprivileged UID 200 from renaming/deleting root-owned trees (.korraos, .korra-vault, Knowledge).
+            chown -h root:korra "$DATA_MNT" 2>/dev/null || true
+            chmod 3775 "$DATA_MNT" 2>/dev/null || true
+            mkdir -p "${DATA_MNT}/.korraos" 2>/dev/null || true
+            if [ -d "${DATA_MNT}/.korraos" ] && [ ! -L "${DATA_MNT}/.korraos" ]; then
+                chown -h root:root "${DATA_MNT}/.korraos" 2>/dev/null || true
+                chmod 0711 "${DATA_MNT}/.korraos" 2>/dev/null || true
+            fi
+            for d in Downloads Downloads/Debrid Downloads/Soulseek Music Books Audiobooks Videos; do
+                [ -d "${DATA_MNT}/${d}" ] && [ ! -L "${DATA_MNT}/${d}" ] || continue
+                chgrp -h korra "${DATA_MNT}/${d}" 2>/dev/null || true
                 chmod 2775 "${DATA_MNT}/${d}" 2>/dev/null || true
             done
         fi

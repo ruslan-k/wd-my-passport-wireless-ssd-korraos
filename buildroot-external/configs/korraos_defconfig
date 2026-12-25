@@ -31,6 +31,7 @@ BR2_SYSTEM_BIN_SH_BUSYBOX=y
 BR2_ROOTFS_OVERLAY="$(BR2_EXTERNAL_KORRAOS_PATH)/board/wd/korra/rootfs-overlay"
 BR2_ROOTFS_USERS_TABLES="$(BR2_EXTERNAL_KORRAOS_PATH)/board/wd/korra/users_table.txt"
 BR2_ROOTFS_POST_BUILD_SCRIPT="$(BR2_EXTERNAL_KORRAOS_PATH)/board/wd/korra/post-build.sh"
+BR2_ROOTFS_POST_FAKEROOT_SCRIPT="$(BR2_EXTERNAL_KORRAOS_PATH)/board/wd/korra/post-fakeroot.sh"
 BR2_GLOBAL_PATCH_DIR="$(BR2_EXTERNAL_KORRAOS_PATH)/board/wd/korra/patches"
 
 # Core utilities & SIMD zlib-ng

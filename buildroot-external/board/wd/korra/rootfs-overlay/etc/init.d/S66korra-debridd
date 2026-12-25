@@ -4,6 +4,8 @@
 CFG="/config/korraos/debrid/debrid.conf"
 PIDFILE="/run/korra-debridd.pid"
 SOCK="/run/korra-debridd.sock"
+LOGDIR="/run/korra-logs"
+LOGFILE="${LOGDIR}/korra-debridd.log"
 
 case "$1" in
   start)
@@ -11,28 +13,40 @@ case "$1" in
     if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then
         exit 0
     fi
-    mkdir -p /run /config/korraos/debrid
-    chmod 0700 /config/korraos/debrid
+    mkdir -p /run "$LOGDIR" /config/korraos/debrid
+    chown -h root:root "$LOGDIR" 2>/dev/null || true
+    chmod 0755 "$LOGDIR" 2>/dev/null || true
+    [ ! -L /config/korraos/debrid ] && chmod 0700 /config/korraos/debrid 2>/dev/null || true
     [ -x /usr/sbin/korra-timesync ] && (/usr/sbin/korra-timesync --wait </dev/null >/dev/null 2>&1 &)
     umask 002
     USER_ARG=""
     if id korra >/dev/null 2>&1; then
-        chown -R korra:korra /config/korraos/debrid 2>/dev/null || true
+        [ -d /config/korraos/debrid ] && [ ! -L /config/korraos/debrid ] && chown -Rh korra:korra /config/korraos/debrid 2>/dev/null || true
         if mountpoint -q /mnt/data 2>/dev/null; then
             mkdir -p /mnt/data/Downloads/Debrid /mnt/data/Downloads/Debrid/.incomplete /mnt/data/.korraos/debrid 2>/dev/null || true
+            if [ -d /mnt/data/.korraos ] && [ ! -L /mnt/data/.korraos ]; then
+                chown -h root:root /mnt/data/.korraos 2>/dev/null || true
+                chmod 0711 /mnt/data/.korraos 2>/dev/null || true
+            fi
             for d in /mnt/data/Downloads /mnt/data/Downloads/Debrid /mnt/data/Downloads/Debrid/.incomplete \
-                     /mnt/data/Music /mnt/data/Books /mnt/data/Audiobooks /mnt/data/Videos /mnt/data/.korraos /mnt/data/.korraos/debrid; do
-                [ -d "$d" ] || continue
-                chgrp korra "$d" 2>/dev/null || true
+                     /mnt/data/Music /mnt/data/Books /mnt/data/Audiobooks /mnt/data/Videos; do
+                [ -d "$d" ] && [ ! -L "$d" ] || continue
+                chgrp -h korra "$d" 2>/dev/null || true
                 chmod 2775 "$d" 2>/dev/null || true
             done
-            chown -R korra:korra /mnt/data/.korraos/debrid /mnt/data/Downloads/Debrid/.incomplete 2>/dev/null || true
+            if [ -d /mnt/data/.korraos/debrid ] && [ ! -L /mnt/data/.korraos/debrid ]; then
+                chown -Rh korra:korra /mnt/data/.korraos/debrid 2>/dev/null || true
+                chmod 0700 /mnt/data/.korraos/debrid 2>/dev/null || true
+            fi
+            [ -d /mnt/data/Downloads/Debrid/.incomplete ] && [ ! -L /mnt/data/Downloads/Debrid/.incomplete ] && \
+                chown -Rh korra:korra /mnt/data/Downloads/Debrid/.incomplete 2>/dev/null || true
         fi
         USER_ARG="--user korra"
     fi
+    rm -f "$LOGFILE" 2>/dev/null || true
     echo "[korra] Starting korra-debridd (${USER_ARG:-root})..."
     # shellcheck disable=SC2086
-    korra-debridd --config "$CFG" --sock "$SOCK" $USER_ARG </dev/null >/tmp/korra-debridd.log 2>&1 &
+    korra-debridd --config "$CFG" --sock "$SOCK" $USER_ARG </dev/null >"$LOGFILE" 2>&1 &
     echo $! > "$PIDFILE"
     ;;
   stop)

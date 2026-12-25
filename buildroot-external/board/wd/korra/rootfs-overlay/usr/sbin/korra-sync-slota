@@ -1,0 +1,76 @@
+#!/bin/sh
+# korra-sync-slota — Idempotently synchronize static Ed25519 OTA verifier (/sbin/korra-ota-verify)
+# and fail-closed PID 1 selector (/sbin/init.korra-selector) onto Slot A (/dev/sdd1).
+# Performs a read-only cmp check first so 99.9% of boots perform zero writes to Slot A.
+set -eu
+
+SLOTA_DEV="${KORRA_SLOTA_DEV:-/dev/sdd1}"
+STATIC_VER="/usr/sbin/korra-ota-verify-static"
+SEL_SRC="/usr/share/korraos/init.korra-selector"
+MNT="/run/korra-slota.$$"
+
+[ "$(id -u)" = "0" ] || exit 0
+[ -b "$SLOTA_DEV" ] || exit 0
+[ -x "$STATIC_VER" ] && [ -f "$SEL_SRC" ] || exit 0
+
+# Ensure active root is NOT Slot A before touching it
+ROOT_DEV="$(awk '$2 == "/" {print $1}' /proc/mounts 2>/dev/null | tail -n 1 || true)"
+[ "$ROOT_DEV" != "$SLOTA_DEV" ] || exit 0
+
+# Verify static Ed25519 binary passes built-in RFC 8032 self-test before installing
+"$STATIC_VER" --self-test >/dev/null 2>&1 || exit 1
+
+cleanup() {
+    mountpoint -q "$MNT" 2>/dev/null && umount "$MNT" 2>/dev/null || true
+    rmdir "$MNT" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+mkdir -p "$MNT"
+mount -t ext4 -o ro "$SLOTA_DEV" "$MNT" 2>/dev/null || exit 0
+
+# Only update if Slot A has KorraOS selector installed (init.korra-stock-backup present)
+if [ ! -e "$MNT/sbin/init.korra-stock-backup" ] && [ ! -L "$MNT/sbin/init.korra-stock-backup" ]; then
+    exit 0
+fi
+
+NEED_VER=1
+NEED_SEL=1
+if [ -x "$MNT/sbin/korra-ota-verify" ] && [ ! -L "$MNT/sbin/korra-ota-verify" ] && \
+   cmp -s "$STATIC_VER" "$MNT/sbin/korra-ota-verify" 2>/dev/null; then
+    NEED_VER=0
+fi
+if [ -x "$MNT/sbin/init.korra-selector" ] && [ ! -L "$MNT/sbin/init.korra-selector" ] && \
+   cmp -s "$SEL_SRC" "$MNT/sbin/init.korra-selector" 2>/dev/null; then
+    NEED_SEL=0
+fi
+
+if [ "$NEED_VER" = "0" ] && [ "$NEED_SEL" = "0" ]; then
+    exit 0
+fi
+
+mount -o remount,rw,noatime "$MNT" 2>/dev/null || {
+    umount "$MNT" 2>/dev/null || true
+    mount -t ext4 -o rw,noatime "$SLOTA_DEV" "$MNT" 2>/dev/null || exit 1
+}
+
+mkdir -p "$MNT/mnt/korra_cfg" "$MNT/mnt/korra_newroot" 2>/dev/null || true
+
+if [ "$NEED_VER" = "1" ]; then
+    rm -f "$MNT/sbin/.korra-ota-verify.tmp"
+    cp "$STATIC_VER" "$MNT/sbin/.korra-ota-verify.tmp"
+    chown root:root "$MNT/sbin/.korra-ota-verify.tmp"
+    chmod 0755 "$MNT/sbin/.korra-ota-verify.tmp"
+    mv -f "$MNT/sbin/.korra-ota-verify.tmp" "$MNT/sbin/korra-ota-verify"
+fi
+
+if [ "$NEED_SEL" = "1" ]; then
+    rm -f "$MNT/sbin/.init.korra-selector.tmp"
+    cp "$SEL_SRC" "$MNT/sbin/.init.korra-selector.tmp"
+    chown root:root "$MNT/sbin/.init.korra-selector.tmp"
+    chmod 0755 "$MNT/sbin/.init.korra-selector.tmp"
+    mv -f "$MNT/sbin/.init.korra-selector.tmp" "$MNT/sbin/init.korra-selector"
+fi
+
+sync
+echo "[korra-sync-slota] Updated Slot A OTA root-of-trust (verifier=${NEED_VER}, selector=${NEED_SEL})."

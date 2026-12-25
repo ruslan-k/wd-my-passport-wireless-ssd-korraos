@@ -220,9 +220,62 @@ static void conn_close(conn_t *c) {
     c->is_tls = false;
 }
 
-static bool conn_open(const parsed_url_t *u, int timeout_sec, conn_t *c, char *err, size_t esz) {
+static bool g_dhttp_strict_ssrf = false;
+
+void dhttp_set_strict_ssrf(bool enable) {
+    g_dhttp_strict_ssrf = enable;
+}
+
+typedef enum {
+    IP_CLS_PUBLIC = 0,
+    IP_CLS_PRIVATE_LAN = 1,
+    IP_CLS_BLOCKED_ALWAYS = 2
+} ip_cls_t;
+
+static ip_cls_t classify_ipv4_host(uint32_t h) {
+    if ((h >> 24) == 0 || (h >> 24) == 127) return IP_CLS_BLOCKED_ALWAYS;          /* 0.0.0.0/8, 127.0.0.0/8 */
+    if ((h & 0xFFFF0000U) == 0xA9FE0000U) return IP_CLS_BLOCKED_ALWAYS;            /* 169.254.0.0/16 */
+    if ((h & 0xF0000000U) >= 0xE0000000U) return IP_CLS_BLOCKED_ALWAYS;            /* 224.0.0.0/4 + reserved */
+    if ((h >> 24) == 10) return IP_CLS_PRIVATE_LAN;                                /* 10.0.0.0/8 */
+    if ((h & 0xFFF00000U) == 0xAC100000U) return IP_CLS_PRIVATE_LAN;               /* 172.16.0.0/12 */
+    if ((h & 0xFFFF0000U) == 0xC0A80000U) return IP_CLS_PRIVATE_LAN;               /* 192.168.0.0/16 */
+    if ((h & 0xFFC00000U) == 0x64400000U) return IP_CLS_PRIVATE_LAN;               /* 100.64.0.0/10 */
+    return IP_CLS_PUBLIC;
+}
+
+static ip_cls_t classify_sockaddr_ip(const struct sockaddr *sa) {
+    if (!sa) return IP_CLS_BLOCKED_ALWAYS;
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *s4 = (const struct sockaddr_in *)sa;
+        return classify_ipv4_host(ntohl(s4->sin_addr.s_addr));
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)sa;
+        const uint8_t *b = s6->sin6_addr.s6_addr;
+        bool all_zero = true;
+        for (int i = 0; i < 15; i++) if (b[i] != 0) { all_zero = false; break; }
+        if (all_zero && (b[15] == 0 || b[15] == 1)) return IP_CLS_BLOCKED_ALWAYS;  /* ::, ::1 */
+        /* ::ffff:a.b.c.d IPv4-mapped IPv6 */
+        bool v4_mapped = true;
+        for (int i = 0; i < 10; i++) if (b[i] != 0) { v4_mapped = false; break; }
+        if (v4_mapped && b[10] == 0xFF && b[11] == 0xFF) {
+            uint32_t h = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) | ((uint32_t)b[14] << 8) | b[15];
+            return classify_ipv4_host(h);
+        }
+        if (b[0] == 0xFF) return IP_CLS_BLOCKED_ALWAYS;                            /* ff00::/8 multicast */
+        if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return IP_CLS_BLOCKED_ALWAYS;   /* fe80::/10 link-local */
+        if ((b[0] & 0xFE) == 0xFC) return IP_CLS_PRIVATE_LAN;                      /* fc00::/7 ULA */
+        return IP_CLS_PUBLIC;
+    }
+    return IP_CLS_BLOCKED_ALWAYS;
+}
+
+static bool conn_open_ex(const parsed_url_t *u, int timeout_sec,
+                         bool disallow_private_redirect, bool *connected_public_out,
+                         conn_t *c, char *err, size_t esz) {
     memset(c, 0, sizeof(*c));
     c->fd = -1;
+    if (connected_public_out) *connected_public_out = false;
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
@@ -232,6 +285,7 @@ static bool conn_open(const parsed_url_t *u, int timeout_sec, conn_t *c, char *e
     snprintf(pstr, sizeof(pstr), "%u", u->port);
     int fd = -1;
     bool tried_v4 = false;
+    bool blocked_ssrf = false;
     /* A broken dual-stack reply can leave only AAAA on link-local-only Wi-Fi. */
 resolve:
     res = NULL;
@@ -246,17 +300,33 @@ resolve:
     }
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
         if (ai->ai_family == AF_INET) tried_v4 = true;
+        ip_cls_t cls = classify_sockaddr_ip(ai->ai_addr);
+        if (disallow_private_redirect && cls != IP_CLS_PUBLIC) {
+            blocked_ssrf = true;
+            continue;
+        }
+        if (g_dhttp_strict_ssrf && cls == IP_CLS_BLOCKED_ALWAYS) {
+            blocked_ssrf = true;
+            continue;
+        }
         fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
         if (fd < 0) continue;
         struct timeval tv = { .tv_sec = timeout_sec, .tv_usec = 0 };
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         /* Leave SO_RCVBUF unset so Linux TCP dynamic autotuning scales cleanly up to tcp_rmem max (4 MiB) */
-        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
+        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
+            if (connected_public_out && cls == IP_CLS_PUBLIC) *connected_public_out = true;
+            break;
+        }
         close(fd);
         fd = -1;
     }
     freeaddrinfo(res);
+    if (fd < 0 && blocked_ssrf) {
+        snprintf(err, esz, disallow_private_redirect ? "ssrf_redirect_blocked" : "ssrf_blocked");
+        return false;
+    }
     if (fd < 0 && !tried_v4 && hints.ai_family == AF_UNSPEC && !strchr(u->host, ':')) {
         hints.ai_family = AF_INET;
         goto resolve;
@@ -328,6 +398,10 @@ resolve:
 #endif
     }
     return true;
+}
+
+static __attribute__((unused)) bool conn_open(const parsed_url_t *u, int timeout_sec, conn_t *c, char *err, size_t esz) {
+    return conn_open_ex(u, timeout_sec, false, NULL, c, err, esz);
 }
 
 static ssize_t conn_write_all(conn_t *c, const void *buf, size_t len) {
@@ -446,7 +520,11 @@ bool dhttp_request(const char *method, const char *url,
             return false;
         }
         conn_t c;
-        if (!conn_open(&u, 25, &c, out->error, sizeof(out->error))) return false;
+        static __thread bool s_req_saw_public = false;
+        if (hop == 0) s_req_saw_public = false;
+        bool hop_public = false;
+        if (!conn_open_ex(&u, 25, hop > 0 && s_req_saw_public, &hop_public, &c, out->error, sizeof(out->error))) return false;
+        if (hop_public) s_req_saw_public = true;
 
         char host_hdr[300];
         if ((u.is_https && u.port == 443) || (!u.is_https && u.port == 80)) {
@@ -523,7 +601,12 @@ bool dhttp_request(const char *method, const char *url,
             char next_url[1024];
             resolve_redirect_url(&u, out->location, next_url, sizeof(next_url));
             parsed_url_t u2;
-            if (parse_url(next_url, &u2) && strcasecmp(u2.host, u.host) != 0) keep_auth = false;
+            if (!parse_url(next_url, &u2) ||
+                strcasecmp(u2.host, u.host) != 0 ||
+                u2.is_https != u.is_https ||
+                u2.port != u.port) {
+                keep_auth = false;
+            }
             snprintf(cur_url, sizeof(cur_url), "%s", next_url);
             if (code == 303 || (code != 307 && code != 308 && strcmp(cur_method, "GET") != 0)) {
                 snprintf(cur_method, sizeof(cur_method), "GET");
@@ -556,6 +639,18 @@ bool dhttp_request(const char *method, const char *url,
     return false;
 }
 
+static void sanitize_multipart_token(const char *in, const char *def_val, char *out, size_t osz) {
+    if (!osz) return;
+    size_t w = 0;
+    const char *src = (in && in[0]) ? in : def_val;
+    for (const unsigned char *p = (const unsigned char *)src; p && *p && w + 1 < osz; p++) {
+        if (*p < 0x20 || *p == 0x7F || *p == '"' || *p == '\\') out[w++] = '_';
+        else out[w++] = (char)*p;
+    }
+    out[w] = '\0';
+    if (!out[0] && def_val) snprintf(out, osz, "%s", def_val);
+}
+
 uint8_t *dhttp_build_multipart(const char *boundary,
                                const dhttp_form_field_t *fields, size_t nfields,
                                const char *file_field, const char *filename,
@@ -570,17 +665,22 @@ uint8_t *dhttp_build_multipart(const char *boundary,
     if (!buf) return NULL;
     size_t pos = 0;
     for (size_t i = 0; i < nfields; i++) {
+        char sname[128];
+        sanitize_multipart_token(fields[i].name, "field", sname, sizeof(sname));
         int n = snprintf((char *)buf + pos, est - pos,
             "--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n",
-            boundary, fields[i].name, fields[i].value);
+            boundary, sname, fields[i].value);
         if (n <= 0 || pos + (size_t)n >= est) { free(buf); return NULL; }
         pos += (size_t)n;
     }
     if (file_field && file_data && file_len > 0) {
+        char sfield[128], sfn[256];
+        sanitize_multipart_token(file_field, "file", sfield, sizeof(sfield));
+        sanitize_multipart_token(filename, "upload.bin", sfn, sizeof(sfn));
         int n = snprintf((char *)buf + pos, est - pos,
             "--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\n"
             "Content-Type: application/octet-stream\r\n\r\n",
-            boundary, file_field, filename ? filename : "upload.bin");
+            boundary, sfield, sfn);
         if (n <= 0 || pos + (size_t)n + file_len + 64 >= est) { free(buf); return NULL; }
         pos += (size_t)n;
         memcpy(buf + pos, file_data, file_len);
@@ -634,7 +734,11 @@ bool dhttp_download_file(const char *url, const char *extra_headers,
             return false;
         }
         conn_t c;
-        if (!conn_open(&u, 30, &c, err_out, err_sz)) return false;
+        static __thread bool s_dl_saw_public = false;
+        if (hop == 0) s_dl_saw_public = false;
+        bool hop_public = false;
+        if (!conn_open_ex(&u, 30, hop > 0 && s_dl_saw_public, &hop_public, &c, err_out, err_sz)) return false;
+        if (hop_public) s_dl_saw_public = true;
 
         char host_hdr[300];
         if ((u.is_https && u.port == 443) || (!u.is_https && u.port == 80)) {
@@ -690,7 +794,12 @@ bool dhttp_download_file(const char *url, const char *extra_headers,
             char next_url[1024];
             resolve_redirect_url(&u, loc, next_url, sizeof(next_url));
             parsed_url_t u2;
-            if (parse_url(next_url, &u2) && strcasecmp(u2.host, u.host) != 0) keep_auth = false;
+            if (!parse_url(next_url, &u2) ||
+                strcasecmp(u2.host, u.host) != 0 ||
+                u2.is_https != u.is_https ||
+                u2.port != u.port) {
+                keep_auth = false;
+            }
             snprintf(cur_url, sizeof(cur_url), "%s", next_url);
             continue;
         }

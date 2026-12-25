@@ -123,18 +123,23 @@ if ! grep -q '^\./sbin/init$' "$TAR_LIST"; then
 fi
 rm -f "$TAR_LIST" "$TAR_VERB"
 
-# 4. Commit verified private copies atomically
+# 4. Ensure Slot A has up-to-date static Ed25519 verifier & fail-closed selector, then commit atomically
+if [ -x /usr/sbin/korra-sync-slota ]; then
+    /usr/sbin/korra-sync-slota || true
+fi
+rm -f "${OTA_DIR}/korra-ota-verify" "${OTA_DIR}/dev-unsigned.sha256" "${OTA_DIR}/dev-downgrade-ok"
 echo "${WANT_SHA}  ${OTA_DIR}/rootfs.tar.gz" > "$STAGE_SHA"
 chmod 0600 "$STAGE_SHA"
 if [ -n "$MANIFEST" ]; then
     mv "$STAGE_MAN" "${OTA_DIR}/rootfs.tar.gz.manifest"
-    if [ -x "$STATIC_VERIFIER" ]; then
-        cp "$STATIC_VERIFIER" "$STAGE_VER"
-        chmod 0700 "$STAGE_VER"
-        mv "$STAGE_VER" "${OTA_DIR}/korra-ota-verify"
+    if [ "$ALLOW_DOWNGRADE" = "1" ]; then
+        : > "${OTA_DIR}/dev-downgrade-ok"
+        chmod 0600 "${OTA_DIR}/dev-downgrade-ok"
     fi
 else
     rm -f "${OTA_DIR}/rootfs.tar.gz.manifest"
+    echo "${WANT_SHA}" > "${OTA_DIR}/dev-unsigned.sha256"
+    chmod 0600 "${OTA_DIR}/dev-unsigned.sha256"
 fi
 mv "$STAGE_IMG" "${OTA_DIR}/rootfs.tar.gz"
 mv "$STAGE_SHA" "${OTA_DIR}/rootfs.tar.gz.sha256"

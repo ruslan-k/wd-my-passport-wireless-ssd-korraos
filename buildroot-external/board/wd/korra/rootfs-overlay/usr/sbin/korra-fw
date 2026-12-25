@@ -33,8 +33,15 @@ load_cfg() {
 }
 
 save_cfg() {
-    mkdir -p "$CFG_DIR"
-    chmod 0700 "$CFG_DIR"
+    if [ ! -d "$CFG_DIR" ]; then
+        mkdir -p "$CFG_DIR"
+        if grep -q '^korra:' /etc/group 2>/dev/null; then
+            chgrp -h korra "$CFG_DIR" 2>/dev/null || true
+            chmod 0710 "$CFG_DIR"
+        else
+            chmod 0700 "$CFG_DIR"
+        fi
+    fi
     umask 077
     cat > "${FW_CONF}.tmp" <<EOF
 FW_ENABLED=${FW_ENABLED}
@@ -50,7 +57,7 @@ EOF
 
 read_kv() {
     file="$1"; key="$2"; def="$3"
-    [ -f "$file" ] || { printf '%s' "$def"; return 0; }
+    [ -f "$file" ] && [ ! -L "$file" ] || { printf '%s' "$def"; return 0; }
     val="$(awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); gsub(/['\''"\r]/, ""); print; exit }' "$file" 2>/dev/null || true)"
     [ -n "$val" ] && printf '%s' "$val" || printf '%s' "$def"
 }
@@ -95,7 +102,11 @@ apply_rules() {
     smb_en="$(read_kv "${CFG_DIR}/services.conf" ENABLE_SMB 1)"
     slsk_en="$(read_kv "${CFG_DIR}/slsk/slsk.conf" SLSK_ENABLED 0)"
     slsk_port="$(read_kv "${CFG_DIR}/slsk/slsk.conf" SLSK_LISTEN_PORT 50300)"
-    sync_en="$(read_kv "${CFG_DIR}/syncthing/korra.conf" ENABLED 0)"
+    if [ -f "${CFG_DIR}/syncthing.conf" ] && [ ! -L "${CFG_DIR}/syncthing.conf" ]; then
+        sync_en="$(read_kv "${CFG_DIR}/syncthing.conf" ENABLED 0)"
+    else
+        sync_en="$(read_kv "${CFG_DIR}/syncthing/korra.conf" ENABLED 0)"
+    fi
 
     # Build atomically: keep INPUT ACCEPT during rebuild so SSH/Web sessions never drop mid-reload
     iptables -P INPUT ACCEPT

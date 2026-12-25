@@ -241,6 +241,11 @@
   }
 
   async function api(url, opts = {}) {
+    if (typeof opts.body === 'string') {
+      const hdrs = new Headers(opts.headers || {});
+      if (!hdrs.has('Content-Type')) hdrs.set('Content-Type', 'application/json');
+      opts = { ...opts, headers: hdrs };
+    }
     const r = await fetch(url, opts);
     if (r.status === 401) { showLogin(); throw new Error('auth'); }
     const txt = await r.text();
@@ -9852,9 +9857,19 @@
         const div = document.createElement('div');
         div.className = 'path-ac-item' + (idx === activeIdx ? ' active' : '');
         const full = curBaseFull + name + '/';
-        const matched = curPrefix ? escHtml(name.slice(0, curPrefix.length)) : '';
-        const rest = escHtml(name.slice(curPrefix.length));
-        div.innerHTML = `<span>📁 ${escHtml(curBaseFull)}<b>${matched}</b>${rest}/</span><span class="muted" style="font-size:11px">Tab</span>`;
+        const sp = document.createElement('span');
+        sp.append('📁 ' + curBaseFull);
+        if (curPrefix) {
+          const b = document.createElement('b');
+          b.textContent = name.slice(0, curPrefix.length);
+          sp.appendChild(b);
+        }
+        sp.append(name.slice(curPrefix.length) + '/');
+        const kbd = document.createElement('span');
+        kbd.className = 'muted';
+        kbd.style.fontSize = '11px';
+        kbd.textContent = 'Tab';
+        div.append(sp, kbd);
         div.onmousedown = (ev) => {
           ev.preventDefault();
           applyPath(full);

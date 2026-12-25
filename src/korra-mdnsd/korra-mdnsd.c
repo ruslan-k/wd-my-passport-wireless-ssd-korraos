@@ -49,6 +49,7 @@ typedef struct {
     int             ifindex;
     char            name[IFNAMSIZ];
     struct in_addr  addr;
+    struct in_addr  netmask;
     bool            joined;
 } iface_entry_t;
 
@@ -310,6 +311,7 @@ static int refresh_ifaces(int fd, iface_entry_t *list, int cur_cnt, bool *change
         list[0].ifindex = 1;
         snprintf(list[0].name, sizeof(list[0].name), "lo");
         list[0].addr = g_test_ip;
+        list[0].netmask.s_addr = 0;
         list[0].joined = false;
         *changed = true;
         return 1;
@@ -335,6 +337,11 @@ static int refresh_ifaces(int fd, iface_entry_t *list, int cur_cnt, bool *change
         next[ncnt].ifindex = idx;
         snprintf(next[ncnt].name, sizeof(next[ncnt].name), "%s", p->ifa_name);
         next[ncnt].addr = sin->sin_addr;
+        if (p->ifa_netmask && p->ifa_netmask->sa_family == AF_INET) {
+            next[ncnt].netmask = ((struct sockaddr_in *)p->ifa_netmask)->sin_addr;
+        } else {
+            next[ncnt].netmask.s_addr = htonl(0xFFFFFF00U);
+        }
         next[ncnt].joined = false;
         ncnt++;
     }
@@ -383,18 +390,24 @@ static int refresh_ifaces(int fd, iface_entry_t *list, int cur_cnt, bool *change
     return ncnt;
 }
 
-static bool find_ip_for_ifindex(const iface_entry_t *list, int cnt, int ifindex, struct in_addr *out) {
+static bool is_ipv4_link_local(struct in_addr a) {
+    return (ntohl(a.s_addr) & 0xFFFF0000U) == 0xA9FE0000U;
+}
+
+static const iface_entry_t *find_iface_for_query(const iface_entry_t *list, int cnt,
+                                                 int ifindex, struct in_addr src_ip) {
+    if (cnt <= 0) return NULL;
+    if (g_has_test_ip) return &list[0];
     for (int i = 0; i < cnt; i++) {
-        if (list[i].ifindex == ifindex) {
-            *out = list[i].addr;
-            return true;
+        if (ifindex > 0 && list[i].ifindex != ifindex) continue;
+        /* RFC 6762 §11: ignore off-subnet queries to prevent remote unicast reflection & fingerprinting */
+        uint32_t mask = list[i].netmask.s_addr ? list[i].netmask.s_addr : htonl(0xFFFFFF00U);
+        if ((src_ip.s_addr & mask) == (list[i].addr.s_addr & mask) ||
+            (is_ipv4_link_local(src_ip) && is_ipv4_link_local(list[i].addr))) {
+            return &list[i];
         }
     }
-    if (cnt > 0) {
-        *out = list[0].addr;
-        return true;
-    }
-    return false;
+    return NULL;
 }
 
 static void send_pkt(int fd, const dns_pkt_t *p, const struct sockaddr_in *dst, int out_ifindex, struct in_addr src_ip) {
@@ -448,8 +461,9 @@ static void handle_query(int fd, const uint8_t *buf, size_t len,
     uint16_t qdcount = get_u16(buf + 4);
     if (qdcount == 0 || qdcount > 32) return;
 
-    struct in_addr my_ip;
-    if (!find_ip_for_ifindex(ifaces, n_ifaces, in_ifindex, &my_ip)) return;
+    const iface_entry_t *ifc = find_iface_for_query(ifaces, n_ifaces, in_ifindex, src->sin_addr);
+    if (!ifc) return;
+    struct in_addr my_ip = ifc->addr;
 
     char my_arpa[64];
     format_arpa(my_ip, my_arpa, sizeof(my_arpa));

@@ -277,12 +277,36 @@ static void handle_photos_status(int fd, const char *qs) {
     send_json(fd, 200, "OK", out);
 }
 
+static bool photos_roots_allowed(const char *roots_csv) {
+    if (!roots_csv || !roots_csv[0] || strstr(roots_csv, "..") != NULL) return false;
+    char copy[512];
+    if (strlen(roots_csv) >= sizeof(copy)) return false;
+    snprintf(copy, sizeof(copy), "%s", roots_csv);
+    char *save = NULL;
+    int valid_cnt = 0;
+    for (char *tok = strtok_r(copy, ",;\r\n", &save); tok; tok = strtok_r(NULL, ",;\r\n", &save)) {
+        while (*tok == ' ' || *tok == '\t') tok++;
+        size_t tl = strlen(tok);
+        while (tl > 1 && (tok[tl - 1] == ' ' || tok[tl - 1] == '\t' || tok[tl - 1] == '/')) tok[--tl] = '\0';
+        if (!tok[0]) continue;
+        char candidate[PATH_MAX];
+        if (tok[0] == '/') {
+            snprintf(candidate, sizeof(candidate), "%s", tok);
+        } else {
+            snprintf(candidate, sizeof(candidate), "%s/%s", g_data_root, tok);
+        }
+        if (!debrid_dest_allowed(candidate)) return false;
+        valid_cnt++;
+    }
+    return valid_cnt > 0;
+}
+
 static void handle_photos_config(int fd, const char *body) {
     web_photos_cfg_t cfg;
     web_photos_cfg_load(&cfg);
     char roots[512] = "";
     if (json_get_str(body, "roots", roots, sizeof(roots)) && roots[0]) {
-        if (strstr(roots, "..") != NULL) {
+        if (!photos_roots_allowed(roots)) {
             send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_roots\"}");
             return;
         }
@@ -530,6 +554,9 @@ static void handle_photos_media(int fd, const char *qs, const char *hdrs, int ki
     }
 
     /* ETag / 304 for fast thumbnail & preview caching */
+    const char *svg_csp = (strcmp(mime, "image/svg+xml") == 0)
+        ? "Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'self'\r\n"
+        : "";
     char etag[96];
     snprintf(etag, sizeof(etag), "\"ph-%s%d-%" PRId64 "-%lld-%" PRIu64 "\"",
              is_sd ? "sd-" : "", kind, row.id, (long long)sb.st_mtime, slice_len);
@@ -539,8 +566,8 @@ static void handle_photos_media(int fd, const char *qs, const char *hdrs, int ki
         while (*inm == ' ' || *inm == '\t') inm++;
         if (strncmp(inm, etag, strlen(etag)) == 0) {
             close(ffd);
-            char ex[160];
-            snprintf(ex, sizeof(ex), "ETag: %s\r\nCache-Control: private, max-age=604800\r\n", etag);
+            char ex[384];
+            snprintf(ex, sizeof(ex), "ETag: %s\r\nCache-Control: private, max-age=604800\r\n%s", etag, svg_csp);
             send_http(fd, 304, "Not Modified", mime, ex, "", 0);
             return;
         }
@@ -553,8 +580,8 @@ static void handle_photos_media(int fd, const char *qs, const char *hdrs, int ki
             ssize_t rn = pread(ffd, buf, (size_t)slice_len, (off_t)slice_off);
             close(ffd);
             if (rn == (ssize_t)slice_len) {
-                char ex[160];
-                snprintf(ex, sizeof(ex), "ETag: %s\r\nCache-Control: private, max-age=604800\r\n", etag);
+                char ex[384];
+                snprintf(ex, sizeof(ex), "ETag: %s\r\nCache-Control: private, max-age=604800\r\n%s", etag, svg_csp);
                 send_http(fd, 200, "OK", mime, ex, buf, (size_t)slice_len);
                 free(buf);
                 return;

@@ -957,10 +957,15 @@ static void detect_system_activity(char *reason, size_t rsz) {
             static char s_cached_akey[96] = "";
             static time_t s_cached_akey_mt = 0;
             struct stat cst;
-            if (stat("/config/korraos/syncthing/korra.conf", &cst) == 0) {
+            const char *st_cpath = "/config/korraos/syncthing.conf";
+            if (lstat(st_cpath, &cst) != 0 || !S_ISREG(cst.st_mode))
+                st_cpath = "/config/korraos/syncthing/korra.conf";
+            if (lstat(st_cpath, &cst) == 0 && S_ISREG(cst.st_mode)) {
                 if (cst.st_mtime != s_cached_akey_mt || !s_cached_akey[0]) {
                     s_cached_akey[0] = '\0';
-                    FILE *cf = fopen("/config/korraos/syncthing/korra.conf", "r");
+                    int cfd = open(st_cpath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+                    FILE *cf = (cfd >= 0) ? fdopen(cfd, "r") : NULL;
+                    if (!cf && cfd >= 0) close(cfd);
                     if (cf) {
                         char line[160];
                         while (fgets(line, sizeof(line), cf)) {

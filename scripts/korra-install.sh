@@ -101,6 +101,15 @@ install_slot_b() {
     log "Extracting KorraOS rootfs into /dev/sdd2..."
     tar -xzf "$BUNDLE" -C "$MNT"
 
+    # Provision static Ed25519 OTA verifier onto Slot A (/sbin/korra-ota-verify) while installing from Slot A
+    if [ -x "${MNT}/usr/sbin/korra-ota-verify-static" ]; then
+        cp "${MNT}/usr/sbin/korra-ota-verify-static" /sbin/.korra-ota-verify.tmp
+        chown root:root /sbin/.korra-ota-verify.tmp 2>/dev/null || true
+        chmod 0755 /sbin/.korra-ota-verify.tmp
+        mv -f /sbin/.korra-ota-verify.tmp /sbin/korra-ota-verify
+        log "Installed static Ed25519 OTA verifier at /sbin/korra-ota-verify"
+    fi
+
     # Copy verified vendor kernel modules from running stock OS (or provided dir)
     MOD_DST="${MNT}/lib/modules/3.10.24-rtk-nas/extra"
     mkdir -p "$MOD_DST"
@@ -164,10 +173,25 @@ enable_korra_selector() {
     # Pre-create mountpoints on Slot A while rootfs is writable
     mkdir -p /mnt/korra_cfg /mnt/korra_newroot
 
-    # Write minimal fail-safe PID 1 chain-boot selector (zero SPI writes!)
+    # Ensure static Ed25519 OTA verifier is present on Slot A if Slot B already contains it
+    if [ ! -x /sbin/korra-ota-verify ] && [ -b /dev/sdd2 ]; then
+        if mount -t ext4 -o ro /dev/sdd2 /mnt/korra_newroot 2>/dev/null; then
+            if [ -x /mnt/korra_newroot/usr/sbin/korra-ota-verify-static ]; then
+                cp /mnt/korra_newroot/usr/sbin/korra-ota-verify-static /sbin/.korra-ota-verify.tmp
+                chown root:root /sbin/.korra-ota-verify.tmp 2>/dev/null || true
+                chmod 0755 /sbin/.korra-ota-verify.tmp
+                mv -f /sbin/.korra-ota-verify.tmp /sbin/korra-ota-verify
+                log "Provisioned /sbin/korra-ota-verify from Slot B"
+            fi
+            umount /mnt/korra_newroot 2>/dev/null || true
+        fi
+    fi
+
+    # Write minimal fail-safe PID 1 chain-boot selector (zero SPI writes, fail-closed Ed25519 OTA!)
     cat > /sbin/init.korra-selector <<'EOF'
 #!/bin/sh
 # KorraOS fail-safe PID 1 slot selector (no SPI NOR changes).
+# Enforces fail-closed Ed25519 OTA signature verification using static /sbin/korra-ota-verify on Slot A.
 # If KorraOS on /dev/sdd2 fails to confirm /config/korraos/boot-ok,
 # the next boot automatically falls back to stock /sbin/init.korra-stock-backup!
 export PATH="/sbin:/usr/sbin:/bin:/usr/bin"
@@ -187,58 +211,102 @@ BOOT_KORRA=0
 if [ -b /dev/sdb1 ] && mount -t ext4 /dev/sdb1 /mnt/korra_cfg 2>/dev/null; then
     # Transactional OTA update staged by korra-ota (Slot B /dev/sdd2 is unmounted here!)
     if [ -f /mnt/korra_cfg/korraos/ota-pending ] && [ -f /mnt/korra_cfg/korraos/ota/rootfs.tar.gz ] && [ -b /dev/sdd2 ]; then
-        OTA_TAR="/mnt/korra_cfg/korraos/ota/rootfs.tar.gz"
-        OTA_SHA_F="/mnt/korra_cfg/korraos/ota/rootfs.tar.gz.sha256"
-        OTA_MAN="/mnt/korra_cfg/korraos/ota/rootfs.tar.gz.manifest"
-        OTA_VER=""
-        if [ -x /sbin/korra-ota-verify ]; then OTA_VER="/sbin/korra-ota-verify";
-        elif [ -x /mnt/korra_cfg/korraos/ota/korra-ota-verify ]; then OTA_VER="/mnt/korra_cfg/korraos/ota/korra-ota-verify"; fi
-        SIG_OK=1
-        if [ -f "$OTA_MAN" ] && [ -n "$OTA_VER" ]; then
-            if ! "$OTA_VER" "$OTA_TAR" "$OTA_MAN" >/dev/null 2>&1; then
-                echo "[korra-boot] OTA Ed25519 signature verification FAILED -> rejecting OTA!"
-                SIG_OK=0
+        OTA_DIR="/mnt/korra_cfg/korraos/ota"
+        OTA_TAR="${OTA_DIR}/rootfs.tar.gz"
+        OTA_SHA_F="${OTA_DIR}/rootfs.tar.gz.sha256"
+        OTA_MAN="${OTA_DIR}/rootfs.tar.gz.manifest"
+        OTA_DEV_UNSIG="${OTA_DIR}/dev-unsigned.sha256"
+        OTA_DEV_DOWN="${OTA_DIR}/dev-downgrade-ok"
+
+        CUR_VER=""
+        if mount -t ext4 -o ro /dev/sdd2 /mnt/korra_newroot 2>/dev/null; then
+            if [ -r /mnt/korra_newroot/etc/korraos-release ]; then
+                CUR_VER="$(sed -n 's/^VERSION="\([^"]*\)"/\1/p' /mnt/korra_newroot/etc/korraos-release 2>/dev/null | head -n 1)"
             fi
-        elif [ -f /mnt/korra_cfg/korraos/ota-require-sig ]; then
-            echo "[korra-boot] OTA missing required signature or verifier -> rejecting OTA!"
-            SIG_OK=0
+            umount /mnt/korra_newroot 2>/dev/null || true
         fi
+
         WANT_SHA="$(awk '{print $1}' "$OTA_SHA_F" 2>/dev/null || true)"
         GOT_SHA="$(sha256sum "$OTA_TAR" 2>/dev/null | awk '{print $1}' || true)"
-        if [ "$SIG_OK" = "1" ] && [ -n "$WANT_SHA" ] && [ "$WANT_SHA" = "$GOT_SHA" ]; then
-            echo "[korra-boot] Applying verified OTA update to /dev/sdd2..."
-            mount -t tmpfs tmpfs /tmp 2>/dev/null || true
-            mkdir -p /tmp/vmods
-            if mount -t ext4 -o ro /dev/sdd2 /mnt/korra_newroot 2>/dev/null; then
-                cp -a /mnt/korra_newroot/lib/modules/3.10.24-rtk-nas/extra/*.ko /tmp/vmods/ 2>/dev/null || true
-                mkdir -p /tmp/preserve
-                cp -a /mnt/korra_newroot/root/.ssh /tmp/preserve/dot_ssh 2>/dev/null || true
-                cp -a /mnt/korra_newroot/etc/dropbear /tmp/preserve/dropbear 2>/dev/null || true
-                cp -a /mnt/korra_newroot/var/lib/samba/private /tmp/preserve/samba_priv 2>/dev/null || true
-                umount /mnt/korra_newroot 2>/dev/null || true
-            fi
-            if mke2fs -F -t ext4 -L korraos /dev/sdd2 >/dev/null 2>&1 && mount -t ext4 /dev/sdd2 /mnt/korra_newroot 2>/dev/null; then
-                if ! gzip -dc "$OTA_TAR" 2>/dev/null | tar -tf - 2>/dev/null | grep -qE '^/|(^|/)\.\.(/|$)' && \
-                   gzip -dc "$OTA_TAR" 2>/dev/null | tar -xf - -C /mnt/korra_newroot 2>/dev/null; then
-                    mkdir -p /mnt/korra_newroot/lib/modules/3.10.24-rtk-nas/extra /mnt/korra_newroot/oldroot
-                    for ko in /tmp/vmods/*.ko; do
-                        [ -f "$ko" ] || continue
-                        b="$(basename "$ko")"
-                        [ -f "/mnt/korra_newroot/lib/modules/3.10.24-rtk-nas/extra/$b" ] || cp -a "$ko" "/mnt/korra_newroot/lib/modules/3.10.24-rtk-nas/extra/$b"
-                    done
-                    [ -d /tmp/preserve/dot_ssh ] && cp -a /tmp/preserve/dot_ssh /mnt/korra_newroot/root/.ssh 2>/dev/null || true
-                    [ -d /tmp/preserve/dropbear ] && rm -rf /mnt/korra_newroot/etc/dropbear && cp -a /tmp/preserve/dropbear /mnt/korra_newroot/etc/dropbear 2>/dev/null || true
-                    [ -d /tmp/preserve/samba_priv ] && mkdir -p /mnt/korra_newroot/var/lib/samba && rm -rf /mnt/korra_newroot/var/lib/samba/private && cp -a /tmp/preserve/samba_priv /mnt/korra_newroot/var/lib/samba/private 2>/dev/null || true
-                    echo "try" > /mnt/korra_cfg/korraos/boot-mode
-                    rm -f /mnt/korra_cfg/korraos/boot-ok /mnt/korra_cfg/korraos/boot-tried /mnt/korra_cfg/korraos/ota-pending "$OTA_TAR" "$OTA_SHA_F"
-                    echo "[korra-boot] OTA applied cleanly; booting in fail-safe try mode."
+
+        # Fail-closed by default: trust ONLY static verifier on Slot A (/sbin/korra-ota-verify), never mutable /config
+        SIG_OK=0
+        if [ -f "$OTA_MAN" ] && [ -x /sbin/korra-ota-verify ]; then
+            if [ -n "$CUR_VER" ] && [ ! -f "$OTA_DEV_DOWN" ]; then
+                if /sbin/korra-ota-verify --min-version "$CUR_VER" "$OTA_TAR" "$OTA_MAN" >/dev/null 2>&1; then
+                    SIG_OK=1
+                else
+                    echo "[korra-boot] OTA Ed25519 signature or anti-rollback check FAILED -> rejecting OTA!"
                 fi
+            else
+                if /sbin/korra-ota-verify "$OTA_TAR" "$OTA_MAN" >/dev/null 2>&1; then
+                    SIG_OK=1
+                else
+                    echo "[korra-boot] OTA Ed25519 signature verification FAILED -> rejecting OTA!"
+                fi
+            fi
+        elif [ -f "$OTA_DEV_UNSIG" ] && [ ! -L "$OTA_DEV_UNSIG" ]; then
+            DEV_SHA="$(awk '{print $1}' "$OTA_DEV_UNSIG" 2>/dev/null || true)"
+            rm -f "$OTA_DEV_UNSIG"
+            if [ -n "$DEV_SHA" ] && [ "$DEV_SHA" = "$WANT_SHA" ] && [ "$DEV_SHA" = "$GOT_SHA" ]; then
+                echo "[korra-boot] Applying one-shot root-authorized developer unsigned OTA..."
+                SIG_OK=1
+            fi
+        else
+            echo "[korra-boot] OTA missing required Ed25519 manifest or /sbin/korra-ota-verify -> rejecting OTA!"
+        fi
+        rm -f "$OTA_DEV_UNSIG" "$OTA_DEV_DOWN" 2>/dev/null || true
+
+        if [ "$SIG_OK" = "1" ] && [ -n "$WANT_SHA" ] && [ "$WANT_SHA" = "$GOT_SHA" ]; then
+            mount -t tmpfs tmpfs /tmp 2>/dev/null || true
+            # Pre-validate tarball structure BEFORE formatting /dev/sdd2 so existing Slot B is never wiped by a bad archive
+            TAR_OK=0
+            if gzip -dc "$OTA_TAR" 2>/dev/null | tar -tf - >/tmp/ota.list 2>/dev/null && \
+               gzip -dc "$OTA_TAR" 2>/dev/null | tar -tvf - >/tmp/ota.verb 2>/dev/null && \
+               grep -q '^\./sbin/init$' /tmp/ota.list && \
+               ! grep -qE '^/|(^|/)\.\.(/|$)' /tmp/ota.list && \
+               ! grep -qE '^[bcp]' /tmp/ota.verb; then
+                TAR_OK=1
+            fi
+            rm -f /tmp/ota.list /tmp/ota.verb 2>/dev/null || true
+
+            if [ "$TAR_OK" = "1" ]; then
+                echo "[korra-boot] Applying verified OTA update to /dev/sdd2..."
+                mkdir -p /tmp/vmods
+                if mount -t ext4 -o ro /dev/sdd2 /mnt/korra_newroot 2>/dev/null; then
+                    cp -a /mnt/korra_newroot/lib/modules/3.10.24-rtk-nas/extra/*.ko /tmp/vmods/ 2>/dev/null || true
+                    mkdir -p /tmp/preserve
+                    cp -a /mnt/korra_newroot/root/.ssh /tmp/preserve/dot_ssh 2>/dev/null || true
+                    cp -a /mnt/korra_newroot/etc/dropbear /tmp/preserve/dropbear 2>/dev/null || true
+                    cp -a /mnt/korra_newroot/var/lib/samba/private /tmp/preserve/samba_priv 2>/dev/null || true
+                    umount /mnt/korra_newroot 2>/dev/null || true
+                fi
+                if mke2fs -F -t ext4 -L korraos /dev/sdd2 >/dev/null 2>&1 && mount -t ext4 /dev/sdd2 /mnt/korra_newroot 2>/dev/null; then
+                    if gzip -dc "$OTA_TAR" 2>/dev/null | tar -xf - -C /mnt/korra_newroot 2>/dev/null; then
+                        mkdir -p /mnt/korra_newroot/lib/modules/3.10.24-rtk-nas/extra /mnt/korra_newroot/oldroot
+                        for ko in /tmp/vmods/*.ko; do
+                            [ -f "$ko" ] || continue
+                            b="$(basename "$ko")"
+                            [ -f "/mnt/korra_newroot/lib/modules/3.10.24-rtk-nas/extra/$b" ] || cp -a "$ko" "/mnt/korra_newroot/lib/modules/3.10.24-rtk-nas/extra/$b"
+                        done
+                        [ -d /tmp/preserve/dot_ssh ] && cp -a /tmp/preserve/dot_ssh /mnt/korra_newroot/root/.ssh 2>/dev/null || true
+                        [ -d /tmp/preserve/dropbear ] && rm -rf /mnt/korra_newroot/etc/dropbear && cp -a /tmp/preserve/dropbear /mnt/korra_newroot/etc/dropbear 2>/dev/null || true
+                        [ -d /tmp/preserve/samba_priv ] && mkdir -p /mnt/korra_newroot/var/lib/samba && rm -rf /mnt/korra_newroot/var/lib/samba/private && cp -a /tmp/preserve/samba_priv /mnt/korra_newroot/var/lib/samba/private 2>/dev/null || true
+                        echo "try" > /mnt/korra_cfg/korraos/boot-mode
+                        rm -f /mnt/korra_cfg/korraos/boot-ok /mnt/korra_cfg/korraos/boot-tried /mnt/korra_cfg/korraos/ota-pending "$OTA_TAR" "$OTA_SHA_F" "$OTA_MAN"
+                        echo "[korra-boot] OTA applied cleanly; booting in fail-safe try mode."
+                    fi
+                    sync
+                    umount /mnt/korra_newroot 2>/dev/null || true
+                fi
+            else
+                echo "[korra-boot] OTA archive sanity check failed -> skipping OTA without touching /dev/sdd2."
+                rm -f /mnt/korra_cfg/korraos/ota-pending
                 sync
-                umount /mnt/korra_newroot 2>/dev/null || true
             fi
             umount /tmp 2>/dev/null || true
         else
-            echo "[korra-boot] OTA SHA-256 mismatch -> skipping OTA."
+            echo "[korra-boot] OTA verification failed -> skipping OTA."
             rm -f /mnt/korra_cfg/korraos/ota-pending
             sync
         fi

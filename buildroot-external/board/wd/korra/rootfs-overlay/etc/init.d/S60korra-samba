@@ -14,18 +14,35 @@ case "$1" in
     if [ -f /run/samba/smbd.pid ] && kill -0 "$(cat /run/samba/smbd.pid 2>/dev/null)" 2>/dev/null; then
         exit 0
     fi
-    mkdir -p /var/log/samba /var/lib/samba/private /run/samba
-    # Symlink Samba password db into persistent /config/korraos/samba
+    mkdir -p /var/log/samba /var/lib/samba /run/samba/private /run/samba/locks /run/samba/state /run/samba/cache /run/samba/ncalrpc
+    chmod 0700 /run/samba/private
+    rm -rf /var/lib/samba/private
+    ln -s /run/samba/private /var/lib/samba/private
+    PASSDB_LINE=""
+    # Keep persistent passdb.tdb & secrets.tdb on /config/korraos/samba while ephemeral msg.sock stays in /run/samba/private tmpfs
     if mountpoint -q /config; then
         mkdir -p /config/korraos/samba
-        rm -rf /var/lib/samba/private
-        ln -s /config/korraos/samba /var/lib/samba/private
+        chmod 0700 /config/korraos/samba
+        rm -rf /config/korraos/samba/msg.sock 2>/dev/null || true
+        if [ -f /config/korraos/samba/secrets.tdb ] && [ ! -L /config/korraos/samba/secrets.tdb ]; then
+            ln -sf /config/korraos/samba/secrets.tdb /run/samba/private/secrets.tdb
+        fi
+        PASSDB_LINE="   passdb backend = tdbsam:/config/korraos/samba/passdb.tdb"
     fi
     enc_val="desired"
     [ "$SMB_ENCRYPT" = "0" ] && enc_val="off"
     sed "s/^[[:space:]]*smb encrypt[[:space:]]*=.*/   smb encrypt = ${enc_val}/" /etc/samba/smb.conf > /run/samba/smb.conf
+    if [ -n "$PASSDB_LINE" ]; then
+        awk -v line="$PASSDB_LINE" '{print} /^\[global\]$/ {print line}' /run/samba/smb.conf > /run/samba/smb.conf.tmp && \
+            mv -f /run/samba/smb.conf.tmp /run/samba/smb.conf
+    fi
     echo "[korra] Starting smbd (SMB2/SMB3 only, encrypt=${enc_val})..."
     smbd -D -s /run/samba/smb.conf
+    if mountpoint -q /config && [ ! -e /config/korraos/samba/secrets.tdb ] && [ -f /run/samba/private/secrets.tdb ] && [ ! -L /run/samba/private/secrets.tdb ]; then
+        cp -p /run/samba/private/secrets.tdb /config/korraos/samba/secrets.tdb 2>/dev/null && \
+            chmod 0600 /config/korraos/samba/secrets.tdb 2>/dev/null && \
+            ln -sf /config/korraos/samba/secrets.tdb /run/samba/private/secrets.tdb 2>/dev/null || true
+    fi
     ;;
   stop)
     if [ -f /run/samba/smbd.pid ]; then

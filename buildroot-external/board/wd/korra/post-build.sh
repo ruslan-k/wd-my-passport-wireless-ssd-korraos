@@ -4,6 +4,7 @@ TARGET_DIR="$1"
 
 mkdir -p "${TARGET_DIR}/config" "${TARGET_DIR}/mnt/data" "${TARGET_DIR}/mnt/sd" "${TARGET_DIR}/mnt/usb" "${TARGET_DIR}/oldroot"
 chmod +x "${TARGET_DIR}/etc/init.d/"S*korra-* 2>/dev/null || true
+[ -f "${TARGET_DIR}/bin/busybox" ] && chmod 0755 "${TARGET_DIR}/bin/busybox" || true
 
 # Ensure Dropbear can find gesftpserver at /usr/libexec/sftp-server
 if [ -x "${TARGET_DIR}/usr/libexec/gesftpserver" ]; then

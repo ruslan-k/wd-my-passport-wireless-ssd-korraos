@@ -34,8 +34,15 @@ save_cfg() {
     val="$1"
     enc="$2"
     umask 077
-    mkdir -p "$CFG_DIR"
-    chmod 0700 "$CFG_DIR"
+    if [ ! -d "$CFG_DIR" ]; then
+        mkdir -p "$CFG_DIR"
+        if grep -q '^korra:' /etc/group 2>/dev/null; then
+            chgrp -h korra "$CFG_DIR" 2>/dev/null || true
+            chmod 0710 "$CFG_DIR"
+        else
+            chmod 0700 "$CFG_DIR"
+        fi
+    fi
     tmp="${CFG_DIR}/.services.conf.tmp"
     if [ -f "$CFG_FILE" ]; then
         grep -vE '^(ENABLE_SMB|SMB_ENCRYPT)=' "$CFG_FILE" > "$tmp" 2>/dev/null || true

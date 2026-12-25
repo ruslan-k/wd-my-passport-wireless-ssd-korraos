@@ -208,9 +208,9 @@ static void sub_state_path(const char *name, char *out, size_t osz) {
 static void sub_ensure_cache_dir(void) {
     char base[540], mdir[560];
     snprintf(base, sizeof(base), "%.480s/.korraos", g_data_root);
-    mkdir(base, 0755);
+    mkdir(base, 0711);
     snprintf(mdir, sizeof(mdir), "%s/music", base);
-    mkdir(mdir, 0755);
+    mkdir(mdir, 0700);
 }
 
 static void sub_stars_load(void) {

@@ -384,9 +384,37 @@ static void cfg_defaults(void) {
     g_cfg.upnp = false;
 }
 
+static bool slsk_path_jailed(const char *dir) {
+    if (!dir || dir[0] != '/' || strstr(dir, "..") != NULL || strstr(dir, "//") != NULL) return false;
+    for (const unsigned char *p = (const unsigned char *)dir; *p; p++) {
+        if (*p < 0x20 || *p == 0x7F || *p == '\t') return false;
+    }
+    const char *env_root = getenv("KORRA_DATA_ROOT");
+    bool enforce = (env_root && env_root[0]) || strncmp(g_cfg.cfg_path, "/config/", 8) == 0;
+    if (!enforce) return true;
+    const char *root = (env_root && env_root[0]) ? env_root : "/mnt/data";
+    size_t rlen = strlen(root);
+    while (rlen > 1 && root[rlen - 1] == '/') rlen--;
+    if (strncmp(dir, root, rlen) != 0 || (dir[rlen] != '\0' && dir[rlen] != '/')) return false;
+    const char *rel = dir + rlen;
+    while (*rel == '/') rel++;
+    if ((strncmp(rel, ".korraos", 8) == 0 && (rel[8] == '\0' || rel[8] == '/')) ||
+        (strncmp(rel, ".korra-vault", 12) == 0 && (rel[12] == '\0' || rel[12] == '/')) ||
+        (strncmp(rel, ".korra-syncthing", 16) == 0 && (rel[16] == '\0' || rel[16] == '/'))) {
+        return false;
+    }
+    return true;
+}
+
 static void cfg_load(void) {
     g_cfg.incomplete_explicit = false;
-    FILE *f = fopen(g_cfg.cfg_path, "r");
+    int cfd = open(g_cfg.cfg_path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    FILE *f = NULL;
+    if (cfd >= 0) {
+        struct stat cst;
+        if (fstat(cfd, &cst) == 0 && S_ISREG(cst.st_mode)) f = fdopen(cfd, "r");
+        if (!f) close(cfd);
+    }
     if (!f) {
         snprintf(g_cfg.incomplete_dir, sizeof(g_cfg.incomplete_dir), "%.500s/.incomplete", g_cfg.download_dir);
         return;
@@ -424,7 +452,14 @@ static void cfg_load(void) {
         }
     }
     fclose(f);
-    if (!g_cfg.incomplete_explicit) {
+    if (!slsk_path_jailed(g_cfg.share_dir)) {
+        snprintf(g_cfg.share_dir, sizeof(g_cfg.share_dir), "/mnt/data/Music");
+    }
+    if (!slsk_path_jailed(g_cfg.download_dir)) {
+        snprintf(g_cfg.download_dir, sizeof(g_cfg.download_dir), "/mnt/data/Downloads/Soulseek");
+        g_cfg.incomplete_explicit = false;
+    }
+    if (!g_cfg.incomplete_explicit || !slsk_path_jailed(g_cfg.incomplete_dir)) {
         snprintf(g_cfg.incomplete_dir, sizeof(g_cfg.incomplete_dir), "%.500s/.incomplete", g_cfg.download_dir);
     }
 }

@@ -40,6 +40,8 @@ case "$1" in
     fi
     rm -f "$cfg/boot-pending"
     sync
+    # Idempotently sync static Ed25519 OTA verifier & fail-closed boot selector onto Slot A (zero writes if already current)
+    [ -x /usr/sbin/korra-sync-slota ] && /usr/sbin/korra-sync-slota || true
     # Switch CPU scaling from boot 'performance' to dampened 'ondemand' (300-1100 MHz)
     # avoiding hair-trigger I2C0 PMIC voltage chatter on idle background wakeups.
     for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do

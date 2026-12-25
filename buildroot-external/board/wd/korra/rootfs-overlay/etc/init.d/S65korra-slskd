@@ -4,8 +4,10 @@
 CFG="/config/korraos/slsk/slsk.conf"
 PIDFILE="/run/korra-slskd.pid"
 SOCK="/run/korra-slskd.sock"
+LOGDIR="/run/korra-logs"
+LOGFILE="${LOGDIR}/korra-slskd.log"
 SLSK_ENABLED=0
-if [ -f "$CFG" ]; then
+if [ -f "$CFG" ] && [ ! -L "$CFG" ]; then
     _en="$(awk -F= '$1 == "SLSK_ENABLED" { sub(/^[^=]*=/, ""); gsub(/['\''"\r\t ]/, ""); print; exit }' "$CFG" 2>/dev/null || true)"
     [ "$_en" = "1" ] && SLSK_ENABLED=1
 fi
@@ -18,22 +20,37 @@ case "$1" in
         exit 0
     fi
     umask 002
-    mkdir -p /run /config/korraos/slsk
-    chmod 0700 /config/korraos/slsk
+    mkdir -p /run "$LOGDIR" /config/korraos/slsk
+    chown -h root:root "$LOGDIR" 2>/dev/null || true
+    chmod 0755 "$LOGDIR" 2>/dev/null || true
+    [ ! -L /config/korraos/slsk ] && chmod 0700 /config/korraos/slsk 2>/dev/null || true
     USER_ARG=""
     if id korra >/dev/null 2>&1; then
-        chown -R korra:korra /config/korraos/slsk 2>/dev/null || true
+        [ -d /config/korraos/slsk ] && [ ! -L /config/korraos/slsk ] && chown -Rh korra:korra /config/korraos/slsk 2>/dev/null || true
         if mountpoint -q /mnt/data 2>/dev/null; then
             mkdir -p /mnt/data/Downloads/Soulseek /mnt/data/Downloads/Soulseek/.incomplete /mnt/data/.korraos/slsk 2>/dev/null || true
-            chgrp korra /mnt/data/Downloads /mnt/data/Downloads/Soulseek /mnt/data/Downloads/Soulseek/.incomplete /mnt/data/.korraos /mnt/data/.korraos/slsk 2>/dev/null || true
-            chmod 2775 /mnt/data/Downloads /mnt/data/Downloads/Soulseek /mnt/data/Downloads/Soulseek/.incomplete /mnt/data/.korraos /mnt/data/.korraos/slsk 2>/dev/null || true
-            chown -R korra:korra /mnt/data/.korraos/slsk /mnt/data/Downloads/Soulseek/.incomplete 2>/dev/null || true
+            if [ -d /mnt/data/.korraos ] && [ ! -L /mnt/data/.korraos ]; then
+                chown -h root:root /mnt/data/.korraos 2>/dev/null || true
+                chmod 0711 /mnt/data/.korraos 2>/dev/null || true
+            fi
+            for d in /mnt/data/Downloads /mnt/data/Downloads/Soulseek /mnt/data/Downloads/Soulseek/.incomplete; do
+                [ -d "$d" ] && [ ! -L "$d" ] || continue
+                chgrp -h korra "$d" 2>/dev/null || true
+                chmod 2775 "$d" 2>/dev/null || true
+            done
+            if [ -d /mnt/data/.korraos/slsk ] && [ ! -L /mnt/data/.korraos/slsk ]; then
+                chown -Rh korra:korra /mnt/data/.korraos/slsk 2>/dev/null || true
+                chmod 0700 /mnt/data/.korraos/slsk 2>/dev/null || true
+            fi
+            [ -d /mnt/data/Downloads/Soulseek/.incomplete ] && [ ! -L /mnt/data/Downloads/Soulseek/.incomplete ] && \
+                chown -Rh korra:korra /mnt/data/Downloads/Soulseek/.incomplete 2>/dev/null || true
         fi
         USER_ARG="--user korra"
     fi
+    rm -f "$LOGFILE" 2>/dev/null || true
     echo "[korra] Starting korra-slskd (${USER_ARG:-root})..."
     # shellcheck disable=SC2086
-    korra-slskd --config "$CFG" --sock "$SOCK" $USER_ARG </dev/null >/tmp/korra-slskd.log 2>&1 &
+    korra-slskd --config "$CFG" --sock "$SOCK" $USER_ARG </dev/null >"$LOGFILE" 2>&1 &
     echo $! > "$PIDFILE"
     [ -x /usr/sbin/korra-fw ] && /usr/sbin/korra-fw reload >/dev/null 2>&1 || true
     ;;

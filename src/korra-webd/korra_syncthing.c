@@ -159,7 +159,24 @@ static void st_cfg_clamp(st_cfg_t *c) {
     if (c->max_recv_kibs > 1000000) c->max_recv_kibs = 1000000;
 }
 
+static FILE *st_fopen_safe_reg(const char *path) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return NULL;
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) close(fd);
+    return f;
+}
+
 static void st_cfg_path(const char *cfg_dir, char *out, size_t osz) {
+    snprintf(out, osz, "%s/syncthing.conf", cfg_dir);
+}
+
+static void st_legacy_cfg_path(const char *cfg_dir, char *out, size_t osz) {
     snprintf(out, osz, "%s/syncthing/korra.conf", cfg_dir);
 }
 
@@ -186,9 +203,13 @@ static void st_gen_api_key(char *out, size_t osz) {
 
 static void st_cfg_load(const char *cfg_dir, st_cfg_t *c) {
     st_cfg_defaults(c);
-    char path[600];
+    char path[600], legacy[600];
     st_cfg_path(cfg_dir, path, sizeof(path));
-    FILE *f = fopen(path, "r");
+    FILE *f = st_fopen_safe_reg(path);
+    if (!f) {
+        st_legacy_cfg_path(cfg_dir, legacy, sizeof(legacy));
+        f = st_fopen_safe_reg(legacy);
+    }
     if (!f) return;
     char line[256];
     while (fgets(line, sizeof(line), f)) {
@@ -215,14 +236,13 @@ static void st_cfg_load(const char *cfg_dir, st_cfg_t *c) {
 }
 
 static bool st_cfg_save(const char *cfg_dir, const st_cfg_t *c) {
-    char dir[560], path[600], tmp[620];
+    char dir[560], path[600], tmp[620], legacy[600];
     snprintf(dir, sizeof(dir), "%s/syncthing", cfg_dir);
-    mkdir(cfg_dir, 0700);
+    mkdir(cfg_dir, 0710);
     mkdir(dir, 0700);
-    chmod(dir, 0700);
     st_cfg_path(cfg_dir, path, sizeof(path));
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    snprintf(tmp, sizeof(tmp), "%s/.syncthing.conf.tmp", cfg_dir);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return false;
     char buf[512];
     int n = snprintf(buf, sizeof(buf),
@@ -252,6 +272,8 @@ static bool st_cfg_save(const char *cfg_dir, const st_cfg_t *c) {
     if (!ok) { unlink(tmp); return false; }
     if (rename(tmp, path) != 0) { unlink(tmp); return false; }
     chmod(path, 0600);
+    st_legacy_cfg_path(cfg_dir, legacy, sizeof(legacy));
+    unlink(legacy);
     return true;
 }
 
@@ -277,7 +299,7 @@ static const char *st_get_pidfile(void) {
 
 static const char *st_get_logfile(void) {
     const char *e = getenv("KORRA_SYNCTHING_LOG");
-    return (e && e[0]) ? e : "/tmp/syncthing.log";
+    return (e && e[0]) ? e : "/run/korra-logs/syncthing.log";
 }
 
 static bool st_is_data_mounted(const char *data_root) {
@@ -1366,7 +1388,7 @@ korra_sync_resp_t korra_sync_get_logs(void) {
     sbuf_t sb;
     sb_init(&sb, 4096);
     sb_append(&sb, "{\"ok\":true,\"lines\":[");
-    FILE *f = fopen(st_get_logfile(), "r");
+    FILE *f = st_fopen_safe_reg(st_get_logfile());
     if (f) {
         char *ring[120];
         memset(ring, 0, sizeof(ring));

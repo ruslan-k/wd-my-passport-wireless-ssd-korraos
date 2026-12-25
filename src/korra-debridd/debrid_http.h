@@ -19,6 +19,7 @@ typedef bool (*dhttp_prog_cb)(uint64_t done, uint64_t total, uint32_t speed_bps,
 /* Initialize / cleanup global GnuTLS trust store */
 bool dhttp_global_init(void);
 void dhttp_global_cleanup(void);
+void dhttp_set_strict_ssrf(bool enable);
 
 void dhttp_resp_free(dhttp_resp_t *r);
 

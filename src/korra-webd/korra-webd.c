@@ -959,48 +959,85 @@ static bool check_host_header(const char *hdrs, const char *proto) {
     return false;
 }
 
-/* Defense-in-depth CSRF check: if browser sends Origin on POST, require exact Host match */
-static bool check_csrf_origin(const char *hdrs) {
-    const char *orig = strcasestr(hdrs, "\r\nOrigin:");
-    if (!orig) return true;
-    orig += 9;
-    while (*orig == ' ' || *orig == '\t') orig++;
-    const char *oeol = strstr(orig, "\r\n");
-    size_t olen = oeol ? (size_t)(oeol - orig) : strlen(orig);
-    if (olen == 0 || olen >= 256) return false;
-    char obuf[256];
-    memcpy(obuf, orig, olen);
-    obuf[olen] = '\0';
-    const char *ohost = NULL;
-    if (strncasecmp(obuf, "http://", 7) == 0) ohost = obuf + 7;
-    else if (strncasecmp(obuf, "https://", 8) == 0) ohost = obuf + 8;
+static bool url_host_matches(const char *url_val, const char *hbuf) {
+    if (!url_val || !hbuf || !hbuf[0]) return false;
+    char ubuf[320];
+    snprintf(ubuf, sizeof(ubuf), "%.319s", url_val);
+    const char *uhost = NULL;
+    if (strncasecmp(ubuf, "http://", 7) == 0) uhost = ubuf + 7;
+    else if (strncasecmp(ubuf, "https://", 8) == 0) uhost = ubuf + 8;
     else return false;
-    char *slash = strchr((char *)ohost, '/');
+    char *slash = strpbrk((char *)uhost, "/?# \t\r\n");
     if (slash) *slash = '\0';
+    return uhost[0] != '\0' && strcasecmp(uhost, hbuf) == 0;
+}
 
-    const char *host = strcasestr(hdrs, "\r\nHost:");
-    if (!host) return false;
-    host += 7;
-    while (*host == ' ' || *host == '\t') host++;
-    const char *heol = strstr(host, "\r\n");
-    size_t hlen = heol ? (size_t)(heol - host) : strlen(host);
-    if (hlen == 0 || hlen >= 256) return false;
-    char hbuf[256];
-    memcpy(hbuf, host, hlen);
-    hbuf[hlen] = '\0';
-    while (hlen > 0 && (hbuf[hlen - 1] == ' ' || hbuf[hlen - 1] == '\t')) hbuf[--hlen] = '\0';
-    return strcasecmp(ohost, hbuf) == 0;
+/* Defense-in-depth CSRF check: Origin/Sec-Fetch-Site/Referer verification against Host */
+static bool check_csrf_origin(const char *hdrs) {
+    char sfs[64] = "";
+    if (extract_header_val(hdrs, "Sec-Fetch-Site", sfs, sizeof(sfs)) && sfs[0]) {
+        if (strcasecmp(sfs, "cross-site") == 0 || strcasecmp(sfs, "same-site") == 0)
+            return false;
+    }
+
+    char hbuf[256] = "";
+    bool have_host = extract_header_val(hdrs, "Host", hbuf, sizeof(hbuf)) && hbuf[0];
+
+    char obuf[256] = "";
+    if (extract_header_val(hdrs, "Origin", obuf, sizeof(obuf)) && obuf[0]) {
+        if (!have_host) return false;
+        return url_host_matches(obuf, hbuf);
+    }
+
+    /* When Origin is omitted on a cookie-authenticated browser request, enforce Referer host match if present */
+    if (strcasestr(hdrs, "korra_sid=") != NULL) {
+        char rbuf[320] = "";
+        if (extract_header_val(hdrs, "Referer", rbuf, sizeof(rbuf)) && rbuf[0]) {
+            if (!have_host || !url_host_matches(rbuf, hbuf)) return false;
+        }
+    }
+    return true;
+}
+
+static bool check_browser_json_csrf(const char *hdrs, int64_t content_len) {
+    char sfm[64] = "";
+    bool has_sfm = extract_header_val(hdrs, "Sec-Fetch-Mode", sfm, sizeof(sfm)) && sfm[0];
+    if (has_sfm && strcasecmp(sfm, "navigate") == 0) return false;
+    bool is_browser = has_sfm || strcasestr(hdrs, "\r\nOrigin:") != NULL;
+    if (is_browser && content_len > 0) {
+        char ct[128] = "";
+        if (!extract_header_val(hdrs, "Content-Type", ct, sizeof(ct)) ||
+            strncasecmp(ct, "application/json", 16) != 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static login_rate_t *get_login_slot(uint32_t ip) {
-    int free_idx = -1, oldest_idx = 0;
-    time_t oldest = g_login_rates[0].window_start;
+    time_t now = time(NULL);
+    int free_idx = -1, oldest_unlocked_idx = -1;
+    time_t oldest_unlocked = 0;
     for (int i = 0; i < MAX_LOGIN_TRACK; i++) {
         if (g_login_rates[i].ip == ip && g_login_rates[i].window_start > 0) return &g_login_rates[i];
         if (g_login_rates[i].window_start == 0 && free_idx < 0) free_idx = i;
-        if (g_login_rates[i].window_start < oldest) { oldest = g_login_rates[i].window_start; oldest_idx = i; }
+        if (g_login_rates[i].locked_until <= now) {
+            if (oldest_unlocked_idx < 0 || g_login_rates[i].window_start < oldest_unlocked) {
+                oldest_unlocked = g_login_rates[i].window_start;
+                oldest_unlocked_idx = i;
+            }
+        }
     }
-    int idx = (free_idx >= 0) ? free_idx : oldest_idx;
+    int idx = (free_idx >= 0) ? free_idx : oldest_unlocked_idx;
+    if (idx < 0) {
+        /* Never evict an active lockout when all 64 slots are simultaneously locked out */
+        static login_rate_t s_saturated;
+        memset(&s_saturated, 0, sizeof(s_saturated));
+        s_saturated.ip = ip;
+        s_saturated.window_start = now;
+        s_saturated.locked_until = now + 5;
+        return &s_saturated;
+    }
     memset(&g_login_rates[idx], 0, sizeof(g_login_rates[idx]));
     g_login_rates[idx].ip = ip;
     return &g_login_rates[idx];
@@ -1053,7 +1090,7 @@ static void handle_login(int fd, const char *body, uint32_t peer_ip) {
     char extra[256];
     snprintf(extra, sizeof(extra),
              "Set-Cookie: korra_sid=%s; Path=/; HttpOnly;%s SameSite=Strict; Max-Age=%d\r\n",
-             g_sessions[slot].token, g_client_conn.is_tls ? " Secure;" : "", SESSION_TTL_S);
+             g_sessions[slot].token, (g_client_conn.is_tls || g_force_https) ? " Secure;" : "", SESSION_TTL_S);
     const char *resp = "{\"ok\":true,\"user\":\"admin\"}";
     send_http(fd, 200, "OK", "application/json; charset=utf-8", extra, resp, strlen(resp));
 }
@@ -1072,7 +1109,7 @@ static void handle_logout(int fd, const char *hdrs) {
     char extra[160];
     snprintf(extra, sizeof(extra),
              "Set-Cookie: korra_sid=; Path=/; HttpOnly;%s SameSite=Strict; Max-Age=0\r\n",
-             g_client_conn.is_tls ? " Secure;" : "");
+             (g_client_conn.is_tls || g_force_https) ? " Secure;" : "");
     const char *resp = "{\"ok\":true}";
     send_http(fd, 200, "OK", "application/json; charset=utf-8", extra, resp, strlen(resp));
 }
@@ -3305,7 +3342,8 @@ static void handle_system_ota(int fd, const char *qs, const char *hdrs, const ui
     if (extract_header_val(hdrs, "X-Korra-OTA-Manifest", man_b64, sizeof(man_b64)) && man_b64[0]) {
         man_len = web_b64_decode(man_b64, man_dec, sizeof(man_dec));
     }
-    bool require_sig = (access("/usr/sbin/korra-ota-verify", X_OK) == 0);
+    bool require_sig = (access("/usr/sbin/korra-ota-verify", X_OK) == 0 ||
+                        access("/usr/sbin/korra-ota", X_OK) == 0);
     if (require_sig && man_len < 32) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"ota_manifest_required\"}");
         return;
@@ -3346,38 +3384,26 @@ static void handle_system_ota(int fd, const char *qs, const char *hdrs, const ui
         send_json(fd, 200, "OK", "{\"ok\":true,\"staged\":false,\"note\":\"host_mode\"}");
         return;
     }
+    if (man_len < 32) {
+        unlink(tmp);
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"ota_manifest_required\"}");
+        return;
+    }
     char out[512];
     int rc = -1;
-    if (man_len >= 32) {
-        snprintf(man_tmp, sizeof(man_tmp), "%s.manifest", tmp);
-        int mfd = open(man_tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
-        if (mfd < 0 || write_all(mfd, man_dec, man_len) != (ssize_t)man_len) {
-            if (mfd >= 0) close(mfd);
-            unlink(tmp);
-            unlink(man_tmp);
-            send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"ota_manifest_write_failed\"}");
-            return;
-        }
-        close(mfd);
-        char *argv_sig[] = { "/usr/sbin/korra-ota", tmp, man_tmp, NULL };
-        rc = run_exec_capture(argv_sig, out, sizeof(out));
+    snprintf(man_tmp, sizeof(man_tmp), "%s.manifest", tmp);
+    int mfd = open(man_tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (mfd < 0 || write_all(mfd, man_dec, man_len) != (ssize_t)man_len) {
+        if (mfd >= 0) close(mfd);
+        unlink(tmp);
         unlink(man_tmp);
-    } else {
-        if (!sha[0]) {
-            char sum_out[128] = "";
-            char *sargv[] = { "/usr/bin/sha256sum", tmp, NULL };
-            if (access(sargv[0], X_OK) != 0) sargv[0] = "/bin/sha256sum";
-            if (run_exec_capture(sargv, sum_out, sizeof(sum_out)) != 0 || strlen(sum_out) < 64) {
-                unlink(tmp);
-                send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"sha256_calc_failed\"}");
-                return;
-            }
-            memcpy(sha, sum_out, 64);
-            sha[64] = '\0';
-        }
-        char *argv_sha[] = { "/usr/sbin/korra-ota", "--allow-unsigned", tmp, sha, NULL };
-        rc = run_exec_capture(argv_sha, out, sizeof(out));
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"ota_manifest_write_failed\"}");
+        return;
     }
+    close(mfd);
+    char *argv_sig[] = { "/usr/sbin/korra-ota", tmp, man_tmp, NULL };
+    rc = run_exec_capture(argv_sig, out, sizeof(out));
+    unlink(man_tmp);
     unlink(tmp);
     if (rc == 0) {
         send_json(fd, 200, "OK", "{\"ok\":true,\"staged\":true}");
@@ -3813,21 +3839,34 @@ typedef struct {
     int  upnp;
 } web_slsk_cfg_t;
 
+static FILE *fopen_nofollow_reg(const char *path) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return NULL;
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) close(fd);
+    return f;
+}
+
 static void web_slsk_cfg_load(web_slsk_cfg_t *c) {
     memset(c, 0, sizeof(*c));
     snprintf(c->server, sizeof(c->server), "vps.slsknet.org");
     c->port = 2271;
     c->listen_port = 50300;
-    snprintf(c->share_dir, sizeof(c->share_dir), "/mnt/data/Music");
-    snprintf(c->download_dir, sizeof(c->download_dir), "/mnt/data/Downloads/Soulseek");
-    snprintf(c->incomplete_dir, sizeof(c->incomplete_dir), "/mnt/data/Downloads/Soulseek/.incomplete");
+    snprintf(c->share_dir, sizeof(c->share_dir), "%.220s/Music", g_data_root);
+    snprintf(c->download_dir, sizeof(c->download_dir), "%.220s/Downloads/Soulseek", g_data_root);
+    snprintf(c->incomplete_dir, sizeof(c->incomplete_dir), "%.255s/.incomplete", c->download_dir);
     c->upload_slots = 2;
     c->pause_on_battery = 1;
     c->upnp = 0;
 
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/slsk/slsk.conf", g_cfg_dir);
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen_nofollow_reg(path);
     if (!f) return;
     char line[4352];
     while (fgets(line, sizeof(line), f)) {
@@ -3866,6 +3905,8 @@ static bool slsk_str_safe(const char *s, bool disallow_dotdot) {
     if (disallow_dotdot && strstr(s, "..") != NULL) return false;
     return true;
 }
+
+static bool debrid_dest_allowed(const char *dir);
 
 static bool slsk_ipc_query(const char *cmd, char **out_buf, size_t *out_len) {
     int sfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -3970,9 +4011,8 @@ static void handle_slsk_config(int fd, const char *body) {
         c.upload_slots < 0 || c.upload_slots > 8 ||
         !slsk_str_safe(c.username, false) || !slsk_str_safe(c.password, false) ||
         !slsk_str_safe(c.server, false) ||
-        !slsk_str_safe(c.share_dir, true) || !slsk_str_safe(c.download_dir, true) ||
-        !slsk_str_safe(c.incomplete_dir, true) ||
-        c.share_dir[0] != '/' || c.download_dir[0] != '/' || c.incomplete_dir[0] != '/') {
+        !debrid_dest_allowed(c.share_dir) || !debrid_dest_allowed(c.download_dir) ||
+        !debrid_dest_allowed(c.incomplete_dir)) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_slsk_config\"}");
         return;
     }
@@ -4302,7 +4342,7 @@ static void web_debrid_cfg_load(web_debrid_cfg_t *c) {
 
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/debrid/debrid.conf", g_cfg_dir);
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen_nofollow_reg(path);
     if (!f) return;
     char line[20480];
     while (fgets(line, sizeof(line), f)) {
@@ -4340,11 +4380,43 @@ static void web_debrid_cfg_load(web_debrid_cfg_t *c) {
 
 static bool debrid_dest_allowed(const char *dir) {
     if (!dir || dir[0] != '/' || !slsk_str_safe(dir, true)) return false;
-    if (strchr(dir, '\t') != NULL) return false;
+    if (strchr(dir, '\t') != NULL || strstr(dir, "//") != NULL) return false;
     size_t rlen = strlen(g_data_root);
     while (rlen > 1 && g_data_root[rlen - 1] == '/') rlen--;
     if (strncmp(dir, g_data_root, rlen) != 0) return false;
-    return (dir[rlen] == '\0' || dir[rlen] == '/');
+    if (dir[rlen] != '\0' && dir[rlen] != '/') return false;
+    const char *rel = dir + rlen;
+    while (*rel == '/') rel++;
+    if ((strncmp(rel, ".korraos", 8) == 0 && (rel[8] == '\0' || rel[8] == '/')) ||
+        (strncmp(rel, ".korra-vault", 12) == 0 && (rel[12] == '\0' || rel[12] == '/')) ||
+        (strncmp(rel, ".korra-syncthing", 16) == 0 && (rel[16] == '\0' || rel[16] == '/'))) {
+        return false;
+    }
+    char rp_root[PATH_MAX];
+    if (realpath(g_data_root, rp_root)) {
+        size_t prl = strlen(rp_root);
+        while (prl > 1 && rp_root[prl - 1] == '/') rp_root[--prl] = '\0';
+        char probe[PATH_MAX];
+        if (strlen(dir) >= sizeof(probe)) return false;
+        snprintf(probe, sizeof(probe), "%s", dir);
+        size_t plen = strlen(probe);
+        while (plen > 1 && probe[plen - 1] == '/') probe[--plen] = '\0';
+        while (probe[0] == '/' && strlen(probe) >= rlen) {
+            struct stat lst;
+            if (lstat(probe, &lst) == 0) {
+                if (S_ISLNK(lst.st_mode)) return false;
+                char rp_anc[PATH_MAX];
+                if (!realpath(probe, rp_anc)) return false;
+                if (strncmp(rp_anc, rp_root, prl) != 0 ||
+                    (rp_anc[prl] != '\0' && rp_anc[prl] != '/')) return false;
+                break;
+            }
+            char *sl = strrchr(probe, '/');
+            if (!sl || sl == probe) break;
+            *sl = '\0';
+        }
+    }
+    return true;
 }
 
 static bool debrid_ipc_query(const char *cmd, int timeout_sec, char **out_buf, size_t *out_len) {
@@ -5582,7 +5654,11 @@ static char *app_crypt(const char *pw, const char *salt, bool reader) {
     secure_zero(md, sizeof(md));
     return h;
 #else
-    return crypt(pw, salt);
+    char key[33];
+    korra_md5_hex_digest(pw, strlen(pw), key);
+    char *h = crypt(key, salt);
+    secure_zero(key, sizeof(key));
+    return h;
 #endif
 }
 
@@ -6241,7 +6317,7 @@ static void handle_books_config(int fd, const char *body) {
     char tmp_s[256];
     if (json_get_str(body, "books_dir", tmp_s, sizeof(tmp_s)) && tmp_s[0])
         snprintf(c.books_dir, sizeof(c.books_dir), "%.255s", tmp_s);
-    if (c.books_dir[0] != '/' || !slsk_str_safe(c.books_dir, true)) {
+    if (!debrid_dest_allowed(c.books_dir)) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_books_dir\"}");
         return;
     }
@@ -10873,10 +10949,17 @@ static void handle_koreader_sync(int fd, const char *method, const char *target,
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(target, "/koreader/users/create") == 0) {
+        time_t rnow = time(NULL);
+        login_rate_t *rlr = get_login_slot(peer_ip);
+        if (rlr->locked_until > rnow) {
+            send_json(fd, 429, "Too Many Requests", "{\"message\":\"Too many attempts\"}");
+            return;
+        }
         char user[64] = "", pw[128] = "";
         if (!json_get_str(body, "username", user, sizeof(user)) ||
             !json_get_str(body, "password", pw, sizeof(pw)) ||
             !kosync_safe_id(user, 48) || !pw[0]) {
+            secure_zero(pw, sizeof(pw));
             send_json(fd, 400, "Bad Request", "{\"message\":\"Invalid request\"}");
             return;
         }
@@ -10884,15 +10967,33 @@ static void handle_koreader_sync(int fd, const char *method, const char *target,
         snprintf(dir, sizeof(dir), "%s/books", g_cfg_dir);
         mkdir(dir, 0700); chmod(dir, 0700);
         snprintf(path, sizeof(path), "%s/kosync_users.conf", dir);
-        FILE *f = fopen(path, "r");
+        int user_count = 0;
+        FILE *f = fopen_nofollow_reg(path);
         if (f) {
             char line[384];
             while (fgets(line, sizeof(line), f)) {
                 char *eq = strchr(line, '=');
-                if (eq) { *eq = '\0'; if (strcmp(line, user) == 0) { fclose(f); send_json(fd, 402, "Payment Required", "{\"message\":\"Username is already registered.\"}"); return; } }
+                if (eq) {
+                    *eq = '\0';
+                    user_count++;
+                    if (strcmp(line, user) == 0) {
+                        fclose(f);
+                        secure_zero(pw, sizeof(pw));
+                        send_json(fd, 402, "Payment Required", "{\"message\":\"Username is already registered.\"}");
+                        return;
+                    }
+                }
             }
             fclose(f);
         }
+        if (user_count >= 16) {
+            secure_zero(pw, sizeof(pw));
+            send_json(fd, 403, "Forbidden", "{\"message\":\"Registration limit reached.\"}");
+            return;
+        }
+        if (rnow - rlr->window_start > LOGIN_WINDOW_S) { rlr->window_start = rnow; rlr->fails = 0; }
+        rlr->fails++;
+        if (rlr->fails >= LOGIN_MAX_FAILS) { rlr->locked_until = rnow + LOGIN_LOCKOUT_S; rlr->fails = 0; }
         char hash[256];
         if (!hash_password_sha512(pw, hash, sizeof(hash))) {
             secure_zero(pw, sizeof(pw));
@@ -10943,7 +11044,7 @@ static void handle_koreader_sync(int fd, const char *method, const char *target,
     web_books_cache_dir(cache_dir, sizeof(cache_dir));
     char dot_korra[540];
     snprintf(dot_korra, sizeof(dot_korra), "%s/.korraos", g_data_root);
-    mkdir(dot_korra, 0700);
+    mkdir(dot_korra, 0711);
     mkdir(cache_dir, 0700);
     snprintf(ks_dir, sizeof(ks_dir), "%s/kosync", cache_dir);
     mkdir(ks_dir, 0700);
@@ -11909,10 +12010,18 @@ static void handle_knowledge_config(int fd, const char *body) {
     web_knowledge_cfg_t cfg;
     web_knowledge_cfg_load(&cfg);
     char kd[256] = "", lbd[256] = "";
-    if (json_get_str(body, "knowledge_dir", kd, sizeof(kd)) && kd[0] == '/' && !strstr(kd, "..")) {
+    if (json_get_str(body, "knowledge_dir", kd, sizeof(kd)) && kd[0]) {
+        if (!debrid_dest_allowed(kd)) {
+            send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_knowledge_dir\"}");
+            return;
+        }
         snprintf(cfg.knowledge_dir, sizeof(cfg.knowledge_dir), "%.255s", kd);
     }
-    if (json_get_str(body, "lastbook_dir", lbd, sizeof(lbd)) && lbd[0] == '/' && !strstr(lbd, "..")) {
+    if (json_get_str(body, "lastbook_dir", lbd, sizeof(lbd)) && lbd[0]) {
+        if (!debrid_dest_allowed(lbd)) {
+            send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_lastbook_dir\"}");
+            return;
+        }
         snprintf(cfg.lastbook_dir, sizeof(cfg.lastbook_dir), "%.255s", lbd);
     }
     if (!web_knowledge_cfg_save(&cfg)) {
@@ -12223,12 +12332,12 @@ static void handle_knowledge_zim_view(int fd, const char *target, const char *hd
     char redir[512] = "";
     int rc = korra_zim_get_content(z, decoded, false, &data, &dlen, mime, sizeof(mime), redir, sizeof(redir));
     if (rc == 2 && redir[0]) {
-        char enc[1200], extra[1536];
+        char enc[1200], extra[1600];
         percent_encode_url_path(redir, enc, sizeof(enc));
         snprintf(extra, sizeof(extra),
             "Location: /zim/%s/%s\r\n"
             "X-Frame-Options: SAMEORIGIN\r\n"
-            "Content-Security-Policy: default-src 'self' 'unsafe-inline' data: blob:; script-src 'none'; object-src 'none'; frame-ancestors 'self'\r\n",
+            "Content-Security-Policy: sandbox allow-same-origin; default-src 'self' 'unsafe-inline' data: blob:; script-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'\r\n",
             id, enc);
         send_http(fd, 302, "Found", "text/plain", extra, "", 0);
         return;
@@ -12236,7 +12345,7 @@ static void handle_knowledge_zim_view(int fd, const char *target, const char *hd
     if (rc != 1 || !data) {
         send_http(fd, 404, "Not Found", "text/plain",
             "X-Frame-Options: SAMEORIGIN\r\n"
-            "Content-Security-Policy: default-src 'none'; frame-ancestors 'self'\r\n",
+            "Content-Security-Policy: sandbox; default-src 'none'; frame-ancestors 'self'\r\n",
             "Article not found in ZIM archive.\n", 34);
         return;
     }
@@ -12246,7 +12355,7 @@ static void handle_knowledge_zim_view(int fd, const char *target, const char *hd
         char mtarget[512], mfrag[256];
         if (extract_zim_meta_refresh(data, dlen, decoded, mtarget, sizeof(mtarget), mfrag, sizeof(mfrag)) &&
             strcmp(mtarget, decoded) != 0) {
-            char enc[1200], fenc[384] = "", extra[2048];
+            char enc[1200], fenc[384] = "", extra[2112];
             percent_encode_url_path(mtarget, enc, sizeof(enc));
             if (mfrag[0]) {
                 fenc[0] = '#';
@@ -12255,7 +12364,7 @@ static void handle_knowledge_zim_view(int fd, const char *target, const char *hd
             snprintf(extra, sizeof(extra),
                 "Location: /zim/%s/%s%s\r\n"
                 "X-Frame-Options: SAMEORIGIN\r\n"
-                "Content-Security-Policy: default-src 'self' 'unsafe-inline' data: blob:; script-src 'none'; object-src 'none'; frame-ancestors 'self'\r\n",
+                "Content-Security-Policy: sandbox allow-same-origin; default-src 'self' 'unsafe-inline' data: blob:; script-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'\r\n",
                 id, enc, fenc);
             free(data);
             send_http(fd, 302, "Found", "text/plain", extra, "", 0);
@@ -12267,11 +12376,11 @@ static void handle_knowledge_zim_view(int fd, const char *target, const char *hd
     char etag[48];
     snprintf(etag, sizeof(etag), "\"zim-%s-%llx\"", id, (unsigned long long)dlen);
     if (hdrs && header_contains_ci(hdrs, "If-None-Match", etag)) {
-        char extra[384];
+        char extra[512];
         snprintf(extra, sizeof(extra),
             "ETag: %s\r\n"
             "X-Frame-Options: SAMEORIGIN\r\n"
-            "Content-Security-Policy: default-src 'self' 'unsafe-inline' data: blob:; script-src 'none'; object-src 'none'; frame-ancestors 'self'\r\n"
+            "Content-Security-Policy: sandbox allow-same-origin; default-src 'self' 'unsafe-inline' data: blob:; script-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'\r\n"
             "Cache-Control: private, max-age=86400\r\n", etag);
         send_http(fd, 304, "Not Modified", mime, extra, NULL, 0);
         free(data);
@@ -12281,11 +12390,11 @@ static void handle_knowledge_zim_view(int fd, const char *target, const char *hd
     bool is_static_asset = (strncmp(mime, "image/", 6) == 0 ||
                             strncmp(mime, "text/css", 8) == 0 ||
                             strncmp(mime, "font/", 5) == 0);
-    char zim_hdrs[448];
+    char zim_hdrs[576];
     snprintf(zim_hdrs, sizeof(zim_hdrs),
         "ETag: %s\r\n"
         "X-Frame-Options: SAMEORIGIN\r\n"
-        "Content-Security-Policy: default-src 'self' 'unsafe-inline' data: blob:; script-src 'none'; object-src 'none'; frame-ancestors 'self'\r\n"
+        "Content-Security-Policy: sandbox allow-same-origin; default-src 'self' 'unsafe-inline' data: blob:; script-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'\r\n"
         "Cache-Control: %s\r\n",
         etag, is_static_asset ? "private, max-age=86400, immutable" : "private, max-age=3600");
     send_http(fd, 200, "OK", mime, zim_hdrs, data, dlen);
@@ -13138,10 +13247,16 @@ retry_transfer:
                 dup2(efd, STDERR_FILENO);
                 if (efd > 2) close(efd);
             }
-            char *argv[24];
+            char *argv[36];
             int ai = 0;
             argv[ai++] = "curl";
             argv[ai++] = "-fsSL";
+            argv[ai++] = "--proto";
+            argv[ai++] = "=https";
+            argv[ai++] = "--proto-redir";
+            argv[ai++] = "=https";
+            argv[ai++] = "--max-redirs";
+            argv[ai++] = "5";
             argv[ai++] = "-C";
             argv[ai++] = "-";
             argv[ai++] = "--retry";
@@ -13161,6 +13276,7 @@ retry_transfer:
             }
             argv[ai++] = "-o";
             argv[ai++] = g_kn_dl.part_path;
+            argv[ai++] = "--";
             argv[ai++] = g_kn_dl.url;
             argv[ai] = NULL;
             execvp("curl", argv);
@@ -13834,6 +13950,13 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     }
 
     /* Public endpoints */
+    if (strncmp(target, "/api/", 5) == 0 &&
+        (strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0 ||
+         strcmp(method, "DELETE") == 0 || strcmp(method, "PATCH") == 0) &&
+        !check_browser_json_csrf(hdrs, content_len)) {
+        send_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"csrf_form_blocked\"}");
+        return;
+    }
     if (strcmp(method, "POST") == 0 && strcmp(target, "/api/auth/login") == 0) {
         handle_login(cfd, body, peer_ip);
         return;

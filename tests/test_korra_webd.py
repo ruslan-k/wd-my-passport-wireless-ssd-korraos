@@ -587,14 +587,21 @@ def main():
         print("14b. SMB3 enable/disable & encryption toggle + services.conf 0600 persistence: PASS")
 
         # 14c. Soulseek API config persistence, secret hiding, backup exclusion & traversal guard
+        data_dir = os.path.join(tmpd, "data")
+        slsk_share_p = os.path.join(data_dir, "Music")
+        slsk_dl_p = os.path.join(data_dir, "Downloads", "Soulseek")
         slsk_cfg = json.loads(op2.open(urllib.request.Request(
             f"{base}/api/slsk/config",
-            data=b'{"enabled":0,"username":"testuser","password":"topsecret","share_dir":"/mnt/data/Music","download_dir":"/mnt/data/Downloads/Soulseek","listen_port":50300,"upload_slots":2,"pause_on_battery":1}',
+            data=json.dumps({
+                "enabled": 0, "username": "testuser", "password": "topsecret",
+                "share_dir": slsk_share_p, "download_dir": slsk_dl_p,
+                "listen_port": 50300, "upload_slots": 2, "pause_on_battery": 1,
+            }).encode(),
             method="POST",
         )).read())
         assert slsk_cfg["ok"] is True and slsk_cfg["username"] == "testuser" and slsk_cfg["has_password"] is True, slsk_cfg
         assert slsk_cfg["upnp"] is False, slsk_cfg
-        assert slsk_cfg["incomplete_dir"] == "/mnt/data/Downloads/Soulseek/.incomplete", slsk_cfg
+        assert slsk_cfg["incomplete_dir"] == f"{slsk_dl_p}/.incomplete", slsk_cfg
         assert "topsecret" not in json.dumps(slsk_cfg), slsk_cfg
         slsk_conf_p = os.path.join(tmpd, "cfg", "slsk", "slsk.conf")
         assert (os.stat(slsk_conf_p).st_mode & 0o777) == 0o600
@@ -618,12 +625,20 @@ def main():
         bak3 = op2.open(f"{base}/api/system/backup").read()
         with tarfile.open(fileobj=io.BytesIO(bak3), mode="r:gz") as tf:
             assert not any("slsk.conf" in n for n in tf.getnames())
-        # Reject traversal in share_dir
-        try:
-            op2.open(urllib.request.Request(f"{base}/api/slsk/config", data=b'{"share_dir":"/mnt/data/../etc"}', method="POST"))
-            raise AssertionError("Expected 400 on .. in share_dir")
-        except urllib.error.HTTPError as e:
-            assert e.code == 400, e.code
+        # Reject traversal, system directories, and .korraos internal paths across service configs
+        for bad_ep, bad_payload in [
+            ("/api/slsk/config", {"share_dir": f"{data_dir}/../etc"}),
+            ("/api/slsk/config", {"share_dir": "/etc"}),
+            ("/api/slsk/config", {"share_dir": f"{data_dir}/.korraos"}),
+            ("/api/books/config", {"books_dir": "/etc"}),
+            ("/api/knowledge/config", {"lastbook_dir": "/config/korraos"}),
+            ("/api/photos/config", {"roots": "/etc"}),
+        ]:
+            try:
+                op2.open(urllib.request.Request(f"{base}{bad_ep}", data=json.dumps(bad_payload).encode(), method="POST"))
+                raise AssertionError(f"Expected 400 on {bad_ep} {bad_payload}")
+            except urllib.error.HTTPError as e:
+                assert e.code == 400, (bad_ep, e.code)
         print("14c. Soulseek API config 0600, password hidden, backup excluded & path guard: PASS")
 
         # 14c2. EXIF JPEG thumbnail extractor (/api/files/thumb) + ETag/304 + 204 fallback

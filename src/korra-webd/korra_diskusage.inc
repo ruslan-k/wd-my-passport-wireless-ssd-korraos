@@ -359,7 +359,7 @@ static void du_run_scan_worker(void) {
 
     char dir_path[PATH_MAX];
     snprintf(dir_path, sizeof(dir_path), "%s/.korraos", g_data_root);
-    mkdir(dir_path, 0755);
+    mkdir(dir_path, 0711);
 
     struct stat rst;
     if (lstat(g_data_root, &rst) != 0) _exit(1);

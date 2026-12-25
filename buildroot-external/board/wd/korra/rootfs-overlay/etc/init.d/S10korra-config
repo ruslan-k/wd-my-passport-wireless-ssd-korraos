@@ -9,6 +9,11 @@ case "$1" in
   start)
     # Reduce rootfs flash wear: remount / with noatime,nodiratime,commit=60 (stock rootfs uses relatime,commit=5)
     mount -o remount,noatime,nodiratime,commit=60 / 2>/dev/null || true
+    [ -f /bin/busybox ] && [ ! -L /bin/busybox ] && chmod 0755 /bin/busybox 2>/dev/null || true
+    [ -f /etc/sysctl.conf ] && sysctl -p /etc/sysctl.conf >/dev/null 2>&1 || true
+    mkdir -p /run/korra-logs
+    chown root:root /run/korra-logs 2>/dev/null || true
+    chmod 0755 /run/korra-logs 2>/dev/null || true
     mkdir -p "$CFG_MNT"
     if [ -b "$CFG_DEV" ]; then
         if [ -x /usr/sbin/korra-fsck ]; then
@@ -20,12 +25,23 @@ case "$1" in
     fi
     if mountpoint -q "$CFG_MNT"; then
         mkdir -p "${CFG_DIR}/dropbear" "${CFG_DIR}/ssh" "${CFG_DIR}/network" "${CFG_DIR}/samba" "${CFG_DIR}/ota" "${CFG_DIR}/tls" "${CFG_DIR}/slsk" "${CFG_DIR}/debrid" "${CFG_DIR}/syncthing"
-        chmod 0700 "${CFG_DIR}" "${CFG_DIR}/dropbear" "${CFG_DIR}/ssh" "${CFG_DIR}/network" "${CFG_DIR}/samba" "${CFG_DIR}/ota" "${CFG_DIR}/tls" "${CFG_DIR}/slsk" "${CFG_DIR}/debrid" "${CFG_DIR}/syncthing"
+        for sd in "${CFG_DIR}" "${CFG_DIR}/dropbear" "${CFG_DIR}/ssh" "${CFG_DIR}/network" "${CFG_DIR}/samba" "${CFG_DIR}/ota" "${CFG_DIR}/tls" "${CFG_DIR}/slsk" "${CFG_DIR}/debrid" "${CFG_DIR}/syncthing"; do
+            [ ! -L "$sd" ] && chmod 0700 "$sd" 2>/dev/null || true
+        done
+        # Migrate legacy /config/korraos/syncthing/korra.conf out of korra-owned subdir into root-only /config/korraos/syncthing.conf
+        if [ ! -e "${CFG_DIR}/syncthing.conf" ] && [ -f "${CFG_DIR}/syncthing/korra.conf" ] && [ ! -L "${CFG_DIR}/syncthing/korra.conf" ]; then
+            umask 077
+            cp "${CFG_DIR}/syncthing/korra.conf" "${CFG_DIR}/.syncthing.conf.mig" 2>/dev/null && \
+                chown root:root "${CFG_DIR}/.syncthing.conf.mig" 2>/dev/null && \
+                chmod 0600 "${CFG_DIR}/.syncthing.conf.mig" 2>/dev/null && \
+                mv -f "${CFG_DIR}/.syncthing.conf.mig" "${CFG_DIR}/syncthing.conf" 2>/dev/null && \
+                rm -f "${CFG_DIR}/syncthing/korra.conf" 2>/dev/null || rm -f "${CFG_DIR}/.syncthing.conf.mig" 2>/dev/null
+        fi
         # Allow unprivileged 'korra' group traverse-only (--x, no directory listing) on /config/korraos
         # so non-root korra-slskd, korra-debridd & syncthing can reach their own 0700 korra:korra subdirs
-        # while auth.hash, wifi.conf, tls/, dropbear/, samba/ remain strictly 0600/0700 root:root.
+        # while auth.hash, syncthing.conf, wifi.conf, tls/, dropbear/, samba/ remain strictly 0600/0700 root:root.
         if grep -q '^korra:' /etc/group 2>/dev/null; then
-            chgrp korra "${CFG_DIR}" 2>/dev/null || true
+            chgrp -h korra "${CFG_DIR}" 2>/dev/null || true
             chmod 0710 "${CFG_DIR}" 2>/dev/null || true
         fi
         # Detect non-graceful previous shutdown (marker removed only on graceful stop)

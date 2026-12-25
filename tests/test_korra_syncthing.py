@@ -292,8 +292,9 @@ def main():
         assert st["config"]["lan_only"] is True
         assert st["system"]["myID"] == MY_ID
         assert "API_KEY" not in json.dumps(st)  # never leaked
-        cfg_file = os.path.join(cfg_dir, "syncthing", "korra.conf")
+        cfg_file = os.path.join(cfg_dir, "syncthing.conf")
         assert (os.stat(cfg_file).st_mode & 0o777) == 0o600
+        assert not os.path.exists(os.path.join(cfg_dir, "syncthing", "korra.conf"))
         with open(cfg_file) as f:
             for line in f:
                 if line.startswith("API_KEY="):

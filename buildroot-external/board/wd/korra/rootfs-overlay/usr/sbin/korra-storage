@@ -5,11 +5,12 @@ set -eu
 history=/run/korra-smart-history
 thistory=/run/korra-thermal-history
 sample() {
-    # Cap volatile daemon logs in 32 MiB /tmp RAM tmpfs so long uptimes never exhaust tmpfs
-    for lf in /tmp/korra-slskd.log /tmp/korra-debridd.log /tmp/syncthing.log; do
-        [ -f "$lf" ] || continue
+    # Cap volatile daemon logs in /run/korra-logs RAM tmpfs so long uptimes never exhaust tmpfs
+    for lf in /run/korra-logs/korra-slskd.log /run/korra-logs/korra-debridd.log /run/korra-logs/syncthing.log; do
+        [ -f "$lf" ] && [ ! -L "$lf" ] || continue
         lsz="$(ls -ln -- "$lf" 2>/dev/null | awk 'NR==1 && $5 ~ /^[0-9]+$/ {print $5; ok=1} END {if (!ok) print 0}')"
         if [ "${lsz:-0}" -gt 262144 ]; then
+            rm -f "${lf}.tmp" 2>/dev/null || true
             tail -c 131072 "$lf" > "${lf}.tmp" 2>/dev/null && cat "${lf}.tmp" > "$lf" 2>/dev/null || true
             rm -f "${lf}.tmp" 2>/dev/null || true
         fi

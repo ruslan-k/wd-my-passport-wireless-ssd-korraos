@@ -1698,12 +1698,11 @@ static void fill_fallback_meta(const char *rel_path, korra_book_t *b) {
     if (!b->author[0]) snprintf(b->author, sizeof(b->author), "Unknown");
 }
 
-#ifdef KORRA_TLS
 /* KOReader partialMD5: a document identifier, never used to authenticate content. */
 static void comic_digest(const char *path, char out[33]) {
     int fd = open(path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) return;
-    unsigned char sample[12 * 1024], md[16];
+    unsigned char sample[12 * 1024];
     size_t used = 0;
     for (int i = -1; i <= 10; i++) {
         off_t offset = i < 0 ? 0 : ((off_t)1024 << (2 * i));
@@ -1713,10 +1712,15 @@ static void comic_digest(const char *path, char out[33]) {
         used += (size_t)n;
     }
     close(fd);
-    if (used && gnutls_hash_fast(GNUTLS_DIG_MD5, sample, used, md) == 0)
+    if (!used) return;
+#ifdef KORRA_TLS
+    unsigned char md[16];
+    if (gnutls_hash_fast(GNUTLS_DIG_MD5, sample, used, md) == 0)
         for (int i = 0; i < 16; i++) snprintf(out + i * 2, 3, "%02x", md[i]);
-}
+#else
+    korra_md5_hex_digest(sample, used, out);
 #endif
+}
 
 /* ---- Recursive Directory Scanner & Binary Index Writer ---- */
 
@@ -1848,9 +1852,7 @@ static void scan_books_rec(scan_ctx_t *sc, const char *root, const char *rel_dir
             else if (strcmp(fmt, "mobi") == 0)    parse_mobi(full, sc->covers_dir, b);
             else if (strcmp(fmt, "pdf") == 0)     parse_pdf(full, b);
 
-#ifdef KORRA_TLS
             if (b->pages) comic_digest(full, b->koreader_hash);
-#endif
             fill_fallback_meta(rel, b);
             sc->total_bytes += b->size;
             sc->cnt++;

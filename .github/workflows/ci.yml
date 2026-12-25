@@ -49,6 +49,9 @@ jobs:
           cc ${SAN_FLAGS:--O2} -D_FILE_OFFSET_BITS=64 tests/test_korra_jacred.c -larchive -lz -lsqlite3 -lcurl -lgnutls -o "$RUNNER_TEMP/check-jacred" && "$RUNNER_TEMP/check-jacred"
           python3 tests/test_korra_knowledge.py
           python3 tests/test_korra_photos.py
+          make -C src/korra-slskd all
+          python3 tests/test_korra_security_v2.py
+          make -C src/korra-slskd clean
           make -C src/korra-webd clean
           make -C src/korra-debridd clean
       - name: Build and test korra-ota-verify (Ed25519 + SHA-256 signed OTA)
@@ -100,6 +103,9 @@ jobs:
           cc ${SAN_FLAGS:--O2} -D_FILE_OFFSET_BITS=64 tests/test_korra_jacred.c -larchive -lz -lsqlite3 -lcurl -lgnutls -o "$RUNNER_TEMP/check-jacred" && "$RUNNER_TEMP/check-jacred"
           python3 tests/test_korra_knowledge.py
           python3 tests/test_korra_photos.py
+          make -C src/korra-slskd all
+          python3 tests/test_korra_security_v2.py
+          make -C src/korra-slskd clean
           make -C src/korra-webd clean
           make -C src/korra-debridd clean
           make -C src/korra-hwd clean
@@ -110,7 +116,9 @@ jobs:
           bash -n scripts/extract-vendor-modules.sh
           sh -n scripts/korra-install.sh
           sh -n buildroot-external/board/wd/korra/post-build.sh
-          shellcheck -S error scripts/build.sh scripts/extract-vendor-modules.sh scripts/korra-install.sh buildroot-external/board/wd/korra/post-build.sh
+          sh -n buildroot-external/board/wd/korra/post-fakeroot.sh
+          sh -n buildroot-external/board/wd/korra/rootfs-overlay/usr/share/korraos/init.korra-selector
+          shellcheck -S error scripts/build.sh scripts/extract-vendor-modules.sh scripts/korra-install.sh buildroot-external/board/wd/korra/post-build.sh buildroot-external/board/wd/korra/post-fakeroot.sh buildroot-external/board/wd/korra/rootfs-overlay/usr/share/korraos/init.korra-selector
           for s in buildroot-external/board/wd/korra/rootfs-overlay/etc/init.d/S* \
                    buildroot-external/board/wd/korra/rootfs-overlay/usr/sbin/korra-*; do
             sh -n "$s"
