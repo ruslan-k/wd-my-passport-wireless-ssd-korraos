@@ -752,7 +752,16 @@ def main():
         ssrf_q = urllib.parse.quote("http://169.254.169.254/latest/meta-data/", safe="")
         st, _, _ = req(web_port, "GET", f"/api/music/cover-proxy?url={ssrf_q}")
         assert st == 403, f"Expected 403 SSRF block, got {st}"
-        print("  [PASS] T8: inotify auto-rescan, incremental cache, rename format persistence & cover-proxy")
+        # C-2: POST /api/music/tags must reject arbitrary cover_url (SSRF / CRLF)
+        st, _, raw = req(web_port, "POST", "/api/music/tags", {
+            "id": moved["id"], "cover_url": "http://127.0.0.1:80/api/system/backup"
+        })
+        assert st == 403 and b"cover_url_forbidden" in raw, (st, raw)
+        st, _, raw = req(web_port, "POST", "/api/music/tags", {
+            "id": moved["id"], "cover_url": f"http://127.0.0.1:{mock_port}/cover.jpg\r\nCookie: x=1"
+        })
+        assert st == 403 and b"cover_url_forbidden" in raw, (st, raw)
+        print("  [PASS] T8: inotify auto-rescan, incremental cache, rename format persistence & cover-proxy (+ C-2 SSRF guard)")
 
         # T9: 8-bit ID3v2 (enc=0) Latin-1/Windows-1252 European diacritics vs legacy CP1251 Russian
         def make_mp3_8bit(path: str, title_b: bytes, artist_b: bytes, album_b: bytes):

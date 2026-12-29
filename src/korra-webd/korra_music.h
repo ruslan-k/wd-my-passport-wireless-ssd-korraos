@@ -150,8 +150,13 @@ size_t korra_music_lookup(const char *source, const char *mode, const char *quer
                           korra_meta_match_t *out, size_t max_out,
                           char *err_out, size_t esz);
 
+/* Configure optional loopback test origin (ONLY for host unit tests via --music-api-base) */
+void korra_music_set_test_api_base(const char *base);
+
 /* Download cover art bytes over HTTP/HTTPS (capped at 2 MiB) for embedding */
 uint8_t *korra_music_fetch_url(const char *url, size_t max_bytes, size_t *out_len, char *mime_out, size_t msz);
+uint8_t *korra_music_fetch_url_checked(const char *url, bool (*url_validator)(const char *url),
+                                       size_t max_bytes, size_t *out_len, char *mime_out, size_t msz);
 
 /* Album-first disambiguated Radio metadata enricher (Deezer Album + MusicBrainz MBID +
    ListenBrainz Similar Artists & MBID tags + Bandcamp + TheAudioDB + optional Discogs styles).

@@ -346,11 +346,22 @@ try_start_pinggy() {
         LAST_PINGGY_ERR="dbclient_not_installed"
         return 1
     fi
+    PIN_KH="/etc/korraos/pinggy_known_hosts"
+    if [ ! -r "$PIN_KH" ]; then
+        LAST_PINGGY_ERR="pinggy_hostkey_missing"
+        return 1
+    fi
+    PG_HOME="/run/korra-pinggy-home"
+    rm -rf "$PG_HOME" 2>/dev/null || true
+    mkdir -p "$PG_HOME/.ssh"
+    cp "$PIN_KH" "$PG_HOME/.ssh/known_hosts"
+    chmod 0755 "$PG_HOME" "$PG_HOME/.ssh"
+    chmod 0644 "$PG_HOME/.ssh/known_hosts"
     reset_logfile
     if id korra >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
-        su -s /bin/sh korra -c "HOME=/tmp exec '${DBCLIENT}' -y -K 30 -p 443 -R 0:127.0.0.1:${CF_PORT} a.pinggy.io" </dev/null >"$LOGFILE" 2>&1 &
+        su -s /bin/sh korra -c "HOME='${PG_HOME}' exec '${DBCLIENT}' -o StrictHostKeyChecking=yes -K 30 -p 443 -R 0:127.0.0.1:${CF_PORT} a.pinggy.io" </dev/null >"$LOGFILE" 2>&1 &
     else
-        HOME=/tmp "$DBCLIENT" -y -K 30 -p 443 -R 0:127.0.0.1:${CF_PORT} a.pinggy.io </dev/null >"$LOGFILE" 2>&1 &
+        HOME="${PG_HOME}" "$DBCLIENT" -o StrictHostKeyChecking=yes -K 30 -p 443 -R 0:127.0.0.1:${CF_PORT} a.pinggy.io </dev/null >"$LOGFILE" 2>&1 &
     fi
     cfpid=$!
     echo "$cfpid" > "$PIDFILE"

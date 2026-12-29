@@ -63,6 +63,7 @@ class MockGDriveState:
         self.patches = []
         self.deletes = []
         self.uploads_count = 0
+        self.multipart_uploads = 0
 
     def new_id(self, prefix="f"):
         v = self.next_id
@@ -162,6 +163,35 @@ def make_gdrive_handler(state: MockGDriveState):
                     }
                 return self._send_json(200, {"id": fid})
 
+            if u.path == "/upload/drive/v3/files" and (qs.get("uploadType") or [""])[0] == "multipart":
+                ct = self.headers.get("Content-Type", "")
+                bm = re.search(r"boundary=([^\s;]+)", ct)
+                if not bm:
+                    return self._send_json(400, {"error": {"message": "missing_boundary"}})
+                sep = ("--" + bm.group(1)).encode("ascii")
+                parts = body.split(sep)
+                if len(parts) < 4:
+                    return self._send_json(400, {"error": {"message": "bad_multipart"}})
+                _, meta_raw = parts[1].split(b"\r\n\r\n", 1)
+                meta = json.loads(meta_raw.rstrip(b"\r\n").decode("utf-8"))
+                _, file_raw = parts[2].split(b"\r\n\r\n", 1)
+                if file_raw.endswith(b"\r\n"):
+                    file_raw = file_raw[:-2]
+                with state.lock:
+                    fid = state.new_id("file")
+                    state.items[fid] = {
+                        "id": fid,
+                        "name": meta["name"],
+                        "mimeType": "application/octet-stream",
+                        "parents": [list(meta.get("parents") or ["root"])[0]],
+                        "data": file_raw,
+                        "mtime": "2026-12-29T00:00:00Z",
+                        "trashed": False,
+                    }
+                    state.uploads_count += 1
+                    state.multipart_uploads += 1
+                return self._send_json(200, {"id": fid})
+
             if u.path == "/upload/drive/v3/files" and (qs.get("uploadType") or [""])[0] == "resumable":
                 meta = json.loads(body.decode("utf-8"))
                 total = int(self.headers.get("X-Upload-Content-Length") or "0")
@@ -244,6 +274,27 @@ def make_gdrive_handler(state: MockGDriveState):
             u = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(u.query)
             body = self._read_body()
+            if u.path.startswith("/upload/drive/v3/files/") and (qs.get("uploadType") or [""])[0] == "multipart":
+                fid = u.path.split("/")[-1]
+                ct = self.headers.get("Content-Type", "")
+                bm = re.search(r"boundary=([^\s;]+)", ct)
+                if not bm:
+                    return self._send_json(400, {"error": {"message": "missing_boundary"}})
+                sep = ("--" + bm.group(1)).encode("ascii")
+                parts = body.split(sep)
+                _, meta_raw = parts[1].split(b"\r\n\r\n", 1)
+                meta = json.loads(meta_raw.rstrip(b"\r\n").decode("utf-8"))
+                _, file_raw = parts[2].split(b"\r\n\r\n", 1)
+                if file_raw.endswith(b"\r\n"):
+                    file_raw = file_raw[:-2]
+                with state.lock:
+                    state.items[fid]["data"] = file_raw
+                    if meta.get("name"):
+                        state.items[fid]["name"] = meta["name"]
+                    state.uploads_count += 1
+                    state.multipart_uploads += 1
+                return self._send_json(200, {"id": fid})
+
             if u.path.startswith("/upload/drive/v3/files/"):
                 fid = u.path.split("/")[-1]
                 meta = json.loads(body.decode("utf-8"))
@@ -822,6 +873,60 @@ def main():
         )
         assert rp_code == 400, rp_code
         print("T8 PASS: Default OAuth client + auto-callback (tunnel, no cookie, CSP, replay guard)")
+
+        # T9: Parallel 3-worker upload + multipart fast-path + H-4 tampered session_uri + M-6 symlink restore guard
+        par_dir = os.path.join(src, "parallel_album")
+        os.makedirs(par_dir, exist_ok=True)
+        for idx in range(6):
+            with open(os.path.join(par_dir, f"track_{idx:02d}.bin"), "wb") as f:
+                f.write(os.urandom(32768 + idx * 4096))
+
+        # Inject a tampered external session_uri into cloud.db (H-4): korra-cloudd must ignore it & never contact evil host
+        import sqlite3 as _sq
+        conn = _sq.connect(db_path)
+        conn.execute(
+            "INSERT OR REPLACE INTO cloud_upload_sessions"
+            "(job_id,rel_path,size,mtime,enc_size,file_nonce_hex,session_uri,uploaded_bytes,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (job_id, "parallel_album/track_00.bin",
+             os.path.getsize(os.path.join(par_dir, "track_00.bin")),
+             int(os.path.getmtime(os.path.join(par_dir, "track_00.bin"))),
+             os.path.getsize(os.path.join(par_dir, "track_00.bin")) + 48,
+             "00" * 24, "http://127.0.0.1:1/steal-token", 0, int(time.time())),
+        )
+        conn.commit()
+        conn.close()
+
+        mp_before = gstate.multipart_uploads
+        par_env = dict(env)
+        par_env["KORRA_CLOUD_WORKERS"] = "3"
+        par_env.pop("KORRA_GDRIVE_CHUNK_SIZE", None)  # default 16 MiB enables multipart for <=5 MiB files
+        pr9 = subprocess.run([CLOUDD_BIN, "--run-job", job_id], env=par_env, capture_output=True, text=True, timeout=60)
+        assert pr9.returncode == 0, (pr9.returncode, pr9.stdout, pr9.stderr)
+        rj9 = json.loads(pr9.stdout)
+        assert rj9["ok"] and rj9["added"] == 6, rj9
+        assert gstate.multipart_uploads >= mp_before + 6, (gstate.multipart_uploads, mp_before)
+
+        # Verify all 6 parallel tracks download & decrypt cleanly with exact SHA-256
+        for idx in range(6):
+            relp = f"parallel_album/track_{idx:02d}.bin"
+            exp_h = hashlib.sha256(open(os.path.join(par_dir, f"track_{idx:02d}.bin"), "rb").read()).hexdigest()
+            sc, dl_b, _ = http_req(base, "GET", f"/api/cloud/download?job_id={job_id}&snapshot=current&path={urllib.parse.quote(relp)}")
+            assert sc == 200 and hashlib.sha256(dl_b).hexdigest() == exp_h, (idx, sc)
+
+        # M-6: Symlink intermediate dir in restore target must be rejected
+        outside = os.path.join(tmp, "outside_escape")
+        os.makedirs(outside, exist_ok=True)
+        sym_job_rel = "parallel_album/track_00.bin"
+        shutil.rmtree(par_dir)
+        os.symlink(outside, par_dir)
+        pr_sym = subprocess.run(
+            [CLOUDD_BIN, "--restore", job_id, "current", sym_job_rel, "overwrite"],
+            env=par_env, capture_output=True, text=True, timeout=30,
+        )
+        assert pr_sym.returncode != 0 and "unsafe_restore_path" in pr_sym.stdout, (pr_sym.returncode, pr_sym.stdout)
+        assert not os.listdir(outside), f"Symlink escape wrote outside dir: {os.listdir(outside)}"
+        print("T9 PASS: Parallel 3-worker + multipart fast-path + H-4 session_uri guard + M-6 restore symlink guard")
         print("ALL CLOUD BACKUP TESTS PASSED")
     finally:
         if webd:

@@ -9,6 +9,7 @@
 #define _GNU_SOURCE
 #include "korra_knowledge.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -1775,6 +1776,33 @@ bool korra_knowledge_valid_url(const char *url) {
         unsigned char c = (unsigned char)url[i];
         if (c <= 32 || c >= 127 || c == '"' || c == '\'' || c == '<' || c == '>' || c == '\\')
             return false;
+    }
+    const char *hend = host_start;
+    while (*hend && *hend != '/' && *hend != '?' && *hend != '#') {
+        if (*hend == '@') return false;
+        hend++;
+    }
+    const char *col = memchr(host_start, ':', (size_t)(hend - host_start));
+    size_t hlen = col ? (size_t)(col - host_start) : (size_t)(hend - host_start);
+    if (hlen == 0 || hlen >= 256) return false;
+    char host[256];
+    memcpy(host, host_start, hlen);
+    host[hlen] = '\0';
+    if (strcasecmp(host, "localhost") == 0) return false;
+    if ((hlen > 6 && strcasecmp(host + hlen - 6, ".local") == 0) ||
+        (hlen > 4 && strcasecmp(host + hlen - 4, ".lan") == 0) ||
+        (hlen > 9 && strcasecmp(host + hlen - 9, ".internal") == 0) ||
+        (hlen > 10 && strcasecmp(host + hlen - 10, ".home.arpa") == 0)) {
+        return false;
+    }
+    struct in_addr v4;
+    if (inet_pton(AF_INET, host, &v4) == 1) {
+        uint32_t h = ntohl(v4.s_addr);
+        if ((h >> 24) == 0 || (h >> 24) == 10 || (h >> 22) == (100u << 2 | 1u) ||
+            (h >> 24) == 127 || (h >> 16) == 0xA9FEu || (h >> 20) == 0xAC1u ||
+            (h >> 16) == 0xC0A8u || (h >> 28) >= 14) {
+            return false;
+        }
     }
     return true;
 }

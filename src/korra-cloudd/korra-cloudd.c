@@ -19,6 +19,7 @@
 #include <fnmatch.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sqlite3.h>
 #include <stdbool.h>
@@ -153,6 +154,49 @@ static void mkdir_p(const char *path, mode_t mode) {
         }
     }
     (void)mkdir(tmp, mode);
+}
+
+static bool mkdir_p_nosym(const char *root_dir, const char *full_dir, mode_t mode) {
+    char root_real[PATH_MAX], tmp[PATH_MAX];
+    if (!root_dir || !full_dir || !realpath(root_dir, root_real)) return false;
+    size_t rlen = strlen(root_real);
+    while (rlen > 1 && root_real[rlen - 1] == '/') root_real[--rlen] = '\0';
+    size_t flen = strlen(full_dir);
+    if (flen == 0 || flen >= sizeof(tmp)) return false;
+    memcpy(tmp, full_dir, flen + 1);
+    while (flen > 1 && tmp[flen - 1] == '/') tmp[--flen] = '\0';
+    if (flen < rlen || strncmp(tmp, root_real, rlen) != 0 ||
+        (tmp[rlen] != '\0' && tmp[rlen] != '/')) {
+        size_t olen = strlen(root_dir);
+        while (olen > 1 && root_dir[olen - 1] == '/') olen--;
+        if (flen < olen || strncmp(tmp, root_dir, olen) != 0 ||
+            (tmp[olen] != '\0' && tmp[olen] != '/')) {
+            return false;
+        }
+        char rebased[PATH_MAX];
+        if (rlen + (flen - olen) >= sizeof(rebased)) return false;
+        memcpy(rebased, root_real, rlen);
+        memcpy(rebased + rlen, tmp + olen, flen - olen + 1);
+        snprintf(tmp, sizeof(tmp), "%s", rebased);
+    }
+
+    for (char *p = tmp + rlen; *p; p++) {
+        if (*p == '/' && p > tmp + rlen) {
+            *p = '\0';
+            if (mkdir(tmp, mode) != 0 && errno != EEXIST) return false;
+            struct stat st;
+            if (lstat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+            *p = '/';
+        }
+    }
+    if (mkdir(tmp, mode) != 0 && errno != EEXIST) return false;
+    struct stat st;
+    if (lstat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    char dir_real[PATH_MAX];
+    if (!realpath(tmp, dir_real)) return false;
+    if (strncmp(dir_real, root_real, rlen) != 0) return false;
+    if (dir_real[rlen] != '\0' && dir_real[rlen] != '/') return false;
+    return true;
 }
 
 static void strip_ctl(char *s) {
@@ -748,6 +792,8 @@ static bool ensure_remote_dir(const cloud_provider_ops_t *ops, cloud_account_t *
 
 /* ---- Virtual Encrypted Streaming Reader (Zero Temp Files, Random-Access Resume) ---- */
 
+typedef struct upload_pool_s upload_pool_t;
+
 typedef struct {
     int               fd;
     uint64_t          plain_size;
@@ -758,7 +804,15 @@ typedef struct {
     uint8_t           ct_buf[RCLONE_CRYPT_BLOCK_CT];
     size_t            ct_len;
     uint8_t           pt_buf[RCLONE_CRYPT_BLOCK_PT];
+    upload_pool_t    *pool;
+    int               worker_idx;
+    const char       *rel_path;
+    uint64_t          enc_size;
+    uint64_t          last_reported_off;
 } enc_reader_t;
+
+static void pool_report_live_bytes(upload_pool_t *pool, int worker_idx,
+                                   const char *rel_path, uint64_t file_off, uint64_t file_total);
 
 static ssize_t enc_stream_read(void *ctx, uint64_t offset, uint8_t *buf, size_t len) {
     enc_reader_t *r = (enc_reader_t *)ctx;
@@ -766,7 +820,15 @@ static ssize_t enc_stream_read(void *ctx, uint64_t offset, uint8_t *buf, size_t 
         if (offset >= r->plain_size) return 0;
         uint64_t rem = r->plain_size - offset;
         size_t want = rem < len ? (size_t)rem : len;
-        return pread(r->fd, buf, want, (off_t)offset);
+        ssize_t got = pread(r->fd, buf, want, (off_t)offset);
+        if (got > 0 && r->pool) {
+            uint64_t end_off = offset + (uint64_t)got;
+            if (end_off >= r->plain_size || end_off - r->last_reported_off >= 262144ULL || end_off < r->last_reported_off) {
+                r->last_reported_off = end_off;
+                pool_report_live_bytes(r->pool, r->worker_idx, r->rel_path, end_off, r->plain_size);
+            }
+        }
+        return got;
     }
 
     uint64_t enc_total = cloud_crypt_enc_size(r->plain_size);
@@ -817,6 +879,13 @@ static ssize_t enc_stream_read(void *ctx, uint64_t offset, uint8_t *buf, size_t 
         size_t take = (len - done) < avail ? (len - done) : avail;
         memcpy(buf + done, r->ct_buf + in_blk, take);
         done += take;
+    }
+    if (done > 0 && r->pool) {
+        uint64_t end_off = offset + (uint64_t)done;
+        if (end_off >= enc_total || end_off - r->last_reported_off >= 262144ULL || end_off < r->last_reported_off) {
+            r->last_reported_off = end_off;
+            pool_report_live_bytes(r->pool, r->worker_idx, r->rel_path, end_off, enc_total);
+        }
     }
     return (ssize_t)done;
 }
@@ -916,32 +985,104 @@ static bool dec_stream_finish(dec_writer_t *w) {
     return dec_flush_block(w, true);
 }
 
-/* ---- Progress Checkpoint Context ---- */
+/* ---- Parallel Upload Pool & Progress Checkpoint Context ---- */
+
+#define CLOUD_MAX_WORKERS     4
+#define CLOUD_DEFAULT_WORKERS 3
 
 typedef struct {
-    sqlite3    *db;
-    const char *job_id;
-    const char *rel_path;
-    uint64_t    plain_size;
-    int64_t     mtime;
-    uint64_t    enc_size;
-    char        nonce_hex[49];
-    uint64_t    bytes_done_before;
-    uint64_t    bytes_total_all;
-    int         files_done;
-    int         files_total;
-    int         bwlimit_kbps;
-    int64_t     start_ms;
+    const local_file_t *lf;
+    char                overwrite_id[160];
+    bool                is_modified;
+    uint64_t            enc_size;
+} upload_task_t;
+
+struct upload_pool_s {
+    pthread_mutex_t             db_mu;
+    pthread_mutex_t             dir_mu;
+    const cloud_provider_ops_t *ops;
+    cloud_account_t            *acc;
+    sqlite3                    *db;
+    const cloud_job_t          *job;
+    const cloud_crypt_ctx_t    *cctx;
+    bool                        use_crypt;
+    const char                 *abs_root;
+    const char                 *cur_root_plain;
+    const upload_task_t        *tasks;
+    size_t                      n_tasks;
+    size_t                      next_idx;
+    uint64_t                    total_upload_bytes;
+    uint64_t                    bytes_done_all;
+    uint64_t                    in_flight[CLOUD_MAX_WORKERS];
+    int                         files_done;
+    int                         files_added;
+    int                         files_modified;
+    int                         n_workers;
+    int64_t                     start_ms;
+    int64_t                     last_status_ms;
+    bool                        failed;
+    bool                        paused;
+    char                        err[200];
+};
+
+typedef struct {
+    upload_pool_t *pool;
+    int            worker_idx;
+    const char    *rel_path;
+    uint64_t       plain_size;
+    int64_t        mtime;
+    uint64_t       enc_size;
+    char           nonce_hex[49];
 } prog_ctx_t;
+
+static uint64_t pool_sum_in_flight_locked(const upload_pool_t *pool) {
+    uint64_t sum = 0;
+    for (int i = 0; i < pool->n_workers && i < CLOUD_MAX_WORKERS; i++)
+        sum += pool->in_flight[i];
+    return sum;
+}
+
+static void pool_report_live_bytes(upload_pool_t *pool, int worker_idx,
+                                   const char *rel_path, uint64_t file_off, uint64_t file_total) {
+    uint64_t wait_ms = 0;
+    pthread_mutex_lock(&pool->db_mu);
+    if (worker_idx >= 0 && worker_idx < CLOUD_MAX_WORKERS)
+        pool->in_flight[worker_idx] = file_off;
+    int64_t now_ms = mono_ms();
+    int64_t elapsed_ms = now_ms - pool->start_ms;
+    if (elapsed_ms < 1) elapsed_ms = 1;
+    uint64_t cur_all = pool->bytes_done_all + pool_sum_in_flight_locked(pool);
+    if (cur_all > pool->total_upload_bytes && pool->total_upload_bytes > 0)
+        cur_all = pool->total_upload_bytes;
+    if (now_ms - pool->last_status_ms >= 400) {
+        pool->last_status_ms = now_ms;
+        uint64_t spd = (uint64_t)((double)cur_all * 1000.0 / (double)elapsed_ms);
+        write_status(true, pool->job->id, "uploading", rel_path, file_off, file_total,
+                     cur_all, pool->total_upload_bytes, spd, pool->files_done, (int)pool->n_tasks, "");
+    }
+    if (pool->job->bwlimit_kbps > 0 && cur_all > 0) {
+        uint64_t target_ms = (cur_all * 1000ULL) / ((uint64_t)pool->job->bwlimit_kbps * 1024ULL);
+        if (target_ms > (uint64_t)elapsed_ms) {
+            wait_ms = target_ms - (uint64_t)elapsed_ms;
+            if (wait_ms > 2000) wait_ms = 2000;
+        }
+    }
+    pthread_mutex_unlock(&pool->db_mu);
+    if (wait_ms > 0) usleep((useconds_t)(wait_ms * 1000ULL));
+}
 
 static bool on_upload_progress(void *ctx, const char *session_uri, uint64_t uploaded, uint64_t total) {
     prog_ctx_t *p = (prog_ctx_t *)ctx;
+    upload_pool_t *pool = p->pool;
+    uint64_t wait_ms = 0;
+
+    pthread_mutex_lock(&pool->db_mu);
     sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(p->db,
+    if (sqlite3_prepare_v2(pool->db,
             "INSERT OR REPLACE INTO cloud_upload_sessions"
             "(job_id,rel_path,size,mtime,enc_size,file_nonce_hex,session_uri,uploaded_bytes,updated_at)"
             " VALUES(?,?,?,?,?,?,?,?,?)", -1, &st, NULL) == SQLITE_OK) {
-        sqlite3_bind_text(st, 1, p->job_id, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 1, pool->job->id, -1, SQLITE_STATIC);
         sqlite3_bind_text(st, 2, p->rel_path, -1, SQLITE_STATIC);
         sqlite3_bind_int64(st, 3, (sqlite3_int64)p->plain_size);
         sqlite3_bind_int64(st, 4, (sqlite3_int64)p->mtime);
@@ -954,22 +1095,329 @@ static bool on_upload_progress(void *ctx, const char *session_uri, uint64_t uplo
         sqlite3_finalize(st);
     }
 
-    int64_t elapsed_ms = mono_ms() - p->start_ms;
-    if (elapsed_ms < 1) elapsed_ms = 1;
-    uint64_t cur_all = p->bytes_done_before + uploaded;
-    uint64_t spd = (uint64_t)((double)cur_all * 1000.0 / (double)elapsed_ms);
-    write_status(true, p->job_id, "uploading", p->rel_path, uploaded, total,
-                 cur_all, p->bytes_total_all, spd, p->files_done, p->files_total, "");
+    if (p->worker_idx >= 0 && p->worker_idx < CLOUD_MAX_WORKERS)
+        pool->in_flight[p->worker_idx] = uploaded;
 
-    if (p->bwlimit_kbps > 0 && uploaded > 0) {
-        uint64_t target_ms = (cur_all * 1000ULL) / ((uint64_t)p->bwlimit_kbps * 1024ULL);
+    int64_t now_ms = mono_ms();
+    int64_t elapsed_ms = now_ms - pool->start_ms;
+    if (elapsed_ms < 1) elapsed_ms = 1;
+    uint64_t cur_all = pool->bytes_done_all + pool_sum_in_flight_locked(pool);
+    if (cur_all > pool->total_upload_bytes && pool->total_upload_bytes > 0)
+        cur_all = pool->total_upload_bytes;
+    pool->last_status_ms = now_ms;
+    uint64_t spd = (uint64_t)((double)cur_all * 1000.0 / (double)elapsed_ms);
+    write_status(true, pool->job->id, "uploading", p->rel_path, uploaded, total,
+                 cur_all, pool->total_upload_bytes, spd, pool->files_done, (int)pool->n_tasks, "");
+
+    if (pool->job->bwlimit_kbps > 0 && cur_all > 0) {
+        uint64_t target_ms = (cur_all * 1000ULL) / ((uint64_t)pool->job->bwlimit_kbps * 1024ULL);
         if (target_ms > (uint64_t)elapsed_ms) {
-            uint64_t wait_ms = target_ms - (uint64_t)elapsed_ms;
+            wait_ms = target_ms - (uint64_t)elapsed_ms;
             if (wait_ms > 5000) wait_ms = 5000;
-            usleep((useconds_t)(wait_ms * 1000ULL));
         }
     }
-    return !should_stop();
+    bool keep_going = !should_stop() && !pool->failed && !pool->paused;
+    pthread_mutex_unlock(&pool->db_mu);
+
+    if (wait_ms > 0 && keep_going) usleep((useconds_t)(wait_ms * 1000ULL));
+    return keep_going && !should_stop();
+}
+
+static int cloud_worker_count(void) {
+    const char *e = getenv("KORRA_CLOUD_WORKERS");
+    if (e && e[0]) {
+        int v = atoi(e);
+        if (v >= 1 && v <= CLOUD_MAX_WORKERS) return v;
+    }
+    return CLOUD_DEFAULT_WORKERS;
+}
+
+static bool pool_ensure_remote_dir(upload_pool_t *pool, const char *rel_dir,
+                                   char id_out[160], char *err, size_t err_sz) {
+    pthread_mutex_lock(&pool->db_mu);
+    bool cached = db_dir_get(pool->db, pool->job->id, "current", rel_dir, id_out);
+    pthread_mutex_unlock(&pool->db_mu);
+    if (cached) return true;
+
+    pthread_mutex_lock(&pool->dir_mu);
+    pthread_mutex_lock(&pool->db_mu);
+    cached = db_dir_get(pool->db, pool->job->id, "current", rel_dir, id_out);
+    pthread_mutex_unlock(&pool->db_mu);
+    if (cached) {
+        pthread_mutex_unlock(&pool->dir_mu);
+        return true;
+    }
+
+    char parent_id[160] = "";
+    pthread_mutex_lock(&pool->db_mu);
+    bool have_root = db_dir_get(pool->db, pool->job->id, "current", "__root__", parent_id);
+    pthread_mutex_unlock(&pool->db_mu);
+    if (!have_root) {
+        char cur_id[160] = "root";
+        char buf[512];
+        snprintf(buf, sizeof(buf), "%.511s", pool->cur_root_plain);
+        char *save = NULL;
+        for (char *seg = strtok_r(buf, "/", &save); seg; seg = strtok_r(NULL, "/", &save)) {
+            if (!*seg) continue;
+            char next_id[160] = "";
+            if (!pool->ops->ensure_folder(pool->acc, cur_id, seg, next_id, sizeof(next_id), err, err_sz)) {
+                pthread_mutex_unlock(&pool->dir_mu);
+                return false;
+            }
+            snprintf(cur_id, sizeof(cur_id), "%s", next_id);
+        }
+        pthread_mutex_lock(&pool->db_mu);
+        db_dir_put(pool->db, pool->job->id, "current", "__root__", cur_id);
+        pthread_mutex_unlock(&pool->db_mu);
+        snprintf(parent_id, sizeof(parent_id), "%s", cur_id);
+    }
+    if (!rel_dir[0]) {
+        snprintf(id_out, 160, "%s", parent_id);
+        pthread_mutex_unlock(&pool->dir_mu);
+        return true;
+    }
+
+    char accum[PATH_MAX] = "", copy[PATH_MAX];
+    snprintf(copy, sizeof(copy), "%s", rel_dir);
+    char *save = NULL;
+    for (char *seg = strtok_r(copy, "/", &save); seg; seg = strtok_r(NULL, "/", &save)) {
+        if (!*seg) continue;
+        if (accum[0]) {
+            size_t al = strlen(accum);
+            snprintf(accum + al, sizeof(accum) - al, "/%.1000s", seg);
+        } else {
+            snprintf(accum, sizeof(accum), "%.1000s", seg);
+        }
+        char hit[160] = "";
+        pthread_mutex_lock(&pool->db_mu);
+        bool okc = db_dir_get(pool->db, pool->job->id, "current", accum, hit);
+        pthread_mutex_unlock(&pool->db_mu);
+        if (okc) {
+            snprintf(parent_id, sizeof(parent_id), "%s", hit);
+            continue;
+        }
+        char rname[512];
+        if (pool->use_crypt && pool->cctx && pool->cctx->initialized) {
+            if (!cloud_crypt_enc_segment(pool->cctx, seg, rname, sizeof(rname))) {
+                snprintf(err, err_sz, "enc_dirname_failed");
+                pthread_mutex_unlock(&pool->dir_mu);
+                return false;
+            }
+        } else {
+            snprintf(rname, sizeof(rname), "%.511s", seg);
+        }
+        char next_id[160] = "";
+        if (!pool->ops->ensure_folder(pool->acc, parent_id, rname, next_id, sizeof(next_id), err, err_sz)) {
+            pthread_mutex_unlock(&pool->dir_mu);
+            return false;
+        }
+        pthread_mutex_lock(&pool->db_mu);
+        db_dir_put(pool->db, pool->job->id, "current", accum, next_id);
+        pthread_mutex_unlock(&pool->db_mu);
+        snprintf(parent_id, sizeof(parent_id), "%s", next_id);
+    }
+    snprintf(id_out, 160, "%s", parent_id);
+    pthread_mutex_unlock(&pool->dir_mu);
+    return true;
+}
+
+typedef struct {
+    upload_pool_t *pool;
+    int            worker_idx;
+} worker_arg_t;
+
+static void split_rel_path(const char *rel, char dir_out[PATH_MAX], char base_out[512]);
+static bool hex_to_bytes(const char *hex, uint8_t *out, size_t nbytes);
+static void bytes_to_hex(const uint8_t *in, size_t n, char *out);
+
+static void *upload_worker_fn(void *varg) {
+    worker_arg_t *wa = (worker_arg_t *)varg;
+    upload_pool_t *pool = wa->pool;
+    int wid = wa->worker_idx;
+
+    for (;;) {
+        pthread_mutex_lock(&pool->db_mu);
+        if (should_stop()) pool->paused = true;
+        if (pool->failed || pool->paused || pool->next_idx >= pool->n_tasks) {
+            pool->in_flight[wid] = 0;
+            pthread_mutex_unlock(&pool->db_mu);
+            break;
+        }
+        const upload_task_t *task = &pool->tasks[pool->next_idx++];
+        pool->in_flight[wid] = 0;
+        pthread_mutex_unlock(&pool->db_mu);
+
+        const local_file_t *lf = task->lf;
+        char dir_rel[PATH_MAX], base[512], cur_dir_id[160] = "", rname[512], werr[200] = "";
+        split_rel_path(lf->rel_path, dir_rel, base);
+        if (!pool_ensure_remote_dir(pool, dir_rel, cur_dir_id, werr, sizeof(werr))) {
+            pthread_mutex_lock(&pool->db_mu);
+            if (!strcmp(werr, "stopped") || should_stop()) pool->paused = true;
+            else if (!pool->failed) { pool->failed = true; snprintf(pool->err, sizeof(pool->err), "%.199s", werr); }
+            pthread_mutex_unlock(&pool->db_mu);
+            break;
+        }
+        if (pool->use_crypt) {
+            if (!cloud_crypt_enc_segment(pool->cctx, base, rname, sizeof(rname))) {
+                pthread_mutex_lock(&pool->db_mu);
+                if (!pool->failed) { pool->failed = true; snprintf(pool->err, sizeof(pool->err), "enc_filename_failed"); }
+                pthread_mutex_unlock(&pool->db_mu);
+                break;
+            }
+        } else {
+            snprintf(rname, sizeof(rname), "%.511s", base);
+        }
+
+        char abs_file[PATH_MAX];
+        snprintf(abs_file, sizeof(abs_file), "%.3000s/%.1000s", pool->abs_root, lf->rel_path);
+        int fd = open(abs_file, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) continue; /* disappeared mid-scan */
+
+        uint64_t enc_size = task->enc_size;
+        char session_uri[1024] = "", nonce_hex[49] = "";
+        uint8_t file_nonce[24];
+        uint64_t uploaded = 0;
+
+        pthread_mutex_lock(&pool->db_mu);
+        sqlite3_stmt *qs = NULL;
+        if (sqlite3_prepare_v2(pool->db,
+                "SELECT size,mtime,file_nonce_hex,session_uri,uploaded_bytes FROM cloud_upload_sessions "
+                "WHERE job_id=? AND rel_path=?", -1, &qs, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(qs, 1, pool->job->id, -1, SQLITE_STATIC);
+            sqlite3_bind_text(qs, 2, lf->rel_path, -1, SQLITE_STATIC);
+            if (sqlite3_step(qs) == SQLITE_ROW) {
+                uint64_t ss_sz = (uint64_t)sqlite3_column_int64(qs, 0);
+                int64_t ss_mt = (int64_t)sqlite3_column_int64(qs, 1);
+                const char *nh = (const char *)sqlite3_column_text(qs, 2);
+                const char *su = (const char *)sqlite3_column_text(qs, 3);
+                if (ss_sz == lf->size && ss_mt == lf->mtime && su && su[0]) {
+                    snprintf(session_uri, sizeof(session_uri), "%.1023s", su);
+                    snprintf(nonce_hex, sizeof(nonce_hex), "%.48s", nh ? nh : "");
+                    uploaded = (uint64_t)sqlite3_column_int64(qs, 4);
+                }
+            }
+            sqlite3_finalize(qs);
+        }
+        pthread_mutex_unlock(&pool->db_mu);
+
+        if (pool->use_crypt) {
+            if (!nonce_hex[0] || !hex_to_bytes(nonce_hex, file_nonce, 24)) {
+                session_uri[0] = '\0';
+                uploaded = 0;
+                if (!cloud_csprng(file_nonce, 24)) {
+                    close(fd);
+                    pthread_mutex_lock(&pool->db_mu);
+                    if (!pool->failed) { pool->failed = true; snprintf(pool->err, sizeof(pool->err), "rng_failed"); }
+                    pthread_mutex_unlock(&pool->db_mu);
+                    break;
+                }
+                bytes_to_hex(file_nonce, 24, nonce_hex);
+            }
+        } else {
+            memset(file_nonce, 0, sizeof(file_nonce));
+        }
+
+        enc_reader_t *er = calloc(1, sizeof(*er));
+        if (!er) {
+            close(fd);
+            pthread_mutex_lock(&pool->db_mu);
+            if (!pool->failed) { pool->failed = true; snprintf(pool->err, sizeof(pool->err), "oom"); }
+            pthread_mutex_unlock(&pool->db_mu);
+            break;
+        }
+        er->fd = fd;
+        er->plain_size = lf->size;
+        er->cctx = pool->use_crypt ? pool->cctx : NULL;
+        memcpy(er->base_nonce, file_nonce, 24);
+        er->pool = pool;
+        er->worker_idx = wid;
+        er->rel_path = lf->rel_path;
+        er->enc_size = enc_size;
+
+        prog_ctx_t pc = {
+            .pool = pool, .worker_idx = wid, .rel_path = lf->rel_path,
+            .plain_size = lf->size, .mtime = lf->mtime, .enc_size = enc_size,
+        };
+        snprintf(pc.nonce_hex, sizeof(pc.nonce_hex), "%s", nonce_hex);
+
+        pthread_mutex_lock(&pool->db_mu);
+        pool->in_flight[wid] = uploaded;
+        int64_t now_ms = mono_ms();
+        if (now_ms - pool->last_status_ms >= 400 || pool->files_done == 0) {
+            pool->last_status_ms = now_ms;
+            int64_t el_ms = now_ms - pool->start_ms;
+            uint64_t cur_all = pool->bytes_done_all + pool_sum_in_flight_locked(pool);
+            uint64_t cur_spd = (el_ms > 0 && cur_all > 0)
+                ? (uint64_t)((double)cur_all * 1000.0 / (double)el_ms) : 0;
+            write_status(true, pool->job->id, "uploading", lf->rel_path, uploaded, enc_size,
+                         cur_all, pool->total_upload_bytes, cur_spd, pool->files_done, (int)pool->n_tasks, "");
+        }
+        pthread_mutex_unlock(&pool->db_mu);
+
+        char new_id[160] = "";
+        bool file_paused = false;
+        bool uok = pool->ops->upload_stream(pool->acc, cur_dir_id, rname,
+                                            task->overwrite_id[0] ? task->overwrite_id : NULL,
+                                            enc_size, session_uri, sizeof(session_uri), &uploaded,
+                                            enc_stream_read, er,
+                                            on_upload_progress, &pc,
+                                            new_id, sizeof(new_id), &file_paused, werr, sizeof(werr));
+        free(er);
+        close(fd);
+
+        pthread_mutex_lock(&pool->db_mu);
+        pool->in_flight[wid] = 0;
+        if (file_paused || should_stop()) {
+            pool->paused = true;
+            pthread_mutex_unlock(&pool->db_mu);
+            break;
+        }
+        if (!uok) {
+            if (!pool->failed) {
+                pool->failed = true;
+                snprintf(pool->err, sizeof(pool->err), "%.199s", werr[0] ? werr : "upload_failed");
+            }
+            pthread_mutex_unlock(&pool->db_mu);
+            break;
+        }
+
+        sqlite3_stmt *us = NULL;
+        if (sqlite3_prepare_v2(pool->db,
+                "INSERT OR REPLACE INTO cloud_files(job_id,rel_path,size,mtime,remote_id,remote_parent_id,enc_name,enc_size)"
+                " VALUES(?,?,?,?,?,?,?,?)", -1, &us, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(us, 1, pool->job->id, -1, SQLITE_STATIC);
+            sqlite3_bind_text(us, 2, lf->rel_path, -1, SQLITE_STATIC);
+            sqlite3_bind_int64(us, 3, (sqlite3_int64)lf->size);
+            sqlite3_bind_int64(us, 4, (sqlite3_int64)lf->mtime);
+            sqlite3_bind_text(us, 5, new_id, -1, SQLITE_STATIC);
+            sqlite3_bind_text(us, 6, cur_dir_id, -1, SQLITE_STATIC);
+            sqlite3_bind_text(us, 7, rname, -1, SQLITE_STATIC);
+            sqlite3_bind_int64(us, 8, (sqlite3_int64)enc_size);
+            (void)sqlite3_step(us);
+            sqlite3_finalize(us);
+        }
+        if (sqlite3_prepare_v2(pool->db, "DELETE FROM cloud_upload_sessions WHERE job_id=? AND rel_path=?", -1, &us, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(us, 1, pool->job->id, -1, SQLITE_STATIC);
+            sqlite3_bind_text(us, 2, lf->rel_path, -1, SQLITE_STATIC);
+            (void)sqlite3_step(us);
+            sqlite3_finalize(us);
+        }
+        if (task->is_modified) pool->files_modified++; else pool->files_added++;
+        pool->bytes_done_all += enc_size;
+        pool->files_done++;
+        int64_t fin_ms = mono_ms();
+        pool->last_status_ms = fin_ms;
+        int64_t el_ms = fin_ms - pool->start_ms;
+        uint64_t cur_all = pool->bytes_done_all + pool_sum_in_flight_locked(pool);
+        uint64_t cur_spd = (el_ms > 0 && cur_all > 0)
+            ? (uint64_t)((double)cur_all * 1000.0 / (double)el_ms) : 0;
+        write_status(true, pool->job->id, "uploading", lf->rel_path, enc_size, enc_size,
+                     cur_all, pool->total_upload_bytes, cur_spd, pool->files_done, (int)pool->n_tasks, "");
+        pthread_mutex_unlock(&pool->db_mu);
+    }
+
+    gdrive_thread_cleanup();
+    return NULL;
 }
 
 /* ---- Split rel_path into parent dir & basename ---- */
@@ -1304,6 +1752,9 @@ static int run_single_job(const char *job_id, bool respect_guards) {
         } \
     } while (0)
 
+    upload_task_t *tasks = NULL;
+    size_t tasks_len = 0, tasks_cap = 0;
+
     li = 0; ri = 0;
     while ((li < loc.len || ri < rem_len) && !failed && !paused) {
         if (should_stop()) { paused = true; break; }
@@ -1403,125 +1854,80 @@ static int run_single_job(const char *job_id, bool respect_guards) {
             snprintf(overwrite_id, sizeof(overwrite_id), "%s", old->remote_id);
         }
 
-        /* Prepare upload (with resumable session recovery if matching size & mtime) */
-        char dir_rel[PATH_MAX], base[512], cur_dir_id[160] = "", rname[512];
-        split_rel_path(lf->rel_path, dir_rel, base);
-        if (!ensure_remote_dir(ops, acc, db, job, &cctx, "current", cur_root_plain, dir_rel, cur_dir_id, err, sizeof(err))) {
-            failed = true; break;
+        if (tasks_len == tasks_cap) {
+            size_t nc = tasks_cap ? tasks_cap * 2 : 128;
+            upload_task_t *nt = realloc(tasks, nc * sizeof(*nt));
+            if (!nt) { snprintf(err, sizeof(err), "oom"); failed = true; break; }
+            tasks = nt;
+            tasks_cap = nc;
         }
-        if (use_crypt) {
-            if (!cloud_crypt_enc_segment(&cctx, base, rname, sizeof(rname))) {
-                snprintf(err, sizeof(err), "enc_filename_failed");
-                failed = true; break;
-            }
-        } else {
-            snprintf(rname, sizeof(rname), "%.511s", base);
-        }
-
-        char abs_file[PATH_MAX];
-        snprintf(abs_file, sizeof(abs_file), "%.3000s/%.1000s", abs_root, lf->rel_path);
-        int fd = open(abs_file, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (fd < 0) continue; /* disappeared mid-scan */
-
-        uint64_t enc_size = use_crypt ? cloud_crypt_enc_size(lf->size) : lf->size;
-        char session_uri[1024] = "", nonce_hex[49] = "";
-        uint8_t file_nonce[24];
-        uint64_t uploaded = 0;
-
-        sqlite3_stmt *qs = NULL;
-        if (sqlite3_prepare_v2(db,
-                "SELECT size,mtime,file_nonce_hex,session_uri,uploaded_bytes FROM cloud_upload_sessions "
-                "WHERE job_id=? AND rel_path=?", -1, &qs, NULL) == SQLITE_OK) {
-            sqlite3_bind_text(qs, 1, job->id, -1, SQLITE_STATIC);
-            sqlite3_bind_text(qs, 2, lf->rel_path, -1, SQLITE_STATIC);
-            if (sqlite3_step(qs) == SQLITE_ROW) {
-                uint64_t ss_sz = (uint64_t)sqlite3_column_int64(qs, 0);
-                int64_t ss_mt = (int64_t)sqlite3_column_int64(qs, 1);
-                const char *nh = (const char *)sqlite3_column_text(qs, 2);
-                const char *su = (const char *)sqlite3_column_text(qs, 3);
-                if (ss_sz == lf->size && ss_mt == lf->mtime && su && su[0]) {
-                    snprintf(session_uri, sizeof(session_uri), "%.1023s", su);
-                    snprintf(nonce_hex, sizeof(nonce_hex), "%.48s", nh ? nh : "");
-                    uploaded = (uint64_t)sqlite3_column_int64(qs, 4);
-                }
-            }
-            sqlite3_finalize(qs);
-        }
-
-        if (use_crypt) {
-            if (!nonce_hex[0] || !hex_to_bytes(nonce_hex, file_nonce, 24)) {
-                session_uri[0] = '\0';
-                uploaded = 0;
-                if (!cloud_csprng(file_nonce, 24)) {
-                    close(fd);
-                    snprintf(err, sizeof(err), "rng_failed");
-                    failed = true; break;
-                }
-                bytes_to_hex(file_nonce, 24, nonce_hex);
-            }
-        } else {
-            memset(file_nonce, 0, sizeof(file_nonce));
-        }
-
-        enc_reader_t er;
-        memset(&er, 0, sizeof(er));
-        er.fd = fd;
-        er.plain_size = lf->size;
-        er.cctx = use_crypt ? &cctx : NULL;
-        memcpy(er.base_nonce, file_nonce, 24);
-
-        prog_ctx_t pc = {
-            .db = db, .job_id = job->id, .rel_path = lf->rel_path,
-            .plain_size = lf->size, .mtime = lf->mtime, .enc_size = enc_size,
-            .bytes_done_before = bytes_done_all, .bytes_total_all = total_upload_bytes,
-            .files_done = files_done, .files_total = upload_count,
-            .bwlimit_kbps = job->bwlimit_kbps, .start_ms = start_ms,
-        };
-        snprintf(pc.nonce_hex, sizeof(pc.nonce_hex), "%s", nonce_hex);
-
-        int64_t el_ms = mono_ms() - start_ms;
-        uint64_t cur_spd = (el_ms > 0 && bytes_done_all > 0)
-            ? (uint64_t)((double)(bytes_done_all + uploaded) * 1000.0 / (double)el_ms) : 0;
-        write_status(true, job->id, "uploading", lf->rel_path, uploaded, enc_size,
-                     bytes_done_all + uploaded, total_upload_bytes, cur_spd, files_done, upload_count, "");
-
-        char new_id[160] = "";
-        bool file_paused = false;
-        bool uok = ops->upload_stream(acc, cur_dir_id, rname, overwrite_id[0] ? overwrite_id : NULL,
-                                      enc_size, session_uri, sizeof(session_uri), &uploaded,
-                                      enc_stream_read, &er,
-                                      on_upload_progress, &pc,
-                                      new_id, sizeof(new_id), &file_paused, err, sizeof(err));
-        close(fd);
-        if (file_paused) { paused = true; break; }
-        if (!uok) { failed = true; break; }
-
-        /* Commit uploaded file to index & clear resumable session */
-        sqlite3_stmt *us = NULL;
-        if (sqlite3_prepare_v2(db,
-                "INSERT OR REPLACE INTO cloud_files(job_id,rel_path,size,mtime,remote_id,remote_parent_id,enc_name,enc_size)"
-                " VALUES(?,?,?,?,?,?,?,?)", -1, &us, NULL) == SQLITE_OK) {
-            sqlite3_bind_text(us, 1, job->id, -1, SQLITE_STATIC);
-            sqlite3_bind_text(us, 2, lf->rel_path, -1, SQLITE_STATIC);
-            sqlite3_bind_int64(us, 3, (sqlite3_int64)lf->size);
-            sqlite3_bind_int64(us, 4, (sqlite3_int64)lf->mtime);
-            sqlite3_bind_text(us, 5, new_id, -1, SQLITE_STATIC);
-            sqlite3_bind_text(us, 6, cur_dir_id, -1, SQLITE_STATIC);
-            sqlite3_bind_text(us, 7, rname, -1, SQLITE_STATIC);
-            sqlite3_bind_int64(us, 8, (sqlite3_int64)enc_size);
-            (void)sqlite3_step(us);
-            sqlite3_finalize(us);
-        }
-        if (sqlite3_prepare_v2(db, "DELETE FROM cloud_upload_sessions WHERE job_id=? AND rel_path=?", -1, &us, NULL) == SQLITE_OK) {
-            sqlite3_bind_text(us, 1, job->id, -1, SQLITE_STATIC);
-            sqlite3_bind_text(us, 2, lf->rel_path, -1, SQLITE_STATIC);
-            (void)sqlite3_step(us);
-            sqlite3_finalize(us);
-        }
-        if (old) files_modified++; else files_added++;
-        bytes_done_all += enc_size;
-        files_done++;
+        upload_task_t *t = &tasks[tasks_len++];
+        t->lf = lf;
+        snprintf(t->overwrite_id, sizeof(t->overwrite_id), "%s", overwrite_id);
+        t->is_modified = (old != NULL);
+        t->enc_size = use_crypt ? cloud_crypt_enc_size(lf->size) : lf->size;
     }
+
+    if (!failed && !paused && tasks_len > 0) {
+        int n_workers = cloud_worker_count();
+        if ((size_t)n_workers > tasks_len) n_workers = (int)tasks_len;
+        if (n_workers < 1) n_workers = 1;
+
+        upload_pool_t pool;
+        memset(&pool, 0, sizeof(pool));
+        pthread_mutex_init(&pool.db_mu, NULL);
+        pthread_mutex_init(&pool.dir_mu, NULL);
+        pool.ops = ops;
+        pool.acc = acc;
+        pool.db = db;
+        pool.job = job;
+        pool.cctx = &cctx;
+        pool.use_crypt = use_crypt;
+        pool.abs_root = abs_root;
+        pool.cur_root_plain = cur_root_plain;
+        pool.tasks = tasks;
+        pool.n_tasks = tasks_len;
+        pool.total_upload_bytes = total_upload_bytes;
+        pool.n_workers = n_workers;
+        pool.start_ms = start_ms;
+
+        if (n_workers == 1) {
+            worker_arg_t wa = { .pool = &pool, .worker_idx = 0 };
+            upload_worker_fn(&wa);
+        } else {
+            pthread_t tids[CLOUD_MAX_WORKERS];
+            worker_arg_t wargs[CLOUD_MAX_WORKERS];
+            int spawned = 0;
+            for (int w = 0; w < n_workers; w++) {
+                wargs[w].pool = &pool;
+                wargs[w].worker_idx = w;
+                if (pthread_create(&tids[w], NULL, upload_worker_fn, &wargs[w]) == 0) {
+                    spawned++;
+                } else {
+                    break;
+                }
+            }
+            if (spawned == 0) {
+                worker_arg_t wa = { .pool = &pool, .worker_idx = 0 };
+                upload_worker_fn(&wa);
+            } else {
+                for (int w = 0; w < spawned; w++) (void)pthread_join(tids[w], NULL);
+            }
+        }
+
+        bytes_done_all = pool.bytes_done_all;
+        files_done = pool.files_done;
+        files_added = pool.files_added;
+        files_modified = pool.files_modified;
+        if (pool.paused) paused = true;
+        if (pool.failed) {
+            failed = true;
+            if (pool.err[0]) snprintf(err, sizeof(err), "%.199s", pool.err);
+        }
+        pthread_mutex_destroy(&pool.dir_mu);
+        pthread_mutex_destroy(&pool.db_mu);
+    }
+    free(tasks);
 
     if (snap_id > 0) {
         sqlite3_stmt *ss = NULL;
@@ -1682,10 +2088,18 @@ static bool lookup_remote_file(sqlite3 *db, const char *job_id, const char *snap
 
 static bool restore_one_file(const cloud_provider_ops_t *ops, cloud_account_t *acc,
                              const cloud_crypt_ctx_t *cctx, const char *remote_id,
-                             const char *dest_abs, char *err, size_t err_sz) {
+                             const char *dest_base, const char *dest_abs, char *err, size_t err_sz) {
     char dir[PATH_MAX], part[PATH_MAX], base[512];
     split_rel_path(dest_abs, dir, base);
-    if (dir[0]) mkdir_p(dir, 0775);
+    if (dir[0] && !mkdir_p_nosym(dest_base, dir, 0775)) {
+        snprintf(err, err_sz, "unsafe_restore_path");
+        return false;
+    }
+    struct stat dst_st;
+    if (lstat(dest_abs, &dst_st) == 0 && S_ISLNK(dst_st.st_mode)) {
+        snprintf(err, err_sz, "symlink_dest_blocked");
+        return false;
+    }
     snprintf(part, sizeof(part), "%.4000s.part", dest_abs);
 
     int fd = open(part, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0664);
@@ -1984,6 +2398,9 @@ int main(int argc, char **argv) {
                 char ts[32];
                 format_ts_label(time(NULL), ts);
                 snprintf(dest_base, sizeof(dest_base), "%.3000s/Restored/%s", g_data_root, ts);
+                if (ok && !mkdir_p_nosym(g_data_root, dest_base, 0775)) {
+                    snprintf(err, sizeof(err), "unsafe_restore_path"); ok = false;
+                }
             }
 
             int restored = 0;
@@ -2001,7 +2418,7 @@ int main(int argc, char **argv) {
                     char dst[PATH_MAX];
                     snprintf(dst, sizeof(dst), "%.3000s/%.1000s", dest_base, rel);
                     write_status(true, job->id, "restoring", rel, 0, 0, 0, 0, 0, 0, 1, "");
-                    ok = restore_one_file(ops, acc, cctx.initialized ? &cctx : NULL, rid, dst, err, sizeof(err));
+                    ok = restore_one_file(ops, acc, cctx.initialized ? &cctx : NULL, rid, dest_base, dst, err, sizeof(err));
                     if (ok) restored = 1;
                 } else {
                     /* Folder / prefix restore */
@@ -2033,7 +2450,7 @@ int main(int argc, char **argv) {
                             char dst[PATH_MAX];
                             snprintf(dst, sizeof(dst), "%.3000s/%.1000s", dest_base, rp);
                             write_status(true, job->id, "restoring", rp, 0, 0, 0, 0, 0, restored, 0, "");
-                            ok = restore_one_file(ops, acc, cctx.initialized ? &cctx : NULL, fr, dst, err, sizeof(err));
+                            ok = restore_one_file(ops, acc, cctx.initialized ? &cctx : NULL, fr, dest_base, dst, err, sizeof(err));
                             if (ok) restored++;
                         }
                         sqlite3_finalize(st);
@@ -2098,6 +2515,7 @@ int main(int argc, char **argv) {
         rc = 2;
     }
 
+    gdrive_thread_cleanup();
 #ifndef KORRA_CLOUD_HTTP_FALLBACK
     curl_global_cleanup();
 #endif

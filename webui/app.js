@@ -14172,12 +14172,20 @@
   if ($('btn-tfa-cancel')) $('btn-tfa-cancel').onclick = () => { stopTfaSetupPoll(); tfaSetupCid = ''; $('tfa-verify-box').classList.add('hidden'); };
   if ($('btn-tfa-save-cfg')) {
     $('btn-tfa-save-cfg').onclick = async () => {
+      const pw = ($('tfa-admin-pw') && $('tfa-admin-pw').value) || '';
       const d = await api('/api/2fa/config', {
         method: 'POST',
-        body: JSON.stringify({ policy: $('tfa-policy').value, trust_days: parseInt($('tfa-trust-days').value, 10) || 0 })
+        body: JSON.stringify({ policy: $('tfa-policy').value, trust_days: parseInt($('tfa-trust-days').value, 10) || 0, current_password: pw })
       });
-      render2fa(d);
-      $('tfa-msg').textContent = tr('Saved', 'Сохранено');
+      if (d && d.ok) {
+        if ($('tfa-admin-pw')) $('tfa-admin-pw').value = '';
+        render2fa(d);
+        $('tfa-msg').textContent = tr('Saved', 'Сохранено');
+      } else {
+        $('tfa-msg').textContent = (d && d.error === 'wrong_current_password')
+          ? tr('Enter current admin password above to change 2FA settings', 'Введите текущий пароль администратора выше для изменения 2FA')
+          : `${tr('Error', 'Ошибка')}: ${(d && d.error) || 'failed'}`;
+      }
     };
   }
   if ($('btn-tfa-revoke-all')) {
@@ -14315,6 +14323,25 @@
     ['jobs', 'snaps', 'accs'].forEach((k) => { const p = $(`cl-pane-${k}`); if (p) p.classList.toggle('active', k === name); });
     if (name === 'snaps') clLoadSnaps();
   }
+  function clFmtStatus(s) {
+    const k = String(s || '').toLowerCase();
+    const map = {
+      uploading: tr('Uploading', 'Загрузка'),
+      scanning: tr('Scanning', 'Сканирование'),
+      preparing: tr('Preparing', 'Подготовка'),
+      restoring: tr('Restoring', 'Восстановление'),
+      restored: tr('Restored', 'Восстановлено'),
+      running: tr('Running', 'Выполняется'),
+      paused: tr('Paused', 'Пауза'),
+      error: tr('Error', 'Ошибка'),
+      ok: tr('OK', 'ОК'),
+      idle: tr('Idle', 'Ожидание'),
+      sync: tr('Syncing', 'Синхронизация'),
+      skipped_battery: tr('Skipped (battery)', 'Пропущено (батарея)'),
+      skipped_wifi: tr('Skipped (Wi-Fi)', 'Пропущено (Wi-Fi)')
+    };
+    return map[k] || (k ? k.charAt(0).toUpperCase() + k.slice(1) : '');
+  }
   async function refreshCloudStatus() {
     try {
       const d = await api('/api/cloud/status');
@@ -14331,7 +14358,7 @@
       if (run || w.phase === 'error') {
         pc.classList.remove('hidden');
         const rj = (d.jobs || []).find((x) => x.id === w.job_id);
-        $('cl-prog-phase').textContent = `${w.phase || 'sync'} · ${rj ? rj.name : (w.job_id || '')}`;
+        $('cl-prog-phase').textContent = `${clFmtStatus(w.phase || 'sync')} · ${rj ? rj.name : (w.job_id || '')}`;
         $('cl-prog-file').textContent = w.error || w.file || '';
         const pct = w.bytes_total > 0 ? Math.min(100, Math.round((w.bytes_done * 100) / w.bytes_total)) : (w.files_total > 0 ? Math.round((w.files_done * 100) / w.files_total) : (run ? 5 : 0));
         $('cl-prog-bar').style.width = `${pct}%`;
@@ -14484,7 +14511,7 @@
     list.innerHTML = jobs.map((j) => {
       const a = accMap[j.account_id];
       const isRun = !!w.running && w.job_id === j.id;
-      const stTxt = isRun ? tr('running', 'идёт') : j.last_status;
+      const stTxt = isRun ? clFmtStatus('running') : clFmtStatus(j.last_status);
       const stCls = (isRun || j.last_status === 'ok') ? 'ok-txt' : (j.last_status === 'error' ? 'warn-txt' : '');
       return `<div class="cl-row"><div class="cl-row-main">
         <div class="cl-meta"><strong>${escHtml(j.name)}</strong>

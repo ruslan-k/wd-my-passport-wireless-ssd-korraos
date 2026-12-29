@@ -400,9 +400,16 @@ esac
         assert lan_sid
         lan_h = {"Cookie": lan_sid}
 
-        st, _, raw = http_req(lan_port, "POST", "/api/auth/password",
-                              {"current_password": "korra", "new_password": "StrongPass123!"}, lan_h)
+        st, pw_hdrs, raw = http_req(lan_port, "POST", "/api/auth/password",
+                                    {"current_password": "korra", "new_password": "StrongPass123!"}, lan_h)
         assert st == 200, (st, raw)
+        # M-4: Password change must rotate korra_sid and invalidate old session token
+        new_lan_sid, _ = extract_cookie(pw_hdrs, "korra_sid")
+        assert new_lan_sid and new_lan_sid != lan_sid, (new_lan_sid, lan_sid)
+        st_old, _, _ = http_req(lan_port, "GET", "/api/system/overview", headers=lan_h)
+        assert st_old == 401, f"Old session must be invalidated after password rotation, got {st_old}"
+        lan_sid = new_lan_sid
+        lan_h = {"Cookie": lan_sid}
 
         # ---- T1: Telegram detect-chat, config (token masked), test ----
         tg_state.push_message(OWNER_CHAT_ID, "/start", date_ts=time.time() - 500)
@@ -773,7 +780,125 @@ esac
         tg_state.wait_for_msg("recent notifications", after_idx=m_idx)
         print("[PASS] T12: Persistent UI/Telegram language sync (GET/POST /api/system/lang EN <-> RU)")
 
-        print("\nALL 12 REMOTE ACCESS / TELEGRAM / 2FA TESTS PASSED!")
+        # ---- T13: Internet-Facing Security Hardening Regressions (C-1, H-1..H-5, M-1, M-3..M-5, L-1) ----
+        with open(cf_host_file, "w") as f:
+            f.write("mock-test.trycloudflare.com\n")
+        with open(cf_flag_file, "w") as f:
+            f.write("60\n")
+        with open(os.path.join(cfg_dir, "cloudflare.conf"), "w") as f:
+            f.write("ALLOW_WEBDAV=1\nALLOW_MEDIA=1\nALLOW_ADMIN_OPS=0\n")
+        time.sleep(2.1)
+
+        # Authenticate fresh CF session via 6-digit OTP
+        cf_sec_ip = {"Host": "mock-test.trycloudflare.com", "CF-Connecting-IP": "198.51.100.41"}
+        m_idx = len(tg_state.messages)
+        st, _, raw = http_req(cf_port, "POST", "/api/auth/login",
+                              {"username": "admin", "password": "StrongPass123!"}, cf_sec_ip)
+        cid_s = json.loads(raw)["challenge_id"]
+        _, msg_s = tg_state.wait_for_msg("198.51.100.41", after_idx=m_idx)
+        m = re.search(r"Code:\s*(\d{3})\s*(\d{3})", msg_s["text"])
+        st, hdrs, raw = http_req(cf_port, "POST", "/api/auth/2fa/verify",
+                                 {"challenge_id": cid_s, "code": m.group(1) + m.group(2)}, cf_sec_ip)
+        cf_sid2, _ = extract_cookie(hdrs, "korra_sid")
+        assert st == 200 and cf_sid2, (st, raw)
+        cf_auth2 = {**cf_sec_ip, "Cookie": cf_sid2}
+
+        # C-1 & M-1: SSH, time, logs, syncthing, knowledge download, lastfm config blocked under ALLOW_ADMIN_OPS=0
+        for meth, ep, body in (
+            ("POST", "/api/system/ssh", {"enabled": True}),
+            ("POST", "/api/system/ssh/keys", {"key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test@x"}),
+            ("POST", "/api/system/time", {"ntp_server": "pool.ntp.org"}),
+            ("GET",  "/api/system/logs?source=syslog", None),
+            ("POST", "/api/sync/config", {"lan_only": False}),
+            ("POST", "/api/knowledge/download", {"url": "https://example.org/a.zim", "target": "zim", "filename": "a.zim"}),
+            ("POST", "/api/music/scrobble/lastfm/config", {"enabled": True}),
+        ):
+            st, _, raw = http_req(cf_port, meth, ep, body, cf_auth2)
+            assert st == 403 and b"remote_admin_ops_disabled" in raw, (meth, ep, st, raw)
+
+        # H-1: admin Basic Auth must NEVER bypass 2FA (on LAN or over tunnel), while scoped App Password works
+        import base64
+        adm_b64 = base64.b64encode(b"admin:StrongPass123!").decode()
+        st, _, _ = http_req(lan_port, "OPTIONS", "/dav/", headers={"Authorization": f"Basic {adm_b64}"})
+        assert st == 401, f"admin Basic Auth must be rejected when 2FA is enabled on LAN, got {st}"
+        st, _, _ = http_req(cf_port, "OPTIONS", "/dav/", headers={**cf_sec_ip, "Authorization": f"Basic {adm_b64}"})
+        assert st == 401, f"admin Basic Auth must be rejected over tunnel, got {st}"
+        st, _, raw = http_req(lan_port, "POST", "/api/system/app-passwords",
+                              {"label": "dav-test", "scope": "webdav"}, lan_h)
+        tok_d = json.loads(raw)
+        assert st == 200 and tok_d["ok"], raw
+        app_b64 = base64.b64encode(f"{tok_d['username']}:{tok_d['password']}".encode()).decode()
+        st, _, _ = http_req(cf_port, "OPTIONS", "/dav/", headers={**cf_sec_ip, "Authorization": f"Basic {app_b64}"})
+        assert st == 200, f"Scoped webdav App Password must still work over tunnel, got {st}"
+
+        # H-2: Tailscale X-Forwarded-For takes rightmost IP (not spoofed leftmost)
+        m_idx = len(tg_state.messages)
+        st, _, raw = unix_http_req(
+            ts_sock, "POST", "/api/auth/login",
+            {"username": "admin", "password": "StrongPass123!"},
+            {"Host": "korraos.tail1234.ts.net", "Tailscale-Funnel-Request": "?1",
+             "X-Forwarded-For": "1.2.3.4, 203.0.113.88"},
+        )
+        assert st == 200 and json.loads(raw).get("requires_2fa") is True, (st, raw)
+        cid_xff = json.loads(raw)["challenge_id"]
+        _, xff_msg = tg_state.wait_for_msg("203.0.113.88", after_idx=m_idx)
+        assert "1.2.3.4" not in xff_msg["text"], f"Spoofed leftmost XFF leaked: {xff_msg['text']}"
+
+        # H-3: Global Transfer-Encoding: chunked rejection (501) and bare-LF/bad header name rejection (400)
+        with socket.create_connection(("127.0.0.1", lan_port), timeout=5) as s:
+            s.sendall(b"GET /api/auth/status HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+            resp_te = s.recv(1024)
+        assert b"501 Not Implemented" in resp_te, resp_te
+        with socket.create_connection(("127.0.0.1", lan_port), timeout=5) as s:
+            s.sendall(b"GET /api/auth/status HTTP/1.1\r\nHost : 127.0.0.1\r\n\r\n")
+            resp_sp = s.recv(1024)
+        assert b"400 Bad Request" in resp_sp, resp_sp
+
+        # H-4: .korraos and .korra-syncthing blocked in /api/files/* and /dav/*
+        os.makedirs(os.path.join(data_dir, ".korraos", "cloud"), exist_ok=True)
+        with open(os.path.join(data_dir, ".korraos", "cloud", "cloud.db"), "wb") as f:
+            f.write(b"secret-db")
+        st, _, _ = http_req(lan_port, "GET", "/api/files/list?path=/.korraos", headers=lan_h)
+        assert st == 403, f"Expected 403 on /.korraos in files API, got {st}"
+        st, _, _ = http_req(cf_port, "GET", "/dav/.korraos/cloud/cloud.db", headers={**cf_sec_ip, "Authorization": f"Basic {app_b64}"})
+        assert st == 403, f"Expected 403 on /.korraos in WebDAV, got {st}"
+
+        # H-5: /koreader/users/create blocked over tunnel (403)
+        st, _, _ = http_req(cf_port, "POST", "/koreader/users/create",
+                            {"username": "attacker", "password": "x" * 32}, cf_sec_ip)
+        assert st == 403, f"Expected 403 on remote KOReader registration, got {st}"
+
+        # M-3: [::1] and unrelated *.ts.net blocked by tunnel host allowlist
+        st, _, _ = http_req(cf_port, "GET", "/api/auth/status", headers={"Host": "[::1]"})
+        assert st == 403, f"Expected 403 for [::1] over CF tunnel, got {st}"
+        st, _, _ = unix_http_req(ts_sock, "GET", "/api/auth/status", headers={"Host": "other-node.evil.ts.net"})
+        assert st == 403, f"Expected 403 for unrelated *.ts.net when ts_host_file is populated, got {st}"
+
+        # HSTS header emitted on HTTPS-terminated tunnel responses
+        st, hdrs, _ = http_req(cf_port, "GET", "/api/auth/status", headers=cf_sec_ip)
+        hmap = {k.lower(): v for k, v in hdrs}
+        assert st == 200 and "max-age=31536000" in hmap.get("strict-transport-security", ""), (st, hdrs)
+
+        # L-1: POST /api/2fa/config requires current_password while 2FA is enabled
+        st, _, _ = http_req(lan_port, "POST", "/api/2fa/config", {"policy": "always", "trust_days": 7}, lan_h)
+        assert st == 403, f"Expected 403 without current_password on /api/2fa/config, got {st}"
+        st, _, raw = http_req(lan_port, "POST", "/api/2fa/config",
+                              {"policy": "remote_only", "trust_days": 7, "current_password": "StrongPass123!"}, lan_h)
+        assert st == 200 and json.loads(raw)["ok"], (st, raw)
+
+        # M-4: Pending 2FA challenge (cid_xff) invalidated on /logout
+        m_idx = len(tg_state.messages)
+        tg_state.push_message(OWNER_CHAT_ID, "/logout")
+        tg_state.wait_for_msg("Cleared all active web sessions", after_idx=m_idx)
+        st, _, _ = unix_http_req(
+            ts_sock, "POST", "/api/auth/2fa/poll", {"challenge_id": cid_xff},
+            {"Host": "korraos.tail1234.ts.net", "Tailscale-Funnel-Request": "?1",
+             "X-Forwarded-For": "1.2.3.4, 203.0.113.88"},
+        )
+        assert st in (404, 410), f"Pending 2FA challenge must be cleared on /logout, got {st}"
+        print("[PASS] T13: Internet-facing security hardening (C-1, H-1..H-5, M-1, M-3, M-4, L-1)")
+
+        print("\nALL 13 REMOTE ACCESS / TELEGRAM / 2FA / SECURITY TESTS PASSED!")
     finally:
         for p in procs:
             p.terminate()

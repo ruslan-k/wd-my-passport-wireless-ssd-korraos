@@ -21,7 +21,7 @@ endif
 all: korra-cloudd
 
 korra-cloudd: korra-cloudd.c cloud_crypt.c cloud_crypt.h provider_gdrive.c cloud_provider.h
-	$(CC) $(CFLAGS) $(CURL_CFLAGS) $(SQLITE_CFLAGS) -o $@ korra-cloudd.c cloud_crypt.c provider_gdrive.c $(LDFLAGS) $(CURL_LDFLAGS) $(SQLITE_LDFLAGS)
+	$(CC) $(CFLAGS) $(CURL_CFLAGS) $(SQLITE_CFLAGS) -o $@ korra-cloudd.c cloud_crypt.c provider_gdrive.c $(LDFLAGS) $(CURL_LDFLAGS) $(SQLITE_LDFLAGS) -lpthread
 
 clean:
 	rm -f korra-cloudd

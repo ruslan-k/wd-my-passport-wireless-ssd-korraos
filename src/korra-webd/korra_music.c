@@ -2239,14 +2239,82 @@ static void url_encode_s(const char *in, char *out, size_t osz) {
     if (osz) out[w] = '\0';
 }
 
+static char g_music_allowed_test_base[256] = "";
+
+void korra_music_set_test_api_base(const char *base) {
+    if (!base || !base[0]) { g_music_allowed_test_base[0] = '\0'; return; }
+    snprintf(g_music_allowed_test_base, sizeof(g_music_allowed_test_base), "%.255s", base);
+    size_t l = strlen(g_music_allowed_test_base);
+    while (l > 0 && g_music_allowed_test_base[l - 1] == '/') g_music_allowed_test_base[--l] = '\0';
+}
+
+static bool music_url_has_bad_chars(const char *url) {
+    if (!url || !url[0]) return true;
+    for (const unsigned char *p = (const unsigned char *)url; *p; p++) {
+        if (*p < 0x21 || *p >= 0x7f) return true;
+    }
+    return false;
+}
+
+static bool music_ipv4_is_private(uint32_t h) {
+    return (h >> 24) == 0 ||                 /* 0.0.0.0/8 */
+           (h >> 24) == 10 ||                /* 10.0.0.0/8 */
+           (h >> 22) == (100u << 2 | 1u) ||  /* 100.64.0.0/10 (CGNAT / Tailscale) */
+           (h >> 24) == 127 ||               /* 127.0.0.0/8 */
+           (h >> 16) == 0xA9FEu ||           /* 169.254.0.0/16 (link-local / metadata) */
+           (h >> 20) == 0xAC1u ||            /* 172.16.0.0/12 */
+           (h >> 8)  == 0xC00000u ||         /* 192.0.0.0/24 */
+           (h >> 8)  == 0xC00002u ||         /* 192.0.2.0/24 */
+           (h >> 16) == 0xC0A8u ||           /* 192.168.0.0/16 */
+           (h >> 17) == 0x6309u ||           /* 198.18.0.0/15 */
+           (h >> 28) >= 14;                  /* 224.0.0.0/4 multicast + 240.0.0.0/4 reserved */
+}
+
+static bool music_sockaddr_is_private(const struct sockaddr *sa) {
+    if (!sa) return true;
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+        return music_ipv4_is_private(ntohl(sin->sin_addr.s_addr));
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)sa;
+        const uint8_t *b = s6->sin6_addr.s6_addr;
+        bool all_zero = true;
+        for (int i = 0; i < 15; i++) if (b[i]) { all_zero = false; break; }
+        if (all_zero && (b[15] == 0 || b[15] == 1)) return true; /* :: or ::1 */
+        if ((b[0] & 0xFE) == 0xFC) return true;                  /* fc00::/7 ULA */
+        if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return true;  /* fe80::/10 link-local */
+        if (b[0] == 0xFF) return true;                           /* ff00::/8 multicast */
+        /* IPv4-mapped IPv6 ::ffff:a.b.c.d */
+        bool v4map = true;
+        for (int i = 0; i < 10; i++) if (b[i]) { v4map = false; break; }
+        if (v4map && b[10] == 0xFF && b[11] == 0xFF) {
+            uint32_t v4 = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) |
+                          ((uint32_t)b[14] << 8)  | (uint32_t)b[15];
+            return music_ipv4_is_private(v4);
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool music_url_matches_test_base(const char *url) {
+    if (!g_music_allowed_test_base[0] || !url) return false;
+    size_t blen = strlen(g_music_allowed_test_base);
+    return strncmp(url, g_music_allowed_test_base, blen) == 0 &&
+           (url[blen] == '/' || url[blen] == '\0');
+}
+
 static uint8_t *http_req_raw_ex(const char *method, const char *url, const char *extra_hdr,
                                 const uint8_t *req_body, size_t req_body_len,
                                 size_t max_bytes, size_t *out_len, int *http_code_out,
                                 char *ctype_out, size_t csz, bool allow_err_body,
+                                bool (*url_validator)(const char *url),
                                 char *err, size_t esz) {
     if (out_len) *out_len = 0;
     if (http_code_out) *http_code_out = 0;
     if (ctype_out && csz) ctype_out[0] = '\0';
+    if (music_url_has_bad_chars(url)) { snprintf(err, esz, "bad_url"); return NULL; }
     bool is_get = (!method || strcmp(method, "GET") == 0);
     const char *meth = is_get ? "GET" : method;
     char cur[1024];
@@ -2270,6 +2338,9 @@ static uint8_t *http_req_raw_ex(const char *method, const char *url, const char 
 #endif
 
     for (int hop = 0; hop < 5; hop++) {
+        if (music_url_has_bad_chars(cur)) { snprintf(err, esz, "bad_url"); return NULL; }
+        if (url_validator && !url_validator(cur)) { snprintf(err, esz, "url_not_allowed"); return NULL; }
+        bool is_test_origin = music_url_matches_test_base(cur);
         bool is_https = false;
         const char *p = cur;
         if (strncasecmp(p, "https://", 8) == 0) { is_https = true; p += 8; }
@@ -2312,7 +2383,12 @@ static uint8_t *http_req_raw_ex(const char *method, const char *url, const char 
         char ps[16]; snprintf(ps, sizeof(ps), "%u", port);
         if (getaddrinfo(host, ps, &hints, &res) != 0 || !res) { snprintf(err, esz, "dns_failed"); return NULL; }
         int fd = -1;
+        bool blocked_private = false;
         for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+            if (!is_test_origin && music_sockaddr_is_private(ai->ai_addr)) {
+                blocked_private = true;
+                continue;
+            }
             fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
             if (fd < 0) continue;
             struct timeval tv = { 12, 0 };
@@ -2322,7 +2398,7 @@ static uint8_t *http_req_raw_ex(const char *method, const char *url, const char 
             close(fd); fd = -1;
         }
         freeaddrinfo(res);
-        if (fd < 0) { snprintf(err, esz, "connect_failed"); return NULL; }
+        if (fd < 0) { snprintf(err, esz, "%s", blocked_private ? "ssrf_blocked" : "connect_failed"); return NULL; }
 
 #ifdef KORRA_TLS
         gnutls_session_t tls = NULL;
@@ -2453,6 +2529,11 @@ static uint8_t *http_req_raw_ex(const char *method, const char *url, const char 
                 if (ll > 0 && ll < sizeof(cur) - 32) {
                     char loc[1024];
                     memcpy(loc, lp, ll); loc[ll] = '\0';
+                    if (music_url_has_bad_chars(loc)) {
+                        free(raw);
+                        snprintf(err, esz, "bad_redirect");
+                        return NULL;
+                    }
                     if (strncmp(loc, "//", 2) == 0) {
                         snprintf(cur, sizeof(cur), "%s:%.960s", is_https ? "https" : "http", loc);
                     } else if (loc[0] == '/') {
@@ -2523,7 +2604,7 @@ static uint8_t *http_req_raw(const char *method, const char *url, const char *ex
                              size_t max_bytes, size_t *out_len, int *http_code_out,
                              char *ctype_out, size_t csz, char *err, size_t esz) {
     return http_req_raw_ex(method, url, extra_hdr, req_body, req_body_len,
-                           max_bytes, out_len, http_code_out, ctype_out, csz, false, err, esz);
+                           max_bytes, out_len, http_code_out, ctype_out, csz, false, NULL, err, esz);
 }
 
 static uint8_t *http_get_raw(const char *url, const char *extra_hdr, size_t max_bytes,
@@ -2531,9 +2612,15 @@ static uint8_t *http_get_raw(const char *url, const char *extra_hdr, size_t max_
     return http_req_raw("GET", url, extra_hdr, NULL, 0, max_bytes, out_len, NULL, ctype_out, csz, err, esz);
 }
 
-uint8_t *korra_music_fetch_url(const char *url, size_t max_bytes, size_t *out_len, char *mime_out, size_t msz) {
+uint8_t *korra_music_fetch_url_checked(const char *url, bool (*url_validator)(const char *url),
+                                       size_t max_bytes, size_t *out_len, char *mime_out, size_t msz) {
     char err[64] = "";
-    return http_get_raw(url, NULL, max_bytes, out_len, mime_out, msz, err, sizeof(err));
+    return http_req_raw_ex("GET", url, NULL, NULL, 0, max_bytes, out_len, NULL,
+                           mime_out, msz, false, url_validator, err, sizeof(err));
+}
+
+uint8_t *korra_music_fetch_url(const char *url, size_t max_bytes, size_t *out_len, char *mime_out, size_t msz) {
+    return korra_music_fetch_url_checked(url, NULL, max_bytes, out_len, mime_out, msz);
 }
 
 /* ---- Lightweight JSON Extraction for MusicBrainz / Discogs / iTunes ---- */
@@ -3523,6 +3610,7 @@ static void lfm_buf_append(lfm_buf_t *sb, const char *s, size_t n) {
         sb->b = nb;
         sb->cap = nc;
     }
+    if (!sb->b) { sb->oom = true; return; }
     memcpy(sb->b + sb->len, s, n);
     sb->len += n;
     sb->b[sb->len] = '\0';
@@ -3614,7 +3702,7 @@ static uint8_t *lfm_api_post(const char *api_base_override,
     const char *hdr = "Content-Type: application/x-www-form-urlencoded\r\n";
     uint8_t *raw = http_req_raw_ex("POST", url, hdr,
                                    (const uint8_t *)form.b, form.len,
-                                   65536, out_len, http_code_out, NULL, 0, true, err_out, esz);
+                                   65536, out_len, http_code_out, NULL, 0, true, NULL, err_out, esz);
     lb_zero_mem(form.b, form.cap);
     free(form.b);
     return raw;

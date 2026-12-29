@@ -1457,8 +1457,12 @@ static void cloud_handle_job_save(int fd, const char *body) {
     int na = cloud_load_accounts(accs, CLOUD_MAX_ACCOUNTS);
     bool acc_ok = false;
     for (int i = 0; i < na; i++) if (!strcmp(accs[i].id, aid)) { acc_ok = true; break; }
+    secure_zero(accs, CLOUD_MAX_ACCOUNTS * sizeof(*accs));
     free(accs);
     if (!acc_ok) {
+        secure_zero(pw, sizeof(pw));
+        secure_zero(salt, sizeof(salt));
+        secure_zero(jobs, CLOUD_MAX_JOBS * sizeof(*jobs));
         free(jobs);
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"account_not_found\"}");
         return;
@@ -1472,6 +1476,9 @@ static void cloud_handle_job_save(int fd, const char *body) {
     }
     if (!dst) {
         if (nj >= CLOUD_MAX_JOBS) {
+            secure_zero(pw, sizeof(pw));
+            secure_zero(salt, sizeof(salt));
+            secure_zero(jobs, CLOUD_MAX_JOBS * sizeof(*jobs));
             free(jobs);
             send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"too_many_jobs\"}");
             return;
@@ -1484,6 +1491,9 @@ static void cloud_handle_job_save(int fd, const char *body) {
     }
     if (strcmp(emode, "rclone_crypt") == 0 && (is_new || strcmp(dst->encrypt_mode, "rclone_crypt") != 0) &&
         !pw[0] && !dst->crypt_password[0]) {
+        secure_zero(pw, sizeof(pw));
+        secure_zero(salt, sizeof(salt));
+        secure_zero(jobs, CLOUD_MAX_JOBS * sizeof(*jobs));
         free(jobs);
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_crypt_password\"}");
         return;
@@ -1519,6 +1529,9 @@ static void cloud_handle_job_save(int fd, const char *body) {
     bool ok = cloud_save_jobs(jobs, nj);
     char eid[128];
     json_escape(dst->id, eid, sizeof(eid));
+    secure_zero(pw, sizeof(pw));
+    secure_zero(salt, sizeof(salt));
+    secure_zero(jobs, CLOUD_MAX_JOBS * sizeof(*jobs));
     free(jobs);
     if (!ok) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}"); return; }
     char resp[256];
@@ -1542,6 +1555,7 @@ static void cloud_handle_job_delete(int fd, const char *body) {
         w++;
     }
     bool ok = found ? cloud_save_jobs(jobs, w) : false;
+    secure_zero(jobs, CLOUD_MAX_JOBS * sizeof(*jobs));
     free(jobs);
     if (!found) send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}");
     else if (!ok) send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
@@ -1581,6 +1595,14 @@ static void cloud_handle_job_run(int fd, const char *body) {
     if (pid < 0) {
         send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"spawn_failed\"}");
         return;
+    }
+    /* Pre-seed pidfile if worker hasn't written it yet, eliminating the 1-2ms post-exec status race */
+    int pfd = open(cloud_pid_file(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+    if (pfd >= 0) {
+        char pb[32];
+        int pn = snprintf(pb, sizeof(pb), "%d\n", (int)pid);
+        if (pn > 0) { ssize_t w = write(pfd, pb, (size_t)pn); (void)w; }
+        close(pfd);
     }
     char resp[128];
     snprintf(resp, sizeof(resp), "{\"ok\":true,\"started\":true,\"pid\":%d}", (int)pid);
@@ -1644,6 +1666,14 @@ static void cloud_handle_restore(int fd, const char *body) {
     if (pid < 0) {
         send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"spawn_failed\"}");
         return;
+    }
+    /* Pre-seed pidfile if worker hasn't written it yet, eliminating the 1-2ms post-exec status race */
+    int pfd = open(cloud_pid_file(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644);
+    if (pfd >= 0) {
+        char pb[32];
+        int pn = snprintf(pb, sizeof(pb), "%d\n", (int)pid);
+        if (pn > 0) { ssize_t w = write(pfd, pb, (size_t)pn); (void)w; }
+        close(pfd);
     }
     char resp[128];
     snprintf(resp, sizeof(resp), "{\"ok\":true,\"started\":true,\"pid\":%d}", (int)pid);

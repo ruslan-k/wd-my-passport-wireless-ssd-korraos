@@ -1379,24 +1379,9 @@ static void process_updates_json(CURL *curl, const tg_cfg_t *cfg, const char *re
                         }
                     }
                 }
-            } else if (cfg->channel_id != 0 && json_obj_get_subobj(os, oe, "channel_post", &ms, &me)) {
-                int64_t chat_id = 0;
-                const char *cs = NULL, *ce = NULL;
-                if (json_obj_get_subobj(ms, me, "chat", &cs, &ce))
-                    (void)json_obj_get_i64(cs, ce, "id", &chat_id);
-                if (chat_id == cfg->channel_id) {
-                    int64_t msg_date = 0;
-                    if (json_obj_get_i64(ms, me, "date", &msg_date) && msg_date > 0 &&
-                        g_start_ts > 0 && msg_date + 90 < g_start_ts) {
-                        /* Ignore stale channel posts */
-                    } else {
-                        char text[512] = "";
-                        if (json_obj_get_str(ms, me, "text", text, sizeof(text)) && text[0] == '/') {
-                            handle_bot_command(curl, cfg, chat_id, text);
-                        }
-                    }
-                }
             }
+            /* Note: channel_post updates are intentionally ignored for ChatOps commands
+               because Telegram channel posts omit sender user IDs; channels are outbound alert sinks only. */
         }
     }
 }

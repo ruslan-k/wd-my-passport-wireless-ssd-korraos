@@ -217,6 +217,24 @@ static bool remote_cf_is_active_host(void) {
     return (g_cf_host_file[0] && lstat(g_cf_host_file, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 4);
 }
 
+static bool remote_cf_provider_is_pinggy(void) {
+    const char *st_path = getenv("KORRA_CF_STATE");
+    if (!st_path || !st_path[0]) st_path = "/run/korra-cf-state";
+    int fd = open(st_path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return false;
+    char buf[512];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    return (strstr(buf, "provider=pinggy") != NULL || strstr(buf, "PROVIDER=pinggy") != NULL);
+}
+
+static bool remote_file_nonempty(const char *path) {
+    struct stat st;
+    return (path && path[0] && lstat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0);
+}
+
 static bool remote_host_allowed(const char *hbuf) {
     if (!hbuf || !hbuf[0]) return false;
     if (g_client_conn.tunnel_kind == TUNNEL_CLOUDFLARE) {
@@ -224,8 +242,11 @@ static bool remote_host_allowed(const char *hbuf) {
     }
     if (g_client_conn.tunnel_kind == TUNNEL_TAILSCALE) {
         if (remote_file_contains_host(g_ts_host_file, hbuf)) return true;
-        size_t alen = strlen(hbuf);
-        if (alen > 7 && strcasecmp(hbuf + alen - 7, ".ts.net") == 0) return true;
+        /* Only fall back to *.ts.net before korra-tailscale has populated g_ts_host_file */
+        if (!remote_file_nonempty(g_ts_host_file)) {
+            size_t alen = strlen(hbuf);
+            if (alen > 7 && strcasecmp(hbuf + alen - 7, ".ts.net") == 0) return true;
+        }
         return false;
     }
     return false;
@@ -295,6 +316,22 @@ static bool parse_ip_str_to_u32(const char *ip, uint32_t *out_u32) {
     return false;
 }
 
+static bool extract_rightmost_ip(const char *val, char *out, size_t out_sz) {
+    if (!val || !val[0] || !out || out_sz < 2) return false;
+    size_t len = strlen(val);
+    while (len > 0 && (val[len - 1] == ' ' || val[len - 1] == '\t' || val[len - 1] == ',')) len--;
+    if (len == 0) return false;
+    size_t start = len;
+    while (start > 0 && val[start - 1] != ',') start--;
+    while (start < len && (val[start] == ' ' || val[start] == '\t')) start++;
+    while (len > start && (val[len - 1] == ' ' || val[len - 1] == '\t')) len--;
+    size_t n = len - start;
+    if (n == 0 || n >= out_sz) return false;
+    memcpy(out, val + start, n);
+    out[n] = '\0';
+    return true;
+}
+
 static void remote_resolve_peer(const char *hdrs, uint32_t *peer_ip) {
     g_client_conn.client_ip_str[0] = '\0';
     g_client_conn.ts_user[0] = '\0';
@@ -307,9 +344,14 @@ static void remote_resolve_peer(const char *hdrs, uint32_t *peer_ip) {
         return;
     }
 
-    char ip_hdr[128] = "";
+    char ip_hdr[256] = "";
+    bool take_rightmost = true;
     if (g_client_conn.tunnel_kind == TUNNEL_CLOUDFLARE) {
-        if (!extract_header_val(hdrs, "CF-Connecting-IP", ip_hdr, sizeof(ip_hdr)) || !ip_hdr[0]) {
+        bool is_pinggy = remote_cf_provider_is_pinggy();
+        if (!is_pinggy && extract_header_val(hdrs, "CF-Connecting-IP", ip_hdr, sizeof(ip_hdr)) && ip_hdr[0]) {
+            take_rightmost = false;
+        } else {
+            ip_hdr[0] = '\0';
             (void)extract_header_val(hdrs, "X-Forwarded-For", ip_hdr, sizeof(ip_hdr));
         }
     } else if (g_client_conn.tunnel_kind == TUNNEL_TAILSCALE) {
@@ -324,17 +366,26 @@ static void remote_resolve_peer(const char *hdrs, uint32_t *peer_ip) {
     }
 
     if (ip_hdr[0]) {
-        /* First comma-separated element is the client IP */
-        char *comma = strchr(ip_hdr, ',');
-        if (comma) *comma = '\0';
-        char *p = ip_hdr;
-        while (*p == ' ' || *p == '\t') p++;
-        size_t len = strlen(p);
-        while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) p[--len] = '\0';
+        char picked[64] = "";
+        bool have = false;
+        if (take_rightmost) {
+            /* Reverse proxies (tailscaled, Pinggy) append the true peer IP to the right of X-Forwarded-For */
+            have = extract_rightmost_ip(ip_hdr, picked, sizeof(picked));
+        } else {
+            char *p = ip_hdr;
+            while (*p == ' ' || *p == '\t') p++;
+            size_t l = strlen(p);
+            while (l > 0 && (p[l - 1] == ' ' || p[l - 1] == '\t')) l--;
+            if (l > 0 && l < sizeof(picked) && memchr(p, ',', l) == NULL) {
+                memcpy(picked, p, l);
+                picked[l] = '\0';
+                have = true;
+            }
+        }
         uint32_t parsed = 0;
-        if (parse_ip_str_to_u32(p, &parsed)) {
+        if (have && parse_ip_str_to_u32(picked, &parsed)) {
             *peer_ip = parsed;
-            snprintf(g_client_conn.client_ip_str, sizeof(g_client_conn.client_ip_str), "%.63s", p);
+            snprintf(g_client_conn.client_ip_str, sizeof(g_client_conn.client_ip_str), "%.63s", picked);
             return;
         }
     }
@@ -370,6 +421,7 @@ static void summarize_user_agent(const char *hdrs, char *out, size_t out_sz) {
 
 static bool remote_is_admin_op(const char *method, const char *target) {
     if (strcmp(target, "/api/system/backup") == 0) return true;
+    if (strcmp(target, "/api/system/logs") == 0) return true;
     if (strcmp(target, "/api/cloud/recovery-config") == 0) return true;
     if (strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0 || strcmp(method, "OPTIONS") == 0)
         return false;
@@ -379,7 +431,13 @@ static bool remote_is_admin_op(const char *method, const char *target) {
         strcmp(target, "/api/system/tls") == 0 ||
         strcmp(target, "/api/system/smb") == 0 ||
         strcmp(target, "/api/system/webdav") == 0 ||
+        strcmp(target, "/api/system/time") == 0 ||
+        strcmp(target, "/api/system/battery-protect") == 0 ||
+        strcmp(target, "/api/system/idle-poweroff") == 0 ||
+        strcmp(target, "/api/system/resources") == 0 ||
+        strcmp(target, "/api/system/lang") == 0 ||
         strncmp(target, "/api/system/app-passwords", 25) == 0 ||
+        strncmp(target, "/api/system/ssh", 15) == 0 ||
         strncmp(target, "/api/ssh", 8) == 0 ||
         strncmp(target, "/api/memory/", 12) == 0 ||
         strcmp(target, "/api/storage/trim") == 0 ||
@@ -389,7 +447,17 @@ static bool remote_is_admin_op(const char *method, const char *target) {
         strncmp(target, "/api/2fa/", 9) == 0 ||
         strncmp(target, "/api/telegram/", 14) == 0 ||
         strncmp(target, "/api/remote/", 12) == 0 ||
-        strncmp(target, "/api/cloud/", 11) == 0) {
+        strncmp(target, "/api/cloud/", 11) == 0 ||
+        strncmp(target, "/api/sync/", 10) == 0 ||
+        strcmp(target, "/api/slsk/config") == 0 ||
+        strcmp(target, "/api/debrid/config") == 0 ||
+        strcmp(target, "/api/knowledge/download") == 0 ||
+        strcmp(target, "/api/knowledge/config") == 0 ||
+        strcmp(target, "/api/music/scrobble/config") == 0 ||
+        strncmp(target, "/api/music/scrobble/lastfm/", 27) == 0 ||
+        strncmp(target, "/api/sd/", 8) == 0 ||
+        strncmp(target, "/api/import/", 12) == 0 ||
+        strcmp(target, "/api/vault/restore") == 0) {
         return true;
     }
     return false;
@@ -746,6 +814,18 @@ static bool tfa_check_send_ratelimit(uint32_t ip) {
     g_tfa_rl[idx].last_send = now;
     g_tfa_global_cnt++;
     return true;
+}
+
+static bool tfa_is_enabled(void) {
+    tfa_cfg_t tc;
+    tfa_cfg_load(&tc);
+    bool en = tc.enabled;
+    secure_zero(&tc, sizeof(tc));
+    return en;
+}
+
+static void tfa_clear_pending(void) {
+    secure_zero(g_pending_2fa, sizeof(g_pending_2fa));
 }
 
 static pending_2fa_t *tfa_alloc_challenge(void) {
@@ -1497,6 +1577,7 @@ static void handle_2fa_setup_confirm(int fd, const char *body) {
         send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
         return;
     }
+    basic_auth_cache_clear();
     remote_notify_async("security", "info", "2fa_enabled", 5,
                         ui_lang_is_ru()
                             ? "🔐 Двухфакторная авторизация (Telegram 2FA) включена в KorraOS"
@@ -1515,6 +1596,16 @@ static void handle_2fa_setup_confirm(int fd, const char *body) {
 static void handle_2fa_config(int fd, const char *body) {
     tfa_cfg_t tc;
     tfa_cfg_load(&tc);
+    if (tc.enabled) {
+        char pw[128] = "";
+        bool pw_ok = json_get_str(body, "current_password", pw, sizeof(pw)) && verify_password(pw);
+        secure_zero(pw, sizeof(pw));
+        if (!pw_ok) {
+            secure_zero(&tc, sizeof(tc));
+            send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"wrong_current_password\"}");
+            return;
+        }
+    }
     char pol_s[32] = "";
     long tdays = -1;
     if (json_get_str(body, "policy", pol_s, sizeof(pol_s))) {
@@ -1523,7 +1614,9 @@ static void handle_2fa_config(int fd, const char *body) {
     if (json_get_int(body, "trust_days", &tdays) && tdays >= 0 && tdays <= 90) {
         tc.trust_days = (int)tdays;
     }
-    if (!tfa_cfg_save(&tc)) {
+    bool saved = tfa_cfg_save(&tc);
+    secure_zero(&tc, sizeof(tc));
+    if (!saved) {
         send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
         return;
     }
@@ -2400,6 +2493,7 @@ static void handle_ctl_connection(int cfd) {
             secure_zero(&g_sessions[i], sizeof(g_sessions[i]));
         }
         basic_auth_cache_clear();
+        tfa_clear_pending();
         int tcnt = trusted_devs_clear_all();
         char out[192];
         snprintf(out, sizeof(out),

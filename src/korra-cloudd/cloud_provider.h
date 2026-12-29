@@ -79,6 +79,7 @@ typedef struct cloud_provider_ops {
 
 const cloud_provider_ops_t *cloud_find_provider(const char *id);
 bool cloud_provider_save_hook_needed(const cloud_account_t *acc);
+void gdrive_thread_cleanup(void);
 
 /* Google Drive OAuth 2.0 helpers (RFC 8628 Device Flow + PKCE loopback copy-paste) */
 bool gdrive_oauth_device_start(cloud_account_t *acc, char *err, size_t err_sz);

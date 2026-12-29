@@ -516,8 +516,11 @@ cmd_up() {
             echo '{"ok":false,"error":"invalid_authkey"}'
             return 0
         fi
-        keyfile="${RUN_DIR}/.authkey.$$"
+        root_tmp="/run/korra-ts-root"
         umask 077
+        mkdir -p "$root_tmp"
+        chmod 0700 "$root_tmp"
+        keyfile="$(mktemp "${root_tmp}/authkey.XXXXXX" 2>/dev/null || printf '%s/.authkey.%s' "$root_tmp" "$$")"
         printf '%s\n' "$authkey" > "$keyfile"
         chmod 0600 "$keyfile"
         rc=0

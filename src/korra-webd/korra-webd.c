@@ -25,6 +25,7 @@
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -66,7 +67,7 @@
 #define IO_BUF_SZ     65536
 #define MAX_SESSIONS  16
 #define SESSION_TTL_S 86400
-#define MAX_LOGIN_TRACK 32
+#define MAX_LOGIN_TRACK 128
 #define LOGIN_MAX_FAILS 5
 #define LOGIN_WINDOW_S  60
 #define LOGIN_LOCKOUT_S 60
@@ -94,6 +95,7 @@ typedef struct {
     bool          is_tls;
     bool          is_tunnel;
     bool          is_funnel;
+    bool          is_ts_loopback;
     tunnel_kind_t tunnel_kind;
     bool          handed_off;
     bool          allow_keep_alive;
@@ -144,7 +146,8 @@ static gnutls_datum_t g_tls_ticket_key = { NULL, 0 };
 static bool g_tls_ticket_ok = false;
 #endif
 static session_t g_sessions[MAX_SESSIONS];
-static login_rate_t g_login_rates[MAX_LOGIN_TRACK];
+static login_rate_t g_login_rates_local[MAX_LOGIN_TRACK];
+static login_rate_t g_login_rates_remote[MAX_LOGIN_TRACK];
 
 static void on_sig(int s) {
     int saved_errno = errno;
@@ -191,6 +194,9 @@ static void register_worker_pid(pid_t pid) {
 
 static bool remote_host_allowed(const char *hbuf);
 static bool tfa_maybe_intercept_login(int fd, const char *hdrs, uint32_t peer_ip);
+static bool tfa_is_enabled(void);
+static void tfa_clear_pending(void);
+static int  trusted_devs_clear_all(void);
 static void remote_notify_async(const char *category, const char *severity,
                                 const char *dedup_key, int cooldown_s, const char *text);
 static void remote_close_listeners(void);
@@ -458,7 +464,7 @@ static void send_http(int fd, int code, const char *status, const char *ctype,
     }
 
     char hdr[1920];
-    const char *hsts = (g_client_conn.is_tls && g_force_https)
+    const char *hsts = ((g_client_conn.is_tls && g_force_https) || g_client_conn.is_tunnel)
         ? "Strict-Transport-Security: max-age=31536000\r\n" : "";
     bool has_cc = (extra_hdr && strcasestr(extra_hdr, "Cache-Control:") != NULL);
     bool has_csp = (extra_hdr && strcasestr(extra_hdr, "Content-Security-Policy:") != NULL);
@@ -638,6 +644,27 @@ static bool json_get_int(const char *json, const char *key, long *out) {
 
 #define VAULT_STORE ".korra-vaults"
 
+static bool path_has_forbidden_internal_dir(const char *sub) {
+    if (!sub) return false;
+    static const char *const k_forbid[] = {
+        "/" VAULT_STORE, "/.korraos", "/.korra-syncthing", NULL
+    };
+    for (int i = 0; k_forbid[i]; i++) {
+        size_t fl = strlen(k_forbid[i]);
+        const char *p = sub;
+        while ((p = strstr(p, k_forbid[i])) != NULL) {
+            if (p[fl] == '\0' || p[fl] == '/') return true;
+            p += fl;
+        }
+    }
+    return false;
+}
+
+static bool leaf_is_forbidden_internal(const char *leaf) {
+    return !leaf || !strcmp(leaf, VAULT_STORE) || !strcmp(leaf, ".korraos") ||
+           !strcmp(leaf, ".korra-syncthing");
+}
+
 /* Safe canonical path resolution inside a root directory (prevents ../ and symlink escape) */
 static bool resolve_jailed_path(const char *root, const char *rel, char *out, size_t osz, bool allow_missing_leaf) {
     char root_real[PATH_MAX];
@@ -667,7 +694,7 @@ static bool resolve_jailed_path(const char *root, const char *rel, char *out, si
     if (realpath(combined, resolved)) {
         if (strncmp(resolved, root_real, rlen) != 0) return false;
         if (resolved[rlen] != '\0' && resolved[rlen] != '/') return false;
-        if (strstr(resolved + rlen, "/" VAULT_STORE)) return false;
+        if (path_has_forbidden_internal_dir(resolved + rlen)) return false;
         struct stat lst;
         if (lstat(combined, &lst) == 0 && S_ISLNK(lst.st_mode)) return false;
         if (strlen(resolved) >= osz) return false;
@@ -691,7 +718,7 @@ static bool resolve_jailed_path(const char *root, const char *rel, char *out, si
     if (!realpath(parent, resolved)) return false;
     if (strncmp(resolved, root_real, rlen) != 0) return false;
     if (resolved[rlen] != '\0' && resolved[rlen] != '/') return false;
-    if (strstr(resolved + rlen, "/" VAULT_STORE) || !strcmp(leaf, VAULT_STORE)) return false;
+    if (path_has_forbidden_internal_dir(resolved + rlen) || leaf_is_forbidden_internal(leaf)) return false;
     size_t res_len = strlen(resolved), leaf_len = strlen(leaf);
     if (res_len + 1 + leaf_len >= osz) return false;
     memcpy(out, resolved, res_len);
@@ -944,10 +971,10 @@ static bool is_authenticated(const char *hdrs) {
 /* DNS Rebinding defense: reject external public FQDNs in Host header.
    Allows IPv4/IPv6 literals, single-label local hostnames (localhost, korraos),
    mDNS/LAN suffixes (.local, .lan, .home.arpa), and exact system hostname. */
-static bool check_host_header(const char *hdrs, const char *proto) {
+static bool check_host_header(const char *hdrs, const char *proto, bool allow_local_health) {
     const char *host = strcasestr(hdrs, "\r\nHost:");
     if (!host) {
-        return (proto && strncasecmp(proto, "HTTP/1.0", 8) == 0);
+        return (proto && strncasecmp(proto, "HTTP/1.0", 8) == 0 && !g_client_conn.is_tunnel);
     }
     if (strcasestr(host + 7, "\r\nHost:") != NULL) return false;
     host += 7;
@@ -991,7 +1018,9 @@ static bool check_host_header(const char *hdrs, const char *proto) {
             return false;
         }
         struct in6_addr v6;
-        return inet_pton(AF_INET6, addr, &v6) == 1;
+        if (inet_pton(AF_INET6, addr, &v6) != 1) return false;
+        if (g_client_conn.is_tunnel) return remote_host_allowed(addr);
+        return true;
     }
 
     char *colon = strchr(hbuf, ':');
@@ -1005,12 +1034,17 @@ static bool check_host_header(const char *hdrs, const char *proto) {
     size_t alen = strlen(hbuf);
     if (alen == 0) return false;
 
-    /* Cloudflare loopback listener accepts ONLY the exact active ephemeral trycloudflare.com host */
+    /* Tunnel listeners strictly enforce the active tunnel host allowlist before IPv4/LAN rules */
     if (g_client_conn.tunnel_kind == TUNNEL_CLOUDFLARE) {
         return remote_host_allowed(hbuf);
     }
+    if (g_client_conn.tunnel_kind == TUNNEL_TAILSCALE) {
+        if (g_client_conn.is_ts_loopback && allow_local_health && strcmp(hbuf, "127.0.0.1") == 0)
+            return true;
+        return remote_host_allowed(hbuf);
+    }
 
-    /* IPv4 literal */
+    /* IPv4 literal (local LAN/AP only) */
     struct in_addr v4;
     if (inet_pton(AF_INET, hbuf, &v4) == 1) return true;
 
@@ -1024,11 +1058,6 @@ static bool check_host_header(const char *hdrs, const char *proto) {
     if (hbuf[alen - 1] == '.') {
         hbuf[--alen] = '\0';
         if (alen == 0 || hbuf[alen - 1] == '.') return false;
-    }
-
-    /* Tunnel sockets enforce strict allowlist for configured Tailscale / Cloudflare hosts */
-    if (g_client_conn.is_tunnel) {
-        return remote_host_allowed(hbuf);
     }
 
     /* Single-label local hostname (localhost, korraos, router shortname) */
@@ -1127,22 +1156,23 @@ static bool check_browser_json_csrf(const char *hdrs, int64_t content_len) {
 }
 
 static login_rate_t *get_login_slot(uint32_t ip) {
+    login_rate_t *tbl = g_client_conn.is_tunnel ? g_login_rates_remote : g_login_rates_local;
     time_t now = time(NULL);
     int free_idx = -1, oldest_unlocked_idx = -1;
     time_t oldest_unlocked = 0;
     for (int i = 0; i < MAX_LOGIN_TRACK; i++) {
-        if (g_login_rates[i].ip == ip && g_login_rates[i].window_start > 0) return &g_login_rates[i];
-        if (g_login_rates[i].window_start == 0 && free_idx < 0) free_idx = i;
-        if (g_login_rates[i].locked_until <= now) {
-            if (oldest_unlocked_idx < 0 || g_login_rates[i].window_start < oldest_unlocked) {
-                oldest_unlocked = g_login_rates[i].window_start;
+        if (tbl[i].ip == ip && tbl[i].window_start > 0) return &tbl[i];
+        if (tbl[i].window_start == 0 && free_idx < 0) free_idx = i;
+        if (tbl[i].locked_until <= now) {
+            if (oldest_unlocked_idx < 0 || tbl[i].window_start < oldest_unlocked) {
+                oldest_unlocked = tbl[i].window_start;
                 oldest_unlocked_idx = i;
             }
         }
     }
     int idx = (free_idx >= 0) ? free_idx : oldest_unlocked_idx;
     if (idx < 0) {
-        /* Never evict an active lockout when all 64 slots are simultaneously locked out */
+        /* Never evict an active lockout when all slots in this table are simultaneously locked out */
         static login_rate_t s_saturated;
         memset(&s_saturated, 0, sizeof(s_saturated));
         s_saturated.ip = ip;
@@ -1150,9 +1180,9 @@ static login_rate_t *get_login_slot(uint32_t ip) {
         s_saturated.locked_until = now + 5;
         return &s_saturated;
     }
-    memset(&g_login_rates[idx], 0, sizeof(g_login_rates[idx]));
-    g_login_rates[idx].ip = ip;
-    return &g_login_rates[idx];
+    memset(&tbl[idx], 0, sizeof(tbl[idx]));
+    tbl[idx].ip = ip;
+    return &tbl[idx];
 }
 
 static void handle_login(int fd, const char *hdrs, const char *body, uint32_t peer_ip) {
@@ -1314,21 +1344,37 @@ static void handle_change_password(int fd, const char *hdrs, const char *body) {
     chmod(path, 0600);
     g_auth_ever_configured = true;
     basic_auth_cache_clear();
+    tfa_clear_pending();
+    (void)trusted_devs_clear_all();
 
-    /* Invalidate all other active sessions on password change */
-    char cur_sid[65] = "";
+    /* Invalidate all other active sessions and rotate caller's session token on password change */
+    char cur_sid[65] = "", rotated_sid[65] = "";
     bool has_cur = extract_cookie_sid(hdrs, cur_sid);
+    int keep_slot = -1;
     for (int s = 0; s < MAX_SESSIONS; s++) {
-        if (!has_cur || !ct_streq(g_sessions[s].token, cur_sid)) {
+        if (has_cur && ct_streq(g_sessions[s].token, cur_sid) && keep_slot < 0) {
+            keep_slot = s;
+        } else {
             secure_zero(&g_sessions[s], sizeof(g_sessions[s]));
         }
     }
     secure_zero(cur_sid, sizeof(cur_sid));
+    char extra[256] = "";
+    if (keep_slot >= 0 && gen_token(rotated_sid)) {
+        memcpy(g_sessions[keep_slot].token, rotated_sid, sizeof(rotated_sid));
+        g_sessions[keep_slot].expires = time(NULL) + SESSION_TTL_S;
+        snprintf(extra, sizeof(extra),
+                 "Set-Cookie: korra_sid=%s; Path=/; HttpOnly;%s SameSite=Strict; Max-Age=%d\r\n",
+                 rotated_sid, (g_client_conn.is_tls || g_client_conn.is_tunnel || g_force_https) ? " Secure;" : "", SESSION_TTL_S);
+        secure_zero(rotated_sid, sizeof(rotated_sid));
+    }
     remote_notify_async("security", "warn", "pw_changed", 5,
                         ui_lang_is_ru()
                             ? "🔑 Пароль администратора KorraOS был изменён"
                             : "🔑 KorraOS admin password was changed");
-    send_json(fd, 200, "OK", "{\"ok\":true}");
+    const char *ok_resp = "{\"ok\":true}";
+    if (extra[0]) send_http(fd, 200, "OK", "application/json; charset=utf-8", extra, ok_resp, strlen(ok_resp));
+    else send_json(fd, 200, "OK", ok_resp);
 }
 
 static void handle_exec_json(int fd, char *const argv[], const char *fallback) {
@@ -5739,6 +5785,7 @@ typedef struct {
     ino_t   tok_ino;
     time_t  tok_mtime;
     off_t   tok_size;
+    bool    is_admin;
 } basic_auth_slot_t;
 
 #define BASIC_AUTH_CACHE_SLOTS 8
@@ -6031,12 +6078,14 @@ static bool check_basic_or_cookie_auth(const char *hdrs, uint32_t peer_ip, const
         secure_zero(kbuf, sizeof(kbuf));
         if (!have_dig) return false;
         basic_auth_hash_stat(&h_ino, &h_mtime, &h_sz, &t_ino, &t_mtime, &t_sz);
+        bool disallow_admin_basic = g_client_conn.is_tunnel || tfa_is_enabled();
         for (int i = 0; i < BASIC_AUTH_CACHE_SLOTS; i++) {
             basic_auth_slot_t *s = &g_basic_cache[i];
             if (s->expires_at > now && s->hash_ino == h_ino &&
                 s->hash_mtime == h_mtime && s->hash_size == h_sz &&
                 s->tok_ino == t_ino && s->tok_mtime == t_mtime && s->tok_size == t_sz &&
                 ct_memeq32(s->digest, key_dig)) {
+                if (s->is_admin && disallow_admin_basic) continue;
                 secure_zero(auth, sizeof(auth));
                 lr->fails = 0; lr->locked_until = 0; lr->window_start = 0;
                 return true;
@@ -6049,17 +6098,35 @@ static bool check_basic_or_cookie_auth(const char *hdrs, uint32_t peer_ip, const
     else web_b64_decode(auth + 6, dec, sizeof(dec));
     char *colon = strchr(dec, ':');
     bool ok = false;
+    bool is_admin_cred = false;
     if (colon) {
         *colon = '\0';
-        if (strcmp(dec, "admin") == 0) ok = verify_password(colon + 1);
-        else if (strncmp(dec, "korra-", 6) == 0) ok = verify_app_token(dec, colon + 1, sc);
+        if (strcmp(dec, "admin") == 0) {
+            is_admin_cred = true;
+            /* Never allow admin password Basic Auth over internet tunnels or while 2FA is active (use scoped App Passwords) */
+            if (!g_client_conn.is_tunnel && !tfa_is_enabled())
+                ok = verify_password(colon + 1);
+        } else if (strncmp(dec, "korra-", 6) == 0) {
+            ok = verify_app_token(dec, colon + 1, sc);
+        }
     }
     secure_zero(dec, sizeof(dec));
     secure_zero(auth, sizeof(auth));
     if (!ok) {
         if (now - lr->window_start > LOGIN_WINDOW_S) { lr->window_start = now; lr->fails = 0; }
         lr->fails++;
-        if (lr->fails >= LOGIN_MAX_FAILS) { lr->locked_until = now + LOGIN_LOCKOUT_S; lr->fails = 0; }
+        if (lr->fails >= LOGIN_MAX_FAILS) {
+            lr->locked_until = now + LOGIN_LOCKOUT_S;
+            lr->fails = 0;
+            char amsg[256];
+            snprintf(amsg, sizeof(amsg),
+                     ui_lang_is_ru()
+                         ? "🔴 Блокировка IP за брутфорс Basic Auth (%s): %s"
+                         : "🔴 IP blocked for Basic Auth brute-force (%s): %s",
+                     sc[0] ? sc : "basic",
+                     g_client_conn.client_ip_str[0] ? g_client_conn.client_ip_str : "unknown");
+            remote_notify_async("security", "crit", "basic_lockout", 120, amsg);
+        }
         return false;
     }
     if (have_dig) {
@@ -6073,6 +6140,7 @@ static bool check_basic_or_cookie_auth(const char *hdrs, uint32_t peer_ip, const
         g_basic_cache[slot].tok_ino = t_ino;
         g_basic_cache[slot].tok_mtime = t_mtime;
         g_basic_cache[slot].tok_size = t_sz;
+        g_basic_cache[slot].is_admin = is_admin_cred;
     }
     lr->fails = 0; lr->locked_until = 0; lr->window_start = 0;
     return true;
@@ -8265,13 +8333,16 @@ static bool host_matches_suffix(const char *host, const char *suffix) {
 
 static bool music_cover_url_allowed(const char *url) {
     if (!url || !url[0]) return false;
+    for (const unsigned char *p = (const unsigned char *)url; *p; p++) {
+        if (*p < 0x21 || *p >= 0x7f) return false;
+    }
     bool is_https = (strncmp(url, "https://", 8) == 0);
     bool is_http = (strncmp(url, "http://", 7) == 0);
     if (!is_https && !is_http) return false;
     const char *hstart = url + (is_https ? 8 : 7);
     const char *hend = hstart;
     while (*hend && *hend != '/' && *hend != '?' && *hend != '#') {
-        if (*hend == '@' || (unsigned char)*hend < 0x20) return false;
+        if (*hend == '@') return false;
         hend++;
     }
     const char *colon = memchr(hstart, ':', (size_t)(hend - hstart));
@@ -8326,7 +8397,7 @@ static void handle_music_cover_proxy(int fd, const char *qs) {
             g_client_conn.keep_alive = false;
             char mime[64] = "";
             size_t len = 0;
-            uint8_t *img = korra_music_fetch_url(url, 2 * 1024 * 1024, &len, mime, sizeof(mime));
+            uint8_t *img = korra_music_fetch_url_checked(url, music_cover_url_allowed, 2 * 1024 * 1024, &len, mime, sizeof(mime));
             const char *verified = sniff_cover_mime(img, len);
             if (img && verified) {
                 send_http(fd, 200, "OK", verified, "Cache-Control: private, max-age=86400\r\n", img, len);
@@ -8352,7 +8423,7 @@ static void handle_music_cover_proxy(int fd, const char *qs) {
     }
     char mime[64] = "";
     size_t len = 0;
-    uint8_t *img = korra_music_fetch_url(url, 2 * 1024 * 1024, &len, mime, sizeof(mime));
+    uint8_t *img = korra_music_fetch_url_checked(url, music_cover_url_allowed, 2 * 1024 * 1024, &len, mime, sizeof(mime));
     const char *verified = sniff_cover_mime(img, len);
     if (img && verified) {
         send_http(fd, 200, "OK", verified, "Cache-Control: private, max-age=86400\r\n", img, len);
@@ -8502,8 +8573,21 @@ static void handle_music_tags(int fd, const char *body) {
     uint8_t *cov = NULL;
     size_t cov_len = 0;
     char cov_mime[64] = "";
-    if (cov_url[0] && (strncasecmp(cov_url, "https://", 8) == 0 || strncasecmp(cov_url, "http://", 7) == 0)) {
-        cov = korra_music_fetch_url(cov_url, 2 * 1024 * 1024, &cov_len, cov_mime, sizeof(cov_mime));
+    if (cov_url[0]) {
+        if (!music_cover_url_allowed(cov_url)) {
+            send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"cover_url_forbidden\"}");
+            return;
+        }
+        cov = korra_music_fetch_url_checked(cov_url, music_cover_url_allowed, 2 * 1024 * 1024, &cov_len, cov_mime, sizeof(cov_mime));
+        const char *verified = sniff_cover_mime(cov, cov_len);
+        if (!verified) {
+            free(cov);
+            cov = NULL;
+            cov_len = 0;
+            cov_mime[0] = '\0';
+        } else {
+            snprintf(cov_mime, sizeof(cov_mime), "%s", verified);
+        }
     }
 
     web_music_cfg_t c;
@@ -10091,7 +10175,12 @@ static bool dav_is_forbidden_rel(const char *rel) {
     while (*p == '/') p++;
     if (strncmp(p, ".korra-syncthing", 16) == 0 && (p[16] == '\0' || p[16] == '/'))
         return true;
-    if (strstr(p, "/.korra-syncthing") != NULL) return true;
+    if (strncmp(p, ".korraos", 8) == 0 && (p[8] == '\0' || p[8] == '/'))
+        return true;
+    if (strncmp(p, VAULT_STORE, strlen(VAULT_STORE)) == 0 &&
+        (p[strlen(VAULT_STORE)] == '\0' || p[strlen(VAULT_STORE)] == '/'))
+        return true;
+    if (strstr(p, "/.korra-syncthing") != NULL || strstr(p, "/.korraos") != NULL) return true;
     if (strstr(p, VAULT_STORE) || strstr(p, ".korra-dav-tmp-")) return true;
     return false;
 }
@@ -11187,6 +11276,10 @@ static void handle_koreader_sync(int fd, const char *method, const char *target,
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(target, "/koreader/users/create") == 0) {
+        if (g_client_conn.is_tunnel) {
+            send_json(fd, 403, "Forbidden", "{\"message\":\"Remote registration disabled\"}");
+            return;
+        }
         time_t rnow = time(NULL);
         login_rate_t *rlr = get_login_slot(peer_ip);
         if (rlr->locked_until > rnow) {
@@ -11325,6 +11418,24 @@ static void handle_koreader_sync(int fd, const char *method, const char *target,
             doc, ep, pct, edev, edid, (long long)now);
         char ppath[840], ptmp[840];
         snprintf(ppath, sizeof(ppath), "%s/%s_%s.json", ks_dir, user, doc);
+        if (access(ppath, F_OK) != 0) {
+            /* Bound distinct progress files per user to prevent SSD inode/space exhaustion */
+            DIR *kd = opendir(ks_dir);
+            int ufiles = 0;
+            if (kd) {
+                char upfx[72];
+                size_t upfx_len = (size_t)snprintf(upfx, sizeof(upfx), "%s_", user);
+                struct dirent *de;
+                while ((de = readdir(kd)) != NULL) {
+                    if (strncmp(de->d_name, upfx, upfx_len) == 0) ufiles++;
+                }
+                closedir(kd);
+            }
+            if (ufiles >= 512) {
+                send_json(fd, 403, "Forbidden", "{\"message\":\"Document limit reached\"}");
+                return;
+            }
+        }
         snprintf(ptmp, sizeof(ptmp), "%s/.%s_%s.tmp", ks_dir, user, doc);
         int pfd = open(ptmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
         if (pfd < 0 || olen <= 0 || write_all(pfd, out, (size_t)olen) != olen) {
@@ -13724,6 +13835,49 @@ static void handle_knowledge_download(int fd, const char *body) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_url_https_only\"}");
         return;
     }
+    /* Defense-in-depth SSRF check: if host resolves locally, reject private/loopback/link-local IPs */
+    {
+        const char *hs = url + 8;
+        const char *he = hs;
+        while (*he && *he != '/' && *he != '?' && *he != '#') he++;
+        const char *col = memchr(hs, ':', (size_t)(he - hs));
+        size_t hlen = col ? (size_t)(col - hs) : (size_t)(he - hs);
+        if (hlen > 0 && hlen < 256) {
+            char khost[256];
+            memcpy(khost, hs, hlen);
+            khost[hlen] = '\0';
+            struct addrinfo hints, *res = NULL;
+            memset(&hints, 0, sizeof(hints));
+            hints.ai_family = AF_UNSPEC;
+            hints.ai_socktype = SOCK_STREAM;
+            if (getaddrinfo(khost, NULL, &hints, &res) == 0 && res) {
+                bool bad_ip = false;
+                for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+                    if (ai->ai_family == AF_INET) {
+                        uint32_t h = ntohl(((struct sockaddr_in *)ai->ai_addr)->sin_addr.s_addr);
+                        if ((h >> 24) == 0 || (h >> 24) == 10 || (h >> 22) == (100u << 2 | 1u) ||
+                            (h >> 24) == 127 || (h >> 16) == 0xA9FEu || (h >> 20) == 0xAC1u ||
+                            (h >> 16) == 0xC0A8u || (h >> 28) >= 14) {
+                            bad_ip = true; break;
+                        }
+                    } else if (ai->ai_family == AF_INET6) {
+                        const uint8_t *b = ((struct sockaddr_in6 *)ai->ai_addr)->sin6_addr.s6_addr;
+                        bool z = true;
+                        for (int i = 0; i < 15; i++) if (b[i]) { z = false; break; }
+                        if ((z && (b[15] == 0 || b[15] == 1)) || (b[0] & 0xFE) == 0xFC ||
+                            (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) || b[0] == 0xFF) {
+                            bad_ip = true; break;
+                        }
+                    }
+                }
+                freeaddrinfo(res);
+                if (bad_ip) {
+                    send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"private_host_blocked\"}");
+                    return;
+                }
+            }
+        }
+    }
 
     /* Deduplicate against active download or existing queue entry */
     if (g_kn_dl.pid > 0 && strcmp(g_kn_dl.target, target) == 0 && strcmp(g_kn_dl.filename, filename) == 0) {
@@ -14036,6 +14190,46 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     *hdr_end = '\0';
     const char *hdrs = (const char *)buf;
 
+    /* Strict HTTP/1.x framing validation (defeats request smuggling via bare LF, obs-fold, or Transfer-Encoding) */
+    for (const char *hp = hdrs; *hp; hp++) {
+        if (*hp == '\n' && (hp == hdrs || hp[-1] != '\r')) {
+            g_client_conn.keep_alive = false;
+            send_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"malformed_headers\"}");
+            return;
+        }
+    }
+    {
+        const char *line = strstr(hdrs, "\r\n");
+        while (line && line[2]) {
+            line += 2;
+            const char *eol = strstr(line, "\r\n");
+            size_t llen = eol ? (size_t)(eol - line) : strlen(line);
+            const char *col = memchr(line, ':', llen);
+            if (!col || col == line || line[0] == ' ' || line[0] == '\t') {
+                g_client_conn.keep_alive = false;
+                send_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"malformed_headers\"}");
+                return;
+            }
+            for (const char *np = line; np < col; np++) {
+                if (*np == ' ' || *np == '\t') {
+                    g_client_conn.keep_alive = false;
+                    send_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"malformed_headers\"}");
+                    return;
+                }
+            }
+            if (!eol) break;
+            line = eol;
+        }
+    }
+    if (strcasestr(hdrs, "\r\nTransfer-Encoding:") != NULL) {
+        g_client_conn.keep_alive = false;
+        if (strncmp(hdrs, "PUT /dav", 8) == 0)
+            send_http(cfd, 411, "Length Required", "text/plain", NULL, "Content-Length required\n", 24);
+        else
+            send_json(cfd, 501, "Not Implemented", "{\"ok\":false,\"error\":\"transfer_encoding_unsupported\"}");
+        return;
+    }
+
     char method[16] = "", target[PATH_MAX] = "", proto[16] = "";
     if (sscanf(hdrs, "%15s %4095s %15s", method, target, proto) < 2) return;
     g_client_conn.accepts_gzip = header_contains_ci(hdrs, "Accept-Encoding", "gzip");
@@ -14048,7 +14242,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
 
     remote_resolve_peer(hdrs, &peer_ip);
 
-    if (!check_host_header(hdrs, proto)) {
+    bool local_health_probe = (strcmp(method, "GET") == 0 && strcmp(target, "/api/auth/status") == 0);
+    if (!check_host_header(hdrs, proto, local_health_probe)) {
         g_client_conn.keep_alive = false;
         send_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_host\"}");
         return;
@@ -14307,6 +14502,14 @@ static void handle_client(int cfd, uint32_t peer_ip) {
 
     /* Book download & cover allow either session cookie OR HTTP Basic Auth (for OPDS readers) */
     if (strcmp(method, "GET") == 0 && (strcmp(target, "/api/books/download") == 0 || strcmp(target, "/api/books/cover") == 0)) {
+        if (g_client_conn.is_tunnel && !is_authenticated(hdrs)) {
+            bool allow_media = true;
+            remote_load_policy(g_client_conn.tunnel_kind, NULL, &allow_media, NULL);
+            if (!allow_media) {
+                send_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"remote_media_disabled\"}");
+                return;
+            }
+        }
         bool rl = false;
         if (!check_basic_or_cookie_auth(hdrs, peer_ip, "opds", &rl)) {
             if (rl) send_json(cfd, 429, "Too Many Requests", "{\"ok\":false,\"error\":\"too_many_attempts\"}");
@@ -14791,6 +14994,7 @@ typedef struct {
     int           fd;
     bool          is_tls;
     bool          is_tunnel;
+    bool          is_ts_loopback;
     tunnel_kind_t tunnel_kind;
     bool          ready;        /* TLS handshake done (always true for plain HTTP) */
     uint32_t      peer_ip;
@@ -14882,6 +15086,7 @@ static void pool_serve(pooled_conn_t c) {
         g_client_conn.is_tls = c.is_tls;
         g_client_conn.is_tunnel = c.is_tunnel;
         g_client_conn.is_funnel = false;
+        g_client_conn.is_ts_loopback = c.is_ts_loopback;
         g_client_conn.tunnel_kind = c.tunnel_kind;
 #ifdef KORRA_TLS
         g_client_conn.tls = c.tls;
@@ -14959,7 +15164,10 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--cfg-dir") == 0 && i + 1 < argc) snprintf(g_cfg_dir, sizeof(g_cfg_dir), "%s", argv[++i]);
         else if (strcmp(argv[i], "--hwd-state") == 0 && i + 1 < argc) snprintf(g_hwd_state, sizeof(g_hwd_state), "%s", argv[++i]);
         else if (strcmp(argv[i], "--debrid-sock") == 0 && i + 1 < argc) snprintf(g_debrid_sock, sizeof(g_debrid_sock), "%s", argv[++i]);
-        else if (strcmp(argv[i], "--music-api-base") == 0 && i + 1 < argc) snprintf(g_music_api_base, sizeof(g_music_api_base), "%s", argv[++i]);
+        else if (strcmp(argv[i], "--music-api-base") == 0 && i + 1 < argc) {
+            snprintf(g_music_api_base, sizeof(g_music_api_base), "%s", argv[++i]);
+            korra_music_set_test_api_base(g_music_api_base);
+        }
         else if (strcmp(argv[i], "--redirect-http") == 0) g_force_https = true;
         else if (strcmp(argv[i], "--no-auth") == 0) g_no_auth = true;
     }
@@ -15315,6 +15523,12 @@ int main(int argc, char **argv) {
                 c.is_tls = false;
                 c.ready = true;
                 c.peer_ip = peer.sin_addr.s_addr;
+                if (port == 80 && !g_no_auth && c.peer_ip == htonl(INADDR_LOOPBACK) &&
+                    is_pidfile_alive("/run/korra-tailscaled.pid")) {
+                    c.is_tunnel = true;
+                    c.is_ts_loopback = true;
+                    c.tunnel_kind = TUNNEL_TAILSCALE;
+                }
                 c.last_ms = mono_now_ms();
                 c.deadline_ms = c.last_ms + CONN_HANDSHAKE_MS;
                 pool_add(&c);
@@ -15347,6 +15561,12 @@ int main(int argc, char **argv) {
                     c.ready = false;
                     c.tls = tls;
                     c.peer_ip = peer.sin_addr.s_addr;
+                    if (port == 80 && !g_no_auth && c.peer_ip == htonl(INADDR_LOOPBACK) &&
+                        is_pidfile_alive("/run/korra-tailscaled.pid")) {
+                        c.is_tunnel = true;
+                        c.is_ts_loopback = true;
+                        c.tunnel_kind = TUNNEL_TAILSCALE;
+                    }
                     c.last_ms = mono_now_ms();
                     c.deadline_ms = c.last_ms + CONN_HANDSHAKE_MS;
                     pool_add(&c);

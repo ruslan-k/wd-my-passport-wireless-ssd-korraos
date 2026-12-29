@@ -510,14 +510,24 @@ static int cache_tick(struct index_cache *job, g_br_ctx_t *s, bool stopping) {
         job->state="disabled"; job->due=0;
         return -1;
     }
+    const time_t period = (job == &jac) ? (7 * 86400) : 86400;
     if (running==job) {
         int status=0;
         pid_t r=waitpid(cache_pid,&status,WNOHANG);
         if (!r || (r<0 && errno==EINTR)) return 3000;
         bool ok=r>0 && WIFEXITED(status) && !WEXITSTATUS(status);
         job->state=ok ? "ready" : "retry";
-        job->due=ts.tv_sec+(ok ? 86400 : 3600);
+        job->due=ts.tv_sec+(ok ? period : 3600);
         running=NULL;
+    }
+    if (job->due == 0 && job == &jac) {
+        struct stat st;
+        time_t now = time(NULL);
+        if (stat(JAC_DIR "/search.db", &st) == 0 && st.st_size > 0 &&
+            now >= st.st_mtime && (now - st.st_mtime) < period) {
+            job->state = "ready";
+            job->due = ts.tv_sec + (period - (now - st.st_mtime));
+        }
     }
     if (ts.tv_sec >= job->due) {
         if (running) return 3000;
@@ -534,7 +544,9 @@ static int cache_tick(struct index_cache *job, g_br_ctx_t *s, bool stopping) {
         if (cache_pid>0) { running=job; job->state="updating"; return 3000; }
         cache_pid=0; job->due=ts.tv_sec+3600; job->state="retry";
     }
-    return (int)(job->due-ts.tv_sec)*1000;
+    time_t rem = job->due - ts.tv_sec;
+    if (rem > 86400) rem = 86400;
+    return (int)rem * 1000;
 }
 
 static int caches_tick(g_br_ctx_t *s, bool stopping) {
