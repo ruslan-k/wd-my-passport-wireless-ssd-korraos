@@ -21,10 +21,69 @@
 #include <curl/curl.h>
 #endif
 
-#define GDRIVE_CHUNK_SIZE  (512 * 1024) /* 512 KiB = 2 * 256 KiB (Google Drive resumable requirement) */
-#define GDRIVE_RESP_MAX    (512 * 1024)
-#define GDRIVE_SCOPE       "https://www.googleapis.com/auth/drive.file"
-#define GDRIVE_PKCE_REDIR  "http://127.0.0.1:53682/"
+#define GDRIVE_CHUNK_DEFAULT (2 * 1024 * 1024) /* 2 MiB = 8 * 256 KiB (Google Drive resumable multiple) */
+#define GDRIVE_CHUNK_MIN     (256 * 1024)
+#define GDRIVE_CHUNK_MAX     (8 * 1024 * 1024)
+#define GDRIVE_MAX_RETRIES   5
+#define GDRIVE_RESP_MAX      (512 * 1024)
+#define GDRIVE_SCOPE         "https://www.googleapis.com/auth/drive.file"
+#define GDRIVE_PKCE_REDIR    "http://127.0.0.1:53682/"
+
+static size_t gdrive_chunk_size(void) {
+    const char *e = getenv("KORRA_GDRIVE_CHUNK_SIZE");
+    if (e && e[0]) {
+        unsigned long v = strtoul(e, NULL, 10);
+        v = (v / GDRIVE_CHUNK_MIN) * GDRIVE_CHUNK_MIN;
+        if (v >= GDRIVE_CHUNK_MIN && v <= GDRIVE_CHUNK_MAX) return (size_t)v;
+    }
+    return GDRIVE_CHUNK_DEFAULT;
+}
+
+static int gdrive_max_retries(void) {
+    const char *e = getenv("KORRA_GDRIVE_MAX_RETRIES");
+    if (e && e[0]) {
+        int v = atoi(e);
+        if (v >= 0 && v <= 10) return v;
+    }
+    return GDRIVE_MAX_RETRIES;
+}
+
+static int gdrive_retry_base_ms(void) {
+    const char *e = getenv("KORRA_GDRIVE_RETRY_BASE_MS");
+    if (e && e[0]) {
+        int v = atoi(e);
+        if (v >= 10 && v <= 10000) return v;
+    }
+    return 1500;
+}
+
+static bool gdrive_stop_requested(void) {
+    const char *sp = getenv("KORRA_CLOUD_STOP");
+    if (!sp || !sp[0]) sp = "/run/korra-cloudd.stop";
+    return access(sp, F_OK) == 0;
+}
+
+/* Exponential backoff sleep; returns false immediately if Stop was requested. */
+static bool gdrive_backoff_sleep(int attempt) {
+    int shift = attempt > 4 ? 4 : attempt;
+    int ms = gdrive_retry_base_ms() << shift;
+    if (ms > 30000) ms = 30000;
+    while (ms > 0) {
+        if (gdrive_stop_requested()) return false;
+        int step = ms > 100 ? 100 : ms;
+        struct timespec ts = { .tv_sec = step / 1000, .tv_nsec = (long)(step % 1000) * 1000000L };
+        if (nanosleep(&ts, NULL) < 0 && errno == EINTR) {
+            if (gdrive_stop_requested()) return false;
+        }
+        ms -= step;
+    }
+    return !gdrive_stop_requested();
+}
+
+static bool http_status_retryable(long status) {
+    return status == 408 || status == 429 ||
+           status == 500 || status == 502 || status == 503 || status == 504;
+}
 
 static const char *gdrive_api_base(void) {
     const char *e = getenv("KORRA_GDRIVE_API_BASE");
@@ -274,6 +333,7 @@ typedef struct {
     char   range[128];
     cloud_write_fn writer;
     void  *writer_ctx;
+    size_t written_bytes;
     bool   writer_failed;
 } http_resp_t;
 
@@ -298,6 +358,75 @@ static void parse_hdr_line(const char *line, size_t len, http_resp_t *r) {
 }
 
 #ifndef KORRA_CLOUD_HTTP_FALLBACK
+static CURL *g_curl_handle = NULL;
+static bool  g_curl_atexit_set = false;
+
+static void gdrive_curl_drop(void) {
+    if (g_curl_handle) {
+        curl_easy_cleanup(g_curl_handle);
+        g_curl_handle = NULL;
+    }
+}
+
+static CURL *gdrive_curl_acquire(void) {
+    if (!g_curl_handle) {
+        g_curl_handle = curl_easy_init();
+        if (g_curl_handle && !g_curl_atexit_set) {
+            atexit(gdrive_curl_drop);
+            g_curl_atexit_set = true;
+        }
+    } else {
+        curl_easy_reset(g_curl_handle);
+    }
+    return g_curl_handle;
+}
+
+static const char *curl_rc_label(CURLcode rc) {
+    switch (rc) {
+    case CURLE_COULDNT_RESOLVE_PROXY:    return "proxy_resolve_failed";
+    case CURLE_COULDNT_RESOLVE_HOST:     return "dns_resolve_failed";
+    case CURLE_COULDNT_CONNECT:          return "connect_failed";
+    case CURLE_HTTP2:                    return "http2_error";
+    case CURLE_PARTIAL_FILE:             return "partial_transfer";
+    case CURLE_WRITE_ERROR:              return "write_error";
+    case CURLE_READ_ERROR:               return "read_error";
+    case CURLE_OPERATION_TIMEDOUT:       return "timeout";
+    case CURLE_SSL_CONNECT_ERROR:        return "tls_handshake_failed";
+    case CURLE_TOO_MANY_REDIRECTS:       return "too_many_redirects";
+    case CURLE_GOT_NOTHING:              return "empty_reply";
+    case CURLE_SEND_ERROR:               return "send_failed";
+    case CURLE_RECV_ERROR:               return "recv_failed";
+    case CURLE_PEER_FAILED_VERIFICATION: return "tls_cert_error";
+    case CURLE_AGAIN:                    return "socket_again";
+#ifdef CURLE_HTTP2_STREAM
+    case CURLE_HTTP2_STREAM:             return "http2_stream_error";
+#endif
+    default:                             return curl_easy_strerror(rc);
+    }
+}
+
+static bool curl_rc_retryable(CURLcode rc) {
+    switch (rc) {
+    case CURLE_COULDNT_RESOLVE_PROXY:
+    case CURLE_COULDNT_RESOLVE_HOST:
+    case CURLE_COULDNT_CONNECT:
+    case CURLE_HTTP2:
+    case CURLE_PARTIAL_FILE:
+    case CURLE_OPERATION_TIMEDOUT:
+    case CURLE_SSL_CONNECT_ERROR:
+    case CURLE_GOT_NOTHING:
+    case CURLE_SEND_ERROR:
+    case CURLE_RECV_ERROR:
+    case CURLE_AGAIN:
+#ifdef CURLE_HTTP2_STREAM
+    case CURLE_HTTP2_STREAM:
+#endif
+        return true;
+    default:
+        return false;
+    }
+}
+
 static size_t curl_hdr_cb(char *buf, size_t sz, size_t nm, void *ud) {
     size_t n = sz * nm;
     parse_hdr_line(buf, n, (http_resp_t *)ud);
@@ -312,6 +441,7 @@ static size_t curl_write_cb(void *ptr, size_t sz, size_t nm, void *ud) {
             r->writer_failed = true;
             return 0;
         }
+        r->written_bytes += n;
         return n;
     }
     if (r->body && r->body_cap > 0) {
@@ -326,12 +456,14 @@ static size_t curl_write_cb(void *ptr, size_t sz, size_t nm, void *ud) {
     return n;
 }
 
-static bool http_request(const char *method, const char *url,
-                         const char *bearer_token, const char *content_type,
-                         const char *extra_hdr,
-                         const uint8_t *req_body, size_t req_len,
-                         http_resp_t *resp, int timeout_s, char *err, size_t err_sz) {
-    CURL *curl = curl_easy_init();
+static bool http_request_raw(const char *method, const char *url,
+                             const char *bearer_token, const char *content_type,
+                             const char *extra_hdr,
+                             const uint8_t *req_body, size_t req_len,
+                             http_resp_t *resp, int timeout_s,
+                             bool *retryable_out, char *err, size_t err_sz) {
+    if (retryable_out) *retryable_out = false;
+    CURL *curl = gdrive_curl_acquire();
     if (!curl) { snprintf(err, err_sz, "curl_init_failed"); return false; }
 
     struct curl_slist *hdrs = NULL;
@@ -358,7 +490,11 @@ static bool http_request(const char *method, const char *url,
     resp->status = 0;
     resp->location[0] = '\0';
     resp->range[0] = '\0';
+    resp->written_bytes = 0;
     resp->writer_failed = false;
+
+    char errbuf[CURL_ERROR_SIZE];
+    errbuf[0] = '\0';
 
     curl_easy_setopt(curl, CURLOPT_URL, url);
     curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method);
@@ -367,9 +503,17 @@ static bool http_request(const char *method, const char *url,
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, resp);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, curl_hdr_cb);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, resp);
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 12L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, (long)(timeout_s > 0 ? timeout_s : 30));
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPIDLE, 30L);
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPINTVL, 15L);
+    if (timeout_s >= 60) {
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+        curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
+    }
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "KorraOS-cloudd/1.0");
     if (req_body && req_len > 0) {
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, req_body);
@@ -388,19 +532,33 @@ static bool http_request(const char *method, const char *url,
     CURLcode rc = curl_easy_perform(curl);
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp->status);
     curl_slist_free_all(hdrs);
-    curl_easy_cleanup(curl);
 
-    if (resp->writer_failed) { snprintf(err, err_sz, "write_aborted"); return false; }
-    if (rc != CURLE_OK) { snprintf(err, err_sz, "curl: %.120s", curl_easy_strerror(rc)); return false; }
+    if (resp->writer_failed) {
+        gdrive_curl_drop();
+        snprintf(err, err_sz, "write_aborted");
+        return false;
+    }
+    if (rc != CURLE_OK) {
+        gdrive_curl_drop();
+        if (retryable_out) *retryable_out = curl_rc_retryable(rc);
+        const char *lbl = curl_rc_label(rc);
+        if (errbuf[0] && strcmp(errbuf, "Error") != 0 && strcmp(errbuf, "No error") != 0)
+            snprintf(err, err_sz, "curl(%d %s): %.80s", (int)rc, lbl, errbuf);
+        else
+            snprintf(err, err_sz, "curl(%d): %s", (int)rc, lbl);
+        return false;
+    }
     return true;
 }
 #else
 /* Host-test HTTP/1.1 loopback transport (used when libcurl-devel is absent on host). */
-static bool http_request(const char *method, const char *url,
-                         const char *bearer_token, const char *content_type,
-                         const char *extra_hdr,
-                         const uint8_t *req_body, size_t req_len,
-                         http_resp_t *resp, int timeout_s, char *err, size_t err_sz) {
+static bool http_request_raw(const char *method, const char *url,
+                             const char *bearer_token, const char *content_type,
+                             const char *extra_hdr,
+                             const uint8_t *req_body, size_t req_len,
+                             http_resp_t *resp, int timeout_s,
+                             bool *retryable_out, char *err, size_t err_sz) {
+    if (retryable_out) *retryable_out = false;
     if (strncmp(url, "http://", 7) != 0) {
         snprintf(err, err_sz, "http_fallback_requires_http_url");
         return false;
@@ -440,6 +598,7 @@ static bool http_request(const char *method, const char *url,
         hints.ai_socktype = SOCK_STREAM;
         if (getaddrinfo(host, NULL, &hints, &ai) != 0 || !ai) {
             close(fd);
+            if (retryable_out) *retryable_out = true;
             snprintf(err, err_sz, "resolve_failed");
             return false;
         }
@@ -448,6 +607,7 @@ static bool http_request(const char *method, const char *url,
     }
     if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
         close(fd);
+        if (retryable_out) *retryable_out = true;
         snprintf(err, err_sz, "connect_failed");
         return false;
     }
@@ -466,13 +626,23 @@ static bool http_request(const char *method, const char *url,
     size_t sent = 0;
     while (sent < (size_t)pos) {
         ssize_t w = write(fd, hdr + sent, (size_t)pos - sent);
-        if (w <= 0) { close(fd); snprintf(err, err_sz, "write_hdr_failed"); return false; }
+        if (w <= 0) {
+            close(fd);
+            if (retryable_out) *retryable_out = true;
+            snprintf(err, err_sz, "write_hdr_failed");
+            return false;
+        }
         sent += (size_t)w;
     }
     sent = 0;
     while (sent < req_len) {
         ssize_t w = write(fd, req_body + sent, req_len - sent);
-        if (w <= 0) { close(fd); snprintf(err, err_sz, "write_body_failed"); return false; }
+        if (w <= 0) {
+            close(fd);
+            if (retryable_out) *retryable_out = true;
+            snprintf(err, err_sz, "write_body_failed");
+            return false;
+        }
         sent += (size_t)w;
     }
 
@@ -481,6 +651,7 @@ static bool http_request(const char *method, const char *url,
     resp->status = 0;
     resp->location[0] = '\0';
     resp->range[0] = '\0';
+    resp->written_bytes = 0;
     resp->writer_failed = false;
 
     char hbuf[16384];
@@ -494,7 +665,12 @@ static bool http_request(const char *method, const char *url,
         sep = strstr(hbuf, "\r\n\r\n");
         if (sep) break;
     }
-    if (!sep) { close(fd); snprintf(err, err_sz, "bad_http_response"); return false; }
+    if (!sep) {
+        close(fd);
+        if (retryable_out) *retryable_out = true;
+        snprintf(err, err_sz, "bad_http_response");
+        return false;
+    }
 
     int code = 0;
     (void)sscanf(hbuf, "HTTP/%*s %d", &code);
@@ -517,6 +693,7 @@ static bool http_request(const char *method, const char *url,
                 snprintf(err, err_sz, "write_aborted");
                 return false;
             }
+            resp->written_bytes += rem_len;
         } else if (resp->body && resp->body_cap > 0) {
             size_t avail = resp->body_cap > 1 ? resp->body_cap - 1 : 0;
             size_t take = rem_len < avail ? rem_len : avail;
@@ -531,6 +708,7 @@ static bool http_request(const char *method, const char *url,
         if (r < 0) {
             if (errno == EINTR) continue;
             close(fd);
+            if (retryable_out) *retryable_out = true;
             snprintf(err, err_sz, "read_failed");
             return false;
         }
@@ -542,6 +720,7 @@ static bool http_request(const char *method, const char *url,
                 snprintf(err, err_sz, "write_aborted");
                 return false;
             }
+            resp->written_bytes += (size_t)r;
         } else if (resp->body && resp->body_cap > 0) {
             size_t avail = resp->body_cap > resp->body_len + 1 ? resp->body_cap - resp->body_len - 1 : 0;
             size_t take = (size_t)r < avail ? (size_t)r : avail;
@@ -556,6 +735,27 @@ static bool http_request(const char *method, const char *url,
     return true;
 }
 #endif
+
+static bool http_request(const char *method, const char *url,
+                         const char *bearer_token, const char *content_type,
+                         const char *extra_hdr,
+                         const uint8_t *req_body, size_t req_len,
+                         http_resp_t *resp, int timeout_s, char *err, size_t err_sz) {
+    int max_ret = gdrive_max_retries();
+    for (int att = 0; ; att++) {
+        bool retryable = false;
+        bool ok = http_request_raw(method, url, bearer_token, content_type, extra_hdr,
+                                   req_body, req_len, resp, timeout_s, &retryable, err, err_sz);
+        if (ok && !http_status_retryable(resp->status)) return true;
+        bool can_retry = (!resp->writer || resp->written_bytes == 0) &&
+                         ((!ok && retryable) || (ok && http_status_retryable(resp->status)));
+        if (!can_retry || att >= max_ret) return ok;
+        if (!gdrive_backoff_sleep(att)) {
+            snprintf(err, err_sz, "stopped");
+            return false;
+        }
+    }
+}
 
 static void extract_google_error(const http_resp_t *r, char *err, size_t err_sz) {
     if (!r->body || !r->body_len) {
@@ -843,55 +1043,84 @@ static bool gdrive_ensure_folder(cloud_account_t *acc, const char *parent_id, co
     if (!gdrive_refresh_auth(acc, err, err_sz)) return false;
 
     const char *pid = (parent_id && parent_id[0]) ? parent_id : "root";
-    char qname[600], qraw[900], qenc[1800], url[2200];
+    char qname[600], qraw[900], qenc[1800], search_url[2200], create_url[512];
     gdrive_q_escape(name, qname, sizeof(qname));
     snprintf(qraw, sizeof(qraw),
              "name='%s' and mimeType='application/vnd.google-apps.folder' and '%s' in parents and trashed=false",
              qname, pid);
     url_encode(qraw, qenc, sizeof(qenc));
-    snprintf(url, sizeof(url), "%s/drive/v3/files?q=%s&fields=files(id,name)&pageSize=5", gdrive_api_base(), qenc);
+    snprintf(search_url, sizeof(search_url), "%s/drive/v3/files?q=%s&fields=files(id,name)&pageSize=5", gdrive_api_base(), qenc);
+    snprintf(create_url, sizeof(create_url), "%s/drive/v3/files?fields=id", gdrive_api_base());
 
     char *rbuf = malloc(32768);
     if (!rbuf) { snprintf(err, err_sz, "oom"); return false; }
-    http_resp_t r = { .body = rbuf, .body_cap = 32768 };
-    bool ok = http_request("GET", url, acc->access_token, NULL, NULL, NULL, 0, &r, 20, err, err_sz);
-    if (!ok) { free(rbuf); return false; }
-    if (r.status == 200) {
-        const char *as = NULL, *ae = NULL;
-        if (cloud_json_get_sub(rbuf, rbuf + r.body_len, "files", &as, &ae)) {
-            const char *p = as;
-            while (p < ae && *p != '{') p++;
-            if (p < ae) {
-                const char *oe = json_skip_val(p, ae);
-                if (cloud_json_get_str(p, oe, "id", id_out, id_sz) && id_out[0]) {
-                    free(rbuf);
-                    return true;
+
+    int max_ret = gdrive_max_retries();
+    bool auth_retried = false;
+    for (int att = 0; ; att++) {
+        http_resp_t r = { .body = rbuf, .body_cap = 32768 };
+        bool ok = http_request("GET", search_url, acc->access_token, NULL, NULL, NULL, 0, &r, 20, err, err_sz);
+        if (!ok) { free(rbuf); return false; }
+        if (r.status == 401 && !auth_retried) {
+            auth_retried = true;
+            acc->token_expiry = 0;
+            if (!gdrive_refresh_auth(acc, err, err_sz)) { free(rbuf); return false; }
+            continue;
+        }
+        if (r.status == 200) {
+            const char *as = NULL, *ae = NULL;
+            if (cloud_json_get_sub(rbuf, rbuf + r.body_len, "files", &as, &ae)) {
+                const char *p = as;
+                while (p < ae && *p != '{') p++;
+                if (p < ae) {
+                    const char *oe = json_skip_val(p, ae);
+                    if (cloud_json_get_str(p, oe, "id", id_out, id_sz) && id_out[0]) {
+                        free(rbuf);
+                        return true;
+                    }
                 }
             }
+        } else {
+            extract_google_error(&r, err, err_sz);
+            free(rbuf);
+            return false;
         }
-    }
 
-    /* Not found — create folder */
-    char ename[1024], epid[256], body[1536];
-    cloud_json_escape(name, ename, sizeof(ename));
-    cloud_json_escape(pid, epid, sizeof(epid));
-    snprintf(body, sizeof(body),
-             "{\"name\":\"%s\",\"mimeType\":\"application/vnd.google-apps.folder\",\"parents\":[\"%s\"]}",
-             ename, epid);
-    snprintf(url, sizeof(url), "%s/drive/v3/files?fields=id", gdrive_api_base());
-    r.body_len = 0;
-    ok = http_request("POST", url, acc->access_token, "application/json", NULL,
-                      (const uint8_t *)body, strlen(body), &r, 20, err, err_sz);
-    if (!ok) { free(rbuf); return false; }
-    if (r.status != 200 && r.status != 201) {
-        extract_google_error(&r, err, err_sz);
+        /* Not found — create folder (single raw POST; on transient drop re-check via GET first to prevent duplicates) */
+        char ename[1024], epid[256], body[1536];
+        cloud_json_escape(name, ename, sizeof(ename));
+        cloud_json_escape(pid, epid, sizeof(epid));
+        snprintf(body, sizeof(body),
+                 "{\"name\":\"%s\",\"mimeType\":\"application/vnd.google-apps.folder\",\"parents\":[\"%s\"]}",
+                 ename, epid);
+        r.body_len = 0;
+        bool retryable = false;
+        ok = http_request_raw("POST", create_url, acc->access_token, "application/json", NULL,
+                              (const uint8_t *)body, strlen(body), &r, 20, &retryable, err, err_sz);
+        if (ok && (r.status == 200 || r.status == 201)) {
+            bool got = cloud_json_get_str(rbuf, rbuf + r.body_len, "id", id_out, id_sz) && id_out[0];
+            free(rbuf);
+            if (!got) snprintf(err, err_sz, "missing_folder_id");
+            return got;
+        }
+        if (ok && r.status == 401 && !auth_retried) {
+            auth_retried = true;
+            acc->token_expiry = 0;
+            if (!gdrive_refresh_auth(acc, err, err_sz)) { free(rbuf); return false; }
+            continue;
+        }
+        if (((!ok && retryable) || (ok && http_status_retryable(r.status))) && att < max_ret) {
+            if (!gdrive_backoff_sleep(att)) {
+                snprintf(err, err_sz, "stopped");
+                free(rbuf);
+                return false;
+            }
+            continue;
+        }
+        if (ok) extract_google_error(&r, err, err_sz);
         free(rbuf);
         return false;
     }
-    bool got = cloud_json_get_str(rbuf, rbuf + r.body_len, "id", id_out, id_sz) && id_out[0];
-    free(rbuf);
-    if (!got) snprintf(err, err_sz, "missing_folder_id");
-    return got;
 }
 
 static bool gdrive_move_item(cloud_account_t *acc, const char *file_id,
@@ -911,17 +1140,26 @@ static bool gdrive_move_item(cloud_account_t *acc, const char *file_id,
     }
     char *rbuf = malloc(16384);
     if (!rbuf) { snprintf(err, err_sz, "oom"); return false; }
-    http_resp_t r = { .body = rbuf, .body_cap = 16384 };
-    bool ok = http_request("PATCH", url, acc->access_token, "application/json", NULL,
-                           (const uint8_t *)body, strlen(body), &r, 20, err, err_sz);
-    if (!ok) { free(rbuf); return false; }
-    if (r.status != 200 && r.status != 201) {
-        extract_google_error(&r, err, err_sz);
+    for (int pass = 0; pass < 2; pass++) {
+        http_resp_t r = { .body = rbuf, .body_cap = 16384 };
+        bool ok = http_request("PATCH", url, acc->access_token, "application/json", NULL,
+                               (const uint8_t *)body, strlen(body), &r, 20, err, err_sz);
+        if (!ok) { free(rbuf); return false; }
+        if (r.status == 401 && pass == 0) {
+            acc->token_expiry = 0;
+            if (!gdrive_refresh_auth(acc, err, err_sz)) { free(rbuf); return false; }
+            continue;
+        }
+        if (r.status != 200 && r.status != 201) {
+            extract_google_error(&r, err, err_sz);
+            free(rbuf);
+            return false;
+        }
         free(rbuf);
-        return false;
+        return true;
     }
     free(rbuf);
-    return true;
+    return false;
 }
 
 static bool gdrive_delete_item(cloud_account_t *acc, const char *file_id, char *err, size_t err_sz) {
@@ -931,16 +1169,25 @@ static bool gdrive_delete_item(cloud_account_t *acc, const char *file_id, char *
     snprintf(url, sizeof(url), "%s/drive/v3/files/%s", gdrive_api_base(), efid);
     char *rbuf = malloc(8192);
     if (!rbuf) { snprintf(err, err_sz, "oom"); return false; }
-    http_resp_t r = { .body = rbuf, .body_cap = 8192 };
-    bool ok = http_request("DELETE", url, acc->access_token, NULL, NULL, NULL, 0, &r, 20, err, err_sz);
-    if (!ok) { free(rbuf); return false; }
-    if (r.status != 200 && r.status != 204 && r.status != 404) {
-        extract_google_error(&r, err, err_sz);
+    for (int pass = 0; pass < 2; pass++) {
+        http_resp_t r = { .body = rbuf, .body_cap = 8192 };
+        bool ok = http_request("DELETE", url, acc->access_token, NULL, NULL, NULL, 0, &r, 20, err, err_sz);
+        if (!ok) { free(rbuf); return false; }
+        if (r.status == 401 && pass == 0) {
+            acc->token_expiry = 0;
+            if (!gdrive_refresh_auth(acc, err, err_sz)) { free(rbuf); return false; }
+            continue;
+        }
+        if (r.status != 200 && r.status != 204 && r.status != 404) {
+            extract_google_error(&r, err, err_sz);
+            free(rbuf);
+            return false;
+        }
         free(rbuf);
-        return false;
+        return true;
     }
     free(rbuf);
-    return true;
+    return false;
 }
 
 static bool parse_range_end(const char *range_hdr, uint64_t *next_offset) {
@@ -950,6 +1197,46 @@ static bool parse_range_end(const char *range_hdr, uint64_t *next_offset) {
     unsigned long long end = strtoull(dash + 1, NULL, 10);
     *next_offset = (uint64_t)(end + 1);
     return true;
+}
+
+static bool gdrive_start_resumable_session(cloud_account_t *acc, const char *parent_id, const char *name,
+                                           const char *existing_file_id, uint64_t total_size,
+                                           char *rbuf, size_t rbuf_cap,
+                                           char *session_uri_io, size_t uri_sz,
+                                           char *err, size_t err_sz) {
+    char url[1024], meta[1536], ename[1024], epid[256], xtot[64];
+    cloud_json_escape(name, ename, sizeof(ename));
+    if (existing_file_id && existing_file_id[0]) {
+        char efid[256];
+        url_encode(existing_file_id, efid, sizeof(efid));
+        snprintf(url, sizeof(url), "%s/upload/drive/v3/files/%s?uploadType=resumable&fields=id",
+                 gdrive_api_base(), efid);
+        snprintf(meta, sizeof(meta), "{\"name\":\"%s\"}", ename);
+    } else {
+        cloud_json_escape((parent_id && parent_id[0]) ? parent_id : "root", epid, sizeof(epid));
+        snprintf(url, sizeof(url), "%s/upload/drive/v3/files?uploadType=resumable&fields=id", gdrive_api_base());
+        snprintf(meta, sizeof(meta), "{\"name\":\"%s\",\"parents\":[\"%s\"]}", ename, epid);
+    }
+    snprintf(xtot, sizeof(xtot), "X-Upload-Content-Length: %" PRIu64, total_size);
+    for (int pass = 0; pass < 2; pass++) {
+        http_resp_t r = { .body = rbuf, .body_cap = rbuf_cap };
+        bool ok = http_request((existing_file_id && existing_file_id[0]) ? "PATCH" : "POST",
+                               url, acc->access_token, "application/json; charset=UTF-8",
+                               xtot, (const uint8_t *)meta, strlen(meta), &r, 30, err, err_sz);
+        if (!ok) return false;
+        if (r.status == 401 && pass == 0) {
+            acc->token_expiry = 0;
+            if (!gdrive_refresh_auth(acc, err, err_sz)) return false;
+            continue;
+        }
+        if ((r.status != 200 && r.status != 201) || !r.location[0]) {
+            extract_google_error(&r, err, err_sz);
+            return false;
+        }
+        snprintf(session_uri_io, uri_sz, "%s", r.location);
+        return true;
+    }
+    return false;
 }
 
 static bool gdrive_upload_stream(cloud_account_t *acc, const char *parent_id, const char *name,
@@ -963,8 +1250,9 @@ static bool gdrive_upload_stream(cloud_account_t *acc, const char *parent_id, co
     file_id_out[0] = '\0';
     if (!gdrive_refresh_auth(acc, err, err_sz)) return false;
 
+    size_t chunk_sz = gdrive_chunk_size();
     char *rbuf = malloc(32768);
-    uint8_t *chunk = malloc(GDRIVE_CHUNK_SIZE);
+    uint8_t *chunk = malloc(chunk_sz);
     if (!rbuf || !chunk) { free(rbuf); free(chunk); snprintf(err, err_sz, "oom"); return false; }
     http_resp_t r = { .body = rbuf, .body_cap = 32768 };
 
@@ -972,13 +1260,24 @@ static bool gdrive_upload_stream(cloud_account_t *acc, const char *parent_id, co
     if (session_uri_io[0]) {
         char cr[96];
         snprintf(cr, sizeof(cr), "Content-Range: bytes */%" PRIu64, total_size);
-        bool ok = http_request("PUT", session_uri_io, acc->access_token, NULL, cr, NULL, 0, &r, 20, err, err_sz);
-        if (ok && (r.status == 200 || r.status == 201)) {
+        bool ok = http_request("PUT", session_uri_io, acc->access_token, NULL, cr, NULL, 0, &r, 25, err, err_sz);
+        if (ok && r.status == 401) {
+            acc->token_expiry = 0;
+            if (!gdrive_refresh_auth(acc, err, err_sz)) { free(rbuf); free(chunk); return false; }
+            ok = http_request("PUT", session_uri_io, acc->access_token, NULL, cr, NULL, 0, &r, 25, err, err_sz);
+        }
+        if (!ok) {
+            /* Keep persisted session_uri_io intact across network outages */
+            if (!strcmp(err, "stopped")) *paused_out = true;
+            free(rbuf); free(chunk);
+            return false;
+        }
+        if (r.status == 200 || r.status == 201) {
             (void)cloud_json_get_str(rbuf, rbuf + r.body_len, "id", file_id_out, id_sz);
             *uploaded_io = total_size;
             free(rbuf); free(chunk);
             return file_id_out[0] != '\0';
-        } else if (ok && r.status == 308) {
+        } else if (r.status == 308) {
             uint64_t off = 0;
             if (r.range[0] && parse_range_end(r.range, &off) && off <= total_size)
                 *uploaded_io = off;
@@ -993,30 +1292,12 @@ static bool gdrive_upload_stream(cloud_account_t *acc, const char *parent_id, co
 
     /* 2. Initiate a new resumable upload session if needed */
     if (!session_uri_io[0]) {
-        char url[1024], meta[1536], ename[1024], epid[256], xtot[64];
-        cloud_json_escape(name, ename, sizeof(ename));
-        if (existing_file_id && existing_file_id[0]) {
-            char efid[256];
-            url_encode(existing_file_id, efid, sizeof(efid));
-            snprintf(url, sizeof(url), "%s/upload/drive/v3/files/%s?uploadType=resumable&fields=id",
-                     gdrive_api_base(), efid);
-            snprintf(meta, sizeof(meta), "{\"name\":\"%s\"}", ename);
-        } else {
-            cloud_json_escape((parent_id && parent_id[0]) ? parent_id : "root", epid, sizeof(epid));
-            snprintf(url, sizeof(url), "%s/upload/drive/v3/files?uploadType=resumable&fields=id", gdrive_api_base());
-            snprintf(meta, sizeof(meta), "{\"name\":\"%s\",\"parents\":[\"%s\"]}", ename, epid);
-        }
-        snprintf(xtot, sizeof(xtot), "X-Upload-Content-Length: %" PRIu64, total_size);
-        bool ok = http_request((existing_file_id && existing_file_id[0]) ? "PATCH" : "POST",
-                               url, acc->access_token, "application/json; charset=UTF-8",
-                               xtot, (const uint8_t *)meta, strlen(meta), &r, 20, err, err_sz);
-        if (!ok) { free(rbuf); free(chunk); return false; }
-        if ((r.status != 200 && r.status != 201) || !r.location[0]) {
-            extract_google_error(&r, err, err_sz);
+        if (!gdrive_start_resumable_session(acc, parent_id, name, existing_file_id, total_size,
+                                            rbuf, 32768, session_uri_io, uri_sz, err, err_sz)) {
+            if (!strcmp(err, "stopped")) *paused_out = true;
             free(rbuf); free(chunk);
             return false;
         }
-        snprintf(session_uri_io, uri_sz, "%s", r.location);
         *uploaded_io = 0;
         if (progress && !progress(progress_ctx, session_uri_io, 0, total_size)) {
             *paused_out = true;
@@ -1029,7 +1310,17 @@ static bool gdrive_upload_stream(cloud_account_t *acc, const char *parent_id, co
     if (total_size == 0) {
         bool ok = http_request("PUT", session_uri_io, acc->access_token, "application/octet-stream",
                                "Content-Range: bytes */0", NULL, 0, &r, 30, err, err_sz);
-        if (!ok) { free(rbuf); free(chunk); return false; }
+        if (ok && r.status == 401) {
+            acc->token_expiry = 0;
+            if (!gdrive_refresh_auth(acc, err, err_sz)) { free(rbuf); free(chunk); return false; }
+            ok = http_request("PUT", session_uri_io, acc->access_token, "application/octet-stream",
+                              "Content-Range: bytes */0", NULL, 0, &r, 30, err, err_sz);
+        }
+        if (!ok) {
+            if (!strcmp(err, "stopped")) *paused_out = true;
+            free(rbuf); free(chunk);
+            return false;
+        }
         if (r.status != 200 && r.status != 201) {
             extract_google_error(&r, err, err_sz);
             free(rbuf); free(chunk);
@@ -1040,10 +1331,14 @@ static bool gdrive_upload_stream(cloud_account_t *acc, const char *parent_id, co
         return file_id_out[0] != '\0';
     }
 
+    int chunk_retries = 0;
+    int session_restarts = 0;
+    int max_ret = gdrive_max_retries();
+
     while (*uploaded_io < total_size) {
         if (!gdrive_refresh_auth(acc, err, err_sz)) { free(rbuf); free(chunk); return false; }
         uint64_t rem = total_size - *uploaded_io;
-        size_t want = rem > GDRIVE_CHUNK_SIZE ? GDRIVE_CHUNK_SIZE : (size_t)rem;
+        size_t want = rem > chunk_sz ? chunk_sz : (size_t)rem;
         size_t filled = 0;
         while (filled < want) {
             ssize_t n = reader(reader_ctx, *uploaded_io + filled, chunk + filled, want - filled);
@@ -1063,17 +1358,18 @@ static bool gdrive_upload_stream(cloud_account_t *acc, const char *parent_id, co
         char cr[128];
         snprintf(cr, sizeof(cr), "Content-Range: bytes %" PRIu64 "-%" PRIu64 "/%" PRIu64,
                  *uploaded_io, *uploaded_io + filled - 1, total_size);
-        bool ok = http_request("PUT", session_uri_io, acc->access_token, "application/octet-stream",
-                               cr, chunk, filled, &r, 120, err, err_sz);
-        if (!ok) { free(rbuf); free(chunk); return false; }
+        bool retryable = false;
+        bool ok = http_request_raw("PUT", session_uri_io, acc->access_token, "application/octet-stream",
+                                   cr, chunk, filled, &r, 180, &retryable, err, err_sz);
 
-        if (r.status == 200 || r.status == 201) {
+        if (ok && (r.status == 200 || r.status == 201)) {
             *uploaded_io += filled;
             (void)cloud_json_get_str(rbuf, rbuf + r.body_len, "id", file_id_out, id_sz);
             free(rbuf); free(chunk);
             return file_id_out[0] != '\0';
         }
-        if (r.status == 308) {
+        if (ok && r.status == 308) {
+            chunk_retries = 0;
             uint64_t next_off = *uploaded_io + filled;
             if (r.range[0]) (void)parse_range_end(r.range, &next_off);
             *uploaded_io = next_off;
@@ -1084,7 +1380,93 @@ static bool gdrive_upload_stream(cloud_account_t *acc, const char *parent_id, co
             }
             continue;
         }
-        extract_google_error(&r, err, err_sz);
+        if (ok && r.status == 401 && chunk_retries < max_ret) {
+            chunk_retries++;
+            acc->token_expiry = 0;
+            if (!gdrive_refresh_auth(acc, err, err_sz)) { free(rbuf); free(chunk); return false; }
+            continue;
+        }
+
+        /* Transient transport error or HTTP 408/429/5xx: exponential backoff + 308 offset resync */
+        bool should_retry = ((!ok && retryable) || (ok && http_status_retryable(r.status))) &&
+                            (chunk_retries < max_ret);
+        if (should_retry) {
+            bool recovered = false;
+            while (chunk_retries < max_ret) {
+                if (!gdrive_backoff_sleep(chunk_retries)) {
+                    *paused_out = true;
+                    free(rbuf); free(chunk);
+                    return false;
+                }
+                chunk_retries++;
+                (void)gdrive_refresh_auth(acc, err, err_sz);
+
+                char qcr[96];
+                snprintf(qcr, sizeof(qcr), "Content-Range: bytes */%" PRIu64, total_size);
+                bool q_ret = false;
+                bool qok = http_request_raw("PUT", session_uri_io, acc->access_token, NULL,
+                                            qcr, NULL, 0, &r, 25, &q_ret, err, err_sz);
+                if (qok && r.status == 401) {
+                    acc->token_expiry = 0;
+                    if (gdrive_refresh_auth(acc, err, err_sz)) {
+                        qok = http_request_raw("PUT", session_uri_io, acc->access_token, NULL,
+                                               qcr, NULL, 0, &r, 25, &q_ret, err, err_sz);
+                    }
+                }
+                ok = qok;
+                if (qok && (r.status == 200 || r.status == 201)) {
+                    (void)cloud_json_get_str(rbuf, rbuf + r.body_len, "id", file_id_out, id_sz);
+                    *uploaded_io = total_size;
+                    free(rbuf); free(chunk);
+                    return file_id_out[0] != '\0';
+                }
+                if (qok && r.status == 308) {
+                    uint64_t off = 0;
+                    if (r.range[0] && parse_range_end(r.range, &off) && off <= total_size)
+                        *uploaded_io = off;
+                    else
+                        *uploaded_io = 0;
+                    if (progress && !progress(progress_ctx, session_uri_io, *uploaded_io, total_size)) {
+                        *paused_out = true;
+                        free(rbuf); free(chunk);
+                        return false;
+                    }
+                    recovered = true;
+                    break;
+                }
+                if (qok && (r.status == 404 || r.status == 410) && session_restarts < 1) {
+                    session_restarts++;
+                    session_uri_io[0] = '\0';
+                    *uploaded_io = 0;
+                    if (!gdrive_start_resumable_session(acc, parent_id, name, existing_file_id, total_size,
+                                                        rbuf, 32768, session_uri_io, uri_sz, err, err_sz)) {
+                        if (!strcmp(err, "stopped")) *paused_out = true;
+                        free(rbuf); free(chunk);
+                        return false;
+                    }
+                    if (progress && !progress(progress_ctx, session_uri_io, 0, total_size)) {
+                        *paused_out = true;
+                        free(rbuf); free(chunk);
+                        return false;
+                    }
+                    recovered = true;
+                    break;
+                }
+                if (qok && !http_status_retryable(r.status)) {
+                    extract_google_error(&r, err, err_sz);
+                    free(rbuf); free(chunk);
+                    return false;
+                }
+                if (!qok && !q_ret) {
+                    free(rbuf); free(chunk);
+                    return false;
+                }
+                /* Query itself hit a transient error — loop and back off again */
+            }
+            if (recovered) continue;
+        }
+
+        if (ok) extract_google_error(&r, err, err_sz);
         free(rbuf); free(chunk);
         return false;
     }
@@ -1101,14 +1483,22 @@ static bool gdrive_download_stream(cloud_account_t *acc, const char *file_id,
     url_encode(file_id, efid, sizeof(efid));
     snprintf(url, sizeof(url), "%s/drive/v3/files/%s?alt=media", gdrive_api_base(), efid);
 
-    http_resp_t r = { .writer = writer, .writer_ctx = writer_ctx };
-    bool ok = http_request("GET", url, acc->access_token, NULL, NULL, NULL, 0, &r, 300, err, err_sz);
-    if (!ok) return false;
-    if (r.status != 200) {
-        snprintf(err, err_sz, "http_%ld", r.status);
-        return false;
+    for (int pass = 0; pass < 2; pass++) {
+        http_resp_t r = { .writer = writer, .writer_ctx = writer_ctx };
+        bool ok = http_request("GET", url, acc->access_token, NULL, NULL, NULL, 0, &r, 300, err, err_sz);
+        if (!ok) return false;
+        if (r.status == 401 && r.written_bytes == 0 && pass == 0) {
+            acc->token_expiry = 0;
+            if (!gdrive_refresh_auth(acc, err, err_sz)) return false;
+            continue;
+        }
+        if (r.status != 200) {
+            snprintf(err, err_sz, "http_%ld", r.status);
+            return false;
+        }
+        return true;
     }
-    return true;
+    return false;
 }
 
 static bool gdrive_list_folder(cloud_account_t *acc, const char *folder_id,
@@ -1143,6 +1533,11 @@ static bool gdrive_list_folder(cloud_account_t *acc, const char *folder_id,
 
         http_resp_t r = { .body = rbuf, .body_cap = GDRIVE_RESP_MAX };
         bool ok = http_request("GET", url, acc->access_token, NULL, NULL, NULL, 0, &r, 30, err, err_sz);
+        if (ok && r.status == 401) {
+            acc->token_expiry = 0;
+            if (!gdrive_refresh_auth(acc, err, err_sz)) { free(rbuf); free(items); return false; }
+            ok = http_request("GET", url, acc->access_token, NULL, NULL, NULL, 0, &r, 30, err, err_sz);
+        }
         if (!ok) { free(rbuf); free(items); return false; }
         if (r.status != 200) { extract_google_error(&r, err, err_sz); free(rbuf); free(items); return false; }
 

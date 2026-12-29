@@ -56,7 +56,9 @@ class MockGDriveState:
         }
         self.sessions = {}  # sid -> {parent_id, existing_id, name, total, buf}
         self.device_polls = 0
-        self.fail_on_chunk_seq = None  # int: 1-based PUT chunk count to fail with 503
+        self.fail_on_chunk_seq = None  # int: 1-based PUT chunk count to start failing with 503
+        self.fail_remaining = 0        # number of consecutive 503 failures to inject once triggered
+        self.range_queries = 0
         self.put_chunk_seq = 0
         self.patches = []
         self.deletes = []
@@ -189,13 +191,16 @@ def make_gdrive_handler(state: MockGDriveState):
                 if not sess:
                     return self._send_json(404, {"error": {"message": "session_expired"}})
                 if cr.startswith("bytes */"):
+                    state.range_queries += 1
                     if len(sess["buf"]) == 0:
                         return self._send_json(308, {})
                     return self._send_json(308, {}, extra={"Range": f"bytes=0-{len(sess['buf']) - 1}"})
 
                 state.put_chunk_seq += 1
-                if state.fail_on_chunk_seq is not None and state.put_chunk_seq == state.fail_on_chunk_seq:
-                    state.fail_on_chunk_seq = None
+                if state.fail_on_chunk_seq is not None and state.put_chunk_seq >= state.fail_on_chunk_seq and state.fail_remaining > 0:
+                    state.fail_remaining -= 1
+                    if state.fail_remaining == 0:
+                        state.fail_on_chunk_seq = None
                     return self._send_json(503, {"error": {"message": "injected_interrupt"}})
 
                 m = re.match(r"bytes (\d+)-(\d+)/(\d+)", cr)
@@ -485,6 +490,9 @@ def main():
             "KORRA_GDRIVE_API_BASE": gbase,
             "KORRA_GOOGLE_OAUTH_BASE": gbase,
             "KORRA_GOOGLE_AUTH_URL": f"{gbase}/o/oauth2/v2/auth",
+            "KORRA_GDRIVE_CHUNK_SIZE": "524288",
+            "KORRA_GDRIVE_RETRY_BASE_MS": "20",
+            "KORRA_GDRIVE_MAX_RETRIES": "2",
         })
         webd = subprocess.Popen(
             [
@@ -597,13 +605,33 @@ def main():
             assert b"Hello KorraOS" not in it["data"] and b"must-not-upload" not in it["data"]
         print("T4 PASS: Encrypted sync (RCLONE header, EME names, hidden/glob/symlink excluded)")
 
-        # T5: Interrupted 1.3 MiB resumable upload + 308 resume
+        # T5a: Transient 503 errors on chunk 2 auto-recover in-process via backoff + 308 offset query
+        transient_data = os.urandom(1200000)
+        transient_sha = hashlib.sha256(transient_data).hexdigest()
+        with open(os.path.join(src, "transient.bin"), "wb") as f:
+            f.write(transient_data)
+        gstate.put_chunk_seq = 0
+        gstate.fail_on_chunk_seq = 2
+        gstate.fail_remaining = 2  # within max_retries=2 -> must auto-recover in single run
+        rq_before = gstate.range_queries
+        code, _, _ = http_req(base, "POST", "/api/cloud/jobs/run", {"job_id": job_id})
+        assert code == 200
+        st = wait_worker_idle(base)
+        j = [x for x in st["jobs"] if x["id"] == job_id][0]
+        assert j["last_status"] == "ok" and j["tracked_files"] == 3, j
+        assert gstate.range_queries >= rq_before + 2, (rq_before, gstate.range_queries)
+        code, dl_tr, _ = http_req(base, "GET", f"/api/cloud/download?job_id={job_id}&snapshot=current&path=transient.bin")
+        assert code == 200 and hashlib.sha256(dl_tr).hexdigest() == transient_sha
+        print("T5a PASS: Auto-retry + 308 offset resync recovered 2 transient 503s in single run")
+
+        # T5b: Persistent interruption exhausts retries, saves session, next run resumes via 308
         big_data = os.urandom(1363148)
         big_sha = hashlib.sha256(big_data).hexdigest()
         with open(os.path.join(src, "big.bin"), "wb") as f:
             f.write(big_data)
         gstate.put_chunk_seq = 0
-        gstate.fail_on_chunk_seq = 2  # commit chunk 0 (512 KiB), fail chunk 1
+        gstate.fail_on_chunk_seq = 2  # commit chunk 0 (512 KiB), persistently fail chunk 1
+        gstate.fail_remaining = 5     # > max_retries=2 -> fails cleanly, preserving session
         code, _, _ = http_req(base, "POST", "/api/cloud/jobs/run", {"job_id": job_id})
         assert code == 200
         st = wait_worker_idle(base)
@@ -614,15 +642,17 @@ def main():
         srow = con.execute("SELECT uploaded_bytes,file_nonce_hex,session_uri FROM cloud_upload_sessions WHERE rel_path='big.bin'").fetchone()
         con.close()
         assert srow and srow[0] >= 524288 and len(srow[1]) == 48 and srow[2].startswith(gbase), srow
-        # Retry — must resume from byte 524288 cleanly
+        # Clear fault and retry — must resume from byte 524288 cleanly
+        gstate.fail_on_chunk_seq = None
+        gstate.fail_remaining = 0
         code, _, _ = http_req(base, "POST", "/api/cloud/jobs/run", {"job_id": job_id})
         assert code == 200
         st = wait_worker_idle(base)
         j = [x for x in st["jobs"] if x["id"] == job_id][0]
-        assert j["last_status"] == "ok" and j["tracked_files"] == 3, j
+        assert j["last_status"] == "ok" and j["tracked_files"] == 4, j
         code, dl_big, _ = http_req(base, "GET", f"/api/cloud/download?job_id={job_id}&snapshot=current&path=big.bin")
         assert code == 200 and hashlib.sha256(dl_big).hexdigest() == big_sha
-        print("T5 PASS: Interrupted 1.3 MiB upload resumed via 308 with exact SHA-256")
+        print("T5b PASS: Interrupted 1.3 MiB upload resumed cross-run via 308 with exact SHA-256")
 
         # T6: Zero-bandwidth versioning, snapshot tree, stream download, safe/overwrite restore, import-tree, prune
         time.sleep(1.1)  # ensure distinct mtime/timestamp
@@ -682,7 +712,7 @@ def main():
         con.commit()
         con.close()
         code, imp, _ = http_req(base, "POST", "/api/cloud/import-tree", {"job_id": job_id})
-        assert code == 200 and imp["ok"] and imp["imported"] == 2, imp
+        assert code == 200 and imp["ok"] and imp["imported"] == 3, imp
         code, dl_imp, _ = http_req(base, "GET", f"/api/cloud/download?job_id={job_id}&snapshot=current&path=hello.txt")
         assert code == 200 and dl_imp == b"Hello KorraOS v2 updated"
 

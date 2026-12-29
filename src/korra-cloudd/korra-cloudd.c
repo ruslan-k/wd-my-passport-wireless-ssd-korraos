@@ -1476,8 +1476,11 @@ static int run_single_job(const char *job_id, bool respect_guards) {
         };
         snprintf(pc.nonce_hex, sizeof(pc.nonce_hex), "%s", nonce_hex);
 
+        int64_t el_ms = mono_ms() - start_ms;
+        uint64_t cur_spd = (el_ms > 0 && bytes_done_all > 0)
+            ? (uint64_t)((double)(bytes_done_all + uploaded) * 1000.0 / (double)el_ms) : 0;
         write_status(true, job->id, "uploading", lf->rel_path, uploaded, enc_size,
-                     bytes_done_all + uploaded, total_upload_bytes, 0, files_done, upload_count, "");
+                     bytes_done_all + uploaded, total_upload_bytes, cur_spd, files_done, upload_count, "");
 
         char new_id[160] = "";
         bool file_paused = false;
