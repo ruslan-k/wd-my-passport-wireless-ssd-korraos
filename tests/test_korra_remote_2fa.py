@@ -420,8 +420,8 @@ esac
         m_idx = len(tg_state.messages)
         st, _, raw = http_req(lan_port, "POST", "/api/telegram/test", {}, lan_h)
         assert st == 200 and json.loads(raw)["ok"], raw
-        tg_state.wait_for_msg("тестовое уведомление", after_idx=m_idx)
-        print("[PASS] T1: Telegram detect-chat, config masking, 0600 perms, test message")
+        tg_state.wait_for_msg("Telegram test notification works", after_idx=m_idx)
+        print("[PASS] T1: Telegram detect-chat, config masking, 0600 perms, test message (default EN)")
 
         # ---- T2: 2FA Setup Wizard (push approve) + Backup Codes ----
         m_idx = len(tg_state.messages)
@@ -429,7 +429,7 @@ esac
         d = json.loads(raw)
         assert st == 200 and d["ok"] and len(d["challenge_id"]) == 32, d
         setup_cid = d["challenge_id"]
-        _, msg = tg_state.wait_for_msg("Активация 2FA", after_idx=m_idx)
+        _, msg = tg_state.wait_for_msg("2FA Activation", after_idx=m_idx)
         cb_approve = msg["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
         assert cb_approve == f"2fa:approve:{setup_cid}"
 
@@ -543,7 +543,7 @@ esac
                               {"username": "admin", "password": "StrongPass123!"}, cf_ip_otp)
         cid_otp = json.loads(raw)["challenge_id"]
         _, msg_o = tg_state.wait_for_msg("198.51.100.8", after_idx=m_idx)
-        m = re.search(r"Код:\s*(\d{3})\s*(\d{3})", msg_o["text"])
+        m = re.search(r"Code:\s*(\d{3})\s*(\d{3})", msg_o["text"])
         assert m, msg_o["text"]
         otp = m.group(1) + m.group(2)
         st, hdrs, raw = http_req(cf_port, "POST", "/api/auth/2fa/verify",
@@ -615,7 +615,7 @@ esac
         # Owner runs /logout -> kills active sessions & trusted browsers
         m_idx = len(tg_state.messages)
         tg_state.push_message(OWNER_CHAT_ID, "/logout")
-        tg_state.wait_for_msg("Сброшены все активные", after_idx=m_idx)
+        tg_state.wait_for_msg("Cleared all active web sessions", after_idx=m_idx)
         st, _, _ = http_req(lan_port, "GET", "/api/system/overview", headers=lan_h)
         assert st == 401, f"Expected 401 after /logout, got {st}"
         print("[PASS] T7: Telegram bot /cf on, inline cf:stop, /logout, and unauthorized sender block")
@@ -736,7 +736,44 @@ esac
         assert not os.path.exists(cf_host_file), "cf:stop failed to stop Pinggy tunnel"
         print("[PASS] T11: Pinggy Free fallback Telegram text & inline cf:stop button")
 
-        print("\nALL 11 REMOTE ACCESS / TELEGRAM / 2FA TESTS PASSED!")
+        # ---- T12: Persistent UI/Telegram Language Sync (EN <-> RU) ----
+        st, hdrs, _ = http_req(lan_port, "POST", "/api/auth/login", {"username": "admin", "password": "StrongPass123!"})
+        lan_sid, _ = extract_cookie(hdrs, "korra_sid")
+        lan_h = {"Cookie": lan_sid}
+
+        st, _, raw = http_req(lan_port, "GET", "/api/system/lang", headers=lan_h)
+        dl = json.loads(raw)
+        assert st == 200 and dl == {"ok": True, "lang": "en", "saved": False}, dl
+
+        st, _, _ = http_req(lan_port, "POST", "/api/system/lang", {"lang": "fr"}, lan_h)
+        assert st == 400
+
+        # Switch to Russian -> korra-tgd reloads and sends Russian test + /help + /status
+        st, _, raw = http_req(lan_port, "POST", "/api/system/lang", {"lang": "ru"}, lan_h)
+        dl = json.loads(raw)
+        assert st == 200 and dl == {"ok": True, "lang": "ru", "saved": True}, dl
+        m_idx = len(tg_state.messages)
+        st, _, raw = http_req(lan_port, "POST", "/api/telegram/test", {}, lan_h)
+        assert st == 200 and json.loads(raw)["ok"], raw
+        tg_state.wait_for_msg("тестовое уведомление Telegram работает", after_idx=m_idx)
+        m_idx = len(tg_state.messages)
+        tg_state.push_message(OWNER_CHAT_ID, "/help")
+        tg_state.wait_for_msg("последние уведомления", after_idx=m_idx)
+
+        # Switch back to English -> korra-tgd reloads and sends English test + /help
+        st, _, raw = http_req(lan_port, "POST", "/api/system/lang", {"lang": "en"}, lan_h)
+        dl = json.loads(raw)
+        assert st == 200 and dl == {"ok": True, "lang": "en", "saved": True}, dl
+        m_idx = len(tg_state.messages)
+        st, _, raw = http_req(lan_port, "POST", "/api/telegram/test", {}, lan_h)
+        assert st == 200 and json.loads(raw)["ok"], raw
+        tg_state.wait_for_msg("Telegram test notification works", after_idx=m_idx)
+        m_idx = len(tg_state.messages)
+        tg_state.push_message(OWNER_CHAT_ID, "/help")
+        tg_state.wait_for_msg("recent notifications", after_idx=m_idx)
+        print("[PASS] T12: Persistent UI/Telegram language sync (GET/POST /api/system/lang EN <-> RU)")
+
+        print("\nALL 12 REMOTE ACCESS / TELEGRAM / 2FA TESTS PASSED!")
     finally:
         for p in procs:
             p.terminate()

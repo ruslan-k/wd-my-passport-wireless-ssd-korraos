@@ -48,7 +48,7 @@
       ota_manifest: 'Подписанный манифест (.manifest, Ed25519)',
       vault_add_grp: 'Новая группа', vault_grp_parent: 'Родительская группа', vault_grp_name: 'Название группы', vault_create_grp: 'Создать',
       sys_ui_title: 'Интерфейс и язык',
-      sys_ui_hint: 'Выбор языка и цветовой темы веб-интерфейса (сохраняется в браузере).',
+      sys_ui_hint: 'Выбор языка веб-интерфейса и Telegram-бота (сохраняется на устройстве) и цветовой темы (в браузере).',
       sys_lang_lbl: 'Язык', sys_theme_lbl: 'Тема',
       theme_dark: 'Тёмная', theme_light: 'Светлая',
       kn_tab_wiki: 'Вики (ZIM)', kn_tab_map: 'Карта мира', kn_tab_lastbook: 'Выживание / Lastbook', kn_tab_packs: 'Паки и загрузки',
@@ -390,11 +390,27 @@
     fetch('/api/auth/status').then((r) => r.json()).then(updateDefaultCredBanner).catch(() => {});
   }
 
+  function syncServerLang() {
+    api('/api/system/lang').then((ld) => {
+      if (!ld || !ld.ok) return;
+      if (!ld.saved) {
+        api('/api/system/lang', { method: 'POST', body: JSON.stringify({ lang }) }).catch(() => {});
+      } else if ((ld.lang === 'ru' || ld.lang === 'en') && ld.lang !== lang) {
+        lang = ld.lang;
+        localStorage.setItem('korra_lang', lang);
+        if ($('sys-lang')) $('sys-lang').value = lang;
+        applyI18n();
+        sbPlayerRender();
+      }
+    }).catch(() => {});
+  }
+
   function showApp(initAuthStatus) {
     $('login-screen').classList.add('hidden');
     $('app').classList.remove('hidden');
     if (initAuthStatus) updateDefaultCredBanner(initAuthStatus);
     else checkDefaultCredStatus();
+    syncServerLang();
     refreshOverview(true);
     refreshMemory();
     sbPlayerRestore();
@@ -8225,6 +8241,7 @@
     $('sys-lang').onchange = () => {
       lang = $('sys-lang').value === 'ru' ? 'ru' : 'en';
       localStorage.setItem('korra_lang', lang);
+      api('/api/system/lang', { method: 'POST', body: JSON.stringify({ lang }) }).catch(() => {});
       applyI18n();
       sbPlayerRender();
       if (!$('app').classList.contains('hidden')) {

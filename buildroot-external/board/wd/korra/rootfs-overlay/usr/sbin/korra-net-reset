@@ -40,7 +40,11 @@ if [ -x /etc/init.d/S50korra-webd ]; then
     /etc/init.d/S50korra-webd restart </dev/null >/dev/null 2>&1 || true
 fi
 if [ -x /usr/sbin/korra-notify ]; then
-    /usr/sbin/korra-notify security crit hw_reset 10 "🔴 Выполнен аппаратный сброс KorraOS (пароль, 2FA и интернет-туннели сброшены)" </dev/null >/dev/null 2>&1 || true
+    if [ "$(cat "${CFG_DIR}/lang" 2>/dev/null || true)" = "ru" ]; then
+        /usr/sbin/korra-notify security crit hw_reset 10 "🔴 Выполнен аппаратный сброс KorraOS (пароль, 2FA и интернет-туннели сброшены)" </dev/null >/dev/null 2>&1 || true
+    else
+        /usr/sbin/korra-notify security crit hw_reset 10 "🔴 KorraOS hardware reset performed (password, 2FA, and internet tunnels reset)" </dev/null >/dev/null 2>&1 || true
+    fi
 fi
 
 # 2. Restore firewall access (keep default-deny active while allowing Web UI, SSH, and SMB on STA)

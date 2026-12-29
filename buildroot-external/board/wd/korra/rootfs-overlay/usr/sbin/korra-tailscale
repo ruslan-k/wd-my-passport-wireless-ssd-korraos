@@ -33,6 +33,10 @@ json_esc() {
     printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\r//g' -e ':a;N;$!ba;s/\n/\\n/g'
 }
 
+is_ru_lang() {
+    [ "$(cat "${CFG_DIR}/lang" 2>/dev/null || true)" = "ru" ]
+}
+
 load_cfg() {
     if [ -f "$CONF" ] && [ ! -L "$CONF" ]; then
         while IFS='=' read -r k v; do
@@ -696,9 +700,15 @@ EOF
     fi
 
     if [ -x /usr/sbin/korra-notify ]; then
-        ttl_txt="без таймера"
-        if [ "$ttl" -gt 0 ]; then ttl_txt="${ttl} мин"; fi
-        /usr/sbin/korra-notify security info ts_funnel_on 5 "🌐 Открыта публичная ссылка Tailscale Funnel (${ttl_txt}): ${FN_URL}" >/dev/null 2>&1 || true
+        if is_ru_lang; then
+            ttl_txt="без таймера"
+            if [ "$ttl" -gt 0 ]; then ttl_txt="${ttl} мин"; fi
+            /usr/sbin/korra-notify security info ts_funnel_on 5 "🌐 Открыта публичная ссылка Tailscale Funnel (${ttl_txt}): ${FN_URL}" >/dev/null 2>&1 || true
+        else
+            ttl_txt="no timer"
+            if [ "$ttl" -gt 0 ]; then ttl_txt="${ttl} min"; fi
+            /usr/sbin/korra-notify security info ts_funnel_on 5 "🌐 Public Tailscale Funnel link opened (${ttl_txt}): ${FN_URL}" >/dev/null 2>&1 || true
+        fi
     fi
     cmd_status
 }
@@ -721,12 +731,22 @@ cmd_funnel_off() {
     fi
     rm -f "$FUNNEL_STATE" "$FUNNEL_LOG" 2>/dev/null || true
     if [ "$was_active" = "true" ] && [ -x /usr/sbin/korra-notify ]; then
-        if [ "$reason" = "--reason=expired" ]; then
-            /usr/sbin/korra-notify security info ts_funnel_off 5 "⏱ Публичная ссылка Tailscale Funnel автоматически закрыта (истёк таймер)" >/dev/null 2>&1 || true
-        elif [ "$reason" = "--reason=battery" ]; then
-            /usr/sbin/korra-notify power info ts_funnel_off 5 "🔋 Публичная ссылка Tailscale Funnel закрыта (переход на батарею)" >/dev/null 2>&1 || true
+        if is_ru_lang; then
+            if [ "$reason" = "--reason=expired" ]; then
+                /usr/sbin/korra-notify security info ts_funnel_off 5 "⏱ Публичная ссылка Tailscale Funnel автоматически закрыта (истёк таймер)" >/dev/null 2>&1 || true
+            elif [ "$reason" = "--reason=battery" ]; then
+                /usr/sbin/korra-notify power info ts_funnel_off 5 "🔋 Публичная ссылка Tailscale Funnel закрыта (переход на батарею)" >/dev/null 2>&1 || true
+            else
+                /usr/sbin/korra-notify security info ts_funnel_off 5 "🛑 Публичная ссылка Tailscale Funnel закрыта" >/dev/null 2>&1 || true
+            fi
         else
-            /usr/sbin/korra-notify security info ts_funnel_off 5 "🛑 Публичная ссылка Tailscale Funnel закрыта" >/dev/null 2>&1 || true
+            if [ "$reason" = "--reason=expired" ]; then
+                /usr/sbin/korra-notify security info ts_funnel_off 5 "⏱ Public Tailscale Funnel link closed automatically (timer expired)" >/dev/null 2>&1 || true
+            elif [ "$reason" = "--reason=battery" ]; then
+                /usr/sbin/korra-notify power info ts_funnel_off 5 "🔋 Public Tailscale Funnel link closed (switched to battery)" >/dev/null 2>&1 || true
+            else
+                /usr/sbin/korra-notify security info ts_funnel_off 5 "🛑 Public Tailscale Funnel link closed" >/dev/null 2>&1 || true
+            fi
         fi
     fi
     cmd_status

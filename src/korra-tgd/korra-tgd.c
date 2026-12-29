@@ -59,6 +59,7 @@ static inline void curl_easy_cleanup(CURL *c) { free(c); }
 
 typedef struct {
     bool    enabled;
+    bool    lang_ru;
     char    bot_token[160];
     int64_t chat_id;
     int64_t channel_id; /* optional private channel (-100...) for status alerts */
@@ -117,6 +118,7 @@ typedef struct {
 static volatile sig_atomic_t g_running = 1;
 
 static char g_cfg_path[PATH_MAX]      = "/config/korraos/telegram/telegram.conf";
+static char g_lang_path[PATH_MAX]     = "";
 static char g_sock_path[PATH_MAX]     = "/run/korra-tgd.sock";
 static char g_webd_ctl_path[PATH_MAX] = "/run/korra-webd-ctl.sock";
 static char g_hwd_path[PATH_MAX]      = "/run/korra-hwd.json";
@@ -457,6 +459,36 @@ static void cfg_load_locked(void) {
     if (c.thresh_bat_low < 6) c.thresh_bat_low = 6;
     if (c.thresh_bat_low > 50) c.thresh_bat_low = 50;
     if (!valid_bot_token(c.bot_token)) c.bot_token[0] = '\0';
+
+    /* Load persistent UI/device language (default: English) */
+    char lp[PATH_MAX];
+    if (g_lang_path[0]) {
+        snprintf(lp, sizeof(lp), "%s", g_lang_path);
+    } else {
+        /* Derive <cfg_root>/lang from <cfg_root>/telegram/telegram.conf */
+        char tmp[PATH_MAX];
+        snprintf(tmp, sizeof(tmp), "%s", g_cfg_path);
+        char *s1 = strrchr(tmp, '/');
+        if (s1) {
+            *s1 = '\0';
+            char *s2 = strrchr(tmp, '/');
+            if (s2) {
+                *s2 = '\0';
+                snprintf(lp, sizeof(lp), "%.4080s/lang", tmp);
+            } else {
+                snprintf(lp, sizeof(lp), "/config/korraos/lang");
+            }
+        } else {
+            snprintf(lp, sizeof(lp), "/config/korraos/lang");
+        }
+    }
+    char lbuf[16] = "";
+    if (read_file_buf(lp, lbuf, sizeof(lbuf))) {
+        c.lang_ru = (strncmp(lbuf, "ru", 2) == 0 && (lbuf[2] == '\0' || lbuf[2] == '\n' || lbuf[2] == '\r'));
+    } else {
+        c.lang_ru = false;
+    }
+
     g_cfg = c;
 }
 
@@ -861,9 +893,11 @@ static void *sender_thread_fn(void *arg) {
             json_escape(job.challenge_id, ecid, sizeof(ecid));
             snprintf(payload, sizeof(payload),
                      "{\"chat_id\":%" PRId64 ",\"text\":\"%s\","
-                     "\"reply_markup\":{\"inline_keyboard\":[[{\"text\":\"✅ Approve\",\"callback_data\":\"2fa:approve:%s\"},"
-                     "{\"text\":\"❌ Deny & Block\",\"callback_data\":\"2fa:deny:%s\"}]]}}",
-                     cfg_2fa_chat_id(&cfg_snap), esc_text, ecid, ecid);
+                     "\"reply_markup\":{\"inline_keyboard\":[[{\"text\":\"%s\",\"callback_data\":\"2fa:approve:%s\"},"
+                     "{\"text\":\"%s\",\"callback_data\":\"2fa:deny:%s\"}]]}}",
+                     cfg_2fa_chat_id(&cfg_snap), esc_text,
+                     cfg_snap.lang_ru ? "✅ Подтвердить" : "✅ Approve", ecid,
+                     cfg_snap.lang_ru ? "❌ Отклонить и блок" : "❌ Deny & Block", ecid);
         } else if (job.type == JOB_2FA_EDIT) {
             method = "editMessageText";
             snprintf(payload, sizeof(payload),
@@ -917,7 +951,7 @@ static void *sender_thread_fn(void *arg) {
 
 /* ---- Interactive Bot Command Formatting ---- */
 
-static void build_local_status_text(char *out, size_t out_sz) {
+static void build_local_status_text(bool ru, char *out, size_t out_sz) {
     char webd_resp[4096] = "";
     if (webd_ctl_call("BOT_STATUS\n", webd_resp, sizeof(webd_resp), 3000) && webd_resp[0]) {
         snprintf(out, out_sz, "%.*s", (int)(out_sz > 0 ? out_sz - 1 : 0), webd_resp);
@@ -940,10 +974,14 @@ static void build_local_status_text(char *out, size_t out_sz) {
         free_gib  = ((double)sv.f_bavail * fr) / (1024.0 * 1024.0 * 1024.0);
     }
     snprintf(out, out_sz,
-             "📊 KorraOS Status (fallback — korra-webd unreachable)\n"
-             "🔋 Battery: %d%% (%s)\n"
-             "💾 Storage: %.1f / %.1f GiB free",
-             bat, chg ? "USB/Charging" : "Battery", free_gib, total_gib);
+             ru ? "📊 Статус KorraOS (резервный — korra-webd недоступен)\n"
+                  "🔋 Батарея: %d%% (%s)\n"
+                  "💾 Диск: %.1f / %.1f GiB свободно"
+                : "📊 KorraOS Status (fallback — korra-webd unreachable)\n"
+                  "🔋 Battery: %d%% (%s)\n"
+                  "💾 Storage: %.1f / %.1f GiB free",
+             bat, chg ? (ru ? "USB/Зарядка" : "USB/Charging") : (ru ? "Батарея" : "Battery"),
+             free_gib, total_gib);
 }
 
 static void send_bot_msg_to(CURL *curl, const tg_cfg_t *cfg, int64_t target_chat,
@@ -988,81 +1026,111 @@ static void handle_bot_command(CURL *curl, const tg_cfg_t *cfg, int64_t target_c
     while (*arg && !isspace((unsigned char)*arg)) arg++; /* skip @botname */
     while (*arg == ' ' || *arg == '\t') arg++;
 
+    bool ru = cfg->lang_ru;
     char reply[TG_TEXT_MAX] = "";
     const char *markup = NULL;
     if (!strcmp(cmd, "/start") || !strcmp(cmd, "/help")) {
-        snprintf(reply, sizeof(reply),
-                 "🤖 KorraOS Bot\n\n"
-                 "/status — система, батарея, температуры, диск, сервисы\n"
-                 "/funnel on [мин|ч] — публичная ссылка Tailscale без таймера и лимитов\n"
-                 "/funnel off — закрыть публичную ссылку Tailscale Funnel\n"
-                 "/funnel — статус Tailscale Funnel\n"
-                 "/cf on [мин|ч] — временная ссылка Cloudflare (авто-fallback на Pinggy Free)\n"
-                 "/cf off — остановить временную ссылку\n"
-                 "/cf — статус временного туннеля\n"
-                 "/ts [on|off] — управление приватным Tailscale (или /tunnel)\n"
-                 "/logout — сбросить все веб-сессии и доверенные устройства\n"
-                 "/alerts — последние уведомления");
+        snprintf(reply, sizeof(reply), "%s",
+                 ru ? "🤖 KorraOS Bot\n\n"
+                      "/status — система, батарея, температуры, диск, сервисы\n"
+                      "/funnel on [мин|ч] — публичная ссылка Tailscale без таймера и лимитов\n"
+                      "/funnel off — закрыть публичную ссылку Tailscale Funnel\n"
+                      "/funnel — статус Tailscale Funnel\n"
+                      "/cf on [мин|ч] — временная ссылка Cloudflare (авто-fallback на Pinggy Free)\n"
+                      "/cf off — остановить временную ссылку\n"
+                      "/cf — статус временного туннеля\n"
+                      "/ts [on|off] — управление приватным Tailscale (или /tunnel)\n"
+                      "/logout — сбросить все веб-сессии и доверенные устройства\n"
+                      "/alerts — последние уведомления"
+                    : "🤖 KorraOS Bot\n\n"
+                      "/status — system, battery, temperatures, storage, services\n"
+                      "/funnel on [min|h] — public Tailscale link without timer or limits\n"
+                      "/funnel off — close public Tailscale Funnel link\n"
+                      "/funnel — Tailscale Funnel status\n"
+                      "/cf on [min|h] — temporary Cloudflare link (auto-fallback to Pinggy Free)\n"
+                      "/cf off — stop temporary link\n"
+                      "/cf — temporary tunnel status\n"
+                      "/ts [on|off] — manage private Tailscale (or /tunnel)\n"
+                      "/logout — sign out all web sessions & revoke trusted devices\n"
+                      "/alerts — recent notifications");
     } else if (!strcmp(cmd, "/status")) {
-        build_local_status_text(reply, sizeof(reply));
+        build_local_status_text(ru, reply, sizeof(reply));
     } else if (!strcmp(cmd, "/cf") || !strcmp(cmd, "/quicktunnel")) {
         char resp[1536] = "";
+        const char *cf_stop_markup = ru
+            ? "{\"inline_keyboard\":[[{\"text\":\"🛑 Остановить временный туннель\",\"callback_data\":\"cf:stop\"}]]}"
+            : "{\"inline_keyboard\":[[{\"text\":\"🛑 Stop Temporary Tunnel\",\"callback_data\":\"cf:stop\"}]]}";
         if (!strncasecmp(arg, "on", 2) || !strncasecmp(arg, "start", 5)) {
             const char *rest = arg + (!strncasecmp(arg, "start", 5) ? 5 : 2);
             int ttl = parse_cf_ttl_arg(rest);
-            send_bot_msg_to(curl, cfg, target_chat, "⏳ Запускаю временный туннель (Cloudflare → Pinggy fallback)...", NULL);
+            send_bot_msg_to(curl, cfg, target_chat,
+                            ru ? "⏳ Запускаю временный туннель (Cloudflare → Pinggy fallback)..."
+                               : "⏳ Starting temporary tunnel (Cloudflare → Pinggy fallback)...", NULL);
             char ctl_cmd[64];
             if (ttl >= 0) snprintf(ctl_cmd, sizeof(ctl_cmd), "BOT_CF_ON %d\n", ttl);
             else snprintf(ctl_cmd, sizeof(ctl_cmd), "BOT_CF_ON\n");
             if (webd_ctl_call(ctl_cmd, resp, sizeof(resp), 34000) && resp[0]) {
                 snprintf(reply, sizeof(reply), "%s", resp);
                 if (strstr(resp, "https://") && (strstr(resp, ".trycloudflare.com") || strstr(resp, ".pinggy.")))
-                    markup = "{\"inline_keyboard\":[[{\"text\":\"🛑 Остановить временный туннель\",\"callback_data\":\"cf:stop\"}]]}";
+                    markup = cf_stop_markup;
             } else {
-                snprintf(reply, sizeof(reply), "⚠️ Не удалось запустить временный туннель (таймаут или korra-webd недоступен)");
+                snprintf(reply, sizeof(reply), "%s",
+                         ru ? "⚠️ Не удалось запустить временный туннель (таймаут или korra-webd недоступен)"
+                            : "⚠️ Failed to start temporary tunnel (timeout or korra-webd unavailable)");
             }
         } else if (!strncasecmp(arg, "off", 3) || !strncasecmp(arg, "stop", 4)) {
             if (webd_ctl_call("BOT_CF_OFF\n", resp, sizeof(resp), 10000) && resp[0])
                 snprintf(reply, sizeof(reply), "%s", resp);
             else
-                snprintf(reply, sizeof(reply), "⚠️ Не удалось связаться с korra-webd");
+                snprintf(reply, sizeof(reply), "%s", ru ? "⚠️ Не удалось связаться с korra-webd" : "⚠️ Could not reach korra-webd");
         } else {
             if (webd_ctl_call("BOT_CF_STATUS\n", resp, sizeof(resp), 8000) && resp[0]) {
                 snprintf(reply, sizeof(reply), "%s", resp);
                 if (strstr(resp, "https://") && (strstr(resp, ".trycloudflare.com") || strstr(resp, ".pinggy.")))
-                    markup = "{\"inline_keyboard\":[[{\"text\":\"🛑 Остановить временный туннель\",\"callback_data\":\"cf:stop\"}]]}";
+                    markup = cf_stop_markup;
             } else {
-                snprintf(reply, sizeof(reply), "⚠️ Не удалось получить статус временного туннеля");
+                snprintf(reply, sizeof(reply), "%s",
+                         ru ? "⚠️ Не удалось получить статус временного туннеля"
+                            : "⚠️ Failed to get temporary tunnel status");
             }
         }
     } else if (!strcmp(cmd, "/funnel") || !strcmp(cmd, "/public")) {
         char resp[1536] = "";
+        const char *fn_stop_markup = ru
+            ? "{\"inline_keyboard\":[[{\"text\":\"🛑 Закрыть Tailscale Funnel\",\"callback_data\":\"ts:funnel_off\"}]]}"
+            : "{\"inline_keyboard\":[[{\"text\":\"🛑 Close Tailscale Funnel\",\"callback_data\":\"ts:funnel_off\"}]]}";
         if (!strncasecmp(arg, "on", 2) || !strncasecmp(arg, "start", 5)) {
             const char *rest = arg + (!strncasecmp(arg, "start", 5) ? 5 : 2);
             int ttl = parse_cf_ttl_arg(rest);
             if (ttl < 0) ttl = 0;
-            send_bot_msg_to(curl, cfg, target_chat, "⏳ Открываю публичную ссылку Tailscale Funnel...", NULL);
+            send_bot_msg_to(curl, cfg, target_chat,
+                            ru ? "⏳ Открываю публичную ссылку Tailscale Funnel..."
+                               : "⏳ Opening public Tailscale Funnel link...", NULL);
             char ctl_cmd[64];
             snprintf(ctl_cmd, sizeof(ctl_cmd), "BOT_FUNNEL_ON %d\n", ttl);
             if (webd_ctl_call(ctl_cmd, resp, sizeof(resp), 25000) && resp[0]) {
                 snprintf(reply, sizeof(reply), "%s", resp);
                 if (strstr(resp, "https://") && strstr(resp, ".ts.net") && !strstr(resp, "login.tailscale.com"))
-                    markup = "{\"inline_keyboard\":[[{\"text\":\"🛑 Закрыть Tailscale Funnel\",\"callback_data\":\"ts:funnel_off\"}]]}";
+                    markup = fn_stop_markup;
             } else {
-                snprintf(reply, sizeof(reply), "⚠️ Не удалось открыть Tailscale Funnel (таймаут или korra-webd недоступен)");
+                snprintf(reply, sizeof(reply), "%s",
+                         ru ? "⚠️ Не удалось открыть Tailscale Funnel (таймаут или korra-webd недоступен)"
+                            : "⚠️ Failed to open Tailscale Funnel (timeout or korra-webd unavailable)");
             }
         } else if (!strncasecmp(arg, "off", 3) || !strncasecmp(arg, "stop", 4)) {
             if (webd_ctl_call("BOT_FUNNEL_OFF\n", resp, sizeof(resp), 18000) && resp[0])
                 snprintf(reply, sizeof(reply), "%s", resp);
             else
-                snprintf(reply, sizeof(reply), "⚠️ Не удалось связаться с korra-webd");
+                snprintf(reply, sizeof(reply), "%s", ru ? "⚠️ Не удалось связаться с korra-webd" : "⚠️ Could not reach korra-webd");
         } else {
             if (webd_ctl_call("BOT_FUNNEL_STATUS\n", resp, sizeof(resp), 10000) && resp[0]) {
                 snprintf(reply, sizeof(reply), "%s", resp);
                 if (strstr(resp, "https://") && strstr(resp, ".ts.net") && !strstr(resp, "login.tailscale.com"))
-                    markup = "{\"inline_keyboard\":[[{\"text\":\"🛑 Закрыть Tailscale Funnel\",\"callback_data\":\"ts:funnel_off\"}]]}";
+                    markup = fn_stop_markup;
             } else {
-                snprintf(reply, sizeof(reply), "⚠️ Не удалось получить статус Tailscale Funnel");
+                snprintf(reply, sizeof(reply), "%s",
+                         ru ? "⚠️ Не удалось получить статус Tailscale Funnel"
+                            : "⚠️ Failed to get Tailscale Funnel status");
             }
         }
     } else if (!strcmp(cmd, "/tunnel") || !strcmp(cmd, "/ts")) {
@@ -1071,30 +1139,33 @@ static void handle_bot_command(CURL *curl, const tg_cfg_t *cfg, int64_t target_c
             if (webd_ctl_call("BOT_TUNNEL_ON\n", resp, sizeof(resp), 15000) && resp[0])
                 snprintf(reply, sizeof(reply), "%s", resp);
             else
-                snprintf(reply, sizeof(reply), "⚠️ Не удалось связаться с korra-webd");
+                snprintf(reply, sizeof(reply), "%s", ru ? "⚠️ Не удалось связаться с korra-webd" : "⚠️ Could not reach korra-webd");
         } else if (!strncasecmp(arg, "off", 3)) {
             if (webd_ctl_call("BOT_TUNNEL_OFF\n", resp, sizeof(resp), 10000) && resp[0])
                 snprintf(reply, sizeof(reply), "%s", resp);
             else
-                snprintf(reply, sizeof(reply), "⚠️ Не удалось связаться с korra-webd");
+                snprintf(reply, sizeof(reply), "%s", ru ? "⚠️ Не удалось связаться с korra-webd" : "⚠️ Could not reach korra-webd");
         } else {
             if (webd_ctl_call("BOT_TUNNEL_STATUS\n", resp, sizeof(resp), 8000) && resp[0])
                 snprintf(reply, sizeof(reply), "%s", resp);
             else
-                snprintf(reply, sizeof(reply), "⚠️ Не удалось получить статус Tailscale");
+                snprintf(reply, sizeof(reply), "%s",
+                         ru ? "⚠️ Не удалось получить статус Tailscale"
+                            : "⚠️ Failed to get Tailscale status");
         }
     } else if (!strcmp(cmd, "/logout")) {
         char resp[512] = "";
         if (webd_ctl_call("BOT_LOGOUT_ALL\n", resp, sizeof(resp), 3000) && resp[0])
             snprintf(reply, sizeof(reply), "%s", resp);
         else
-            snprintf(reply, sizeof(reply), "⚠️ Не удалось связаться с korra-webd");
+            snprintf(reply, sizeof(reply), "%s", ru ? "⚠️ Не удалось связаться с korra-webd" : "⚠️ Could not reach korra-webd");
     } else if (!strcmp(cmd, "/alerts")) {
         pthread_mutex_lock(&g_mu);
         if (g_recent_cnt == 0) {
-            snprintf(reply, sizeof(reply), "✅ Недавних уведомлений нет");
+            snprintf(reply, sizeof(reply), "%s", ru ? "✅ Недавних уведомлений нет" : "✅ No recent alerts");
         } else {
-            size_t pos = (size_t)snprintf(reply, sizeof(reply), "🔔 Последние уведомления:\n");
+            size_t pos = (size_t)snprintf(reply, sizeof(reply), "%s",
+                                          ru ? "🔔 Последние уведомления:\n" : "🔔 Recent alerts:\n");
             int start = g_recent_cnt > 6 ? g_recent_cnt - 6 : 0;
             for (int k = g_recent_cnt - 1; k >= start && pos + 64 < sizeof(reply); k--) {
                 struct tm tmv;
@@ -1115,9 +1186,11 @@ static void handle_bot_command(CURL *curl, const tg_cfg_t *cfg, int64_t target_c
 
 static void handle_cf_stop_callback(CURL *curl, const tg_cfg_t *cfg,
                                     const char *cb_id, int64_t msg_chat_id, int64_t msg_id) {
+    bool ru = cfg->lang_ru;
     char ctl_resp[512] = "";
     bool ok = webd_ctl_call("BOT_CF_OFF\n", ctl_resp, sizeof(ctl_resp), 10000);
-    const char *toast = ok ? "🛑 Tunnel stopped" : "⚠️ Stop failed";
+    const char *toast = ok ? (ru ? "🛑 Туннель остановлен" : "🛑 Tunnel stopped")
+                           : (ru ? "⚠️ Ошибка остановки" : "⚠️ Stop failed");
     char ecb[160], etoast[128], ans_body[512], resp_buf[2048], err[128];
     json_escape(cb_id, ecb, sizeof(ecb));
     json_escape(toast, etoast, sizeof(etoast));
@@ -1127,17 +1200,19 @@ static void handle_cf_stop_callback(CURL *curl, const tg_cfg_t *cfg,
         int64_t edit_cid = msg_chat_id != 0 ? msg_chat_id : cfg_alert_chat_id(cfg);
         char edit_body[512];
         snprintf(edit_body, sizeof(edit_body),
-                 "{\"chat_id\":%" PRId64 ",\"message_id\":%" PRId64 ",\"text\":\"🛑 Временный туннель остановлен\",\"reply_markup\":{\"inline_keyboard\":[]}}",
-                 edit_cid, msg_id);
+                 "{\"chat_id\":%" PRId64 ",\"message_id\":%" PRId64 ",\"text\":\"%s\",\"reply_markup\":{\"inline_keyboard\":[]}}",
+                 edit_cid, msg_id, ru ? "🛑 Временный туннель остановлен" : "🛑 Temporary tunnel stopped");
         (void)tg_api_call(curl, cfg->bot_token, "editMessageText", edit_body, 8, resp_buf, sizeof(resp_buf), err, sizeof(err));
     }
 }
 
 static void handle_ts_funnel_off_callback(CURL *curl, const tg_cfg_t *cfg,
                                           const char *cb_id, int64_t msg_chat_id, int64_t msg_id) {
+    bool ru = cfg->lang_ru;
     char ctl_resp[512] = "";
     bool ok = webd_ctl_call("BOT_FUNNEL_OFF\n", ctl_resp, sizeof(ctl_resp), 18000);
-    const char *toast = ok ? "🛑 Tailscale Funnel closed" : "⚠️ Stop failed";
+    const char *toast = ok ? (ru ? "🛑 Tailscale Funnel закрыт" : "🛑 Tailscale Funnel closed")
+                           : (ru ? "⚠️ Ошибка остановки" : "⚠️ Stop failed");
     char ecb[160], etoast[128], ans_body[512], resp_buf[2048], err[128];
     json_escape(cb_id, ecb, sizeof(ecb));
     json_escape(toast, etoast, sizeof(etoast));
@@ -1147,14 +1222,16 @@ static void handle_ts_funnel_off_callback(CURL *curl, const tg_cfg_t *cfg,
         int64_t edit_cid = msg_chat_id != 0 ? msg_chat_id : cfg_alert_chat_id(cfg);
         char edit_body[512];
         snprintf(edit_body, sizeof(edit_body),
-                 "{\"chat_id\":%" PRId64 ",\"message_id\":%" PRId64 ",\"text\":\"🛑 Публичный доступ Tailscale Funnel закрыт\",\"reply_markup\":{\"inline_keyboard\":[]}}",
-                 edit_cid, msg_id);
+                 "{\"chat_id\":%" PRId64 ",\"message_id\":%" PRId64 ",\"text\":\"%s\",\"reply_markup\":{\"inline_keyboard\":[]}}",
+                 edit_cid, msg_id,
+                 ru ? "🛑 Публичный доступ Tailscale Funnel закрыт" : "🛑 Public Tailscale Funnel access closed");
         (void)tg_api_call(curl, cfg->bot_token, "editMessageText", edit_body, 8, resp_buf, sizeof(resp_buf), err, sizeof(err));
     }
 }
 
 static void handle_2fa_callback(CURL *curl, const tg_cfg_t *cfg,
                                 const char *cb_id, int64_t msg_id, const char *data) {
+    bool ru = cfg->lang_ru;
     bool approve = false;
     const char *cid = NULL;
     if (strncmp(data, "2fa:approve:", 12) == 0) {
@@ -1172,11 +1249,13 @@ static void handle_2fa_callback(CURL *curl, const tg_cfg_t *cfg,
     snprintf(ctl_cmd, sizeof(ctl_cmd), "2FA_DECISION %.80s %s\n", cid, approve ? "approve" : "deny");
     bool ok = webd_ctl_call(ctl_cmd, ctl_resp, sizeof(ctl_resp), 3000);
 
-    const char *toast = "⌛ Request expired";
-    const char *suffix = "\n\n⌛ Срок запроса истёк / Expired";
+    const char *toast = ru ? "⌛ Срок запроса истёк" : "⌛ Request expired";
+    const char *suffix = ru ? "\n\n⌛ Срок запроса истёк" : "\n\n⌛ Request expired";
     if (ok && strncmp(ctl_resp, "OK", 2) == 0) {
-        toast = approve ? "✅ Login approved" : "❌ Login denied & IP blocked";
-        suffix = approve ? "\n\n✅ Вход подтверждён / Approved" : "\n\n❌ Вход отклонён, IP заблокирован / Denied";
+        toast = approve ? (ru ? "✅ Вход подтверждён" : "✅ Login approved")
+                        : (ru ? "❌ Вход отклонён, IP заблокирован" : "❌ Login denied & IP blocked");
+        suffix = approve ? (ru ? "\n\n✅ Вход подтверждён" : "\n\n✅ Login approved")
+                         : (ru ? "\n\n❌ Вход отклонён, IP заблокирован" : "\n\n❌ Login denied, IP blocked");
     }
 
     /* Answer callback query to stop Telegram client spinner */
@@ -1187,7 +1266,8 @@ static void handle_2fa_callback(CURL *curl, const tg_cfg_t *cfg,
     (void)tg_api_call(curl, cfg->bot_token, "answerCallbackQuery", ans_body, 8, resp_buf, sizeof(resp_buf), err, sizeof(err));
 
     /* Edit original message to remove inline buttons */
-    char base_text[1024] = "🔐 Запрос входа в KorraOS";
+    char base_text[1024];
+    snprintf(base_text, sizeof(base_text), "%s", ru ? "🔐 Запрос входа в KorraOS" : "🔐 KorraOS Login Request");
     int64_t target_mid = msg_id;
     pthread_mutex_lock(&g_mu);
     tfa_msg_t *tm = tfa_find_locked(cid);
@@ -1366,6 +1446,9 @@ static void *poller_thread_fn(void *arg) {
         bool ok = tg_api_call(curl, cfg_snap.bot_token, "getUpdates", body, tmo + 10, resp, TG_RESP_MAX, err, sizeof(err));
         if (ok) {
             err_backoff = 3;
+            pthread_mutex_lock(&g_mu);
+            cfg_snap = g_cfg;
+            pthread_mutex_unlock(&g_mu);
             process_updates_json(curl, &cfg_snap, resp, strlen(resp), allow_cmds);
         } else {
             /* Brief sleep before retry on network failure */
@@ -1433,6 +1516,7 @@ static void run_health_check(void) {
     pthread_mutex_unlock(&g_mu);
     if (!cfg.enabled || !cfg_ready(&cfg)) return;
 
+    bool ru = cfg.lang_ru;
     g_hs.tick++;
 
     /* 1. Hardware state (/run/korra-hwd.json) */
@@ -1454,11 +1538,15 @@ static void run_health_check(void) {
             int cur_ac = on_power ? 1 : 0;
             if (g_hs.last_ac == 1 && cur_ac == 0) {
                 char msg[256];
-                snprintf(msg, sizeof(msg), "🟠 KorraOS перешёл на батарею (заряд %d%%)", bat_pct);
+                snprintf(msg, sizeof(msg),
+                         ru ? "🟠 KorraOS перешёл на батарею (заряд %d%%)"
+                            : "🟠 KorraOS switched to battery (%d%%)", bat_pct);
                 enqueue_notify("power", "warn", "power_source", 60, msg);
             } else if (g_hs.last_ac == 0 && cur_ac == 1) {
                 char msg[256];
-                snprintf(msg, sizeof(msg), "🟢 USB-питание восстановлено (заряд %d%%)", bat_pct);
+                snprintf(msg, sizeof(msg),
+                         ru ? "🟢 USB-питание восстановлено (заряд %d%%)"
+                            : "🟢 USB power restored (%d%%)", bat_pct);
                 enqueue_notify("power", "info", "power_source", 60, msg);
             }
             g_hs.last_ac = cur_ac;
@@ -1467,11 +1555,15 @@ static void run_health_check(void) {
         if (cfg.alert_power && bat_pct >= 0) {
             if (!on_power && bat_pct <= 5 && !g_hs.bat_crit_alerted) {
                 char msg[256];
-                snprintf(msg, sizeof(msg), "🔴 Критический заряд батареи: %d%% — возможно выключение!", bat_pct);
+                snprintf(msg, sizeof(msg),
+                         ru ? "🔴 Критический заряд батареи: %d%% — возможно выключение!"
+                            : "🔴 Critical battery level: %d%% — shutdown imminent!", bat_pct);
                 if (enqueue_notify("power", "crit", "bat_crit", 300, msg)) g_hs.bat_crit_alerted = true;
             } else if (!on_power && bat_pct <= cfg.thresh_bat_low && !g_hs.bat_low_alerted) {
                 char msg[256];
-                snprintf(msg, sizeof(msg), "🟠 Низкий заряд батареи: %d%%", bat_pct);
+                snprintf(msg, sizeof(msg),
+                         ru ? "🟠 Низкий заряд батареи: %d%%"
+                            : "🟠 Low battery: %d%%", bat_pct);
                 if (enqueue_notify("power", "warn", "bat_low", 600, msg)) g_hs.bat_low_alerted = true;
             } else if (on_power || bat_pct >= cfg.thresh_bat_low + 5) {
                 g_hs.bat_low_alerted = false;
@@ -1482,10 +1574,13 @@ static void run_health_check(void) {
         if (cfg.alert_thermal) {
             if (overheat && !g_hs.mcu_hot_alerted) {
                 if (enqueue_notify("thermal", "crit", "mcu_overheat", 600,
-                                   "🔴 Перегрев устройства (сигнал MCU overheat_warn)!"))
+                                   ru ? "🔴 Перегрев устройства (сигнал MCU overheat_warn)!"
+                                      : "🔴 Device overheating (MCU overheat_warn signal)!"))
                     g_hs.mcu_hot_alerted = true;
             } else if (!overheat && g_hs.mcu_hot_alerted) {
-                enqueue_notify("thermal", "info", "mcu_overheat_ok", 300, "✅ Температура платы вернулась в норму");
+                enqueue_notify("thermal", "info", "mcu_overheat_ok", 300,
+                               ru ? "✅ Температура платы вернулась в норму"
+                                  : "✅ Board temperature back to normal");
                 g_hs.mcu_hot_alerted = false;
             }
         }
@@ -1499,11 +1594,15 @@ static void run_health_check(void) {
             int cpu_c = (mc > 1000) ? (int)(mc / 1000) : (int)mc;
             if (cpu_c >= cfg.thresh_cpu_temp && !g_hs.cpu_hot_alerted) {
                 char msg[256];
-                snprintf(msg, sizeof(msg), "🔴 Высокая температура CPU: %d°C (порог %d°C)", cpu_c, cfg.thresh_cpu_temp);
+                snprintf(msg, sizeof(msg),
+                         ru ? "🔴 Высокая температура CPU: %d°C (порог %d°C)"
+                            : "🔴 High CPU temperature: %d°C (threshold %d°C)", cpu_c, cfg.thresh_cpu_temp);
                 if (enqueue_notify("thermal", "crit", "cpu_temp", 600, msg)) g_hs.cpu_hot_alerted = true;
             } else if (g_hs.cpu_hot_alerted && cpu_c <= cfg.thresh_cpu_temp - 5) {
                 char msg[256];
-                snprintf(msg, sizeof(msg), "✅ Температура CPU в норме: %d°C", cpu_c);
+                snprintf(msg, sizeof(msg),
+                         ru ? "✅ Температура CPU в норме: %d°C"
+                            : "✅ CPU temperature normal: %d°C", cpu_c);
                 enqueue_notify("thermal", "info", "cpu_temp_ok", 300, msg);
                 g_hs.cpu_hot_alerted = false;
             }
@@ -1525,18 +1624,24 @@ static void run_health_check(void) {
                 if (cfg.alert_thermal && ssd_t > 0) {
                     if (ssd_t >= cfg.thresh_ssd_temp && !g_hs.ssd_hot_alerted) {
                         char msg[256];
-                        snprintf(msg, sizeof(msg), "🔴 Высокая температура SSD: %d°C (порог %d°C)", ssd_t, cfg.thresh_ssd_temp);
+                        snprintf(msg, sizeof(msg),
+                                 ru ? "🔴 Высокая температура SSD: %d°C (порог %d°C)"
+                                    : "🔴 High SSD temperature: %d°C (threshold %d°C)", ssd_t, cfg.thresh_ssd_temp);
                         if (enqueue_notify("thermal", "crit", "ssd_temp", 600, msg)) g_hs.ssd_hot_alerted = true;
                     } else if (g_hs.ssd_hot_alerted && ssd_t <= cfg.thresh_ssd_temp - 5) {
                         char msg[256];
-                        snprintf(msg, sizeof(msg), "✅ Температура SSD в норме: %d°C", ssd_t);
+                        snprintf(msg, sizeof(msg),
+                                 ru ? "✅ Температура SSD в норме: %d°C"
+                                    : "✅ SSD temperature normal: %d°C", ssd_t);
                         enqueue_notify("thermal", "info", "ssd_temp_ok", 300, msg);
                         g_hs.ssd_hot_alerted = false;
                     }
                 }
                 if (cfg.alert_storage && wear > 0 && wear <= 20 && !g_hs.smart_wear_alerted) {
                     char msg[256];
-                    snprintf(msg, sizeof(msg), "🔴 Низкий ресурс SSD (SMART Health Remaining): %d%%", wear);
+                    snprintf(msg, sizeof(msg),
+                             ru ? "🔴 Низкий ресурс SSD (SMART Health Remaining): %d%%"
+                                : "🔴 Low SSD health (SMART Health Remaining): %d%%", wear);
                     if (enqueue_notify("storage", "crit", "ssd_wear", 86400, msg)) g_hs.smart_wear_alerted = true;
                 }
             }
@@ -1549,11 +1654,17 @@ static void run_health_check(void) {
         if (strcmp(g_data_root, "/mnt/data") == 0 && check_mount_ro(g_data_root, &mounted, &is_ro)) {
             if ((!mounted || is_ro) && !g_hs.disk_ro_alerted) {
                 char msg[256];
-                snprintf(msg, sizeof(msg), "🔴 Проблема с диском %.64s: %s!",
-                         g_data_root, !mounted ? "не смонтирован" : "перемонтирован в read-only");
+                snprintf(msg, sizeof(msg),
+                         ru ? "🔴 Проблема с диском %.64s: %s!"
+                            : "🔴 Storage issue on %.64s: %s!",
+                         g_data_root,
+                         !mounted ? (ru ? "не смонтирован" : "not mounted")
+                                  : (ru ? "перемонтирован в read-only" : "remounted read-only"));
                 if (enqueue_notify("storage", "crit", "disk_mount", 900, msg)) g_hs.disk_ro_alerted = true;
             } else if (mounted && !is_ro && g_hs.disk_ro_alerted) {
-                enqueue_notify("storage", "info", "disk_mount_ok", 300, "✅ Диск /mnt/data снова доступен для записи");
+                enqueue_notify("storage", "info", "disk_mount_ok", 300,
+                               ru ? "✅ Диск /mnt/data снова доступен для записи"
+                                  : "✅ Disk /mnt/data is writable again");
                 g_hs.disk_ro_alerted = false;
             }
         }
@@ -1563,7 +1674,9 @@ static void run_health_check(void) {
             double free_gib = ((double)sv.f_bavail * (double)(sv.f_frsize ? sv.f_frsize : sv.f_bsize)) / (1024.0 * 1024.0 * 1024.0);
             if (free_pct < cfg.thresh_disk_free_pct && !g_hs.disk_low_alerted) {
                 char msg[256];
-                snprintf(msg, sizeof(msg), "🟠 Мало свободного места на %.64s: %d%% (%.1f GiB)",
+                snprintf(msg, sizeof(msg),
+                         ru ? "🟠 Мало свободного места на %.64s: %d%% (%.1f GiB)"
+                            : "🟠 Low free space on %.64s: %d%% (%.1f GiB)",
                          g_data_root, free_pct, free_gib);
                 if (enqueue_notify("storage", "warn", "disk_space", 3600, msg)) g_hs.disk_low_alerted = true;
             } else if (g_hs.disk_low_alerted && free_pct >= cfg.thresh_disk_free_pct + 2) {
@@ -1585,17 +1698,23 @@ static void run_health_check(void) {
             if (g_hs.last_import_state[0]) {
                 if (strcmp(st, "error") == 0 && strcmp(g_hs.last_import_state, "error") != 0) {
                     char msg[256];
-                    snprintf(msg, sizeof(msg), "🔴 Ошибка SD/USB импорта (скопировано %" PRId64 ", ошибок %" PRId64 ")", copied, failed);
+                    snprintf(msg, sizeof(msg),
+                             ru ? "🔴 Ошибка SD/USB импорта (скопировано %" PRId64 ", ошибок %" PRId64 ")"
+                                : "🔴 SD/USB import error (copied %" PRId64 ", errors %" PRId64 ")", copied, failed);
                     enqueue_notify("import", "crit", "import_err", 60, msg);
                 } else if ((strcmp(st, "done") == 0 || strcmp(st, "completed") == 0) &&
                            strcmp(g_hs.last_import_state, "running") == 0) {
                     char msg[256];
-                    snprintf(msg, sizeof(msg), "%s SD/USB импорт завершён: скопировано %" PRId64 ", пропущено %" PRId64 ", ошибок %" PRId64,
+                    snprintf(msg, sizeof(msg),
+                             ru ? "%s SD/USB импорт завершён: скопировано %" PRId64 ", пропущено %" PRId64 ", ошибок %" PRId64
+                                : "%s SD/USB import finished: copied %" PRId64 ", skipped %" PRId64 ", errors %" PRId64,
                              failed > 0 ? "🟠" : "🟢", copied, skipped, failed);
                     enqueue_notify("import", failed > 0 ? "warn" : "info", "import_done", 15, msg);
                 } else if (failed > g_hs.last_import_failed && strcmp(st, "running") == 0) {
                     char msg[256];
-                    snprintf(msg, sizeof(msg), "🟠 SD/USB импорт: ошибки копирования (%" PRId64 ")", failed);
+                    snprintf(msg, sizeof(msg),
+                             ru ? "🟠 SD/USB импорт: ошибки копирования (%" PRId64 ")"
+                                : "🟠 SD/USB import: copy errors (%" PRId64 ")", failed);
                     enqueue_notify("import", "warn", "import_fail_inc", 120, msg);
                 }
             }
@@ -1614,19 +1733,27 @@ static void run_health_check(void) {
             (void)json_obj_get_str(resp, resp + strlen(resp), "down_services", down, sizeof(down));
             if (sf > 0 && sf != g_hs.last_sync_failed) {
                 char msg[256];
-                snprintf(msg, sizeof(msg), "🟠 Syncthing: ошибки синхронизации (Failed Items: %" PRId64 ")", sf);
+                snprintf(msg, sizeof(msg),
+                         ru ? "🟠 Syncthing: ошибки синхронизации (Failed Items: %" PRId64 ")"
+                            : "🟠 Syncthing: sync errors (Failed Items: %" PRId64 ")", sf);
                 enqueue_notify("services", "warn", "syncthing_failed", 600, msg);
             } else if (sf == 0 && g_hs.last_sync_failed > 0) {
-                enqueue_notify("services", "info", "syncthing_ok", 120, "✅ Syncthing: все ошибки синхронизации устранены");
+                enqueue_notify("services", "info", "syncthing_ok", 120,
+                               ru ? "✅ Syncthing: все ошибки синхронизации устранены"
+                                  : "✅ Syncthing: all sync errors cleared");
             }
             g_hs.last_sync_failed = (int)sf;
 
             if (down[0] && strcmp(down, g_hs.last_down_svcs) != 0) {
                 char msg[384];
-                snprintf(msg, sizeof(msg), "🔴 Остановлены включённые сервисы: %s", down);
+                snprintf(msg, sizeof(msg),
+                         ru ? "🔴 Остановлены включённые сервисы: %s"
+                            : "🔴 Enabled services stopped: %s", down);
                 enqueue_notify("services", "crit", "svc_down", 600, msg);
             } else if (!down[0] && g_hs.last_down_svcs[0]) {
-                enqueue_notify("services", "info", "svc_up", 120, "✅ Все включённые сервисы снова работают");
+                enqueue_notify("services", "info", "svc_up", 120,
+                               ru ? "✅ Все включённые сервисы снова работают"
+                                  : "✅ All enabled services are running again");
             }
             snprintf(g_hs.last_down_svcs, sizeof(g_hs.last_down_svcs), "%.255s", down);
         }
@@ -1655,9 +1782,11 @@ static void handle_ipc_test(int cfd, const char *req, size_t rlen) {
     (void)json_obj_get_str(req, req + rlen, "token", token, sizeof(token));
     (void)json_obj_get_i64(req, req + rlen, "chat_id", &chat_id);
 
+    bool ru = false;
     pthread_mutex_lock(&g_mu);
     if (!token[0]) snprintf(token, sizeof(token), "%s", g_cfg.bot_token);
     if (chat_id == 0) chat_id = cfg_alert_chat_id(&g_cfg);
+    ru = g_cfg.lang_ru;
     pthread_mutex_unlock(&g_mu);
 
     if (!valid_bot_token(token) || chat_id == 0) {
@@ -1673,8 +1802,10 @@ static void handle_ipc_test(int cfd, const char *req, size_t rlen) {
     if (curl && rbuf) {
         char body[512];
         snprintf(body, sizeof(body),
-                 "{\"chat_id\":%" PRId64 ",\"text\":\"✅ KorraOS: тестовое уведомление Telegram работает!\"}",
-                 chat_id);
+                 "{\"chat_id\":%" PRId64 ",\"text\":\"%s\"}",
+                 chat_id,
+                 ru ? "✅ KorraOS: тестовое уведомление Telegram работает!"
+                    : "✅ KorraOS: Telegram test notification works!");
         ok = tg_api_call(curl, token, "sendMessage", body, 10, rbuf, 8192, err, sizeof(err));
     } else {
         snprintf(err, sizeof(err), "oom");
@@ -1856,11 +1987,17 @@ static void handle_ipc_client(int cfd) {
         else snprintf(pretty_code, sizeof(pretty_code), "%.20s", code);
 
         snprintf(msg, sizeof(msg),
-                 "🔐 Вход в KorraOS (2FA)\n"
-                 "Источник: %s%s%s\n"
-                 "%s%s%s"
-                 "Клиент: %s\n"
-                 "Код: %s (действует %lld сек)",
+                 g_cfg.lang_ru
+                     ? "🔐 Вход в KorraOS (2FA)\n"
+                       "Источник: %s%s%s\n"
+                       "%s%s%s"
+                       "Клиент: %s\n"
+                       "Код: %s (действует %lld сек)"
+                     : "🔐 KorraOS Login (2FA)\n"
+                       "Source: %s%s%s\n"
+                       "%s%s%s"
+                       "Client: %s\n"
+                       "Code: %s (valid %lld sec)",
                  src[0] ? src : "Remote",
                  ip[0] ? " · " : "", ip,
                  ts_user[0] ? "Tailscale: " : "", ts_user, ts_user[0] ? "\n" : "",
@@ -1896,11 +2033,12 @@ static void handle_ipc_client(int cfd) {
         tfa_msg_t *tm = tfa_find_locked(cid);
         if (tm && !tm->resolved && tm->message_id > 0 && cfg_ready(&g_cfg)) {
             tm->resolved = true;
-            const char *suf = "\n\n✅ Вход подтверждён";
-            if (!strcmp(result, "code_ok")) suf = "\n\n✅ Вход подтверждён кодом";
-            else if (!strcmp(result, "backup_ok")) suf = "\n\n⚠️ Вход выполнен по резервному коду";
-            else if (!strcmp(result, "denied")) suf = "\n\n❌ Вход отклонён";
-            else if (!strcmp(result, "expired")) suf = "\n\n⌛ Срок запроса истёк";
+            bool ru = g_cfg.lang_ru;
+            const char *suf = ru ? "\n\n✅ Вход подтверждён" : "\n\n✅ Login approved";
+            if (!strcmp(result, "code_ok")) suf = ru ? "\n\n✅ Вход подтверждён кодом" : "\n\n✅ Login approved with code";
+            else if (!strcmp(result, "backup_ok")) suf = ru ? "\n\n⚠️ Вход выполнен по резервному коду" : "\n\n⚠️ Login completed with backup code";
+            else if (!strcmp(result, "denied")) suf = ru ? "\n\n❌ Вход отклонён" : "\n\n❌ Login denied";
+            else if (!strcmp(result, "expired")) suf = ru ? "\n\n⌛ Срок запроса истёк" : "\n\n⌛ Request expired";
             tg_job_t j;
             memset(&j, 0, sizeof(j));
             j.type = JOB_2FA_EDIT;
@@ -2047,6 +2185,7 @@ int main(int argc, char **argv) {
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--config") && i + 1 < argc) snprintf(g_cfg_path, sizeof(g_cfg_path), "%s", argv[++i]);
+        else if (!strcmp(argv[i], "--lang-file") && i + 1 < argc) snprintf(g_lang_path, sizeof(g_lang_path), "%s", argv[++i]);
         else if (!strcmp(argv[i], "--sock") && i + 1 < argc) snprintf(g_sock_path, sizeof(g_sock_path), "%s", argv[++i]);
         else if (!strcmp(argv[i], "--webd-ctl") && i + 1 < argc) snprintf(g_webd_ctl_path, sizeof(g_webd_ctl_path), "%s", argv[++i]);
         else if (!strcmp(argv[i], "--hwd-state") && i + 1 < argc) snprintf(g_hwd_path, sizeof(g_hwd_path), "%s", argv[++i]);

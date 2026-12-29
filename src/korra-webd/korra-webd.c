@@ -195,6 +195,33 @@ static void remote_notify_async(const char *category, const char *severity,
                                 const char *dedup_key, int cooldown_s, const char *text);
 static void remote_close_listeners(void);
 
+static void ui_lang_read(char out[8], bool *saved_out) {
+    snprintf(out, 8, "en");
+    if (saved_out) *saved_out = false;
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/lang", g_cfg_dir);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return;
+    char buf[16];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = '\0';
+    if (strncmp(buf, "ru", 2) == 0 && (buf[2] == '\0' || buf[2] == '\n' || buf[2] == '\r')) {
+        snprintf(out, 8, "ru");
+        if (saved_out) *saved_out = true;
+    } else if (strncmp(buf, "en", 2) == 0 && (buf[2] == '\0' || buf[2] == '\n' || buf[2] == '\r')) {
+        snprintf(out, 8, "en");
+        if (saved_out) *saved_out = true;
+    }
+}
+
+static bool ui_lang_is_ru(void) {
+    char l[8];
+    ui_lang_read(l, NULL);
+    return l[0] == 'r' && l[1] == 'u';
+}
+
 static void close_worker_inherited_fds(void) {
     korra_photos_close_cache();
     if (g_http_sfd >= 0) close(g_http_sfd);
@@ -1155,7 +1182,9 @@ static void handle_login(int fd, const char *hdrs, const char *body, uint32_t pe
             lr->fails = 0;
             char amsg[256];
             snprintf(amsg, sizeof(amsg),
-                     "🔴 Блокировка IP за брутфорс входа: %s (%s)",
+                     ui_lang_is_ru()
+                         ? "🔴 Блокировка IP за брутфорс входа: %s (%s)"
+                         : "🔴 IP blocked for login brute-force: %s (%s)",
                      g_client_conn.client_ip_str[0] ? g_client_conn.client_ip_str : "unknown",
                      g_client_conn.tunnel_kind == TUNNEL_CLOUDFLARE ? "Cloudflare" :
                      (g_client_conn.tunnel_kind == TUNNEL_TAILSCALE && g_client_conn.is_funnel) ? "Tailscale Funnel" :
@@ -1184,7 +1213,10 @@ static void handle_login(int fd, const char *hdrs, const char *body, uint32_t pe
 
     if (g_client_conn.is_tunnel) {
         char amsg[256];
-        snprintf(amsg, sizeof(amsg), "🌐 Вход администратора в KorraOS (%s · %s)",
+        snprintf(amsg, sizeof(amsg),
+                 ui_lang_is_ru()
+                     ? "🌐 Вход администратора в KorraOS (%s · %s)"
+                     : "🌐 Admin login to KorraOS (%s · %s)",
                  g_client_conn.tunnel_kind == TUNNEL_CLOUDFLARE ? "Cloudflare" :
                  g_client_conn.is_funnel ? "Tailscale Funnel" : "Tailscale",
                  g_client_conn.client_ip_str[0] ? g_client_conn.client_ip_str : "remote");
@@ -1292,7 +1324,10 @@ static void handle_change_password(int fd, const char *hdrs, const char *body) {
         }
     }
     secure_zero(cur_sid, sizeof(cur_sid));
-    remote_notify_async("security", "warn", "pw_changed", 5, "🔑 Пароль администратора KorraOS был изменён");
+    remote_notify_async("security", "warn", "pw_changed", 5,
+                        ui_lang_is_ru()
+                            ? "🔑 Пароль администратора KorraOS был изменён"
+                            : "🔑 KorraOS admin password was changed");
     send_json(fd, 200, "OK", "{\"ok\":true}");
 }
 
@@ -14662,6 +14697,10 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         korra_sync_resp_t sr = korra_sync_get_logs();
         send_json(cfd, sr.status, sr.status == 200 ? "OK" : "Error", sr.json ? sr.json : "{\"ok\":false}");
         free(sr.json);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/system/lang") == 0) {
+        handle_system_lang_get(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/system/lang") == 0) {
+        handle_system_lang_set(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/telegram/status") == 0) {
         handle_telegram_status(cfd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/telegram/config") == 0) {

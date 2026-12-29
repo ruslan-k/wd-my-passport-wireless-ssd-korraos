@@ -854,7 +854,10 @@ static bool tfa_maybe_intercept_login(int fd, const char *hdrs, uint32_t peer_ip
     if (tc.trust_days > 0 && tfa_check_trusted_cookie(hdrs)) {
         if (is_remote) {
             char msg[256];
-            snprintf(msg, sizeof(msg), "🔓 Вход в KorraOS с доверенного устройства (%s · %s)",
+            snprintf(msg, sizeof(msg),
+                     ui_lang_is_ru()
+                         ? "🔓 Вход в KorraOS с доверенного устройства (%s · %s)"
+                         : "🔓 KorraOS login from trusted device (%s · %s)",
                      g_client_conn.tunnel_kind == TUNNEL_CLOUDFLARE ? "Cloudflare" :
                      g_client_conn.is_funnel ? "Tailscale Funnel" : "Tailscale",
                      g_client_conn.client_ip_str[0] ? g_client_conn.client_ip_str : "remote");
@@ -994,7 +997,10 @@ static void handle_2fa_login_verify(int fd, const char *body, uint32_t peer_ip) 
             login_rate_t *lr = get_login_slot(peer_ip);
             lr->locked_until = now + 300;
             char msg[256];
-            snprintf(msg, sizeof(msg), "🔴 Превышено число неверных кодов 2FA с %s — IP заблокирован на 5 мин",
+            snprintf(msg, sizeof(msg),
+                     ui_lang_is_ru()
+                         ? "🔴 Превышено число неверных кодов 2FA с %s — IP заблокирован на 5 мин"
+                         : "🔴 Too many invalid 2FA codes from %s — IP blocked for 5 min",
                      p->ip_str[0] ? p->ip_str : "unknown");
             remote_notify_async("security", "crit", "2fa_bruteforce", 60, msg);
             secure_zero(p, sizeof(*p));
@@ -1015,11 +1021,58 @@ static void handle_2fa_login_verify(int fd, const char *body, uint32_t peer_ip) 
     tfa_notify_tgd_resolve(cid_cp, backup_ok ? "backup_ok" : "code_ok");
     if (backup_ok) {
         char msg[256];
-        snprintf(msg, sizeof(msg), "⚠️ Вход в KorraOS выполнен по резервному коду 2FA (%s). Осталось кодов: %d",
+        snprintf(msg, sizeof(msg),
+                 ui_lang_is_ru()
+                     ? "⚠️ Вход в KorraOS выполнен по резервному коду 2FA (%s). Осталось кодов: %d"
+                     : "⚠️ KorraOS login completed using a 2FA backup code (%s). Codes remaining: %d",
                  ip_cp, backup_rem);
         remote_notify_async("security", "warn", "2fa_backup_used", 5, msg);
     }
     (void)tfa_issue_session_response(fd, trust, ip_cp, lbl);
+}
+
+/* ---- Persistent System / UI / Telegram Language API ---- */
+
+static void handle_system_lang_get(int fd) {
+    char lang[8];
+    bool saved = false;
+    ui_lang_read(lang, &saved);
+    char out[96];
+    snprintf(out, sizeof(out), "{\"ok\":true,\"lang\":\"%s\",\"saved\":%s}",
+             lang, saved ? "true" : "false");
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_system_lang_set(int fd, const char *body) {
+    char lang[16] = "";
+    if (!json_get_str(body, "lang", lang, sizeof(lang)) ||
+        (strcmp(lang, "en") != 0 && strcmp(lang, "ru") != 0)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_lang\"}");
+        return;
+    }
+    mkdir(g_cfg_dir, 0755);
+    char path[PATH_MAX], tmp[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/lang", g_cfg_dir);
+    snprintf(tmp, sizeof(tmp), "%s/.lang.tmp", g_cfg_dir);
+    int wfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (wfd < 0) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
+        return;
+    }
+    char buf[8];
+    int n = snprintf(buf, sizeof(buf), "%s\n", lang);
+    bool ok = (n > 0 && write_all(wfd, buf, (size_t)n) == (ssize_t)n);
+    (void)fsync(wfd);
+    close(wfd);
+    if (!ok || rename(tmp, path) != 0) {
+        unlink(tmp);
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
+        return;
+    }
+    chmod(path, 0644);
+    char dummy[128];
+    (void)tgd_ipc_call("{\"op\":\"reload\"}\n", dummy, sizeof(dummy), 600);
+    handle_system_lang_get(fd);
 }
 
 /* ---- Telegram Settings & Status API ---- */
@@ -1351,7 +1404,7 @@ static void handle_2fa_setup_begin(int fd, const char *hdrs, uint32_t peer_ip) {
     p->peer_ip = peer_ip;
     snprintf(p->ip_str, sizeof(p->ip_str), "%.63s", g_client_conn.client_ip_str);
     summarize_user_agent(hdrs, p->ua_short, sizeof(p->ua_short));
-    snprintf(p->source, sizeof(p->source), "⚙️ Активация 2FA");
+    snprintf(p->source, sizeof(p->source), "%s", ui_lang_is_ru() ? "⚙️ Активация 2FA" : "⚙️ 2FA Activation");
     p->created_at = time(NULL);
     p->expires_at = p->created_at + TFA_TTL_S;
     p->state = TFA_ST_PENDING;
@@ -1445,7 +1498,9 @@ static void handle_2fa_setup_confirm(int fd, const char *body) {
         return;
     }
     remote_notify_async("security", "info", "2fa_enabled", 5,
-                        "🔐 Двухфакторная авторизация (Telegram 2FA) включена в KorraOS");
+                        ui_lang_is_ru()
+                            ? "🔐 Двухфакторная авторизация (Telegram 2FA) включена в KorraOS"
+                            : "🔐 Two-factor authentication (Telegram 2FA) enabled in KorraOS");
 
     char out[512];
     size_t pos = (size_t)snprintf(out, sizeof(out), "{\"ok\":true,\"enabled\":true,\"backup_codes\":[");
@@ -1497,7 +1552,9 @@ static void handle_2fa_disable(int fd, const char *body) {
     }
     (void)trusted_devs_clear_all();
     remote_notify_async("security", "warn", "2fa_disabled", 5,
-                        "⚠️ Двухфакторная авторизация (Telegram 2FA) отключена");
+                        ui_lang_is_ru()
+                            ? "⚠️ Двухфакторная авторизация (Telegram 2FA) отключена"
+                            : "⚠️ Two-factor authentication (Telegram 2FA) disabled");
     handle_2fa_status(fd);
 }
 
@@ -1823,10 +1880,17 @@ static void handle_remote_cf_send_tg(int fd) {
         return;
     }
     char msg[512];
+    bool ru = ui_lang_is_ru();
     if (rem > 0) {
-        snprintf(msg, sizeof(msg), "🌐 Временная ссылка KorraOS (осталось %ld мин):\n%s", (rem + 59) / 60, url);
+        snprintf(msg, sizeof(msg),
+                 ru ? "🌐 Временная ссылка KorraOS (осталось %ld мин):\n%s"
+                    : "🌐 Temporary KorraOS link (%ld min left):\n%s",
+                 (rem + 59) / 60, url);
     } else {
-        snprintf(msg, sizeof(msg), "🌐 Временная ссылка KorraOS:\n%s", url);
+        snprintf(msg, sizeof(msg),
+                 ru ? "🌐 Временная ссылка KorraOS:\n%s"
+                    : "🌐 Temporary KorraOS link:\n%s",
+                 url);
     }
     char esc[1024], req[1280], resp[256] = "";
     json_escape(msg, esc, sizeof(esc));
@@ -1848,6 +1912,7 @@ static void ctl_reply_and_close(int cfd, const char *s) {
 }
 
 static void ctl_format_cf_status(const char *json, char *out, size_t osz, const char *prefix) {
+    bool ru = ui_lang_is_ru();
     bool ok = false, run = false, def_pw = false;
     char url[256] = "", err[128] = "", detail[200] = "", aprov[32] = "";
     long rem = 0, ttl = 0;
@@ -1863,13 +1928,22 @@ static void ctl_format_cf_status(const char *json, char *out, size_t osz, const 
 
     if (!ok) {
         if (!strcmp(err, "default_password_blocked")) {
-            snprintf(out, osz, "🔒 Нельзя запустить туннель: сначала смените стандартный пароль «korra» в System → Security.");
+            snprintf(out, osz, "%s",
+                     ru ? "🔒 Нельзя запустить туннель: сначала смените стандартный пароль «korra» в System → Security."
+                        : "🔒 Cannot start tunnel: change the default password \"korra\" first in System → Security.");
         } else if (!strcmp(err, "paused_on_battery")) {
-            snprintf(out, osz, "🔋 Запуск заблокирован: включена пауза туннеля на батарее.");
+            snprintf(out, osz, "%s",
+                     ru ? "🔋 Запуск заблокирован: включена пауза туннеля на батарее."
+                        : "🔋 Start blocked: pause tunnel on battery is enabled.");
         } else if (!strcmp(err, "cloudflared_not_installed")) {
-            snprintf(out, osz, "⚠️ Бинарник cloudflared / dbclient не установлен в прошивке.");
+            snprintf(out, osz, "%s",
+                     ru ? "⚠️ Бинарник cloudflared / dbclient не установлен в прошивке."
+                        : "⚠️ cloudflared / dbclient binary is not installed in firmware.");
         } else {
-            snprintf(out, osz, "❌ Ошибка временного туннеля: %s%s%s", err[0] ? err : "failed",
+            snprintf(out, osz,
+                     ru ? "❌ Ошибка временного туннеля: %s%s%s"
+                        : "❌ Temporary tunnel error: %s%s%s",
+                     err[0] ? err : "failed",
                      detail[0] ? " — " : "", detail);
         }
         return;
@@ -1879,27 +1953,36 @@ static void ctl_format_cf_status(const char *json, char *out, size_t osz, const 
         tfa_cfg_load(&tc);
         bool is_pinggy = (strcmp(aprov, "pinggy") == 0 || strstr(url, ".pinggy.") != NULL);
         char ttl_s[96];
-        if (rem > 0) snprintf(ttl_s, sizeof(ttl_s), "таймер: %ld мин", (rem + 59) / 60);
-        else if (ttl > 0) snprintf(ttl_s, sizeof(ttl_s), "таймер: %ld мин", ttl);
-        else snprintf(ttl_s, sizeof(ttl_s), "без авто-отключения");
+        if (rem > 0) snprintf(ttl_s, sizeof(ttl_s), ru ? "таймер: %ld мин" : "timer: %ld min", (rem + 59) / 60);
+        else if (ttl > 0) snprintf(ttl_s, sizeof(ttl_s), ru ? "таймер: %ld мин" : "timer: %ld min", ttl);
+        else snprintf(ttl_s, sizeof(ttl_s), "%s", ru ? "без авто-отключения" : "no auto-stop");
+        const char *tfa_txt = tc.enabled
+            ? (ru ? "включён" : "enabled")
+            : (ru ? "выключен (рекомендуется включить!)" : "disabled (recommended to enable!)");
         if (is_pinggy) {
             snprintf(out, osz,
-                     "🌐 Временная ссылка активна (Pinggy Free — авто-fallback)\n🔗 %s\n⏱ %s (лимит Pinggy Free: 60 мин; без лимита: /funnel on)\n🔐 2FA: %s",
-                     url, ttl_s, tc.enabled ? "включён" : "выключен (рекомендуется включить!)");
+                     ru ? "🌐 Временная ссылка активна (Pinggy Free — авто-fallback)\n🔗 %s\n⏱ %s (лимит Pinggy Free: 60 мин; без лимита: /funnel on)\n🔐 2FA: %s"
+                        : "🌐 Temporary link active (Pinggy Free — auto-fallback)\n🔗 %s\n⏱ %s (Pinggy Free limit: 60 min; unlimited: /funnel on)\n🔐 2FA: %s",
+                     url, ttl_s, tfa_txt);
         } else {
             snprintf(out, osz,
                      "%s\n🔗 %s\n⏱ %s\n🔐 2FA: %s",
-                     prefix ? prefix : "🌐 Cloudflare Quick Tunnel активен",
-                     url, ttl_s, tc.enabled ? "включён" : "выключен (рекомендуется включить!)");
+                     prefix ? prefix : (ru ? "🌐 Cloudflare Quick Tunnel активен" : "🌐 Cloudflare Quick Tunnel active"),
+                     url, ttl_s, tfa_txt);
         }
     } else if (def_pw) {
-        snprintf(out, osz, "⚪ Временный туннель остановлен (требуется смена пароля «korra» для запуска).");
+        snprintf(out, osz, "%s",
+                 ru ? "⚪ Временный туннель остановлен (требуется смена пароля «korra» для запуска)."
+                    : "⚪ Temporary tunnel stopped (change default password \"korra\" to start).");
     } else {
-        snprintf(out, osz, "⚪ Временный туннель (Cloudflare/Pinggy) остановлен.\nЗапустить: /cf on 60");
+        snprintf(out, osz, "%s",
+                 ru ? "⚪ Временный туннель (Cloudflare/Pinggy) остановлен.\nЗапустить: /cf on 60"
+                    : "⚪ Temporary tunnel (Cloudflare/Pinggy) stopped.\nStart: /cf on 60");
     }
 }
 
 static void ctl_format_funnel_status(const char *json, char *out, size_t osz, const char *prefix) {
+    bool ru = ui_lang_is_ru();
     bool ok = false, run = false, factive = false;
     char state[64] = "", furl[256] = "", auth_url[320] = "", fauth_url[320] = "", err[96] = "", detail[180] = "";
     long rem = 0, ttl = 0;
@@ -1917,23 +2000,41 @@ static void ctl_format_funnel_status(const char *json, char *out, size_t osz, co
 
     if (!ok) {
         if (!strcmp(err, "default_password_blocked")) {
-            snprintf(out, osz, "🔒 Нельзя открыть Funnel: сначала смените стандартный пароль «korra» в System → Security.");
+            snprintf(out, osz, "%s",
+                     ru ? "🔒 Нельзя открыть Funnel: сначала смените стандартный пароль «korra» в System → Security."
+                        : "🔒 Cannot open Funnel: change the default password \"korra\" first in System → Security.");
         } else if (!strcmp(err, "paused_on_battery")) {
-            snprintf(out, osz, "🔋 Запуск заблокирован: включена пауза Tailscale на батарее.");
+            snprintf(out, osz, "%s",
+                     ru ? "🔋 Запуск заблокирован: включена пауза Tailscale на батарее."
+                        : "🔋 Start blocked: pause Tailscale on battery is enabled.");
         } else if (!strcmp(err, "tailscale_needs_login")) {
             if (auth_url[0])
-                snprintf(out, osz, "🔑 Сначала авторизуйте Tailscale в аккаунте:\n%s\nПосле входа повторите /funnel on", auth_url);
+                snprintf(out, osz,
+                         ru ? "🔑 Сначала авторизуйте Tailscale в аккаунте:\n%s\nПосле входа повторите /funnel on"
+                            : "🔑 Sign in to Tailscale first:\n%s\nThen retry /funnel on",
+                         auth_url);
             else
-                snprintf(out, osz, "🔑 Сначала авторизуйте Tailscale в Web UI: Network → Remote Access → Tailscale.");
+                snprintf(out, osz, "%s",
+                         ru ? "🔑 Сначала авторизуйте Tailscale в Web UI: Network → Remote Access → Tailscale."
+                            : "🔑 Sign in to Tailscale first in Web UI: Network → Remote Access → Tailscale.");
         } else if (!strcmp(err, "tailscale_not_running")) {
-            snprintf(out, osz, "⚪ Tailscale не запущен.\nСначала включите: /ts on (или войдите в Network → Remote Access).");
+            snprintf(out, osz, "%s",
+                     ru ? "⚪ Tailscale не запущен.\nСначала включите: /ts on (или войдите в Network → Remote Access)."
+                        : "⚪ Tailscale is not running.\nEnable first: /ts on (or sign in under Network → Remote Access).");
         } else if (!strcmp(err, "magicdns_not_enabled")) {
-            snprintf(out, osz, "⚠️ В Tailscale Admin Console включите MagicDNS и HTTPS Certificates, затем повторите /funnel on.");
+            snprintf(out, osz, "%s",
+                     ru ? "⚠️ В Tailscale Admin Console включите MagicDNS и HTTPS Certificates, затем повторите /funnel on."
+                        : "⚠️ Enable MagicDNS and HTTPS Certificates in Tailscale Admin Console, then retry /funnel on.");
         } else if (!strcmp(err, "funnel_needs_enable")) {
-            snprintf(out, osz, "🔑 Разрешите Funnel для этого устройства в Tailscale (один раз):\n%s\nПосле подтверждения повторите /funnel on",
+            snprintf(out, osz,
+                     ru ? "🔑 Разрешите Funnel для этого устройства в Tailscale (один раз):\n%s\nПосле подтверждения повторите /funnel on"
+                        : "🔑 Allow Funnel for this device in Tailscale (one-time):\n%s\nThen retry /funnel on",
                      fauth_url[0] ? fauth_url : "https://login.tailscale.com/admin/dns");
         } else {
-            snprintf(out, osz, "❌ Ошибка Tailscale Funnel: %s%s%s", err[0] ? err : "failed",
+            snprintf(out, osz,
+                     ru ? "❌ Ошибка Tailscale Funnel: %s%s%s"
+                        : "❌ Tailscale Funnel error: %s%s%s",
+                     err[0] ? err : "failed",
                      detail[0] ? " — " : "", detail);
         }
         return;
@@ -1942,23 +2043,35 @@ static void ctl_format_funnel_status(const char *json, char *out, size_t osz, co
         tfa_cfg_t tc;
         tfa_cfg_load(&tc);
         char ttl_s[64];
-        if (rem > 0) snprintf(ttl_s, sizeof(ttl_s), "таймер: %ld мин", (rem + 59) / 60);
-        else if (ttl > 0) snprintf(ttl_s, sizeof(ttl_s), "таймер: %ld мин", ttl);
-        else snprintf(ttl_s, sizeof(ttl_s), "без таймера (ручная остановка)");
+        if (rem > 0) snprintf(ttl_s, sizeof(ttl_s), ru ? "таймер: %ld мин" : "timer: %ld min", (rem + 59) / 60);
+        else if (ttl > 0) snprintf(ttl_s, sizeof(ttl_s), ru ? "таймер: %ld мин" : "timer: %ld min", ttl);
+        else snprintf(ttl_s, sizeof(ttl_s), "%s", ru ? "без таймера (ручная остановка)" : "no timer (manual stop)");
+        const char *tfa_txt = tc.enabled
+            ? (ru ? "включён" : "enabled")
+            : (ru ? "выключен (рекомендуется включить!)" : "disabled (recommended to enable!)");
         snprintf(out, osz,
                  "%s\n🔗 %s\n⏱ %s\n🔐 2FA: %s",
-                 prefix ? prefix : "🌐 Tailscale Funnel (публичная ссылка)",
-                 furl, ttl_s, tc.enabled ? "включён" : "выключен (рекомендуется включить!)");
+                 prefix ? prefix : (ru ? "🌐 Tailscale Funnel (публичная ссылка)" : "🌐 Tailscale Funnel (public link)"),
+                 furl, ttl_s, tfa_txt);
     } else if (fauth_url[0]) {
-        snprintf(out, osz, "🔑 Разрешите Funnel в Tailscale (один раз):\n%s\nПосле подтверждения повторите /funnel on", fauth_url);
+        snprintf(out, osz,
+                 ru ? "🔑 Разрешите Funnel в Tailscale (один раз):\n%s\nПосле подтверждения повторите /funnel on"
+                    : "🔑 Allow Funnel in Tailscale (one-time):\n%s\nThen retry /funnel on",
+                 fauth_url);
     } else if (run && strcmp(state, "Running") != 0) {
-        snprintf(out, osz, "🟡 Tailscale запущен (%s), требуется авторизация для Funnel.", state[0] ? state : "Starting");
+        snprintf(out, osz,
+                 ru ? "🟡 Tailscale запущен (%s), требуется авторизация для Funnel."
+                    : "🟡 Tailscale running (%s), login required for Funnel.",
+                 state[0] ? state : "Starting");
     } else {
-        snprintf(out, osz, "⚪ Tailscale Funnel выключен.\nОткрыть без таймера: /funnel on");
+        snprintf(out, osz, "%s",
+                 ru ? "⚪ Tailscale Funnel выключен.\nОткрыть без таймера: /funnel on"
+                    : "⚪ Tailscale Funnel is off.\nOpen without timer: /funnel on");
     }
 }
 
 static void ctl_format_ts_status(const char *json, char *out, size_t osz, const char *prefix) {
+    bool ru = ui_lang_is_ru();
     bool ok = false, run = false, online = false, factive = false;
     char state[64] = "", url[256] = "", furl[256] = "", ip[64] = "", auth_url[256] = "", err[96] = "";
     (void)remote_json_get_bool(json, "ok", &ok);
@@ -1974,26 +2087,32 @@ static void ctl_format_ts_status(const char *json, char *out, size_t osz, const 
 
     if (!ok) {
         if (!strcmp(err, "default_password_blocked"))
-            snprintf(out, osz, "🔒 Нельзя включить Tailscale: сначала смените стандартный пароль «korra».");
+            snprintf(out, osz, "%s",
+                     ru ? "🔒 Нельзя включить Tailscale: сначала смените стандартный пароль «korra»."
+                        : "🔒 Cannot enable Tailscale: change the default password \"korra\" first.");
         else
-            snprintf(out, osz, "❌ Ошибка Tailscale: %s", err[0] ? err : "failed");
+            snprintf(out, osz, ru ? "❌ Ошибка Tailscale: %s" : "❌ Tailscale error: %s",
+                     err[0] ? err : "failed");
         return;
     }
     if (run && !strcmp(state, "Running")) {
         char f_line[300] = "";
-        if (factive && furl[0]) snprintf(f_line, sizeof(f_line), "\n🌐 Funnel (публичный): %s", furl);
+        if (factive && furl[0])
+            snprintf(f_line, sizeof(f_line), ru ? "\n🌐 Funnel (публичный): %s" : "\n🌐 Funnel (public): %s", furl);
         snprintf(out, osz, "%s\n🟢 State: Running (%s)\n🔗 %s\n📡 IP: %s%s",
                  prefix ? prefix : "🔒 Tailscale",
                  online ? "online" : "connecting",
-                 url[0] ? url : "(MagicDNS/HTTPS не настроен)",
+                 url[0] ? url : (ru ? "(MagicDNS/HTTPS не настроен)" : "(MagicDNS/HTTPS not configured)"),
                  ip[0] ? ip : "—",
                  f_line);
     } else if (run && auth_url[0]) {
-        snprintf(out, osz, "🔑 Tailscale ждёт авторизации:\n%s", auth_url);
+        snprintf(out, osz, ru ? "🔑 Tailscale ждёт авторизации:\n%s" : "🔑 Tailscale waiting for login:\n%s", auth_url);
     } else if (run) {
-        snprintf(out, osz, "🟡 Tailscale запущен (%s)", state[0] ? state : "Starting");
+        snprintf(out, osz, ru ? "🟡 Tailscale запущен (%s)" : "🟡 Tailscale running (%s)", state[0] ? state : "Starting");
     } else {
-        snprintf(out, osz, "⚪ Tailscale остановлен.\nВключить: /ts on");
+        snprintf(out, osz, "%s",
+                 ru ? "⚪ Tailscale остановлен.\nВключить: /ts on"
+                    : "⚪ Tailscale stopped.\nEnable: /ts on");
     }
 }
 
@@ -2019,6 +2138,7 @@ static void ctl_spawn_async_reply(int cfd, const char *cmd) {
     if (g_cf_tunnel_sfd >= 0) close(g_cf_tunnel_sfd);
     if (g_ctl_sfd >= 0) close(g_ctl_sfd);
 
+    bool ru = ui_lang_is_ru();
     char raw[4096] = "", reply[1536] = "";
     if (strncmp(cmd, "BOT_CF_ON", 9) == 0) {
         char ttl_s[16] = "";
@@ -2032,19 +2152,23 @@ static void ctl_spawn_async_reply(int cfd, const char *cmd) {
         if (ttl_s[0]) argv[n++] = ttl_s;
         argv[n] = NULL;
         if (run_exec_capture_timeout(argv, raw, sizeof(raw), 30000) == 0 && raw[0] == '{')
-            ctl_format_cf_status(raw, reply, sizeof(reply), "🌐 Временный Cloudflare Tunnel запущен!");
+            ctl_format_cf_status(raw, reply, sizeof(reply),
+                                 ru ? "🌐 Временный Cloudflare Tunnel запущен!" : "🌐 Temporary Cloudflare Tunnel started!");
         else
-            snprintf(reply, sizeof(reply), "❌ Не удалось запустить временный туннель (таймаут)");
+            snprintf(reply, sizeof(reply), "%s",
+                     ru ? "❌ Не удалось запустить временный туннель (таймаут)"
+                        : "❌ Failed to start temporary tunnel (timeout)");
     } else if (strcmp(cmd, "BOT_CF_OFF") == 0) {
         char *argv[] = { (char *)remote_cf_mgr(), "stop", NULL };
         (void)run_exec_capture_timeout(argv, raw, sizeof(raw), 8000);
-        snprintf(reply, sizeof(reply), "🛑 Временный туннель остановлен.");
+        snprintf(reply, sizeof(reply), "%s", ru ? "🛑 Временный туннель остановлен." : "🛑 Temporary tunnel stopped.");
     } else if (strcmp(cmd, "BOT_CF_STATUS") == 0) {
         char *argv[] = { (char *)remote_cf_mgr(), "status", NULL };
         if (run_exec_capture_timeout(argv, raw, sizeof(raw), 5000) == 0 && raw[0] == '{')
-            ctl_format_cf_status(raw, reply, sizeof(reply), "🌐 Cloudflare Quick Tunnel активен");
+            ctl_format_cf_status(raw, reply, sizeof(reply),
+                                 ru ? "🌐 Cloudflare Quick Tunnel активен" : "🌐 Cloudflare Quick Tunnel active");
         else
-            snprintf(reply, sizeof(reply), "⚪ Временный туннель не запущен");
+            snprintf(reply, sizeof(reply), "%s", ru ? "⚪ Временный туннель не запущен" : "⚪ Temporary tunnel is not running");
     } else if (strncmp(cmd, "BOT_FUNNEL_ON", 13) == 0) {
         char ttl_s[16] = "0";
         int ttl_v = 0;
@@ -2052,35 +2176,41 @@ static void ctl_spawn_async_reply(int cfd, const char *cmd) {
             snprintf(ttl_s, sizeof(ttl_s), "%d", ttl_v);
         char *argv[] = { (char *)remote_ts_mgr(), "funnel-on", ttl_s, NULL };
         if (run_exec_capture_timeout(argv, raw, sizeof(raw), 22000) == 0 && raw[0] == '{')
-            ctl_format_funnel_status(raw, reply, sizeof(reply), "🌐 Публичная ссылка Tailscale Funnel открыта!");
+            ctl_format_funnel_status(raw, reply, sizeof(reply),
+                                     ru ? "🌐 Публичная ссылка Tailscale Funnel открыта!" : "🌐 Public Tailscale Funnel link opened!");
         else
-            snprintf(reply, sizeof(reply), "❌ Не удалось открыть Tailscale Funnel (таймаут)");
+            snprintf(reply, sizeof(reply), "%s",
+                     ru ? "❌ Не удалось открыть Tailscale Funnel (таймаут)"
+                        : "❌ Failed to open Tailscale Funnel (timeout)");
     } else if (strcmp(cmd, "BOT_FUNNEL_OFF") == 0) {
         char *argv[] = { (char *)remote_ts_mgr(), "funnel-off", NULL };
         (void)run_exec_capture_timeout(argv, raw, sizeof(raw), 15000);
-        snprintf(reply, sizeof(reply), "🛑 Публичный доступ Tailscale Funnel закрыт (приватный Tailscale продолжает работать).");
+        snprintf(reply, sizeof(reply), "%s",
+                 ru ? "🛑 Публичный доступ Tailscale Funnel закрыт (приватный Tailscale продолжает работать)."
+                    : "🛑 Public Tailscale Funnel access closed (private Tailscale remains active).");
     } else if (strcmp(cmd, "BOT_FUNNEL_STATUS") == 0) {
         char *argv[] = { (char *)remote_ts_mgr(), "status", NULL };
         if (run_exec_capture_timeout(argv, raw, sizeof(raw), 8000) == 0 && raw[0] == '{')
-            ctl_format_funnel_status(raw, reply, sizeof(reply), "🌐 Tailscale Funnel (публичная ссылка)");
+            ctl_format_funnel_status(raw, reply, sizeof(reply),
+                                     ru ? "🌐 Tailscale Funnel (публичная ссылка)" : "🌐 Tailscale Funnel (public link)");
         else
-            snprintf(reply, sizeof(reply), "⚪ Tailscale Funnel выключен");
+            snprintf(reply, sizeof(reply), "%s", ru ? "⚪ Tailscale Funnel выключен" : "⚪ Tailscale Funnel is off");
     } else if (strcmp(cmd, "BOT_TUNNEL_ON") == 0) {
         char *argv[] = { (char *)remote_ts_mgr(), "enable", NULL };
         if (run_exec_capture_timeout(argv, raw, sizeof(raw), 15000) == 0 && raw[0] == '{')
-            ctl_format_ts_status(raw, reply, sizeof(reply), "🔒 Tailscale включён");
+            ctl_format_ts_status(raw, reply, sizeof(reply), ru ? "🔒 Tailscale включён" : "🔒 Tailscale enabled");
         else
-            snprintf(reply, sizeof(reply), "❌ Не удалось включить Tailscale");
+            snprintf(reply, sizeof(reply), "%s", ru ? "❌ Не удалось включить Tailscale" : "❌ Failed to enable Tailscale");
     } else if (strcmp(cmd, "BOT_TUNNEL_OFF") == 0) {
         char *argv[] = { (char *)remote_ts_mgr(), "disable", NULL };
         (void)run_exec_capture_timeout(argv, raw, sizeof(raw), 8000);
-        snprintf(reply, sizeof(reply), "🛑 Tailscale остановлен.");
+        snprintf(reply, sizeof(reply), "%s", ru ? "🛑 Tailscale остановлен." : "🛑 Tailscale stopped.");
     } else if (strcmp(cmd, "BOT_TUNNEL_STATUS") == 0) {
         char *argv[] = { (char *)remote_ts_mgr(), "status", NULL };
         if (run_exec_capture_timeout(argv, raw, sizeof(raw), 8000) == 0 && raw[0] == '{')
             ctl_format_ts_status(raw, reply, sizeof(reply), "🔒 Tailscale");
         else
-            snprintf(reply, sizeof(reply), "⚪ Tailscale не запущен");
+            snprintf(reply, sizeof(reply), "%s", ru ? "⚪ Tailscale не запущен" : "⚪ Tailscale is not running");
     } else if (strcmp(cmd, "BOT_STATUS") == 0) {
         /* Build rich summary inside child so exec/statvfs never blocks webd */
         char hwd[1024] = "";
@@ -2143,7 +2273,8 @@ static void ctl_spawn_async_reply(int cfd, const char *cmd) {
             free_tib = ((double)sv.f_bavail * fr) / (1024.0 * 1024.0 * 1024.0 * 1024.0);
         }
 
-        char ts_line[320] = "Tailscale: выкл";
+        char ts_line[320];
+        snprintf(ts_line, sizeof(ts_line), "%s", ru ? "Tailscale: выкл" : "Tailscale: off");
         char *ts_av[] = { (char *)remote_ts_mgr(), "status", NULL };
         if (access(ts_av[0], X_OK) == 0 && run_exec_capture_timeout(ts_av, raw, sizeof(raw), 4000) == 0 && raw[0] == '{') {
             bool trun = false, factive = false; char turl[140] = "", furl[140] = "", tst[32] = "";
@@ -2158,7 +2289,8 @@ static void ctl_spawn_async_reply(int cfd, const char *cmd) {
                 snprintf(ts_line, sizeof(ts_line), "Tailscale: 🟢 %s%s%s", tst, turl[0] ? " · " : "", turl);
         }
 
-        char cf_line[220] = "Quick Tunnel: выкл";
+        char cf_line[220];
+        snprintf(cf_line, sizeof(cf_line), "%s", ru ? "Quick Tunnel: выкл" : "Quick Tunnel: off");
         char *cf_av[] = { (char *)remote_cf_mgr(), "status", NULL };
         if (access(cf_av[0], X_OK) == 0 && run_exec_capture_timeout(cf_av, raw, sizeof(raw), 3000) == 0 && raw[0] == '{') {
             bool crun = false; char curl[150] = "", aprov[24] = ""; long rem = 0;
@@ -2168,7 +2300,7 @@ static void ctl_spawn_async_reply(int cfd, const char *cmd) {
             (void)json_get_int(raw, "remaining_sec", &rem);
             if (crun && curl[0]) {
                 const char *lbl = (!strcmp(aprov, "pinggy") || strstr(curl, ".pinggy.")) ? "Quick Tunnel (Pinggy)" : "Cloudflare";
-                if (rem > 0) snprintf(cf_line, sizeof(cf_line), "%s: 🟢 %s (%ldм)", lbl, curl, (rem + 59) / 60);
+                if (rem > 0) snprintf(cf_line, sizeof(cf_line), ru ? "%s: 🟢 %s (%ldм)" : "%s: 🟢 %s (%ldm)", lbl, curl, (rem + 59) / 60);
                 else snprintf(cf_line, sizeof(cf_line), "%s: 🟢 %s", lbl, curl);
             }
         }
@@ -2176,17 +2308,26 @@ static void ctl_spawn_async_reply(int cfd, const char *cmd) {
         char ssd_t_str[32] = "";
         if (ssd_t > 0) snprintf(ssd_t_str, sizeof(ssd_t_str), " · SSD: %d°C", ssd_t);
 
+        bool on_usb = (chg || ac_p || access("/run/korra-on-battery", F_OK) != 0);
         snprintf(reply, sizeof(reply),
-                 "📊 KorraOS Status\n"
-                 "⏱ Uptime: %ldч %ldм\n"
-                 "🔋 Батарея: %d%% (%s)\n"
-                 "🌡 CPU: %d°C%s · Плата: %d°C\n"
-                 "🧠 RAM: %.0f / %.0f MiB\n"
-                 "💾 SSD: %.2f / %.2f TiB свободно\n"
-                 "🔒 %s\n"
-                 "🌐 %s",
+                 ru ? "📊 KorraOS Status\n"
+                      "⏱ Uptime: %ldч %ldм\n"
+                      "🔋 Батарея: %d%% (%s)\n"
+                      "🌡 CPU: %d°C%s · Плата: %d°C\n"
+                      "🧠 RAM: %.0f / %.0f MiB\n"
+                      "💾 SSD: %.2f / %.2f TiB свободно\n"
+                      "🔒 %s\n"
+                      "🌐 %s"
+                    : "📊 KorraOS Status\n"
+                      "⏱ Uptime: %ldh %ldm\n"
+                      "🔋 Battery: %d%% (%s)\n"
+                      "🌡 CPU: %d°C%s · Board: %d°C\n"
+                      "🧠 RAM: %.0f / %.0f MiB\n"
+                      "💾 SSD: %.2f / %.2f TiB free\n"
+                      "🔒 %s\n"
+                      "🌐 %s",
                  up_s / 3600, (up_s % 3600) / 60,
-                 bat, (chg || ac_p || access("/run/korra-on-battery", F_OK) != 0) ? "USB" : "Батарея",
+                 bat, on_usb ? "USB" : (ru ? "Батарея" : "Battery"),
                  cpu_c, ssd_t_str, mcu_t,
                  ram_used, ram_tot,
                  free_tib, tot_tib,
@@ -2262,7 +2403,10 @@ static void handle_ctl_connection(int cfd) {
         int tcnt = trusted_devs_clear_all();
         char out[192];
         snprintf(out, sizeof(out),
-                 "✅ Сброшены все активные веб-сессии (%d) и доверенные устройства (%d).\n", scnt, tcnt);
+                 ui_lang_is_ru()
+                     ? "✅ Сброшены все активные веб-сессии (%d) и доверенные устройства (%d).\n"
+                     : "✅ Cleared all active web sessions (%d) and trusted devices (%d).\n",
+                 scnt, tcnt);
         ctl_reply_and_close(cfd, out);
         return;
     }

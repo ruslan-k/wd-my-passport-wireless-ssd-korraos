@@ -736,9 +736,20 @@ static void dispatch_hw_event(void *ctx, const char *event, const korra_hw_state
              strcmp(event, "overheat_critical") == 0 ||
              strcmp(event, "battery_overheat") == 0) &&
             access("/usr/sbin/korra-notify", X_OK) == 0) {
+            bool is_ru = false;
+            int lfd = open("/config/korraos/lang", O_RDONLY | O_NOFOLLOW);
+            if (lfd >= 0) {
+                char lbuf[16];
+                ssize_t ln = read(lfd, lbuf, sizeof(lbuf) - 1);
+                close(lfd);
+                if (ln >= 2 && lbuf[0] == 'r' && lbuf[1] == 'u' && (ln == 2 || lbuf[2] == '\n' || lbuf[2] == '\r'))
+                    is_ru = true;
+            }
             const char *msg = strcmp(event, "battery_critical") == 0
-                ? "🔴 Критический заряд батареи — KorraOS выключается!"
-                : "🔴 Критический перегрев — KorraOS аварийно выключается!";
+                ? (is_ru ? "🔴 Критический заряд батареи — KorraOS выключается!"
+                         : "🔴 Critical battery level — KorraOS is shutting down!")
+                : (is_ru ? "🔴 Критический перегрев — KorraOS аварийно выключается!"
+                         : "🔴 Critical overheating — KorraOS emergency shutdown!");
             if (fork() == 0) {
                 execl("/usr/sbin/korra-notify", "korra-notify", "power", "crit", event, "30", msg, (char *)NULL);
                 _exit(127);

@@ -1156,10 +1156,11 @@ static void cloud_html_escape(const char *src, char *dst, size_t dsz) {
 }
 
 static void cloud_send_oauth_html(int fd, int code, const char *status, bool ok, const char *msg) {
+    bool ru = ui_lang_is_ru();
     char emsg[1024], body[2048];
     cloud_html_escape(msg, emsg, sizeof(emsg));
     snprintf(body, sizeof(body),
-        "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">"
+        "<!doctype html><html lang=\"%s\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
         "<title>KorraOS Cloud OAuth</title>"
         "<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;"
@@ -1167,8 +1168,10 @@ static void cloud_send_oauth_html(int fd, int code, const char *status, bool ok,
         ".c{max-width:440px;background:#1e293b;border:1px solid %s;border-radius:14px;padding:24px;text-align:center}"
         "h1{font-size:18px;margin:0 0 10px}p{font-size:14px;color:#94a3b8;line-height:1.5;margin:0}</style></head>"
         "<body><div class=\"c\"><h1>%s</h1><p>%s</p></div></body></html>",
+        ru ? "ru" : "en",
         ok ? "#22c55e" : "#ef4444",
-        ok ? "Google Drive подключён" : "Ошибка авторизации",
+        ok ? (ru ? "Google Drive подключён" : "Google Drive Connected")
+           : (ru ? "Ошибка авторизации" : "Authorization Error"),
         emsg);
     send_http(fd, code, status, "text/html; charset=utf-8", NULL, body, strlen(body));
 }
@@ -1274,8 +1277,10 @@ static void cloud_handle_oauth_callback(int fd, const char *qs) {
     (void)query_param(qs, "code", code, sizeof(code));
     (void)query_param(qs, "error", errp, sizeof(errp));
 
+    bool ru = ui_lang_is_ru();
     if (!cloud_valid_hex32(state)) {
-        cloud_send_oauth_html(fd, 400, "Bad Request", false, "Некорректный параметр state.");
+        cloud_send_oauth_html(fd, 400, "Bad Request", false,
+                              ru ? "Некорректный параметр state." : "Invalid state parameter.");
         return;
     }
     time_t now = time(NULL);
@@ -1286,7 +1291,9 @@ static void cloud_handle_oauth_callback(int fd, const char *qs) {
         if (ct_streq(s->state, state)) hit = s;
     }
     if (!hit) {
-        cloud_send_oauth_html(fd, 400, "Bad Request", false, "Ссылка авторизации устарела или уже использована.");
+        cloud_send_oauth_html(fd, 400, "Bad Request", false,
+                              ru ? "Ссылка авторизации устарела или уже использована."
+                                 : "Authorization link has expired or was already used.");
         return;
     }
     /* Consume immediately to block replay */
@@ -1312,9 +1319,14 @@ static void cloud_handle_oauth_callback(int fd, const char *qs) {
         (void)json_get_str(out, "email", hit->email, sizeof(hit->email));
         char msg[384];
         if (hit->email[0])
-            snprintf(msg, sizeof(msg), "Аккаунт %.159s успешно подключён. Можно закрыть эту вкладку — KorraOS обновится автоматически.", hit->email);
+            snprintf(msg, sizeof(msg),
+                     ru ? "Аккаунт %.159s успешно подключён. Можно закрыть эту вкладку — KorraOS обновится автоматически."
+                        : "Account %.159s connected successfully. You may close this tab — KorraOS will update automatically.",
+                     hit->email);
         else
-            snprintf(msg, sizeof(msg), "Авторизация завершена. Можно закрыть эту вкладку — KorraOS обновится автоматически.");
+            snprintf(msg, sizeof(msg), "%s",
+                     ru ? "Авторизация завершена. Можно закрыть эту вкладку — KorraOS обновится автоматически."
+                        : "Authorization complete. You may close this tab — KorraOS will update automatically.");
         cloud_send_oauth_html(fd, 200, "OK", true, msg);
         return;
     }

@@ -31,6 +31,10 @@ json_esc() {
     printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\r//g' -e ':a;N;$!ba;s/\n/\\n/g'
 }
 
+is_ru_lang() {
+    [ "$(cat "${CFG_DIR}/lang" 2>/dev/null || true)" = "ru" ]
+}
+
 load_cfg() {
     if [ -f "$CONF" ] && [ ! -L "$CONF" ]; then
         while IFS='=' read -r k v; do
@@ -247,7 +251,11 @@ extract_cf_error() {
         return 0
     fi
     if grep -qiE 'status 429|error code: 1015|too many requests' "$lf" 2>/dev/null; then
-        echo "Cloudflare rate limit (HTTP 429 — trycloudflare.com временно ограничил IP)"
+        if is_ru_lang; then
+            echo "Cloudflare rate limit (HTTP 429 — trycloudflare.com временно ограничил IP)"
+        else
+            echo "Cloudflare rate limit (HTTP 429 — trycloudflare.com temporarily rate-limited this IP)"
+        fi
         return 0
     fi
     line="$(grep -viE 'Thank you for trying Cloudflare Tunnel|Your quick Tunnel has been created|Visit it at|\+---|\||^[[:space:]]*$' "$lf" 2>/dev/null | grep -iE 'ERR|failed|error|unable|timeout|refused|denied' | tail -n 1 || true)"
@@ -478,12 +486,22 @@ cmd_start() {
     fi
 
     if [ -x /usr/sbin/korra-notify ]; then
-        ttl_txt="без таймера"
-        if [ "$ttl" -gt 0 ]; then ttl_txt="${ttl} мин"; fi
-        if [ "$ST_PROVIDER" = "pinggy" ]; then
-            /usr/sbin/korra-notify security info cf_start 5 "🌐 Запущен временный туннель Pinggy Free (авто-fallback, ${ttl_txt}): ${ST_URL}" >/dev/null 2>&1 || true
+        if is_ru_lang; then
+            ttl_txt="без таймера"
+            if [ "$ttl" -gt 0 ]; then ttl_txt="${ttl} мин"; fi
+            if [ "$ST_PROVIDER" = "pinggy" ]; then
+                /usr/sbin/korra-notify security info cf_start 5 "🌐 Запущен временный туннель Pinggy Free (авто-fallback, ${ttl_txt}): ${ST_URL}" >/dev/null 2>&1 || true
+            else
+                /usr/sbin/korra-notify security info cf_start 5 "🌐 Запущен временный Cloudflare Tunnel (${ttl_txt}): ${ST_URL}" >/dev/null 2>&1 || true
+            fi
         else
-            /usr/sbin/korra-notify security info cf_start 5 "🌐 Запущен временный Cloudflare Tunnel (${ttl_txt}): ${ST_URL}" >/dev/null 2>&1 || true
+            ttl_txt="no timer"
+            if [ "$ttl" -gt 0 ]; then ttl_txt="${ttl} min"; fi
+            if [ "$ST_PROVIDER" = "pinggy" ]; then
+                /usr/sbin/korra-notify security info cf_start 5 "🌐 Temporary Pinggy Free tunnel started (auto-fallback, ${ttl_txt}): ${ST_URL}" >/dev/null 2>&1 || true
+            else
+                /usr/sbin/korra-notify security info cf_start 5 "🌐 Temporary Cloudflare Tunnel started (${ttl_txt}): ${ST_URL}" >/dev/null 2>&1 || true
+            fi
         fi
     fi
 
@@ -500,12 +518,22 @@ cmd_stop() {
     if [ "$was_running" = "true" ] && [ -x /usr/sbin/korra-notify ]; then
         pname="Cloudflare Tunnel"
         if [ "$prev_prov" = "pinggy" ]; then pname="Pinggy Tunnel"; fi
-        if [ "$reason" = "--reason=expired" ]; then
-            /usr/sbin/korra-notify security info cf_stop 5 "⏱ Временный ${pname} автоматически остановлен (истёк таймер)" >/dev/null 2>&1 || true
-        elif [ "$reason" = "--reason=battery" ]; then
-            /usr/sbin/korra-notify power info cf_stop 5 "🔋 Временный ${pname} остановлен (переход на батарею)" >/dev/null 2>&1 || true
+        if is_ru_lang; then
+            if [ "$reason" = "--reason=expired" ]; then
+                /usr/sbin/korra-notify security info cf_stop 5 "⏱ Временный ${pname} автоматически остановлен (истёк таймер)" >/dev/null 2>&1 || true
+            elif [ "$reason" = "--reason=battery" ]; then
+                /usr/sbin/korra-notify power info cf_stop 5 "🔋 Временный ${pname} остановлен (переход на батарею)" >/dev/null 2>&1 || true
+            else
+                /usr/sbin/korra-notify security info cf_stop 5 "🛑 Временный ${pname} остановлен" >/dev/null 2>&1 || true
+            fi
         else
-            /usr/sbin/korra-notify security info cf_stop 5 "🛑 Временный ${pname} остановлен" >/dev/null 2>&1 || true
+            if [ "$reason" = "--reason=expired" ]; then
+                /usr/sbin/korra-notify security info cf_stop 5 "⏱ Temporary ${pname} stopped automatically (timer expired)" >/dev/null 2>&1 || true
+            elif [ "$reason" = "--reason=battery" ]; then
+                /usr/sbin/korra-notify power info cf_stop 5 "🔋 Temporary ${pname} stopped (switched to battery)" >/dev/null 2>&1 || true
+            else
+                /usr/sbin/korra-notify security info cf_stop 5 "🛑 Temporary ${pname} stopped" >/dev/null 2>&1 || true
+            fi
         fi
     fi
     cmd_status

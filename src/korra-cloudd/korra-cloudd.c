@@ -220,6 +220,19 @@ static void format_ts_label(time_t t, char out[32]) {
     strftime(out, 32, "%Y-%m-%dT%H-%M-%SZ", &tmv);
 }
 
+static bool cloud_lang_is_ru(void) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%.4000s/lang", g_cfg_dir);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return false;
+    char buf[16];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    return strncmp(buf, "ru", 2) == 0 && (buf[2] == '\0' || buf[2] == '\n' || buf[2] == '\r');
+}
+
 static void notify_tg(const char *sev, const char *key, int cooldown, const char *msg) {
     if (access("/usr/sbin/korra-notify", X_OK) != 0) return;
     pid_t pid = fork();
@@ -1540,7 +1553,11 @@ static int run_single_job(const char *job_id, bool respect_guards) {
         snprintf(job->last_status, sizeof(job->last_status), "error");
         snprintf(job->last_error, sizeof(job->last_error), "%.199s", err[0] ? err : "sync_failed");
         char nmsg[320];
-        snprintf(nmsg, sizeof(nmsg), "⚠️ Ошибка Cloud Backup (%s): %s", job->name[0] ? job->name : job->id, job->last_error);
+        snprintf(nmsg, sizeof(nmsg),
+                 cloud_lang_is_ru()
+                     ? "⚠️ Ошибка Cloud Backup (%s): %s"
+                     : "⚠️ Cloud Backup error (%s): %s",
+                 job->name[0] ? job->name : job->id, job->last_error);
         notify_tg("warn", "cloud_err", 300, nmsg);
     } else {
         snprintf(job->last_status, sizeof(job->last_status), "ok");
@@ -2023,8 +2040,12 @@ int main(int argc, char **argv) {
             write_status(false, job->id, ok ? "restored" : "error", dest_base, 0, 0, 0, 0, 0, restored, restored, err);
             unlink(g_pid_path);
             if (ok && restored > 0) {
+                bool ru = cloud_lang_is_ru();
                 char nmsg[320];
-                snprintf(nmsg, sizeof(nmsg), "✅ Восстановлено файлов из Cloud Backup: %d (%s)", restored, overwrite ? "перезапись" : "Restored/");
+                snprintf(nmsg, sizeof(nmsg),
+                         ru ? "✅ Восстановлено файлов из Cloud Backup: %d (%s)"
+                            : "✅ Restored %d file(s) from Cloud Backup (%s)",
+                         restored, overwrite ? (ru ? "перезапись" : "overwrite") : "Restored/");
                 notify_tg("info", "cloud_restore", 5, nmsg);
             }
             char ee[400], ed[1024];
