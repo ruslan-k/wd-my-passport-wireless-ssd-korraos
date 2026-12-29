@@ -36,6 +36,8 @@ jobs:
           cc -O1 -Wall -Werror tests/test_korra_debrid_dns.c -o "$RUNNER_TEMP/check-dns" && "$RUNNER_TEMP/check-dns"
           cc -O1 -ffunction-sections -Wl,--gc-sections tests/test_korra_tls_write.c -o "$RUNNER_TEMP/check-write" && "$RUNNER_TEMP/check-write"
           python3 tests/test_korra_webd.py
+          python3 tests/test_korra_remote_2fa.py
+          make -C src/korra-tgd all clean
           python3 tests/test_korra_syncthing.py
           python3 tests/test_korra_maintenance.py
           python3 tests/test_korra_webdav_vault.py
@@ -92,6 +94,7 @@ jobs:
           make -C src/korra-debridd all CFLAGS="$SAN_FLAGS"
           make -C src/korra-webd all CFLAGS="$SAN_FLAGS"
           python3 tests/test_korra_webd.py
+          python3 tests/test_korra_remote_2fa.py
           python3 tests/test_korra_webdav_vault.py
           python3 tests/test_korra_books.py
           python3 tests/test_korra_audiobooks.py

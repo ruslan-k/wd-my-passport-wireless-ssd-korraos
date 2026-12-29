@@ -7,4 +7,7 @@ menu "KorraOS packages"
 	source "$BR2_EXTERNAL_KORRAOS_PATH/package/korra-sntp/Config.in"
 	source "$BR2_EXTERNAL_KORRAOS_PATH/package/korra-syncthing/Config.in"
 	source "$BR2_EXTERNAL_KORRAOS_PATH/package/korra-ota-verify/Config.in"
+	source "$BR2_EXTERNAL_KORRAOS_PATH/package/korra-tailscale/Config.in"
+	source "$BR2_EXTERNAL_KORRAOS_PATH/package/korra-cloudflared/Config.in"
+	source "$BR2_EXTERNAL_KORRAOS_PATH/package/korra-tgd/Config.in"
 endmenu

@@ -1,0 +1,795 @@
+#!/bin/sh
+# korra-tailscale — Safe Tailscale userspace-networking manager for KorraOS
+# Policy config lives in /config/korraos/tailscale.conf (0600 root:root),
+# isolated from unprivileged tailscaled state in /config/korraos/tailscale/ (0700 korra:korra).
+set -eu
+
+CFG_DIR="${KORRA_CFG_DIR:-/config/korraos}"
+CONF="${CFG_DIR}/tailscale.conf"
+STATE_DIR="${CFG_DIR}/tailscale"
+RUN_DIR="/run/tailscale"
+SOCK="${KORRA_TS_SOCK:-${RUN_DIR}/tailscaled.sock}"
+PIDFILE="/run/korra-tailscaled.pid"
+TUNNEL_SOCK="${KORRA_TUNNEL_SOCK:-/run/korra-webd-tunnel.sock}"
+HOST_FILE="/run/korra-tailscale-host"
+AUTHURL_FILE="/run/korra-tailscale-authurl"
+UP_PIDFILE="/run/korra-tailscale-up.pid"
+FUNNEL_STATE="/run/korra-ts-funnel.state"
+FUNNEL_TIMER_PIDFILE="/run/korra-ts-funnel-timer.pid"
+FUNNEL_LOG="/run/korra-ts-funnel.log"
+CLI="${KORRA_TS_CLI:-/usr/bin/tailscale}"
+DAEMON="${KORRA_TS_DAEMON:-/usr/sbin/tailscaled}"
+INIT_SCRIPT="${KORRA_TS_INIT:-/etc/init.d/S68korra-tailscale}"
+
+ENABLED=0
+HOSTNAME="korraos"
+PAUSE_ON_BATTERY=0
+ALLOW_WEBDAV=1
+ALLOW_MEDIA=1
+ALLOW_ADMIN_OPS=0
+MEM_LIMIT_MIB=32
+
+json_esc() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\r//g' -e ':a;N;$!ba;s/\n/\\n/g'
+}
+
+load_cfg() {
+    if [ -f "$CONF" ] && [ ! -L "$CONF" ]; then
+        while IFS='=' read -r k v; do
+            case "$k" in
+                ENABLED)          ENABLED="$v" ;;
+                HOSTNAME)         HOSTNAME="$v" ;;
+                PAUSE_ON_BATTERY) PAUSE_ON_BATTERY="$v" ;;
+                ALLOW_WEBDAV)     ALLOW_WEBDAV="$v" ;;
+                ALLOW_MEDIA)      ALLOW_MEDIA="$v" ;;
+                ALLOW_ADMIN_OPS)  ALLOW_ADMIN_OPS="$v" ;;
+                MEM_LIMIT_MIB)    MEM_LIMIT_MIB="$v" ;;
+            esac
+        done < "$CONF"
+    fi
+    [ "$ENABLED" = "1" ] || ENABLED=0
+    [ "$PAUSE_ON_BATTERY" = "1" ] || PAUSE_ON_BATTERY=0
+    [ "$ALLOW_WEBDAV" = "0" ] || ALLOW_WEBDAV=1
+    [ "$ALLOW_MEDIA" = "0" ] || ALLOW_MEDIA=1
+    [ "$ALLOW_ADMIN_OPS" = "1" ] || ALLOW_ADMIN_OPS=0
+    case "$MEM_LIMIT_MIB" in ''|*[!0-9]*) MEM_LIMIT_MIB=32 ;; esac
+    if [ "$MEM_LIMIT_MIB" -lt 24 ]; then MEM_LIMIT_MIB=24; fi
+    if [ "$MEM_LIMIT_MIB" -gt 96 ]; then MEM_LIMIT_MIB=96; fi
+    valid_hostname "$HOSTNAME" || HOSTNAME="korraos"
+    return 0
+}
+
+valid_hostname() {
+    h="$1"
+    [ -n "$h" ] || return 1
+    [ "${#h}" -le 63 ] || return 1
+    case "$h" in
+        -*|*-|*[!a-zA-Z0-9-]*) return 1 ;;
+    esac
+    return 0
+}
+
+save_cfg() {
+    if [ ! -d "$CFG_DIR" ]; then
+        mkdir -p "$CFG_DIR"
+        if grep -q '^korra:' /etc/group 2>/dev/null; then
+            chgrp -h korra "$CFG_DIR" 2>/dev/null || true
+            chmod 0710 "$CFG_DIR"
+        else
+            chmod 0700 "$CFG_DIR"
+        fi
+    fi
+    umask 077
+    cat > "${CONF}.tmp" <<EOF
+ENABLED=${ENABLED}
+HOSTNAME=${HOSTNAME}
+PAUSE_ON_BATTERY=${PAUSE_ON_BATTERY}
+ALLOW_WEBDAV=${ALLOW_WEBDAV}
+ALLOW_MEDIA=${ALLOW_MEDIA}
+ALLOW_ADMIN_OPS=${ALLOW_ADMIN_OPS}
+MEM_LIMIT_MIB=${MEM_LIMIT_MIB}
+EOF
+    chown root:root "${CONF}.tmp" 2>/dev/null || true
+    chmod 0600 "${CONF}.tmp"
+    mv -f "${CONF}.tmp" "$CONF"
+    sync
+}
+
+is_default_password() {
+    [ ! -f "${CFG_DIR}/auth.hash" ] || [ -L "${CFG_DIR}/auth.hash" ]
+}
+
+is_installed() {
+    [ -x "$DAEMON" ] && [ -x "$CLI" ]
+}
+
+is_running() {
+    if [ -f "$PIDFILE" ]; then
+        p="$(cat "$PIDFILE" 2>/dev/null || true)"
+        [ -n "$p" ] && kill -0 "$p" 2>/dev/null && return 0
+    fi
+    return 1
+}
+
+run_with_timeout() {
+    tmo="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$tmo" "$@"
+        return $?
+    fi
+    "$@" &
+    cmd_pid=$!
+    (
+        trap 'kill "$sp" 2>/dev/null || true; exit 0' TERM INT
+        sleep "$tmo" &
+        sp=$!
+        wait "$sp" 2>/dev/null || exit 0
+        kill "$cmd_pid" 2>/dev/null || true
+        sleep 1
+        kill -9 "$cmd_pid" 2>/dev/null || true
+    ) </dev/null >/dev/null 2>&1 &
+    killer_pid=$!
+    rc=0
+    wait "$cmd_pid" 2>/dev/null || rc=$?
+    kill "$killer_pid" 2>/dev/null || true
+    wait "$killer_pid" 2>/dev/null || true
+    return "$rc"
+}
+
+run_ts() {
+    # Invoke CLI directly (as root when called by korra-webd/root) because tailscaled
+    # requires SO_PEERCRED uid==0 to configure serve/funnel on a Unix socket.
+    run_with_timeout 8 "$CLI" --socket="$SOCK" "$@" 2>/dev/null
+}
+
+run_ts_capture() {
+    tmo="$1"
+    outfile="$2"
+    shift 2
+    run_with_timeout "$tmo" "$CLI" --socket="$SOCK" "$@" >"$outfile" 2>&1
+}
+
+funnel_is_active_json() {
+    awk '
+    {
+        buf = buf $0 " "
+    }
+    END {
+        if (match(buf, /"AllowFunnel"[ \t]*:[ \t]*\{[^}]*\}/)) {
+            seg = substr(buf, RSTART, RLENGTH)
+            if (seg ~ /:[ \t]*true([ \t,}]|$)/) exit 0
+        }
+        exit 1
+    }'
+}
+
+kill_funnel_timer() {
+    if [ -f "$FUNNEL_TIMER_PIDFILE" ]; then
+        tp="$(cat "$FUNNEL_TIMER_PIDFILE" 2>/dev/null || true)"
+        if [ -n "$tp" ] && [ "$tp" != "$$" ]; then
+            kill "$tp" 2>/dev/null || true
+        fi
+        rm -f "$FUNNEL_TIMER_PIDFILE" 2>/dev/null || true
+    fi
+}
+
+read_funnel_state() {
+    FN_URL=""
+    FN_STARTED=0
+    FN_EXPIRES=0
+    FN_TTL=0
+    FN_AUTH_URL=""
+    if [ -f "$FUNNEL_STATE" ] && [ ! -L "$FUNNEL_STATE" ]; then
+        while IFS='=' read -r k v; do
+            case "$k" in
+                URL)        FN_URL="$v" ;;
+                STARTED_AT) FN_STARTED="$v" ;;
+                EXPIRES_AT) FN_EXPIRES="$v" ;;
+                TTL_MIN)    FN_TTL="$v" ;;
+                AUTH_URL)   FN_AUTH_URL="$v" ;;
+            esac
+        done < "$FUNNEL_STATE"
+    fi
+    case "$FN_STARTED" in ''|*[!0-9]*) FN_STARTED=0 ;; esac
+    case "$FN_EXPIRES" in ''|*[!0-9]*) FN_EXPIRES=0 ;; esac
+    case "$FN_TTL" in ''|*[!0-9]*) FN_TTL=0 ;; esac
+}
+
+write_funnel_state() {
+    umask 022
+    cat > "${FUNNEL_STATE}.tmp" <<EOF
+URL=${FN_URL}
+STARTED_AT=${FN_STARTED}
+EXPIRES_AT=${FN_EXPIRES}
+TTL_MIN=${FN_TTL}
+AUTH_URL=${FN_AUTH_URL}
+EOF
+    mv -f "${FUNNEL_STATE}.tmp" "$FUNNEL_STATE"
+}
+
+parse_ts_status() {
+    # Extracts compact key=value lines from `tailscale status --json` without jq/python
+    awk '
+    BEGIN {
+        in_self=0; in_peers=0; in_tsips=0; self_depth=0; peers_depth=0;
+        backend=""; auth_url=""; dns=""; ipv4=""; ipv6=""; relay=""; online="false"; peers_online=0; peers_total=0;
+    }
+    function strval(line,    s) {
+        sub(/^[^:]*:[ \t]*"/, "", line);
+        sub(/",?[ \t]*$/, "", line);
+        return line;
+    }
+    {
+        line=$0;
+        if (in_self == 0 && in_peers == 0) {
+            if (line ~ /"BackendState"[ \t]*:/) backend = strval(line);
+            else if (line ~ /"AuthURL"[ \t]*:/) auth_url = strval(line);
+            else if (line ~ /"TailscaleIPs"[ \t]*:[ \t]*\[/) { in_tsips = 1; next; }
+            else if (in_tsips) {
+                if (line ~ /\]/) { in_tsips = 0; next; }
+                s = line; gsub(/^[ \t]*"|",?[ \t]*$/, "", s);
+                if (s ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && ipv4 == "") ipv4 = s;
+                else if (s ~ /:/ && ipv6 == "") ipv6 = s;
+                next;
+            }
+            else if (line ~ /"Self"[ \t]*:[ \t]*\{/) { in_self = 1; self_depth = 1; next; }
+            else if (line ~ /"Peer"[ \t]*:[ \t]*\{/) { in_peers = 1; peers_depth = 1; next; }
+        } else if (in_self) {
+            n1 = gsub(/\{/, "{", line); n2 = gsub(/\}/, "}", line);
+            if (self_depth == 1) {
+                if ($0 ~ /"DNSName"[ \t]*:/) { dns = strval($0); sub(/\.$/, "", dns); }
+                else if ($0 ~ /"Relay"[ \t]*:/) relay = strval($0);
+                else if ($0 ~ /"Online"[ \t]*:[ \t]*true/) online = "true";
+            }
+            self_depth += n1 - n2;
+            if (self_depth <= 0) in_self = 0;
+        } else if (in_peers) {
+            n1 = gsub(/\{/, "{", line); n2 = gsub(/\}/, "}", line);
+            if (peers_depth == 2 && $0 ~ /"Online"[ \t]*:/) {
+                peers_total++;
+                if ($0 ~ /true/) peers_online++;
+            }
+            peers_depth += n1 - n2;
+            if (peers_depth <= 0) in_peers = 0;
+        }
+    }
+    END {
+        printf "TS_BACKEND=%s\n", backend;
+        printf "TS_AUTH_URL=%s\n", auth_url;
+        printf "TS_DNS=%s\n", dns;
+        printf "TS_IPV4=%s\n", ipv4;
+        printf "TS_IPV6=%s\n", ipv6;
+        printf "TS_RELAY=%s\n", relay;
+        printf "TS_ONLINE=%s\n", online;
+        printf "TS_PEERS_ONLINE=%d\n", peers_online;
+        printf "TS_PEERS_TOTAL=%d\n", peers_total;
+    }'
+}
+
+update_host_file() {
+    dns="$1"; ipv4="$2"
+    if [ -n "$dns" ] || [ -n "$ipv4" ]; then
+        umask 022
+        {
+            [ -n "$dns" ] && printf '%s\n' "$dns"
+            [ -n "$ipv4" ] && printf '%s\n' "$ipv4"
+        } > "${HOST_FILE}.tmp"
+        mv -f "${HOST_FILE}.tmp" "$HOST_FILE"
+    else
+        rm -f "$HOST_FILE" 2>/dev/null || true
+    fi
+}
+
+cmd_serve_apply() {
+    load_cfg
+    is_installed || return 0
+    is_running || return 0
+    [ -S "$SOCK" ] || return 0
+
+    st_json="$(run_ts status --json || true)"
+    [ -n "$st_json" ] || return 0
+    TS_BACKEND=""; TS_DNS=""; TS_IPV4=""
+    while IFS='=' read -r k v; do
+        case "$k" in
+            TS_BACKEND) TS_BACKEND="$v" ;;
+            TS_DNS)     TS_DNS="$v" ;;
+            TS_IPV4)    TS_IPV4="$v" ;;
+        esac
+    done <<EOF
+$(printf '%s\n' "$st_json" | parse_ts_status)
+EOF
+    update_host_file "$TS_DNS" "$TS_IPV4"
+    [ "$TS_BACKEND" = "Running" ] || return 0
+
+    # Configure Tailscale Serve on both HTTPS :443 and HTTP :80 -> dedicated korra-webd Unix socket
+    # Binding both prevents netstack from falling back to 127.0.0.1:80/443 directly.
+    # Preserve active Funnel on :443 instead of overwriting AllowFunnel with private Serve.
+    fn_cur="$(run_ts funnel status --json || true)"
+    run_ts serve --bg --yes --http=80 "unix:${TUNNEL_SOCK}" >/dev/null 2>&1 || true
+    if [ -n "$fn_cur" ] && printf '%s\n' "$fn_cur" | funnel_is_active_json; then
+        run_ts funnel --bg --yes --https=443 "unix:${TUNNEL_SOCK}" >/dev/null 2>&1 || true
+    else
+        run_ts serve --bg --yes --https=443 "unix:${TUNNEL_SOCK}" >/dev/null 2>&1 || true
+    fi
+}
+
+cmd_status() {
+    load_cfg
+    inst=false; is_installed && inst=true
+    run=false; is_running && run=true
+    def_pw=false; is_default_password && def_pw=true
+    on_bat=false; [ -f /run/korra-on-battery ] && on_bat=true
+    paused_bat=false
+    if [ "$ENABLED" = "1" ] && [ "$PAUSE_ON_BATTERY" = "1" ] && [ "$on_bat" = "true" ] && [ "$run" = "false" ]; then
+        paused_bat=true
+    fi
+
+    TS_BACKEND="Stopped"
+    TS_AUTH_URL=""
+    TS_DNS=""
+    TS_IPV4=""
+    TS_IPV6=""
+    TS_RELAY=""
+    TS_ONLINE="false"
+    TS_PEERS_ONLINE=0
+    TS_PEERS_TOTAL=0
+    SERVE_HTTPS="false"
+    SERVE_HTTP="false"
+    SERVE_URL=""
+    FUNNEL_ACTIVE="false"
+    FUNNEL_URL=""
+    FUNNEL_EXPIRES=0
+    FUNNEL_REM=0
+    FUNNEL_TTL=0
+    FUNNEL_AUTH_URL=""
+
+    if [ "$inst" = "true" ] && [ "$run" = "true" ] && [ -S "$SOCK" ]; then
+        st_json="$(run_ts status --json || true)"
+        if [ -n "$st_json" ]; then
+            while IFS='=' read -r k v; do
+                case "$k" in
+                    TS_BACKEND)      TS_BACKEND="$v" ;;
+                    TS_AUTH_URL)     TS_AUTH_URL="$v" ;;
+                    TS_DNS)          TS_DNS="$v" ;;
+                    TS_IPV4)         TS_IPV4="$v" ;;
+                    TS_IPV6)         TS_IPV6="$v" ;;
+                    TS_RELAY)        TS_RELAY="$v" ;;
+                    TS_ONLINE)       TS_ONLINE="$v" ;;
+                    TS_PEERS_ONLINE) TS_PEERS_ONLINE="$v" ;;
+                    TS_PEERS_TOTAL)  TS_PEERS_TOTAL="$v" ;;
+                esac
+            done <<EOF
+$(printf '%s\n' "$st_json" | parse_ts_status)
+EOF
+        fi
+        update_host_file "$TS_DNS" "$TS_IPV4"
+        if [ -z "$TS_AUTH_URL" ] && [ -f "$AUTHURL_FILE" ]; then
+            TS_AUTH_URL="$(cat "$AUTHURL_FILE" 2>/dev/null || true)"
+        fi
+        if [ "$TS_BACKEND" = "Running" ]; then
+            rm -f "$AUTHURL_FILE" 2>/dev/null || true
+            sv_json="$(run_ts serve status --json || true)"
+            if printf '%s' "$sv_json" | grep -q '443'; then
+                SERVE_HTTPS="true"
+            fi
+            if printf '%s' "$sv_json" | grep -q ':80'; then
+                SERVE_HTTP="true"
+            fi
+            if [ "$SERVE_HTTPS" = "false" ] && [ "$SERVE_HTTP" = "false" ]; then
+                cmd_serve_apply || true
+                sv_json="$(run_ts serve status --json || true)"
+                printf '%s' "$sv_json" | grep -q '443' && SERVE_HTTPS="true"
+                printf '%s' "$sv_json" | grep -q ':80' && SERVE_HTTP="true"
+            fi
+            if [ "$SERVE_HTTPS" = "true" ] && [ -n "$TS_DNS" ]; then
+                SERVE_URL="https://${TS_DNS}"
+            elif [ -n "$TS_DNS" ]; then
+                SERVE_URL="http://${TS_DNS}"
+            elif [ -n "$TS_IPV4" ]; then
+                SERVE_URL="http://${TS_IPV4}"
+            fi
+
+            read_funnel_state
+            now="$(date +%s)"
+            fn_json="$(run_ts funnel status --json || true)"
+            if [ -n "$fn_json" ] && printf '%s\n' "$fn_json" | funnel_is_active_json; then
+                FUNNEL_ACTIVE="true"
+                if [ -n "$TS_DNS" ]; then FUNNEL_URL="https://${TS_DNS}"; else FUNNEL_URL="$FN_URL"; fi
+                FUNNEL_EXPIRES="${FN_EXPIRES:-0}"
+                FUNNEL_TTL="${FN_TTL:-0}"
+                if [ "$FUNNEL_EXPIRES" -gt 0 ]; then
+                    FUNNEL_REM=$((FUNNEL_EXPIRES - now))
+                    if [ "$FUNNEL_REM" -lt 0 ]; then FUNNEL_REM=0; fi
+                fi
+                if [ -n "$FN_AUTH_URL" ]; then
+                    FN_AUTH_URL=""
+                    FN_URL="$FUNNEL_URL"
+                    write_funnel_state
+                fi
+            elif [ -n "$FN_AUTH_URL" ] && [ "$FN_STARTED" -gt 0 ] && [ $((now - FN_STARTED)) -lt 600 ]; then
+                FUNNEL_AUTH_URL="$FN_AUTH_URL"
+            fi
+        fi
+    else
+        update_host_file "" ""
+    fi
+
+    printf '{"ok":true,"installed":%s,"enabled":%s,"running":%s,"paused_on_battery":%s,"default_password_blocked":%s,"backend_state":"%s","online":%s,"auth_url":"%s","hostname":"%s","dns_name":"%s","ip":"%s","ipv6":"%s","relay":"%s","peers_online":%s,"peers_total":%s,"serve_https":%s,"serve_http":%s,"serve_url":"%s","funnel_active":%s,"funnel_url":"%s","funnel_expires_at":%s,"funnel_remaining_sec":%s,"funnel_ttl_min":%s,"funnel_auth_url":"%s","pause_on_battery":%s,"allow_webdav":%s,"allow_media":%s,"allow_admin_ops":%s}\n' \
+        "$inst" \
+        "$([ "$ENABLED" = "1" ] && echo true || echo false)" \
+        "$run" \
+        "$paused_bat" \
+        "$def_pw" \
+        "$(json_esc "$TS_BACKEND")" \
+        "$TS_ONLINE" \
+        "$(json_esc "$TS_AUTH_URL")" \
+        "$(json_esc "$HOSTNAME")" \
+        "$(json_esc "$TS_DNS")" \
+        "$(json_esc "$TS_IPV4")" \
+        "$(json_esc "$TS_IPV6")" \
+        "$(json_esc "$TS_RELAY")" \
+        "${TS_PEERS_ONLINE:-0}" \
+        "${TS_PEERS_TOTAL:-0}" \
+        "$SERVE_HTTPS" \
+        "$SERVE_HTTP" \
+        "$(json_esc "$SERVE_URL")" \
+        "$FUNNEL_ACTIVE" \
+        "$(json_esc "$FUNNEL_URL")" \
+        "${FUNNEL_EXPIRES:-0}" \
+        "${FUNNEL_REM:-0}" \
+        "${FUNNEL_TTL:-0}" \
+        "$(json_esc "$FUNNEL_AUTH_URL")" \
+        "$([ "$PAUSE_ON_BATTERY" = "1" ] && echo true || echo false)" \
+        "$([ "$ALLOW_WEBDAV" = "1" ] && echo true || echo false)" \
+        "$([ "$ALLOW_MEDIA" = "1" ] && echo true || echo false)" \
+        "$([ "$ALLOW_ADMIN_OPS" = "1" ] && echo true || echo false)"
+}
+
+ensure_daemon_ready() {
+    [ -x "$INIT_SCRIPT" ] && "$INIT_SCRIPT" start >/dev/null 2>&1 || true
+    i=0
+    while [ "$i" -lt 40 ] && [ ! -S "$SOCK" ]; do
+        sleep 0.2 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+    [ -S "$SOCK" ]
+}
+
+cmd_enable() {
+    load_cfg
+    if ! is_installed; then
+        echo '{"ok":false,"error":"tailscale_not_installed"}'
+        return 0
+    fi
+    if is_default_password; then
+        echo '{"ok":false,"error":"default_password_blocked"}'
+        return 0
+    fi
+    ENABLED=1
+    save_cfg
+    ensure_daemon_ready || true
+    cmd_serve_apply || true
+    cmd_status
+}
+
+cmd_disable() {
+    load_cfg
+    ENABLED=0
+    save_cfg
+    kill_funnel_timer
+    rm -f "$FUNNEL_STATE" "$FUNNEL_LOG" 2>/dev/null || true
+    if [ -f "$UP_PIDFILE" ]; then
+        kill "$(cat "$UP_PIDFILE" 2>/dev/null || true)" 2>/dev/null || true
+        rm -f "$UP_PIDFILE"
+    fi
+    [ -x "$INIT_SCRIPT" ] && "$INIT_SCRIPT" stop >/dev/null 2>&1 || true
+    cmd_status
+}
+
+cmd_up() {
+    mode="${1:-interactive}"
+    load_cfg
+    if ! is_installed; then
+        echo '{"ok":false,"error":"tailscale_not_installed"}'
+        return 0
+    fi
+    if is_default_password; then
+        echo '{"ok":false,"error":"default_password_blocked"}'
+        return 0
+    fi
+    ENABLED=1
+    save_cfg
+    if ! ensure_daemon_ready; then
+        echo '{"ok":false,"error":"tailscaled_start_failed"}'
+        return 0
+    fi
+
+    if [ "$mode" = "--authkey-stdin" ]; then
+        IFS= read -r authkey || authkey=""
+        authkey="$(printf '%s' "$authkey" | tr -d '\r\n ')"
+        if [ -z "$authkey" ] || [ "${#authkey}" -gt 256 ]; then
+            echo '{"ok":false,"error":"invalid_authkey"}'
+            return 0
+        fi
+        keyfile="${RUN_DIR}/.authkey.$$"
+        umask 077
+        printf '%s\n' "$authkey" > "$keyfile"
+        chmod 0600 "$keyfile"
+        rc=0
+        run_ts up --hostname="$HOSTNAME" --auth-key="file:${keyfile}" --accept-dns=false --reset >/dev/null 2>&1 || rc=$?
+        rm -f "$keyfile"
+        if [ "$rc" -ne 0 ]; then
+            echo '{"ok":false,"error":"tailscale_auth_failed"}'
+            return 0
+        fi
+        cmd_serve_apply || true
+        cmd_status
+        return 0
+    fi
+
+    # Interactive browser login: spawn `tailscale up` in background, capture AuthURL quickly, then auto-apply serve
+    if [ -f "$UP_PIDFILE" ]; then
+        kill "$(cat "$UP_PIDFILE" 2>/dev/null || true)" 2>/dev/null || true
+        rm -f "$UP_PIDFILE"
+    fi
+    rm -f "$AUTHURL_FILE"
+    (
+        out="/run/korra-ts-up.log"
+        rm -f "$out"
+        run_with_timeout 180 "$CLI" --socket="$SOCK" up --hostname="$HOSTNAME" --accept-dns=false --reset >"$out" 2>&1 || true
+        /usr/sbin/korra-tailscale serve-apply >/dev/null 2>&1 || true
+        rm -f "$UP_PIDFILE" "$out" 2>/dev/null || true
+    ) </dev/null >/dev/null 2>&1 &
+    echo $! > "$UP_PIDFILE"
+
+    # Wait up to 6s for AuthURL or Running state
+    i=0
+    while [ "$i" -lt 15 ]; do
+        sleep 0.4 2>/dev/null || sleep 1
+        if [ -f /run/korra-ts-up.log ]; then
+            u="$(grep -oE 'https://login\.tailscale\.com/[^[:space:]]+' /run/korra-ts-up.log 2>/dev/null | head -n 1 || true)"
+            if [ -n "$u" ]; then
+                printf '%s' "$u" > "$AUTHURL_FILE"
+                break
+            fi
+        fi
+        st="$(run_ts status --json 2>/dev/null || true)"
+        if printf '%s' "$st" | grep -q '"BackendState": "Running"'; then
+            cmd_serve_apply || true
+            break
+        fi
+        i=$((i + 1))
+    done
+    cmd_status
+}
+
+cmd_down() {
+    kill_funnel_timer
+    rm -f "$FUNNEL_STATE" "$FUNNEL_LOG" 2>/dev/null || true
+    if is_installed && is_running && [ -S "$SOCK" ]; then
+        run_ts down >/dev/null 2>&1 || true
+    fi
+    rm -f "$HOST_FILE" "$AUTHURL_FILE" 2>/dev/null || true
+    cmd_status
+}
+
+cmd_logout() {
+    load_cfg
+    kill_funnel_timer
+    rm -f "$FUNNEL_STATE" "$FUNNEL_LOG" 2>/dev/null || true
+    if [ -f "$UP_PIDFILE" ]; then
+        kill "$(cat "$UP_PIDFILE" 2>/dev/null || true)" 2>/dev/null || true
+        rm -f "$UP_PIDFILE"
+    fi
+    if is_installed && is_running && [ -S "$SOCK" ]; then
+        run_ts funnel reset >/dev/null 2>&1 || true
+        run_ts serve reset >/dev/null 2>&1 || true
+        run_ts logout >/dev/null 2>&1 || true
+    fi
+    ENABLED=0
+    save_cfg
+    [ -x "$INIT_SCRIPT" ] && "$INIT_SCRIPT" stop >/dev/null 2>&1 || true
+    rm -rf "${STATE_DIR:?}"/* 2>/dev/null || true
+    cmd_status
+}
+
+cmd_funnel_on() {
+    ttl="${1:-0}"
+    case "$ttl" in ''|*[!0-9]*) ttl=0 ;; esac
+    if [ "$ttl" -gt 1440 ]; then ttl=1440; fi
+
+    load_cfg
+    if ! is_installed; then
+        echo '{"ok":false,"error":"tailscale_not_installed"}'
+        return 0
+    fi
+    if is_default_password; then
+        echo '{"ok":false,"error":"default_password_blocked"}'
+        return 0
+    fi
+    if [ "$PAUSE_ON_BATTERY" = "1" ] && [ -f /run/korra-on-battery ]; then
+        echo '{"ok":false,"error":"paused_on_battery"}'
+        return 0
+    fi
+    if [ "$ENABLED" = "1" ] && ! is_running; then
+        ensure_daemon_ready || true
+    fi
+    if ! is_running || [ ! -S "$SOCK" ]; then
+        echo '{"ok":false,"error":"tailscale_not_running"}'
+        return 0
+    fi
+
+    st_json="$(run_ts status --json || true)"
+    TS_BACKEND=""; TS_AUTH_URL=""; TS_DNS=""; TS_IPV4=""
+    if [ -n "$st_json" ]; then
+        while IFS='=' read -r k v; do
+            case "$k" in
+                TS_BACKEND)  TS_BACKEND="$v" ;;
+                TS_AUTH_URL) TS_AUTH_URL="$v" ;;
+                TS_DNS)      TS_DNS="$v" ;;
+                TS_IPV4)     TS_IPV4="$v" ;;
+            esac
+        done <<EOF
+$(printf '%s\n' "$st_json" | parse_ts_status)
+EOF
+    fi
+    if [ "$TS_BACKEND" != "Running" ]; then
+        if [ -z "$TS_AUTH_URL" ] && [ -f "$AUTHURL_FILE" ]; then
+            TS_AUTH_URL="$(cat "$AUTHURL_FILE" 2>/dev/null || true)"
+        fi
+        printf '{"ok":false,"error":"tailscale_needs_login","auth_url":"%s"}\n' "$(json_esc "$TS_AUTH_URL")"
+        return 0
+    fi
+    if [ -z "$TS_DNS" ]; then
+        echo '{"ok":false,"error":"magicdns_not_enabled"}'
+        return 0
+    fi
+
+    update_host_file "$TS_DNS" "$TS_IPV4"
+    rm -f "$FUNNEL_LOG" 2>/dev/null || true
+    run_ts_capture 15 "$FUNNEL_LOG" funnel --bg --yes --https=443 "unix:${TUNNEL_SOCK}" || true
+
+    fn_json="$(run_ts funnel status --json || true)"
+    if [ -z "$fn_json" ] || ! printf '%s\n' "$fn_json" | funnel_is_active_json; then
+        furl=""
+        if [ -f "$FUNNEL_LOG" ]; then
+            furl="$(grep -oE 'https://login\.tailscale\.com/[^[:space:]]+' "$FUNNEL_LOG" 2>/dev/null | head -n 1 | sed 's/[.,;)]*$//' || true)"
+        fi
+        now="$(date +%s)"
+        if [ -n "$furl" ]; then
+            FN_URL=""; FN_STARTED="$now"; FN_EXPIRES=0; FN_TTL=0; FN_AUTH_URL="$furl"
+            write_funnel_state
+            printf '{"ok":false,"error":"funnel_needs_enable","funnel_auth_url":"%s"}\n' "$(json_esc "$furl")"
+            return 0
+        fi
+        err_line=""
+        if [ -f "$FUNNEL_LOG" ]; then
+            err_line="$(grep -v '^[[:space:]]*$' "$FUNNEL_LOG" 2>/dev/null | tail -n 1 | tr '\r\n' '  ' | sed 's/  */ /g' | cut -c1-140 || true)"
+        fi
+        printf '{"ok":false,"error":"funnel_start_failed","detail":"%s"}\n' "$(json_esc "${err_line:-funnel_not_active}")"
+        return 0
+    fi
+
+    now="$(date +%s)"
+    FN_URL="https://${TS_DNS}"
+    FN_STARTED="$now"
+    FN_TTL="$ttl"
+    if [ "$ttl" -gt 0 ]; then
+        FN_EXPIRES=$((now + ttl * 60))
+    else
+        FN_EXPIRES=0
+    fi
+    FN_AUTH_URL=""
+    write_funnel_state
+
+    kill_funnel_timer
+    if [ "$ttl" -gt 0 ]; then
+        secs=$((ttl * 60))
+        (
+            sleep "$secs"
+            if grep -q "^STARTED_AT=${now}$" "$FUNNEL_STATE" 2>/dev/null; then
+                /usr/sbin/korra-tailscale funnel-off --reason=expired >/dev/null 2>&1 || true
+            fi
+        ) </dev/null >/dev/null 2>&1 &
+        echo $! > "$FUNNEL_TIMER_PIDFILE"
+    fi
+
+    if [ -x /usr/sbin/korra-notify ]; then
+        ttl_txt="без таймера"
+        if [ "$ttl" -gt 0 ]; then ttl_txt="${ttl} мин"; fi
+        /usr/sbin/korra-notify security info ts_funnel_on 5 "🌐 Открыта публичная ссылка Tailscale Funnel (${ttl_txt}): ${FN_URL}" >/dev/null 2>&1 || true
+    fi
+    cmd_status
+}
+
+cmd_funnel_off() {
+    reason="${1:-manual}"
+    kill_funnel_timer
+    was_active=false
+    if is_installed && is_running && [ -S "$SOCK" ]; then
+        fn_json="$(run_ts funnel status --json || true)"
+        if [ -n "$fn_json" ] && printf '%s\n' "$fn_json" | funnel_is_active_json; then
+            was_active=true
+        fi
+        run_ts funnel --https=443 off >/dev/null 2>&1 || true
+        fn_json2="$(run_ts funnel status --json || true)"
+        if [ -n "$fn_json2" ] && printf '%s\n' "$fn_json2" | funnel_is_active_json; then
+            run_ts funnel reset >/dev/null 2>&1 || true
+        fi
+        cmd_serve_apply || true
+    fi
+    rm -f "$FUNNEL_STATE" "$FUNNEL_LOG" 2>/dev/null || true
+    if [ "$was_active" = "true" ] && [ -x /usr/sbin/korra-notify ]; then
+        if [ "$reason" = "--reason=expired" ]; then
+            /usr/sbin/korra-notify security info ts_funnel_off 5 "⏱ Публичная ссылка Tailscale Funnel автоматически закрыта (истёк таймер)" >/dev/null 2>&1 || true
+        elif [ "$reason" = "--reason=battery" ]; then
+            /usr/sbin/korra-notify power info ts_funnel_off 5 "🔋 Публичная ссылка Tailscale Funnel закрыта (переход на батарею)" >/dev/null 2>&1 || true
+        else
+            /usr/sbin/korra-notify security info ts_funnel_off 5 "🛑 Публичная ссылка Tailscale Funnel закрыта" >/dev/null 2>&1 || true
+        fi
+    fi
+    cmd_status
+}
+
+cmd_config() {
+    load_cfg
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            hostname=*)
+                v="${1#*=}"
+                if valid_hostname "$v"; then HOSTNAME="$v"; else echo '{"ok":false,"error":"invalid_hostname"}'; return 0; fi
+                ;;
+            pause_on_battery=0|pause_on_battery=1) PAUSE_ON_BATTERY="${1#*=}" ;;
+            allow_webdav=0|allow_webdav=1)         ALLOW_WEBDAV="${1#*=}" ;;
+            allow_media=0|allow_media=1)           ALLOW_MEDIA="${1#*=}" ;;
+            allow_admin_ops=0|allow_admin_ops=1)   ALLOW_ADMIN_OPS="${1#*=}" ;;
+            enabled=0|enabled=1)                   ENABLED="${1#*=}" ;;
+            *) echo '{"ok":false,"error":"unknown_param"}'; return 0 ;;
+        esac
+        shift
+    done
+    if [ "$ENABLED" = "1" ] && is_default_password; then
+        echo '{"ok":false,"error":"default_password_blocked"}'
+        return 0
+    fi
+    save_cfg
+    if [ "$ENABLED" = "1" ]; then
+        if [ "$PAUSE_ON_BATTERY" = "1" ] && [ -f /run/korra-on-battery ]; then
+            [ -x "$INIT_SCRIPT" ] && "$INIT_SCRIPT" stop >/dev/null 2>&1 || true
+        else
+            ensure_daemon_ready || true
+            cmd_serve_apply || true
+        fi
+    else
+        [ -x "$INIT_SCRIPT" ] && "$INIT_SCRIPT" stop >/dev/null 2>&1 || true
+    fi
+    cmd_status
+}
+
+cmd_battery_hook() {
+    load_cfg
+    [ "$ENABLED" = "1" ] && [ "$PAUSE_ON_BATTERY" = "1" ] || return 0
+    if [ -f /run/korra-on-battery ]; then
+        kill_funnel_timer
+        rm -f "$FUNNEL_STATE" "$FUNNEL_LOG" 2>/dev/null || true
+        [ -x "$INIT_SCRIPT" ] && "$INIT_SCRIPT" stop >/dev/null 2>&1 || true
+    else
+        [ -x "$INIT_SCRIPT" ] && "$INIT_SCRIPT" start >/dev/null 2>&1 || true
+    fi
+}
+
+case "${1:-status}" in
+    status)       cmd_status ;;
+    enable)       cmd_enable ;;
+    disable)      cmd_disable ;;
+    up)           shift; cmd_up "${1:-interactive}" ;;
+    down)         cmd_down ;;
+    logout)       cmd_logout ;;
+    serve-apply)  cmd_serve_apply ;;
+    funnel-on)    shift; cmd_funnel_on "${1:-0}" ;;
+    funnel-off)   shift; cmd_funnel_off "${1:-manual}" ;;
+    config)       shift; cmd_config "$@" ;;
+    battery-hook) cmd_battery_hook ;;
+    *)            echo "Usage: $0 {status|enable|disable|up [--authkey-stdin|--interactive]|down|logout|serve-apply|funnel-on [ttl_min]|funnel-off|config ...|battery-hook}" >&2; exit 2 ;;
+esac

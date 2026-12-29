@@ -1,0 +1,559 @@
+#!/bin/sh
+# korra-cloudflared — Temporary Cloudflare Quick Tunnel (*.trycloudflare.com) manager
+# Runs unprivileged under uid=korra and proxies strictly to korra-webd's loopback tunnel port.
+set -eu
+
+CFG_DIR="${KORRA_CFG_DIR:-/config/korraos}"
+CONF="${CFG_DIR}/cloudflare.conf"
+DAEMON="${KORRA_CF_BIN:-/usr/sbin/cloudflared}"
+DBCLIENT="${KORRA_DBCLIENT:-/usr/bin/dbclient}"
+if [ ! -x "$DBCLIENT" ]; then
+    DBCLIENT="$(command -v dbclient 2>/dev/null || echo /usr/bin/dbclient)"
+fi
+CF_PORT="${KORRA_CF_PORT:-8088}"
+PIDFILE="${KORRA_CF_PIDFILE:-/run/korra-cloudflared.pid}"
+TIMER_PIDFILE="${KORRA_CF_TIMER_PIDFILE:-/run/korra-cloudflared-timer.pid}"
+HOST_FILE="${KORRA_CF_HOST_FILE:-/run/korra-cf-host}"
+STATE_FILE="${KORRA_CF_STATE_FILE:-/run/korra-cf-state}"
+LOGDIR="${KORRA_LOG_DIR:-/run/korra-logs}"
+LOGFILE="${LOGDIR}/cloudflared.log"
+
+DEFAULT_TTL_MIN=60
+PROVIDER="auto"
+PROTOCOL="http2"
+PAUSE_ON_BATTERY=0
+ALLOW_WEBDAV=1
+ALLOW_MEDIA=1
+ALLOW_ADMIN_OPS=0
+MEM_LIMIT_MIB=32
+
+json_esc() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\r//g' -e ':a;N;$!ba;s/\n/\\n/g'
+}
+
+load_cfg() {
+    if [ -f "$CONF" ] && [ ! -L "$CONF" ]; then
+        while IFS='=' read -r k v; do
+            case "$k" in
+                DEFAULT_TTL_MIN)  DEFAULT_TTL_MIN="$v" ;;
+                PROVIDER)         PROVIDER="$v" ;;
+                PROTOCOL)         PROTOCOL="$v" ;;
+                PAUSE_ON_BATTERY) PAUSE_ON_BATTERY="$v" ;;
+                ALLOW_WEBDAV)     ALLOW_WEBDAV="$v" ;;
+                ALLOW_MEDIA)      ALLOW_MEDIA="$v" ;;
+                ALLOW_ADMIN_OPS)  ALLOW_ADMIN_OPS="$v" ;;
+                MEM_LIMIT_MIB)    MEM_LIMIT_MIB="$v" ;;
+            esac
+        done < "$CONF"
+    fi
+    case "$DEFAULT_TTL_MIN" in ''|*[!0-9]*) DEFAULT_TTL_MIN=60 ;; esac
+    if [ "$DEFAULT_TTL_MIN" -gt 1440 ]; then DEFAULT_TTL_MIN=1440; fi
+    [ "$PROVIDER" = "cloudflare" ] || [ "$PROVIDER" = "pinggy" ] || PROVIDER="auto"
+    [ "$PROTOCOL" = "auto" ] || [ "$PROTOCOL" = "quic" ] || PROTOCOL="http2"
+    [ "$PAUSE_ON_BATTERY" = "1" ] || PAUSE_ON_BATTERY=0
+    [ "$ALLOW_WEBDAV" = "0" ] || ALLOW_WEBDAV=1
+    [ "$ALLOW_MEDIA" = "0" ] || ALLOW_MEDIA=1
+    [ "$ALLOW_ADMIN_OPS" = "1" ] || ALLOW_ADMIN_OPS=0
+    case "$MEM_LIMIT_MIB" in ''|*[!0-9]*) MEM_LIMIT_MIB=32 ;; esac
+    if [ "$MEM_LIMIT_MIB" -lt 24 ]; then MEM_LIMIT_MIB=24; fi
+    if [ "$MEM_LIMIT_MIB" -gt 96 ]; then MEM_LIMIT_MIB=96; fi
+    return 0
+}
+
+save_cfg() {
+    if [ ! -d "$CFG_DIR" ]; then
+        mkdir -p "$CFG_DIR"
+        if grep -q '^korra:' /etc/group 2>/dev/null; then
+            chgrp -h korra "$CFG_DIR" 2>/dev/null || true
+            chmod 0710 "$CFG_DIR"
+        else
+            chmod 0700 "$CFG_DIR"
+        fi
+    fi
+    umask 077
+    cat > "${CONF}.tmp" <<EOF
+DEFAULT_TTL_MIN=${DEFAULT_TTL_MIN}
+PROVIDER=${PROVIDER}
+PROTOCOL=${PROTOCOL}
+PAUSE_ON_BATTERY=${PAUSE_ON_BATTERY}
+ALLOW_WEBDAV=${ALLOW_WEBDAV}
+ALLOW_MEDIA=${ALLOW_MEDIA}
+ALLOW_ADMIN_OPS=${ALLOW_ADMIN_OPS}
+MEM_LIMIT_MIB=${MEM_LIMIT_MIB}
+EOF
+    chown root:root "${CONF}.tmp" 2>/dev/null || true
+    chmod 0600 "${CONF}.tmp"
+    mv -f "${CONF}.tmp" "$CONF"
+    sync
+}
+
+is_default_password() {
+    [ ! -f "${CFG_DIR}/auth.hash" ] || [ -L "${CFG_DIR}/auth.hash" ]
+}
+
+is_installed() {
+    [ -x "$DAEMON" ] || [ -x "$DBCLIENT" ]
+}
+
+is_running() {
+    if [ -f "$PIDFILE" ]; then
+        p="$(cat "$PIDFILE" 2>/dev/null || true)"
+        [ -n "$p" ] && kill -0 "$p" 2>/dev/null && return 0
+    fi
+    return 1
+}
+
+read_state() {
+    ST_URL=""
+    ST_HOST=""
+    ST_HOSTS=""
+    ST_PROVIDER=""
+    ST_STARTED=0
+    ST_EXPIRES=0
+    ST_TTL=0
+    ST_ERR=""
+    if [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ]; then
+        while IFS='=' read -r k v; do
+            case "$k" in
+                URL)             ST_URL="$v" ;;
+                HOST)            ST_HOST="$v" ;;
+                ACTIVE_PROVIDER) ST_PROVIDER="$v" ;;
+                STARTED_AT)      ST_STARTED="$v" ;;
+                EXPIRES_AT)      ST_EXPIRES="$v" ;;
+                TTL_MIN)         ST_TTL="$v" ;;
+                LAST_ERROR)      ST_ERR="$v" ;;
+            esac
+        done < "$STATE_FILE"
+    fi
+    case "$ST_STARTED" in ''|*[!0-9]*) ST_STARTED=0 ;; esac
+    case "$ST_EXPIRES" in ''|*[!0-9]*) ST_EXPIRES=0 ;; esac
+    case "$ST_TTL" in ''|*[!0-9]*) ST_TTL=0 ;; esac
+}
+
+write_state() {
+    umask 022
+    cat > "${STATE_FILE}.tmp" <<EOF
+URL=${ST_URL}
+HOST=${ST_HOST}
+ACTIVE_PROVIDER=${ST_PROVIDER}
+STARTED_AT=${ST_STARTED}
+EXPIRES_AT=${ST_EXPIRES}
+TTL_MIN=${ST_TTL}
+LAST_ERROR=${ST_ERR}
+EOF
+    mv -f "${STATE_FILE}.tmp" "$STATE_FILE"
+    if [ -n "$ST_HOSTS" ]; then
+        printf '%s\n' "$ST_HOSTS" > "${HOST_FILE}.tmp"
+        mv -f "${HOST_FILE}.tmp" "$HOST_FILE"
+    elif [ -n "$ST_HOST" ]; then
+        printf '%s\n' "$ST_HOST" > "${HOST_FILE}.tmp"
+        mv -f "${HOST_FILE}.tmp" "$HOST_FILE"
+    else
+        rm -f "$HOST_FILE" 2>/dev/null || true
+    fi
+}
+
+kill_timer() {
+    if [ -f "$TIMER_PIDFILE" ]; then
+        tp="$(cat "$TIMER_PIDFILE" 2>/dev/null || true)"
+        if [ -n "$tp" ] && [ "$tp" != "$$" ]; then
+            kill "$tp" 2>/dev/null || true
+        fi
+        rm -f "$TIMER_PIDFILE" 2>/dev/null || true
+    fi
+}
+
+stop_internal() {
+    kill_timer
+    if is_running; then
+        p="$(cat "$PIDFILE" 2>/dev/null || true)"
+        kill "$p" 2>/dev/null || true
+        i=0
+        while [ "$i" -lt 25 ] && kill -0 "$p" 2>/dev/null; do
+            sleep 0.1 2>/dev/null || sleep 1
+            i=$((i + 1))
+        done
+        kill -9 "$p" 2>/dev/null || true
+    fi
+    rm -f "$PIDFILE" "$HOST_FILE" "$STATE_FILE" 2>/dev/null || true
+}
+
+cmd_status() {
+    load_cfg
+    inst=false; is_installed && inst=true
+    run=false; is_running && run=true
+    def_pw=false; is_default_password && def_pw=true
+    read_state
+    now="$(date +%s)"
+    rem=0
+    if [ "$run" = "false" ]; then
+        if [ -n "$ST_HOST" ] || [ -f "$HOST_FILE" ]; then
+            rm -f "$HOST_FILE" 2>/dev/null || true
+        fi
+        ST_URL=""
+        ST_HOST=""
+        ST_PROVIDER=""
+        ST_STARTED=0
+        ST_EXPIRES=0
+        ST_TTL=0
+    else
+        # Try to pick up URL lazily if it appeared slightly after start
+        if [ -z "$ST_URL" ] && [ -f "$LOGFILE" ]; then
+            u="$(grep -oE 'https://([a-z0-9-]+\.trycloudflare\.com|[a-z0-9.-]+\.(free\.pinggy\.net|run\.pinggy-free\.link|a\.free\.pinggy\.link))' "$LOGFILE" 2>/dev/null | head -n 1 || true)"
+            if [ -n "$u" ]; then
+                ST_URL="$u"
+                ST_HOST="${u#https://}"
+                ST_HOSTS="$ST_HOST"
+                if [ -z "$ST_PROVIDER" ]; then
+                    case "$u" in
+                        *.trycloudflare.com) ST_PROVIDER="cloudflare" ;;
+                        *) ST_PROVIDER="pinggy" ;;
+                    esac
+                fi
+                write_state
+            fi
+        fi
+        if [ "$ST_EXPIRES" -gt 0 ]; then
+            rem=$((ST_EXPIRES - now))
+            if [ "$rem" -lt 0 ]; then rem=0; fi
+        fi
+    fi
+
+    printf '{"ok":true,"installed":%s,"running":%s,"default_password_blocked":%s,"provider":"%s","active_provider":"%s","url":"%s","host":"%s","started_at":%s,"expires_at":%s,"remaining_sec":%s,"ttl_min":%s,"default_ttl_min":%s,"protocol":"%s","pause_on_battery":%s,"allow_webdav":%s,"allow_media":%s,"allow_admin_ops":%s,"last_error":"%s"}\n' \
+        "$inst" \
+        "$run" \
+        "$def_pw" \
+        "$(json_esc "$PROVIDER")" \
+        "$(json_esc "$ST_PROVIDER")" \
+        "$(json_esc "$ST_URL")" \
+        "$(json_esc "$ST_HOST")" \
+        "${ST_STARTED:-0}" \
+        "${ST_EXPIRES:-0}" \
+        "$rem" \
+        "${ST_TTL:-0}" \
+        "$DEFAULT_TTL_MIN" \
+        "$(json_esc "$PROTOCOL")" \
+        "$([ "$PAUSE_ON_BATTERY" = "1" ] && echo true || echo false)" \
+        "$([ "$ALLOW_WEBDAV" = "1" ] && echo true || echo false)" \
+        "$([ "$ALLOW_MEDIA" = "1" ] && echo true || echo false)" \
+        "$([ "$ALLOW_ADMIN_OPS" = "1" ] && echo true || echo false)" \
+        "$(json_esc "$ST_ERR")"
+}
+
+extract_cf_error() {
+    lf="$1"
+    if [ ! -f "$lf" ]; then
+        echo "tunnel_url_timeout"
+        return 0
+    fi
+    if grep -qiE 'status 429|error code: 1015|too many requests' "$lf" 2>/dev/null; then
+        echo "Cloudflare rate limit (HTTP 429 — trycloudflare.com временно ограничил IP)"
+        return 0
+    fi
+    line="$(grep -viE 'Thank you for trying Cloudflare Tunnel|Your quick Tunnel has been created|Visit it at|\+---|\||^[[:space:]]*$' "$lf" 2>/dev/null | grep -iE 'ERR|failed|error|unable|timeout|refused|denied' | tail -n 1 || true)"
+    if [ -z "$line" ]; then
+        line="$(grep -viE 'Thank you for trying Cloudflare Tunnel|Your quick Tunnel has been created|Visit it at|\+---|\||^[[:space:]]*$' "$lf" 2>/dev/null | tail -n 1 || true)"
+    fi
+    line="$(printf '%s' "$line" | sed -e 's/^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z[[:space:]]*//' -e 's/  */ /g' | tr '\r\n' '  ' | cut -c1-140)"
+    echo "${line:-tunnel_url_timeout}"
+}
+
+extract_pinggy_error() {
+    lf="$1"
+    if [ ! -f "$lf" ]; then
+        echo "pinggy_url_timeout"
+        return 0
+    fi
+    line="$(grep -viE 'dashboard\.pinggy\.io|You are not authenticated|Upgrade to Pinggy Pro|^[[:space:]]*$' "$lf" 2>/dev/null | tail -n 1 | tr '\r\n' '  ' | sed 's/  */ /g' | cut -c1-140 || true)"
+    echo "${line:-pinggy_url_timeout}"
+}
+
+reset_logfile() {
+    mkdir -p "$LOGDIR"
+    chown -h root:root "$LOGDIR" 2>/dev/null || true
+    chmod 0755 "$LOGDIR" 2>/dev/null || true
+    rm -f "$LOGFILE" 2>/dev/null || true
+    : > "$LOGFILE"
+    chmod 0640 "$LOGFILE" 2>/dev/null || true
+    if id korra >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
+        chown korra:korra "$LOGFILE" 2>/dev/null || true
+    fi
+}
+
+try_start_cloudflare() {
+    wait_loops="${1:-24}"
+    LAST_CF_ERR=""
+    if [ ! -x "$DAEMON" ]; then
+        LAST_CF_ERR="cloudflared_not_installed"
+        return 1
+    fi
+    reset_logfile
+    [ -r /etc/ssl/certs/ca-certificates.crt ] && SSL_CERT="/etc/ssl/certs/ca-certificates.crt" || SSL_CERT=""
+    proto_arg="--protocol ${PROTOCOL}"
+    [ "$PROTOCOL" = "auto" ] && proto_arg=""
+
+    if id korra >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
+        su -s /bin/sh korra -c "HOME=/tmp SSL_CERT_FILE='${SSL_CERT}' GOMEMLIMIT='${MEM_LIMIT_MIB}MiB' GOGC=50 GOMAXPROCS=1 exec '${DAEMON}' tunnel --no-autoupdate ${proto_arg} --url 'http://127.0.0.1:${CF_PORT}'" </dev/null >"$LOGFILE" 2>&1 &
+    else
+        # shellcheck disable=SC2086
+        HOME=/tmp SSL_CERT_FILE="$SSL_CERT" GOMEMLIMIT="${MEM_LIMIT_MIB}MiB" GOGC=50 GOMAXPROCS=1 \
+            "$DAEMON" tunnel --no-autoupdate $proto_arg --url "http://127.0.0.1:${CF_PORT}" </dev/null >"$LOGFILE" 2>&1 &
+    fi
+    cfpid=$!
+    echo "$cfpid" > "$PIDFILE"
+
+    url=""
+    i=0
+    while [ "$i" -lt "$wait_loops" ]; do
+        if ! kill -0 "$cfpid" 2>/dev/null; then
+            break
+        fi
+        url="$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$LOGFILE" 2>/dev/null | head -n 1 || true)"
+        if [ -n "$url" ]; then
+            break
+        fi
+        if grep -qiE 'failed to request quick Tunnel|status 429|error code: 1015' "$LOGFILE" 2>/dev/null; then
+            break
+        fi
+        sleep 0.5 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+
+    if [ -z "$url" ]; then
+        LAST_CF_ERR="$(extract_cf_error "$LOGFILE")"
+        stop_internal
+        return 1
+    fi
+
+    START_URL="$url"
+    START_HOSTS="${url#https://}"
+    START_PROV="cloudflare"
+    START_PID="$cfpid"
+    return 0
+}
+
+try_start_pinggy() {
+    LAST_PINGGY_ERR=""
+    if [ ! -x "$DBCLIENT" ]; then
+        LAST_PINGGY_ERR="dbclient_not_installed"
+        return 1
+    fi
+    reset_logfile
+    if id korra >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
+        su -s /bin/sh korra -c "HOME=/tmp exec '${DBCLIENT}' -y -K 30 -p 443 -R 0:127.0.0.1:${CF_PORT} a.pinggy.io" </dev/null >"$LOGFILE" 2>&1 &
+    else
+        HOME=/tmp "$DBCLIENT" -y -K 30 -p 443 -R 0:127.0.0.1:${CF_PORT} a.pinggy.io </dev/null >"$LOGFILE" 2>&1 &
+    fi
+    cfpid=$!
+    echo "$cfpid" > "$PIDFILE"
+
+    urls=""
+    i=0
+    while [ "$i" -lt 24 ]; do
+        if ! kill -0 "$cfpid" 2>/dev/null; then
+            break
+        fi
+        urls="$(grep -oE 'https://[a-z0-9.-]+\.(free\.pinggy\.net|run\.pinggy-free\.link|a\.free\.pinggy\.link)' "$LOGFILE" 2>/dev/null | awk '!seen[$0]++' || true)"
+        if [ -n "$urls" ]; then
+            sleep 0.3 2>/dev/null || true
+            urls="$(grep -oE 'https://[a-z0-9.-]+\.(free\.pinggy\.net|run\.pinggy-free\.link|a\.free\.pinggy\.link)' "$LOGFILE" 2>/dev/null | awk '!seen[$0]++' || true)"
+            break
+        fi
+        sleep 0.5 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+
+    if [ -z "$urls" ]; then
+        LAST_PINGGY_ERR="$(extract_pinggy_error "$LOGFILE")"
+        stop_internal
+        return 1
+    fi
+
+    primary="$(printf '%s\n' "$urls" | grep '\.free\.pinggy\.net$' | head -n 1 || true)"
+    if [ -z "$primary" ]; then
+        primary="$(printf '%s\n' "$urls" | head -n 1 || true)"
+    fi
+    START_URL="$primary"
+    START_HOSTS="$(printf '%s\n' "$urls" | sed 's|^https://||')"
+    START_PROV="pinggy"
+    START_PID="$cfpid"
+    return 0
+}
+
+cmd_start() {
+    load_cfg
+    ttl="${1:-$DEFAULT_TTL_MIN}"
+    case "$ttl" in ''|*[!0-9]*) ttl="$DEFAULT_TTL_MIN" ;; esac
+    if [ "$ttl" -gt 1440 ]; then ttl=1440; fi
+
+    if ! is_installed; then
+        echo '{"ok":false,"error":"cloudflared_not_installed"}'
+        return 0
+    fi
+    if is_default_password; then
+        echo '{"ok":false,"error":"default_password_blocked"}'
+        return 0
+    fi
+    if [ "$PAUSE_ON_BATTERY" = "1" ] && [ -f /run/korra-on-battery ]; then
+        echo '{"ok":false,"error":"paused_on_battery"}'
+        return 0
+    fi
+
+    # If already running with a valid URL, refresh/return status
+    if is_running; then
+        read_state
+        if [ -n "$ST_URL" ]; then
+            cmd_status
+            return 0
+        fi
+        stop_internal
+    fi
+
+    rm -f "$HOST_FILE" "$STATE_FILE" 2>/dev/null || true
+
+    START_URL=""; START_HOSTS=""; START_PROV=""; START_PID=""
+    LAST_CF_ERR=""; LAST_PINGGY_ERR=""
+    started=false
+
+    case "$PROVIDER" in
+        cloudflare)
+            if try_start_cloudflare 40; then started=true; fi
+            ;;
+        pinggy)
+            if try_start_pinggy; then started=true; fi
+            ;;
+        *)
+            if try_start_cloudflare 24; then
+                started=true
+            elif try_start_pinggy; then
+                started=true
+            fi
+            ;;
+    esac
+
+    if [ "$started" != "true" ]; then
+        err_msg="$LAST_CF_ERR"
+        if [ -n "$LAST_PINGGY_ERR" ]; then
+            if [ -n "$err_msg" ]; then
+                err_msg="${err_msg}; Pinggy: ${LAST_PINGGY_ERR}"
+            else
+                err_msg="Pinggy: ${LAST_PINGGY_ERR}"
+            fi
+        fi
+        err_msg="$(printf '%s' "$err_msg" | cut -c1-180)"
+        ST_URL=""; ST_HOST=""; ST_HOSTS=""; ST_PROVIDER=""; ST_STARTED=0; ST_EXPIRES=0; ST_TTL=0
+        ST_ERR="${err_msg:-tunnel_url_timeout}"
+        write_state
+        printf '{"ok":false,"error":"tunnel_start_failed","detail":"%s"}\n' "$(json_esc "$ST_ERR")"
+        return 0
+    fi
+
+    now="$(date +%s)"
+    ST_URL="$START_URL"
+    ST_HOST="${START_URL#https://}"
+    ST_HOSTS="$START_HOSTS"
+    ST_PROVIDER="$START_PROV"
+    ST_STARTED="$now"
+    ST_TTL="$ttl"
+    if [ "$ttl" -gt 0 ]; then
+        ST_EXPIRES=$((now + ttl * 60))
+    else
+        ST_EXPIRES=0
+    fi
+    ST_ERR=""
+    write_state
+    cfpid="$START_PID"
+
+    # Schedule auto-stop timer if TTL > 0
+    kill_timer
+    if [ "$ttl" -gt 0 ]; then
+        secs=$((ttl * 60))
+        (
+            sleep "$secs"
+            if [ -f "$PIDFILE" ] && [ "$(cat "$PIDFILE" 2>/dev/null || true)" = "$cfpid" ]; then
+                /usr/sbin/korra-cloudflared stop --reason=expired >/dev/null 2>&1 || true
+            fi
+        ) </dev/null >/dev/null 2>&1 &
+        echo $! > "$TIMER_PIDFILE"
+    fi
+
+    if [ -x /usr/sbin/korra-notify ]; then
+        ttl_txt="без таймера"
+        if [ "$ttl" -gt 0 ]; then ttl_txt="${ttl} мин"; fi
+        if [ "$ST_PROVIDER" = "pinggy" ]; then
+            /usr/sbin/korra-notify security info cf_start 5 "🌐 Запущен временный туннель Pinggy Free (авто-fallback, ${ttl_txt}): ${ST_URL}" >/dev/null 2>&1 || true
+        else
+            /usr/sbin/korra-notify security info cf_start 5 "🌐 Запущен временный Cloudflare Tunnel (${ttl_txt}): ${ST_URL}" >/dev/null 2>&1 || true
+        fi
+    fi
+
+    cmd_status
+}
+
+cmd_stop() {
+    reason="${1:-manual}"
+    was_running=false
+    read_state
+    prev_prov="$ST_PROVIDER"
+    is_running && was_running=true
+    stop_internal
+    if [ "$was_running" = "true" ] && [ -x /usr/sbin/korra-notify ]; then
+        pname="Cloudflare Tunnel"
+        if [ "$prev_prov" = "pinggy" ]; then pname="Pinggy Tunnel"; fi
+        if [ "$reason" = "--reason=expired" ]; then
+            /usr/sbin/korra-notify security info cf_stop 5 "⏱ Временный ${pname} автоматически остановлен (истёк таймер)" >/dev/null 2>&1 || true
+        elif [ "$reason" = "--reason=battery" ]; then
+            /usr/sbin/korra-notify power info cf_stop 5 "🔋 Временный ${pname} остановлен (переход на батарею)" >/dev/null 2>&1 || true
+        else
+            /usr/sbin/korra-notify security info cf_stop 5 "🛑 Временный ${pname} остановлен" >/dev/null 2>&1 || true
+        fi
+    fi
+    cmd_status
+}
+
+cmd_config() {
+    load_cfg
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            default_ttl_min=*)
+                v="${1#*=}"
+                case "$v" in ''|*[!0-9]*) echo '{"ok":false,"error":"invalid_ttl"}'; return 0 ;; esac
+                if [ "$v" -gt 1440 ]; then v=1440; fi
+                DEFAULT_TTL_MIN="$v"
+                ;;
+            provider=auto|provider=cloudflare|provider=pinggy)
+                PROVIDER="${1#*=}"
+                ;;
+            protocol=http2|protocol=auto|protocol=quic)
+                PROTOCOL="${1#*=}"
+                ;;
+            pause_on_battery=0|pause_on_battery=1) PAUSE_ON_BATTERY="${1#*=}" ;;
+            allow_webdav=0|allow_webdav=1)         ALLOW_WEBDAV="${1#*=}" ;;
+            allow_media=0|allow_media=1)           ALLOW_MEDIA="${1#*=}" ;;
+            allow_admin_ops=0|allow_admin_ops=1)   ALLOW_ADMIN_OPS="${1#*=}" ;;
+            *) echo '{"ok":false,"error":"unknown_param"}'; return 0 ;;
+        esac
+        shift
+    done
+    save_cfg
+    if [ "$PAUSE_ON_BATTERY" = "1" ] && [ -f /run/korra-on-battery ] && is_running; then
+        cmd_stop --reason=battery >/dev/null 2>&1 || true
+    fi
+    cmd_status
+}
+
+cmd_battery_hook() {
+    load_cfg
+    if [ "$PAUSE_ON_BATTERY" = "1" ] && [ -f /run/korra-on-battery ] && is_running; then
+        cmd_stop --reason=battery >/dev/null 2>&1 || true
+    fi
+}
+
+case "${1:-status}" in
+    status)       cmd_status ;;
+    start)        shift; cmd_start "${1:-}" ;;
+    stop)         shift; cmd_stop "${1:-manual}" ;;
+    config)       shift; cmd_config "$@" ;;
+    battery-hook) cmd_battery_hook ;;
+    *)            echo "Usage: $0 {status|start [ttl_min]|stop|config ...|battery-hook}" >&2; exit 2 ;;
+esac

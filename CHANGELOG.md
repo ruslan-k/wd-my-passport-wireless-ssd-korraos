@@ -2,6 +2,24 @@
 
 All notable changes to KorraOS are documented here.
 
+## [1.8.0] — 2026-12-29 (Remote Access: Tailscale + Funnel, Cloudflare/Pinggy Quick Tunnels, Telegram Alerts/ChatOps & Telegram 2FA)
+
+- **Remote Access Without Public IP (`Network → Remote Access`):**
+  - **Tailscale `1.106.6` (`userspace-networking`, `S68korra-tailscale` & `korra-tailscale`):** runs unprivileged (`uid=korra`, `GOMEMLIMIT=32MiB`) with zero kernel `TUN` requirement on vendor Linux `3.10.24-rtk-nas`. Supports interactive browser login (`AuthURL`), reusable/ephemeral `tskey-auth-...` key login, custom Tailnet hostname, MagicDNS HTTPS Serve (`unix:/run/korra-webd-tunnel.sock`), and optional pause-on-battery hook.
+  - **Tailscale Funnel (Public HTTPS Without Timeout or Custom Domain):** on-demand free public HTTPS link (`https://<node>.<tailnet>.ts.net`) backed by Let's Encrypt with **no timeout by default** (or optional 1h–24h TTL), zero HTTP 429 rate limits, and zero 100 MiB upload cap. Controlled from Web UI or Telegram (`/funnel on [min|h]`, `/funnel off`, inline `🛑 Закрыть Tailscale Funnel` button). Detects `Tailscale-Funnel-Request` (stripping `Tailscale-User-Login` on public requests, reporting `remote_kind: "tailscale_funnel"`), preserves active Funnel across config saves, and validates `X-Forwarded-Host` (both Host allowlist and CSRF `Origin`/`Referer`) strictly on the private `0660 root:korra` Tailscale Unix socket.
+  - **Quick Tunnels (`korra-cloudflared` + `S68korra-cloudflared`):** on-demand temporary public HTTPS links via **Cloudflare Quick Tunnel `2026.12.2`** (`*.trycloudflare.com` proxied to loopback `127.0.0.1:8088` with strict ephemeral `Host:` allowlist and inactive-`503` fail-closed guard) with **automatic Pinggy Free (`dbclient` SSH/443) fallback** when `trycloudflare.com` returns HTTP `429`, selectable provider (`auto` / `cloudflare` / `pinggy`), clean error extraction, configurable auto-stop TTL timer, and battery pause hook.
+- **Native Telegram Alerts, Health Monitor & ChatOps Bot (`korra-tgd` & `S69korra-tgd`):**
+  - Lightweight native C daemon (`libcurl`, unprivileged `uid=korra`, zero extra SSD writes during idle) with Unix IPC (`/run/korra-tgd.sock`), ring-buffer retry queue, deduplication/cooldown, and native CLI modes (`--send`, `--reload`, `--ctl`, `--status` — zero `netcat` dependency on BusyBox).
+  - Real-time notifications across 7 configurable categories (Power/Battery, Thermal/Overheat, SSD/SMART/Space, Security/Logins/Bruteforce, Services/Syncthing, SD/USB Import, Tasks) plus optional dedicated `CHANNEL_ID` for status alerts.
+  - Interactive owner-only ChatOps bot (`CHAT_ID`-locked): `/status`, `/funnel on|off`, `/cf on [min|h]`, `/cf off`, `/ts on|off` (`/tunnel`), `/logout` (kills all web sessions & trusted browsers), `/alerts`, and `/help`, with inline stop buttons (`ts:funnel_off`, `cf:stop`).
+- **Telegram Two-Factor Authentication (`System → Telegram & 2FA`):**
+  - 1-tap Telegram Push **✅ Approve / ❌ Deny & Block** (128-bit 32-char hex `challenge_id` keeping `callback_data <= 44` bytes within Telegram's 64-byte limit; explicit Deny bans the offending client IP for 15 minutes) + 6-digit OTP fallback.
+  - **8 offline single-use backup recovery codes** (salted SHA-256 stored in `0600` `/config/korraos/2fa.conf`), policy selector (`remote_only` vs `always`), **Trusted Browser** cookies (`HttpOnly; Secure; SameSite=Strict`, revocable individually or all-at-once), and hardware recovery integration (`korra-net-reset` clears `2fa.conf`/`2fa_trusted.conf` and disables internet tunnels before resetting the admin password).
+- **Security, Hardening & UI Polish:**
+  - **Remote Attack-Surface Controls:** per-tunnel policies (`ALLOW_WEBDAV`, `ALLOW_MEDIA`, `ALLOW_ADMIN_OPS=0` default blocking OTA/SSH/Firewall/Power/Backup/Remote config writes over internet tunnels), default-password guardrail refusing internet tunnels while `"korra"` is active, per-client `CF-Connecting-IP`/`X-Forwarded-For` brute-force lockout isolation, and strict exclusion of `telegram.conf`, `2fa.conf`, `2fa_trusted.conf`, `tailscale.conf`, and `cloudflare.conf` from `/api/system/backup`.
+  - **Admin Password Confirmation:** added **Confirm New Password** (`#pw-new2` / `confirm_password`) field and server-side validation to **System → Security**.
+  - **BusyBox Compatibility & CI:** replaced `timeout` calls in `korra-tailscale` with a POSIX `run_with_timeout` helper, ran `tailscale` CLI directly as root (`SO_PEERCRED uid==0`) while keeping `tailscaled` unprivileged (`uid=korra`), and added `tests/test_korra_remote_2fa.py` (`T1`–`T11` including 64-byte `callback_data` validation) to both normal and ASan/UBSan CI jobs.
+
 ## [1.7.0] — 2026-12-20 (OpenSubsonic 1.16.1, Offline Radio Engine, Homonym-Safe Enricher & ListenBrainz Scrobbling)
 
 - **Music → Native OpenSubsonic 1.16.1 REST API (`/rest/*`) inside `korra-webd` (0 extra daemons, ~0 permanent RAM):**

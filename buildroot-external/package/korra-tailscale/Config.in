@@ -1,0 +1,6 @@
+config BR2_PACKAGE_KORRA_TAILSCALE
+	bool "korra-tailscale"
+	help
+	  Prebuilt Tailscale static ARMv7 binaries (tailscaled + tailscale CLI)
+	  for zero-config NAT-traversing remote access in userspace-networking
+	  mode on Linux 3.10.24 without kernel TUN/WireGuard support.

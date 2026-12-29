@@ -63,7 +63,7 @@ Matches the stock WD My Passport Wireless SSD recovery combo: while the device i
 
 | Reset | Preserved (Untouched) |
 |---|---|
-| Web UI admin password → back to default **`korra`** (`/config/korraos/auth.hash` and `.auth.hash.tmp` removed, `korra-webd` restarted to clear `g_auth_ever_configured`, active sessions, Basic Auth cache, and HTTP `429` rate-limits) | All user files & media libraries on `/mnt/data` (Photos, Music, Audiobooks, Books, Knowledge, Imports, Syncthing folders) |
+| Web UI admin password → back to default **`korra`** (`/config/korraos/auth.hash` and `.auth.hash.tmp` removed, `korra-webd` restarted to clear `g_auth_ever_configured`, active sessions, Basic Auth cache, and HTTP `429` rate-limits); **Telegram 2FA (`2fa.conf`, `2fa_trusted.conf`) cleared** and **internet tunnels (Tailscale, Cloudflare/Pinggy) stopped & disabled** before restoring the default password | All user files & media libraries on `/mnt/data` (Photos, Music, Audiobooks, Books, Knowledge, Imports, Syncthing folders) |
 | Firewall STA access rules → `enabled=1`, HTTP/HTTPS/SSH/SMB allowed (default-deny remains active) | SSH authorized keys (`/config/korraos/ssh/authorized_keys`) |
 | Wi-Fi AP → `KorraOS` / `korraos1234` at `192.168.60.1` (`5g`, saved upstream STA credentials cleared) | App Passwords (`app_tokens.conf`), Samba DB, TLS cert/key, Syncthing/Soulseek/Debrid/ListenBrainz configs, and power/battery-protection settings |
 

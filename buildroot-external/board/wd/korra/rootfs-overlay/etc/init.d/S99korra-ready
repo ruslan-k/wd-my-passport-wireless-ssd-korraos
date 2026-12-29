@@ -62,6 +62,7 @@ case "$1" in
     free -m
     echo "Block devices:"
     (sleep 90; /usr/sbin/korra-trim --due) </dev/null >/dev/null 2>&1 &
+    (sleep 15; [ -x /usr/sbin/korra-notify ] && /usr/sbin/korra-notify power info boot 60 "🟢 KorraOS запущен и готов к работе") </dev/null >/dev/null 2>&1 &
     lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINT 2>/dev/null || cat /proc/partitions
     echo "Network:"
     ip -br addr 2>/dev/null || ifconfig

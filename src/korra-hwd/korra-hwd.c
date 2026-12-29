@@ -591,6 +591,15 @@ static bool apply_profile(const korra_hw_state_t *st) {
             int fd = open(flag, O_CREAT | O_WRONLY | O_NOFOLLOW, 0644);
             if (fd >= 0) close(fd);
         } else unlink(flag);
+        /* Notify remote tunnel managers asynchronously for pause-on-battery policy */
+        if (access("/usr/sbin/korra-tailscale", X_OK) == 0 && fork() == 0) {
+            execl("/usr/sbin/korra-tailscale", "korra-tailscale", "battery-hook", (char *)NULL);
+            _exit(127);
+        }
+        if (access("/usr/sbin/korra-cloudflared", X_OK) == 0 && fork() == 0) {
+            execl("/usr/sbin/korra-cloudflared", "korra-cloudflared", "battery-hook", (char *)NULL);
+            _exit(127);
+        }
     }
     const char *pause = "/run/korra-pause-low";
     if (battery && st->battery_percent <= 20 && access("/config/korraos/pause-low", F_OK) == 0) {
@@ -723,6 +732,19 @@ static void dispatch_hw_event(void *ctx, const char *event, const korra_hw_state
         strcmp(event, "battery_overheat") == 0 ||
         strcmp(event, "idle_poweroff") == 0 ||
         strcmp(event, "switch_to_das") == 0) {
+        if ((strcmp(event, "battery_critical") == 0 ||
+             strcmp(event, "overheat_critical") == 0 ||
+             strcmp(event, "battery_overheat") == 0) &&
+            access("/usr/sbin/korra-notify", X_OK) == 0) {
+            const char *msg = strcmp(event, "battery_critical") == 0
+                ? "🔴 Критический заряд батареи — KorraOS выключается!"
+                : "🔴 Критический перегрев — KorraOS аварийно выключается!";
+            if (fork() == 0) {
+                execl("/usr/sbin/korra-notify", "korra-notify", "power", "crit", event, "30", msg, (char *)NULL);
+                _exit(127);
+            }
+            sleep(1);
+        }
         int mfd = open("/run/korra-poweroff", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
         if (mfd >= 0) close(mfd);
         set_system_led("off", "off");

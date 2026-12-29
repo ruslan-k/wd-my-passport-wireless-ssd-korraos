@@ -1,6 +1,6 @@
 # Third-Party Licenses & Source Compliance
 
-KorraOS original sources (`src/korra-hwd`, `src/korra-webd`, `src/korra-slskd`, `src/korra-debridd`, `src/korra-mdnsd`, `src/korra-sntp`, `webui/`, `scripts/`, `buildroot-external/`) are licensed under the **MIT License** ([`LICENSE`](LICENSE)).
+KorraOS original sources (`src/korra-hwd`, `src/korra-webd`, `src/korra-slskd`, `src/korra-debridd`, `src/korra-mdnsd`, `src/korra-sntp`, `src/korra-tgd`, `src/korra-ota-verify`, `webui/`, `scripts/`, `buildroot-external/`) are licensed under the **MIT License** ([`LICENSE`](LICENSE)).
 
 KorraOS release images (`rootfs.tar.gz`) are built using **Buildroot 2025.02.20 LTS** and incorporate the following open-source userspace components and GPL kernel modules, each governed by its respective upstream license:
 
@@ -14,6 +14,8 @@ KorraOS release images (`rootfs.tar.gz`) are built using **Buildroot 2025.02.20 
 | Samba | 4.22.11 | GPL-3.0-or-later |
 | GnuTLS | 3.8.x | LGPL-2.1-or-later |
 | Syncthing | v2.2.0 | MPL-2.0 |
+| Tailscale (`tailscaled` / `tailscale`) | 1.106.6 | BSD-3-Clause |
+| Cloudflare Tunnel (`cloudflared`) | 2026.12.2 | Apache-2.0 |
 | Midnight Commander (`mc`) | 4.8.x | GPL-3.0-or-later |
 | ncurses | 6.x | MIT-like |
 | hostapd / wpa_supplicant | 2.12 | BSD-3-Clause |
@@ -42,6 +44,8 @@ All open-source packages shipped in KorraOS binary releases can be reproduced fr
 
 - **Buildroot & all userspace packages:** built unmodified (plus the single patch in `buildroot-external/board/wd/korra/patches/`) from upstream **Buildroot 2025.02.20 LTS** (`https://buildroot.org/downloads/buildroot-2025.02.20.tar.xz`) using `buildroot-external/configs/korraos_defconfig` and `scripts/build.sh`.
 - **Syncthing v2.2.0 (MPL-2.0):** official unmodified upstream release binary (`syncthing-linux-arm-v2.2.0.tar.gz`, SHA-256 verified in `buildroot-external/package/korra-syncthing/korra-syncthing.hash`); corresponding upstream source is available at `https://github.com/syncthing/syncthing/releases/tag/v2.2.0`.
+- **Tailscale 1.106.6 (BSD-3-Clause):** official unmodified upstream static ARM binary (`tailscale_1.106.6_arm.tgz`, SHA-256 verified in `buildroot-external/package/korra-tailscale/korra-tailscale.hash`); upstream source at `https://github.com/tailscale/tailscale`.
+- **cloudflared 2026.12.2 (Apache-2.0):** official unmodified upstream static ARM binary (`cloudflared-linux-arm`, SHA-256 verified in `buildroot-external/package/korra-cloudflared/korra-cloudflared.hash`); upstream source at `https://github.com/cloudflare/cloudflared`.
 - **Linux 3.10.24 GPL-2.0 modules (`zsmalloc.ko`, `zram.ko`, `squashfs.ko`):** built by `scripts/build-zram-module.sh` from Western Digital's official GPL-2.0 source archive for the WD My Passport Wireless SSD (`GPL_Source_Code`, Linux `3.10.24-rtk-nas`).
 
 ## Vendor Proprietary Software & Trademarks

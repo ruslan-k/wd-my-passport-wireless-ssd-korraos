@@ -389,6 +389,16 @@ def main():
             method="POST",
         )).read())["ok"] is True
 
+        try:
+            op.open(urllib.request.Request(
+                f"{base}/api/auth/password",
+                data=b'{"current_password":"korra","new_password":"newpass123","confirm_password":"mismatch123"}',
+                method="POST",
+            ))
+            raise AssertionError("Expected 400 for password_mismatch")
+        except urllib.error.HTTPError as e:
+            assert e.code == 400 and b"password_mismatch" in e.read()
+
         cp = json.loads(op.open(urllib.request.Request(
             f"{base}/api/auth/password",
             data=b'{"current_password":"korra","new_password":"newpass123"}',

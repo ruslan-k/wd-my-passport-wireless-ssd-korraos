@@ -1,0 +1,11 @@
+#!/bin/sh
+# korra-notify — Send a non-blocking alert event to korra-tgd over /run/korra-tgd.sock
+# Usage: korra-notify <category> <severity> <dedup_key> <cooldown_s> <message...>
+set -eu
+
+SOCK="${KORRA_TGD_SOCK:-/run/korra-tgd.sock}"
+[ -S "$SOCK" ] || exit 0
+[ $# -ge 5 ] || { echo "Usage: $0 <category> <severity> <dedup_key> <cooldown_s> <message>" >&2; exit 2; }
+[ -x /usr/sbin/korra-tgd ] || exit 0
+
+exec /usr/sbin/korra-tgd --send "$@"

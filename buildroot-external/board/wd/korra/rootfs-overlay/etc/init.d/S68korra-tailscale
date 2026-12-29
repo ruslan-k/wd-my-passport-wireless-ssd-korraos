@@ -1,0 +1,120 @@
+#!/bin/sh
+# S68korra-tailscale — Tailscale userspace-networking remote access daemon (unprivileged korra UID 200)
+
+DAEMON="/usr/sbin/tailscaled"
+CLI="/usr/bin/tailscale"
+CFG_DIR="/config/korraos"
+CONF="${CFG_DIR}/tailscale.conf"
+STATE_DIR="${CFG_DIR}/tailscale"
+RUN_DIR="/run/tailscale"
+SOCK="${RUN_DIR}/tailscaled.sock"
+PIDFILE="/run/korra-tailscaled.pid"
+LOGDIR="/run/korra-logs"
+LOGFILE="${LOGDIR}/tailscaled.log"
+
+ENABLED=0
+PAUSE_ON_BATTERY=0
+MEM_LIMIT_MIB=32
+
+load_cfg() {
+    if [ -f "$CONF" ] && [ ! -L "$CONF" ]; then
+        while IFS='=' read -r k v; do
+            case "$k" in
+                ENABLED)          ENABLED="$v" ;;
+                PAUSE_ON_BATTERY) PAUSE_ON_BATTERY="$v" ;;
+                MEM_LIMIT_MIB)    MEM_LIMIT_MIB="$v" ;;
+            esac
+        done < "$CONF"
+    fi
+    [ "$ENABLED" = "1" ] || ENABLED=0
+    [ "$PAUSE_ON_BATTERY" = "1" ] || PAUSE_ON_BATTERY=0
+    case "$MEM_LIMIT_MIB" in ''|*[!0-9]*) MEM_LIMIT_MIB=32 ;; esac
+    [ "$MEM_LIMIT_MIB" -lt 24 ] && MEM_LIMIT_MIB=24
+    [ "$MEM_LIMIT_MIB" -gt 96 ] && MEM_LIMIT_MIB=96
+}
+
+is_running() {
+    if [ -f "$PIDFILE" ]; then
+        p="$(cat "$PIDFILE" 2>/dev/null || true)"
+        [ -n "$p" ] && kill -0 "$p" 2>/dev/null && return 0
+    fi
+    return 1
+}
+
+start_daemon() {
+    command -v "$DAEMON" >/dev/null 2>&1 || exit 0
+    load_cfg
+    if [ "$ENABLED" != "1" ]; then
+        return 0
+    fi
+    # Safety guardrail: never expose KorraOS over Tailscale while default admin password is active
+    if [ ! -f "${CFG_DIR}/auth.hash" ] || [ -L "${CFG_DIR}/auth.hash" ]; then
+        logger -t korra-tailscale "Refusing to start Tailscale while default admin password is still active" 2>/dev/null || true
+        return 0
+    fi
+    if [ "$PAUSE_ON_BATTERY" = "1" ] && [ -f /run/korra-on-battery ]; then
+        logger -t korra-tailscale "Paused on battery (PAUSE_ON_BATTERY=1)" 2>/dev/null || true
+        return 0
+    fi
+    if is_running; then
+        return 0
+    fi
+
+    mkdir -p "$STATE_DIR" "$RUN_DIR" "$LOGDIR"
+    chown -h root:root "$LOGDIR" 2>/dev/null || true
+    chmod 0755 "$LOGDIR" 2>/dev/null || true
+    chmod 0700 "$STATE_DIR" 2>/dev/null || true
+    chmod 0750 "$RUN_DIR" 2>/dev/null || true
+    rm -f "$SOCK" "$LOGFILE" 2>/dev/null || true
+
+    [ -x /usr/sbin/korra-timesync ] && (/usr/sbin/korra-timesync --wait </dev/null >/dev/null 2>&1 &)
+    [ -r /etc/ssl/certs/ca-certificates.crt ] && SSL_CERT="/etc/ssl/certs/ca-certificates.crt" || SSL_CERT=""
+
+    if id korra >/dev/null 2>&1; then
+        chown -Rh korra:korra "$STATE_DIR" 2>/dev/null || true
+        chown -h korra:korra "$RUN_DIR" 2>/dev/null || true
+        echo "[korra] Starting tailscaled (userspace-networking, uid=korra, GOMEMLIMIT=${MEM_LIMIT_MIB}MiB)..."
+        su -s /bin/sh korra -c "HOME='${STATE_DIR}' SSL_CERT_FILE='${SSL_CERT}' TS_NO_LOGS_NO_SUPPORT=true GOMEMLIMIT='${MEM_LIMIT_MIB}MiB' GOGC=50 GOMAXPROCS=1 exec '${DAEMON}' --tun=userspace-networking --statedir='${STATE_DIR}' --socket='${SOCK}' --no-logs-no-support --port=0" </dev/null >"$LOGFILE" 2>&1 &
+    else
+        echo "[korra] Starting tailscaled (userspace-networking, GOMEMLIMIT=${MEM_LIMIT_MIB}MiB)..."
+        HOME="$STATE_DIR" SSL_CERT_FILE="$SSL_CERT" TS_NO_LOGS_NO_SUPPORT=true \
+            GOMEMLIMIT="${MEM_LIMIT_MIB}MiB" GOGC=50 GOMAXPROCS=1 \
+            "$DAEMON" --tun=userspace-networking --statedir="$STATE_DIR" --socket="$SOCK" --no-logs-no-support --port=0 </dev/null >"$LOGFILE" 2>&1 &
+    fi
+    echo $! > "$PIDFILE"
+
+    # Wait briefly for socket and re-apply serve mapping in background (non-blocking boot)
+    (
+        i=0
+        while [ "$i" -lt 40 ] && [ ! -S "$SOCK" ]; do
+            sleep 0.2 2>/dev/null || sleep 1
+            i=$((i + 1))
+        done
+        if [ -S "$SOCK" ]; then
+            chmod 0660 "$SOCK" 2>/dev/null || true
+            [ -x /usr/sbin/korra-tailscale ] && /usr/sbin/korra-tailscale serve-apply >/dev/null 2>&1 || true
+        fi
+    ) </dev/null >/dev/null 2>&1 &
+}
+
+stop_daemon() {
+    if is_running; then
+        p="$(cat "$PIDFILE" 2>/dev/null || true)"
+        kill "$p" 2>/dev/null || true
+        i=0
+        while [ "$i" -lt 30 ] && kill -0 "$p" 2>/dev/null; do
+            sleep 0.1 2>/dev/null || sleep 1
+            i=$((i + 1))
+        done
+        kill -9 "$p" 2>/dev/null || true
+    fi
+    rm -f "$PIDFILE" "$SOCK" /run/korra-tailscale-host /run/korra-tailscale-authurl 2>/dev/null || true
+}
+
+case "${1:-}" in
+    start)   start_daemon ;;
+    stop)    stop_daemon ;;
+    restart) stop_daemon; sleep 1; start_daemon ;;
+    status)  if is_running; then echo "running"; exit 0; else echo "stopped"; exit 3; fi ;;
+    *)       echo "Usage: $0 {start|stop|restart|status}"; exit 1 ;;
+esac

@@ -1,0 +1,72 @@
+#!/bin/sh
+# S69korra-tgd — KorraOS Telegram notifications, ChatOps bot & 2FA daemon (unprivileged korra UID 200)
+
+DAEMON="/usr/sbin/korra-tgd"
+CFG_DIR="/config/korraos/telegram"
+CFG="${CFG_DIR}/telegram.conf"
+SOCK="/run/korra-tgd.sock"
+PIDFILE="/run/korra-tgd.pid"
+LOGDIR="/run/korra-logs"
+LOGFILE="${LOGDIR}/korra-tgd.log"
+
+is_running() {
+    if [ -f "$PIDFILE" ]; then
+        p="$(cat "$PIDFILE" 2>/dev/null || true)"
+        [ -n "$p" ] && kill -0 "$p" 2>/dev/null && return 0
+    fi
+    return 1
+}
+
+case "${1:-}" in
+  start)
+    [ -x "$DAEMON" ] || exit 0
+    is_running && exit 0
+    mkdir -p /run "$LOGDIR" "$CFG_DIR"
+    chown -h root:root "$LOGDIR" 2>/dev/null || true
+    chmod 0755 "$LOGDIR" 2>/dev/null || true
+    [ ! -L "$CFG_DIR" ] && chmod 0700 "$CFG_DIR" 2>/dev/null || true
+    USER_ARG=""
+    if id korra >/dev/null 2>&1; then
+        [ -d "$CFG_DIR" ] && [ ! -L "$CFG_DIR" ] && chown -Rh korra:korra "$CFG_DIR" 2>/dev/null || true
+        USER_ARG="--user korra"
+    fi
+    rm -f "$LOGFILE" 2>/dev/null || true
+    [ -r /etc/ssl/certs/ca-certificates.crt ] && export CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+    echo "[korra] Starting korra-tgd (${USER_ARG:-root})..."
+    # shellcheck disable=SC2086
+    "$DAEMON" --config "$CFG" --sock "$SOCK" $USER_ARG </dev/null >"$LOGFILE" 2>&1 &
+    echo $! > "$PIDFILE"
+    ;;
+  stop)
+    if is_running; then
+        p="$(cat "$PIDFILE" 2>/dev/null || true)"
+        kill "$p" 2>/dev/null || true
+        i=0
+        while [ "$i" -lt 25 ] && kill -0 "$p" 2>/dev/null; do
+            sleep 0.1 2>/dev/null || sleep 1
+            i=$((i + 1))
+        done
+        kill -9 "$p" 2>/dev/null || true
+    fi
+    rm -f "$PIDFILE" "$SOCK"
+    ;;
+  reload)
+    if is_running && [ -S "$SOCK" ] && [ -x "$DAEMON" ]; then
+        "$DAEMON" --reload "$SOCK" >/dev/null 2>&1 || true
+    else
+        "$0" start
+    fi
+    ;;
+  restart)
+    "$0" stop
+    sleep 1
+    "$0" start
+    ;;
+  status)
+    if is_running; then echo "running"; exit 0; else echo "stopped"; exit 3; fi
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|reload|restart|status}"
+    exit 1
+    ;;
+esac

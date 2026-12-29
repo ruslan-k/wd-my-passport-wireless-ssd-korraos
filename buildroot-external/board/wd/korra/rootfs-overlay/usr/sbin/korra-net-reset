@@ -17,7 +17,18 @@ trap 'rmdir "$LOCKDIR" 2>/dev/null || true' EXIT INT TERM
 
 logger -t korra-net-reset "Hardware reset combo triggered — resetting Web UI password, firewall, and Wi-Fi AP (user data preserved)" 2>/dev/null || true
 
-# 1. Reset Web UI admin password to default ("korra") and invalidate active sessions.
+# 1. Disable internet tunnels & clear 2FA before restoring default password ("korra"),
+#    so the device is never exposed over Tailscale/Cloudflare with default credentials.
+if [ -x /usr/sbin/korra-cloudflared ]; then
+    /usr/sbin/korra-cloudflared stop </dev/null >/dev/null 2>&1 || true
+fi
+if [ -x /usr/sbin/korra-tailscale ]; then
+    /usr/sbin/korra-tailscale disable </dev/null >/dev/null 2>&1 || true
+fi
+rm -f "${CFG_DIR}/2fa.conf" "${CFG_DIR}/.2fa.conf.tmp" \
+      "${CFG_DIR}/2fa_trusted.conf" "${CFG_DIR}/.2fa_trusted.conf.tmp" 2>/dev/null || true
+
+# 2. Reset Web UI admin password to default ("korra") and invalidate active sessions.
 #    Restarting korra-webd clears g_auth_ever_configured, sessions, Basic Auth cache, and login rate-limits.
 if [ -f "$AUTH_HASH" ] || [ -L "$AUTH_HASH" ] || [ -f "$AUTH_TMP" ] || [ -L "$AUTH_TMP" ]; then
     if ! rm -f "$AUTH_HASH" "$AUTH_TMP"; then
@@ -27,6 +38,9 @@ fi
 sync
 if [ -x /etc/init.d/S50korra-webd ]; then
     /etc/init.d/S50korra-webd restart </dev/null >/dev/null 2>&1 || true
+fi
+if [ -x /usr/sbin/korra-notify ]; then
+    /usr/sbin/korra-notify security crit hw_reset 10 "🔴 Выполнен аппаратный сброс KorraOS (пароль, 2FA и интернет-туннели сброшены)" </dev/null >/dev/null 2>&1 || true
 fi
 
 # 2. Restore firewall access (keep default-deny active while allowing Web UI, SSH, and SMB on STA)

@@ -23,6 +23,24 @@
     <div id="login-err" class="err-msg hidden"></div>
     <button type="submit" class="btn primary" data-i18n="sign_in">Sign In</button>
   </form>
+  <form id="login-2fa-form" class="card login-card hidden">
+    <div class="brand">
+      <svg viewBox="0 0 24 24" class="logo"><rect x="3" y="4" width="18" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="8" cy="12" r="1.5" fill="currentColor"/><line x1="12" y1="12" x2="17" y2="12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      <span>KorraOS · 2FA</span>
+    </div>
+    <p id="login-2fa-status" class="muted" style="font-size:13px;line-height:1.45"></p>
+    <div id="login-2fa-timer" class="pill mono" style="align-self:center">02:00</div>
+    <input id="login-2fa-code" type="text" inputmode="text" autocomplete="one-time-code" placeholder="6-digit code or XXXX-XXXX-XXXX backup code">
+    <label id="login-2fa-trust-wrap" class="row hidden" style="font-size:12.5px;cursor:pointer">
+      <input id="login-2fa-trust" type="checkbox">
+      <span id="login-2fa-trust-lbl">Trust this browser</span>
+    </label>
+    <div id="login-2fa-err" class="err-msg hidden"></div>
+    <div class="actions" style="justify-content:space-between">
+      <button id="login-2fa-back" type="button" class="btn ghost sm" data-i18n="btn_back">Back</button>
+      <button type="submit" class="btn primary" data-i18n="btn_verify_2fa">Verify Code</button>
+    </div>
+  </form>
 </div>
 
 <div id="app" class="app hidden">
@@ -80,6 +98,7 @@
     <header class="topbar">
       <h1 id="page-title" data-i18n="nav_dashboard">Dashboard</h1>
       <div class="top-pills">
+        <span id="pill-remote" class="pill hidden"></span>
         <span id="pill-bat" class="pill">--%</span>
         <span id="pill-temp" class="pill">--°C</span>
         <span id="pill-up" class="pill">up --</span>
@@ -392,41 +411,165 @@
     </section>
 
     <section id="tab-network" class="tab">
-      <div class="grid">
-        <div class="card">
-          <div class="card-h" data-i18n="network_title">Wi-Fi &amp; Interfaces</div>
-          <p class="muted" data-i18n="network_hint">Dual-band 5 GHz (8811au) + 2.4 GHz (8189es). Persistent profiles live in /config/korraos/network/.</p>
-          <div id="net-status-detail" class="kv">Loading...</div>
-          <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
-            <label class="row" style="cursor:pointer">
-              <input id="net-ap-auto-off" type="checkbox">
-              <span data-i18n="net_ap_auto_off">Disable local Access Point when connected to home Wi-Fi</span>
+      <div id="net-subtabs" class="subtabs">
+        <button type="button" class="subtab active" data-net-tab="wifi"><span data-i18n="net_tab_wifi">Wi-Fi &amp; AP</span></button>
+        <button type="button" class="subtab" data-net-tab="remote"><span data-i18n="net_tab_remote">Remote Access (Tailscale &amp; Cloudflare)</span></button>
+      </div>
+
+      <div id="net-pane-wifi" class="subpanel active">
+        <div class="grid">
+          <div class="card">
+            <div class="card-h" data-i18n="network_title">Wi-Fi &amp; Interfaces</div>
+            <p class="muted" data-i18n="network_hint">Dual-band 5 GHz (8811au) + 2.4 GHz (8189es). Persistent profiles live in /config/korraos/network/.</p>
+            <div id="net-status-detail" class="kv">Loading...</div>
+            <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
+              <label class="row" style="cursor:pointer">
+                <input id="net-ap-auto-off" type="checkbox">
+                <span data-i18n="net_ap_auto_off">Disable local Access Point when connected to home Wi-Fi</span>
+              </label>
+              <p class="muted" style="margin:4px 0 0;font-size:12px" data-i18n="net_ap_auto_off_hint">Automatically turns off KorraOS AP while home Wi-Fi is connected and re-enables fallback AP (192.168.60.1) if connection is lost.</p>
+              <div id="net-ap-msg" class="muted" style="margin-top:4px"></div>
+            </div>
+            <div class="actions" style="margin-top:8px">
+              <button id="btn-net-scan" class="btn primary sm" data-i18n="btn_scan">Scan Wi-Fi</button>
+            </div>
+            <div id="net-scan-list" class="kv" style="margin-top:8px"></div>
+          </div>
+          <form id="wifi-connect-form" class="card">
+            <div class="card-h" data-i18n="wifi_join_title">Connect to Wi-Fi (Client Uplink)</div>
+            <p class="muted" data-i18n="wifi_join_hint">Connects one radio to your router while keeping the other band active as fallback AP (192.168.60.1).</p>
+            <label class="field"><span data-i18n="wifi_ssid">Network Name (SSID)</span><input id="sta-ssid" type="text" placeholder="Home_5G" required></label>
+            <label class="field"><span data-i18n="wifi_pass">Wi-Fi Password</span><input id="sta-pass" type="password" placeholder="WPA2 passphrase"></label>
+            <label class="field"><span data-i18n="wifi_band">Radio Band</span>
+              <select id="sta-band">
+                <option value="5g">5 GHz (8811au)</option>
+                <option value="2g">2.4 GHz (8189es)</option>
+              </select>
             </label>
-            <p class="muted" style="margin:4px 0 0;font-size:12px" data-i18n="net_ap_auto_off_hint">Automatically turns off KorraOS AP while home Wi-Fi is connected and re-enables fallback AP (192.168.60.1) if connection is lost.</p>
-            <div id="net-ap-msg" class="muted" style="margin-top:4px"></div>
-          </div>
-          <div class="actions" style="margin-top:8px">
-            <button id="btn-net-scan" class="btn primary sm" data-i18n="btn_scan">Scan Wi-Fi</button>
-          </div>
-          <div id="net-scan-list" class="kv" style="margin-top:8px"></div>
+            <div class="actions">
+              <button type="submit" class="btn primary sm" data-i18n="btn_connect">Connect</button>
+              <button type="button" id="btn-net-disconnect" class="btn sm danger" data-i18n="btn_disconnect">Disconnect</button>
+            </div>
+            <div id="wifi-msg" class="muted" style="margin-top:6px"></div>
+          </form>
         </div>
-        <form id="wifi-connect-form" class="card">
-          <div class="card-h" data-i18n="wifi_join_title">Connect to Wi-Fi (Client Uplink)</div>
-          <p class="muted" data-i18n="wifi_join_hint">Connects one radio to your router while keeping the other band active as fallback AP (192.168.60.1).</p>
-          <label class="field"><span data-i18n="wifi_ssid">Network Name (SSID)</span><input id="sta-ssid" type="text" placeholder="Home_5G" required></label>
-          <label class="field"><span data-i18n="wifi_pass">Wi-Fi Password</span><input id="sta-pass" type="password" placeholder="WPA2 passphrase"></label>
-          <label class="field"><span data-i18n="wifi_band">Radio Band</span>
-            <select id="sta-band">
-              <option value="5g">5 GHz (8811au)</option>
-              <option value="2g">2.4 GHz (8189es)</option>
-            </select>
-          </label>
-          <div class="actions">
-            <button type="submit" class="btn primary sm" data-i18n="btn_connect">Connect</button>
-            <button type="button" id="btn-net-disconnect" class="btn sm danger" data-i18n="btn_disconnect">Disconnect</button>
+      </div>
+
+      <div id="net-pane-remote" class="subpanel">
+        <div id="remote-defpw-warn" class="card hidden" style="margin-bottom:12px;border-color:#f59e0b;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px">
+          <span style="font-size:13px;color:#fbbf24" data-i18n="remote_defpw_msg">⚠ Change the default admin password ("korra") in System → Security before enabling internet tunnels.</span>
+          <button id="btn-remote-goto-pw" type="button" class="btn sm" data-i18n="btn_open_security">Open Security</button>
+        </div>
+        <div class="grid">
+          <div class="card">
+            <div class="card-h" data-i18n="ts_title">Tailscale (Private Mesh VPN)</div>
+            <p class="muted" data-i18n="ts_hint">Zero-exposure private access without port forwarding or kernel TUN (userspace WireGuard + HTTPS Serve). Control via Telegram: /ts on|off.</p>
+            <div id="ts-detail" class="kv">Loading...</div>
+            <div id="ts-url-box" class="hidden" style="margin-top:8px;padding:8px 10px;border:1px solid var(--accent);border-radius:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <a id="ts-url-link" href="#" target="_blank" rel="noopener" class="mono" style="word-break:break-all"></a>
+              <button id="btn-ts-copy" type="button" class="btn sm ghost" data-i18n="sync_copy">Copy</button>
+            </div>
+            <div id="ts-auth-box" class="hidden" style="margin-top:8px;padding:8px 10px;border:1px solid #f59e0b;border-radius:8px;font-size:12.5px">
+              <div style="margin-bottom:4px" data-i18n="ts_auth_prompt">Authorize this device in Tailscale:</div>
+              <a id="ts-auth-link" href="#" target="_blank" rel="noopener" class="mono" style="word-break:break-all"></a>
+            </div>
+            <div class="actions" style="margin-top:10px;flex-wrap:wrap">
+              <button id="btn-ts-up" type="button" class="btn primary sm" data-i18n="ts_btn_login">Enable &amp; Sign In</button>
+              <button id="btn-ts-disable" type="button" class="btn sm" data-i18n="ts_btn_stop">Stop</button>
+              <button id="btn-ts-logout" type="button" class="btn sm danger" data-i18n="ts_btn_logout">Logout</button>
+              <button id="btn-ts-refresh" type="button" class="btn sm ghost" data-i18n="btn_refresh">Refresh</button>
+            </div>
+            <form id="ts-authkey-form" class="actions" style="margin-top:8px">
+              <input id="ts-authkey" type="password" placeholder="tskey-auth-... (optional)" style="flex:1;min-width:160px">
+              <button type="submit" class="btn sm" data-i18n="ts_btn_key">Login with Key</button>
+            </form>
+            <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
+              <div style="font-weight:600;font-size:13px;margin-bottom:4px" data-i18n="ts_funnel_title">Public Link (Tailscale Funnel)</div>
+              <p class="muted" style="margin:0 0 8px" data-i18n="ts_funnel_hint">Opens a free public HTTPS link (*.ts.net) with no timeout, no 429 rate limits, no upload cap, and no custom domain. Control via Telegram: /funnel on|off.</p>
+              <div id="ts-funnel-url-box" class="hidden" style="margin-bottom:8px;padding:8px 10px;border:1px solid var(--accent);border-radius:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                <a id="ts-funnel-url-link" href="#" target="_blank" rel="noopener" class="mono" style="word-break:break-all"></a>
+                <button id="btn-ts-funnel-copy" type="button" class="btn sm ghost" data-i18n="sync_copy">Copy</button>
+              </div>
+              <div id="ts-funnel-auth-box" class="hidden" style="margin-bottom:8px;padding:8px 10px;border:1px solid #f59e0b;border-radius:8px;font-size:12.5px">
+                <div style="margin-bottom:4px" data-i18n="ts_funnel_auth_prompt">Enable Funnel for this device once in Tailscale:</div>
+                <a id="ts-funnel-auth-link" href="#" target="_blank" rel="noopener" class="mono" style="word-break:break-all"></a>
+              </div>
+              <div class="actions" style="flex-wrap:wrap;align-items:center">
+                <select id="ts-funnel-ttl" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:6px 10px;border-radius:9px">
+                  <option value="0" selected>No timeout (manual)</option>
+                  <option value="60">1 hour</option>
+                  <option value="180">3 hours</option>
+                  <option value="360">6 hours</option>
+                  <option value="1440">24 hours</option>
+                </select>
+                <button id="btn-ts-funnel-on" type="button" class="btn primary sm" data-i18n="ts_funnel_btn_on">Open Public Link</button>
+                <button id="btn-ts-funnel-off" type="button" class="btn danger sm" data-i18n="ts_funnel_btn_off">Close Public Link</button>
+              </div>
+            </div>
+            <form id="ts-cfg-form" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
+              <label class="field"><span data-i18n="ts_hostname">Device Hostname in Tailnet</span><input id="ts-hostname" type="text" value="korraos" maxlength="63"></label>
+              <label class="row"><input id="ts-pause-bat" type="checkbox"> <span data-i18n="remote_pause_bat">Pause tunnel on battery power</span></label>
+              <label class="row"><input id="ts-allow-dav" type="checkbox" checked> <span data-i18n="remote_allow_dav">Allow WebDAV (/dav/) via tunnel</span></label>
+              <label class="row"><input id="ts-allow-media" type="checkbox" checked> <span data-i18n="remote_allow_media">Allow Media Apps (ABS / Subsonic / OPDS / Komga)</span></label>
+              <label class="row"><input id="ts-allow-admin" type="checkbox"> <span data-i18n="remote_allow_admin">Allow System Admin Ops (OTA, SSH, Firewall, Power)</span></label>
+              <div class="actions" style="margin-top:8px">
+                <button type="submit" class="btn primary sm" data-i18n="btn_save">Save</button>
+                <span id="ts-msg" class="muted"></span>
+              </div>
+            </form>
           </div>
-          <div id="wifi-msg" class="muted" style="margin-top:6px"></div>
-        </form>
+
+          <div class="card">
+            <div class="card-h" data-i18n="cf_title">Quick Tunnel (Cloudflare / Pinggy Free)</div>
+            <p class="muted" data-i18n="cf_hint">Generates a temporary public HTTPS link (*.trycloudflare.com) with no account or domain required. Automatically falls back to Pinggy Free (60 min cap) on Cloudflare HTTP 429. Control from Telegram: /cf on 60 · /cf off.</p>
+            <div id="cf-detail" class="kv">Loading...</div>
+            <div id="cf-url-box" class="hidden" style="margin-top:8px;padding:8px 10px;border:1px solid var(--accent);border-radius:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <a id="cf-url-link" href="#" target="_blank" rel="noopener" class="mono" style="word-break:break-all"></a>
+              <div class="actions" style="margin:0;gap:6px">
+                <button id="btn-cf-copy" type="button" class="btn sm ghost" data-i18n="sync_copy">Copy</button>
+                <button id="btn-cf-send-tg" type="button" class="btn sm" data-i18n="cf_send_tg">Send to Telegram</button>
+              </div>
+            </div>
+            <div class="actions" style="margin-top:10px;flex-wrap:wrap;align-items:center">
+              <select id="cf-ttl-sel" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:6px 10px;border-radius:9px">
+                <option value="15">15 min</option>
+                <option value="30">30 min</option>
+                <option value="60" selected>1 hour</option>
+                <option value="180">3 hours</option>
+                <option value="360">6 hours</option>
+                <option value="0">No auto-stop</option>
+              </select>
+              <button id="btn-cf-start" type="button" class="btn primary sm" data-i18n="cf_btn_start">Start Quick Tunnel</button>
+              <button id="btn-cf-stop" type="button" class="btn danger sm" data-i18n="cf_btn_stop">Stop Tunnel</button>
+              <button id="btn-cf-refresh" type="button" class="btn sm ghost" data-i18n="btn_refresh">Refresh</button>
+            </div>
+            <form id="cf-cfg-form" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
+              <label class="field">
+                <span data-i18n="cf_provider_lbl">Tunnel Provider</span>
+                <select id="cf-provider" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+                  <option value="auto">Auto (Cloudflare → Pinggy fallback)</option>
+                  <option value="cloudflare">Cloudflare Quick Tunnel only</option>
+                  <option value="pinggy">Pinggy Free (SSH/443, 60 min cap)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span data-i18n="cf_proto_lbl">Transport Protocol</span>
+                <select id="cf-proto" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+                  <option value="http2">HTTP/2 (TCP 443 — Recommended)</option>
+                  <option value="auto">Auto (QUIC + HTTP/2 fallback)</option>
+                </select>
+              </label>
+              <label class="row"><input id="cf-pause-bat" type="checkbox"> <span data-i18n="remote_pause_bat">Pause tunnel on battery power</span></label>
+              <label class="row"><input id="cf-allow-dav" type="checkbox" checked> <span data-i18n="remote_allow_dav">Allow WebDAV (/dav/) via tunnel</span></label>
+              <label class="row"><input id="cf-allow-media" type="checkbox" checked> <span data-i18n="remote_allow_media">Allow Media Apps (ABS / Subsonic / OPDS / Komga)</span></label>
+              <label class="row"><input id="cf-allow-admin" type="checkbox"> <span data-i18n="remote_allow_admin">Allow System Admin Ops (OTA, SSH, Firewall, Power)</span></label>
+              <div class="actions" style="margin-top:8px">
+                <button type="submit" class="btn primary sm" data-i18n="btn_save">Save</button>
+                <span id="cf-msg" class="muted"></span>
+              </div>
+            </form>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -1973,6 +2116,7 @@
         <button type="button" class="subtab" data-sys-tab="memory"><span data-i18n="sys_tab_memory">Memory &amp; ZRAM</span></button>
         <button type="button" class="subtab" data-sys-tab="services"><span data-i18n="sys_tab_services">SSH, SMB &amp; WebDAV</span></button>
         <button type="button" class="subtab" data-sys-tab="security"><span data-i18n="sys_tab_security">Security &amp; TLS</span></button>
+        <button type="button" class="subtab" data-sys-tab="telegram"><span data-i18n="sys_tab_telegram">Telegram &amp; 2FA</span></button>
         <button type="button" class="subtab" data-sys-tab="ota"><span data-i18n="sys_tab_ota">Backup &amp; OTA</span></button>
         <button type="button" class="subtab" data-sys-tab="logs"><span data-i18n="sys_tab_logs">Logs</span></button>
       </div>
@@ -2153,8 +2297,9 @@
           </div>
           <form id="pw-form" class="card">
             <div class="card-h" data-i18n="pw_title">Admin Password</div>
-            <label class="field"><span data-i18n="pw_cur">Current Password</span><input id="pw-cur" type="password" required></label>
-            <label class="field"><span data-i18n="pw_new">New Password (min 6)</span><input id="pw-new" type="password" minlength="6" required></label>
+            <label class="field"><span data-i18n="pw_cur">Current Password</span><input id="pw-cur" type="password" autocomplete="current-password" required></label>
+            <label class="field"><span data-i18n="pw_new">New Password (min 6)</span><input id="pw-new" type="password" minlength="6" autocomplete="new-password" required></label>
+            <label class="field"><span data-i18n="pw_new2">Confirm New Password</span><input id="pw-new2" type="password" minlength="6" autocomplete="new-password" required></label>
             <div class="actions">
               <button type="submit" class="btn primary sm" data-i18n="btn_save_pw">Save Password</button>
               <span id="pw-msg" class="muted"></span>
@@ -2199,6 +2344,109 @@
         </div>
       </div>
 
+      <div id="sys-pane-telegram" class="subpanel">
+        <div class="grid">
+          <div class="card">
+            <div class="card-h" data-i18n="tg_title">Telegram Alerts &amp; Bot Control</div>
+            <p class="muted" data-i18n="tg_hint">Create a bot via @BotFather, paste the token, send /start to your bot, and click Detect Chat ID. Supports status alerts and commands (/status, /cf on, /cf off, /ts on|off, /logout).</p>
+            <div id="tg-status-kv" class="kv">Loading...</div>
+            <form id="tg-form" style="margin-top:10px">
+              <label class="row"><input id="tg-en" type="checkbox"> <span data-i18n="tg_enable">Enable Telegram Alerts</span></label>
+              <label class="field"><span data-i18n="tg_token_lbl">Bot Token (from @BotFather)</span><input id="tg-token" type="password" placeholder="123456789:AA... (leave blank to keep saved)"></label>
+              <div class="actions" style="gap:8px;align-items:flex-end;flex-wrap:wrap">
+                <label class="field" style="flex:1;min-width:140px;margin:0"><span data-i18n="tg_chat_lbl">Owner Chat ID (2FA &amp; Commands)</span><input id="tg-chat" type="text" placeholder="123456789"></label>
+                <button id="btn-tg-detect" type="button" class="btn sm" data-i18n="tg_btn_detect">Detect Chat ID</button>
+                <button id="btn-tg-test" type="button" class="btn sm ghost" data-i18n="tg_btn_test">Send Test</button>
+              </div>
+              <label class="field" style="margin-top:8px"><span data-i18n="tg_channel_lbl">Alerts Channel ID (optional, -100...)</span><input id="tg-channel" type="text" placeholder="-1001234567890 (leave blank to send alerts to Owner DM)"></label>
+              <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
+                <label class="row"><input id="tg-cmds" type="checkbox" checked> <span data-i18n="tg_cmds_lbl">Enable Interactive Bot Commands (/status, /cf, /ts, /logout)</span></label>
+                <label class="row"><input id="tg-poll-bat" type="checkbox"> <span data-i18n="tg_poll_bat">Keep polling bot commands while on battery</span></label>
+              </div>
+              <div style="margin-top:8px;display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:4px 12px">
+                <label class="row"><input id="tg-a-power" type="checkbox" checked> <span data-i18n="tg_a_power">Power &amp; Battery</span></label>
+                <label class="row"><input id="tg-a-thermal" type="checkbox" checked> <span data-i18n="tg_a_thermal">Overheat / Temps</span></label>
+                <label class="row"><input id="tg-a-storage" type="checkbox" checked> <span data-i18n="tg_a_storage">SSD / SMART / Space</span></label>
+                <label class="row"><input id="tg-a-security" type="checkbox" checked> <span data-i18n="tg_a_security">Security &amp; Logins</span></label>
+                <label class="row"><input id="tg-a-services" type="checkbox" checked> <span data-i18n="tg_a_services">Services &amp; Syncthing</span></label>
+                <label class="row"><input id="tg-a-import" type="checkbox" checked> <span data-i18n="tg_a_import">SD / USB Import</span></label>
+              </div>
+              <div style="margin-top:8px;display:grid;grid-template-columns:repeat(auto-fit,minmax(115px,1fr));gap:8px">
+                <label class="field" style="margin:0"><span data-i18n="tg_th_ssd">SSD °C</span><input id="tg-th-ssd" type="number" min="40" max="85" value="60"></label>
+                <label class="field" style="margin:0"><span data-i18n="tg_th_cpu">CPU °C</span><input id="tg-th-cpu" type="number" min="50" max="95" value="78"></label>
+                <label class="field" style="margin:0"><span data-i18n="tg_th_disk">Free %</span><input id="tg-th-disk" type="number" min="1" max="50" value="5"></label>
+                <label class="field" style="margin:0"><span data-i18n="tg_th_bat">Low Bat %</span><input id="tg-th-bat" type="number" min="6" max="50" value="15"></label>
+              </div>
+              <div class="actions" style="margin-top:10px">
+                <button type="submit" class="btn primary sm" data-i18n="btn_save">Save</button>
+                <span id="tg-msg" class="muted"></span>
+              </div>
+            </form>
+            <div id="tg-recent-wrap" class="hidden" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
+              <div class="muted" style="font-size:12px;margin-bottom:4px" data-i18n="tg_recent_lbl">Recent Alerts</div>
+              <div id="tg-recent-list" class="kv" style="font-size:12px"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-h" data-i18n="tfa_title">Two-Factor Authentication (Telegram 2FA)</div>
+            <p class="muted" data-i18n="tfa_hint">Requires 1-tap Telegram approval or 6-digit code when signing in. Offline one-time backup codes and hardware reset (Power + SD Copy 10s) prevent lockouts.</p>
+            <div id="tfa-status-kv" class="kv">Loading...</div>
+
+            <div id="tfa-setup-box" style="margin-top:10px">
+              <label class="field">
+                <span data-i18n="tfa_pol_lbl">Require 2FA for</span>
+                <select id="tfa-policy" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+                  <option value="remote_only" data-i18n="tfa_pol_remote">Internet Tunnels Only (Tailscale &amp; Cloudflare) — Recommended</option>
+                  <option value="always" data-i18n="tfa_pol_always">Always (Internet + Local LAN / Wi-Fi AP)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span data-i18n="tfa_trust_lbl">Remember Trusted Browser</span>
+                <select id="tfa-trust-days" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+                  <option value="0" data-i18n="tfa_trust_0">Disabled (ask every login)</option>
+                  <option value="7" selected data-i18n="tfa_trust_7">7 days</option>
+                  <option value="30" data-i18n="tfa_trust_30">30 days</option>
+                </select>
+              </label>
+              <div class="actions" style="margin-top:8px;flex-wrap:wrap">
+                <button id="btn-tfa-begin" type="button" class="btn primary sm" data-i18n="tfa_btn_enable">Enable Telegram 2FA</button>
+                <button id="btn-tfa-save-cfg" type="button" class="btn primary sm hidden" data-i18n="btn_save">Save</button>
+                <span id="tfa-msg" class="muted"></span>
+              </div>
+            </div>
+
+            <div id="tfa-verify-box" class="hidden" style="margin-top:10px;padding:10px;border:1px solid var(--accent);border-radius:8px">
+              <div id="tfa-verify-status" style="font-size:13px;margin-bottom:8px"></div>
+              <div class="actions">
+                <input id="tfa-verify-code" type="text" placeholder="6-digit code" style="max-width:160px">
+                <button id="btn-tfa-confirm" type="button" class="btn primary sm" data-i18n="tfa_btn_confirm">Confirm &amp; Activate</button>
+                <button id="btn-tfa-cancel" type="button" class="btn ghost sm" data-i18n="btn_cancel">Cancel</button>
+              </div>
+            </div>
+
+            <div id="tfa-codes-box" class="hidden" style="margin-top:10px;padding:10px;border:1px solid #f59e0b;border-radius:8px">
+              <div style="font-weight:600;color:#fbbf24;margin-bottom:6px" data-i18n="tfa_codes_hdr">Save these one-time offline backup codes now (shown once!):</div>
+              <pre id="tfa-codes-pre" class="mono" style="margin:0 0 8px;font-size:13px;line-height:1.55;user-select:all"></pre>
+              <button id="btn-tfa-copy-codes" type="button" class="btn sm" data-i18n="tfa_copy_codes">Copy Backup Codes</button>
+            </div>
+
+            <div id="tfa-active-box" class="hidden" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border)">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+                <span class="muted" style="font-size:12.5px" data-i18n="tfa_trusted_hdr">Trusted Browsers</span>
+                <button id="btn-tfa-revoke-all" type="button" class="btn sm ghost" data-i18n="tfa_revoke_all">Revoke All</button>
+              </div>
+              <div id="tfa-trusted-list" class="kv" style="margin-bottom:10px"></div>
+              <div class="actions" style="flex-wrap:wrap">
+                <input id="tfa-admin-pw" type="password" placeholder="Current admin password" style="flex:1;min-width:150px">
+                <button id="btn-tfa-regen" type="button" class="btn sm" data-i18n="tfa_btn_regen">New Backup Codes</button>
+                <button id="btn-tfa-disable" type="button" class="btn sm danger" data-i18n="tfa_btn_disable">Disable 2FA</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div id="sys-pane-ota" class="subpanel">
         <div class="card card-narrow">
           <div class="card-h" data-i18n="ota_title">Backup &amp; Firmware Update (OTA)</div>
@@ -2230,6 +2478,9 @@
               <option value="syslog">System Log</option>
               <option value="kernel">Kernel (dmesg)</option>
               <option value="samba">Samba (smbd)</option>
+              <option value="tailscaled">Tailscale (tailscaled)</option>
+              <option value="cloudflared">Cloudflare Tunnel</option>
+              <option value="korra-tgd">Telegram Bot (korra-tgd)</option>
             </select>
             <select id="sys-logs-lines" title="Lines">
               <option value="100">100</option>

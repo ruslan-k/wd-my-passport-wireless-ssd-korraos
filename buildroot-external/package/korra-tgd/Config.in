@@ -1,0 +1,6 @@
+config BR2_PACKAGE_KORRA_TGD
+	bool "korra-tgd"
+	select BR2_PACKAGE_LIBCURL
+	help
+	  Lightweight native C Telegram notifications, health monitoring,
+	  interactive bot commands, and 2FA push approval daemon for KorraOS.

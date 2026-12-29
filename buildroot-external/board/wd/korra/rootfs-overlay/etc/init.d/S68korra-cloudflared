@@ -1,0 +1,29 @@
+#!/bin/sh
+# S68korra-cloudflared — Clean shutdown hook for ephemeral Cloudflare Quick Tunnel
+# (Quick tunnels are started on-demand via Web UI or Telegram /cf on, never auto-started on boot.)
+
+case "${1:-}" in
+  start)
+    # Clean any stale state files from an unclean shutdown
+    rm -f /run/korra-cloudflared.pid /run/korra-cloudflared-timer.pid /run/korra-cf-host /run/korra-cf-state 2>/dev/null || true
+    ;;
+  stop)
+    [ -x /usr/sbin/korra-cloudflared ] && /usr/sbin/korra-cloudflared stop >/dev/null 2>&1 || true
+    ;;
+  restart)
+    "$0" stop
+    "$0" start
+    ;;
+  status)
+    if [ -f /run/korra-cloudflared.pid ] && kill -0 "$(cat /run/korra-cloudflared.pid 2>/dev/null)" 2>/dev/null; then
+        echo "running"
+        exit 0
+    fi
+    echo "stopped"
+    exit 3
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|restart|status}"
+    exit 1
+    ;;
+esac

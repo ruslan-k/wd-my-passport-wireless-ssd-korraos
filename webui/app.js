@@ -62,7 +62,49 @@
       kn_q_resume: 'Продолжить очередь', kn_q_clear: 'Очистить очередь',
       ab_nothing: 'Выберите папку аудиокниги для воспроизведения', ab_repeat_one: 'Повтор трека', ab_btn_back: '← Все аудиокниги', ab_btn_play: '▶ Слушать', ab_btn_restart: '↺ Сначала', ab_col_track: 'Трек / Глава',
       apw_title: 'Пароли приложений', apw_hint: 'Создайте отдельный пароль для каждого приложения. В клиентах Audiobookshelf укажите HTTPS-адрес этого сервера без /api.', apw_create: 'Создать',
-      sys_tab_general: 'Питание и время', sys_tab_interface: 'Интерфейс', sys_tab_memory: 'Память и ZRAM', sys_tab_services: 'SSH, SMB и WebDAV', sys_tab_security: 'Безопасность и TLS', sys_tab_ota: 'Бэкап и OTA', sys_tab_logs: 'Логи',
+      sys_tab_general: 'Питание и время', sys_tab_interface: 'Интерфейс', sys_tab_memory: 'Память и ZRAM', sys_tab_services: 'SSH, SMB и WebDAV', sys_tab_security: 'Безопасность и TLS', sys_tab_telegram: 'Telegram и 2FA', sys_tab_ota: 'Бэкап и OTA', sys_tab_logs: 'Логи',
+      btn_back: 'Назад', btn_verify_2fa: 'Подтвердить код',
+      net_tab_wifi: 'Wi-Fi и AP', net_tab_remote: 'Удалённый доступ (Tailscale и Cloudflare)',
+      remote_defpw_msg: '⚠ Сначала смените стандартный пароль администратора («korra») в Система → Безопасность, чтобы включить интернет-туннели.',
+      btn_open_security: 'Открыть Безопасность',
+      ts_title: 'Tailscale (приватная сеть VPN)',
+      ts_hint: 'Приватный доступ без проброса портов и без TUN в ядре (userspace WireGuard + HTTPS Serve). Управление в Telegram: /ts on|off.',
+      ts_auth_prompt: 'Авторизуйте устройство в Tailscale:',
+      ts_btn_login: 'Включить и войти', ts_btn_stop: 'Остановить', ts_btn_logout: 'Выйти из аккаунта', ts_btn_key: 'Войти по ключу',
+      ts_funnel_title: 'Публичная ссылка (Tailscale Funnel)',
+      ts_funnel_hint: 'Открывает бесплатную публичную HTTPS-ссылку (*.ts.net) без таймаута, лимитов 429, ограничения размера и без своего домена. В Telegram: /funnel on|off.',
+      ts_funnel_auth_prompt: 'Разрешите Funnel для этого устройства один раз в Tailscale:',
+      ts_funnel_btn_on: 'Открыть публичную ссылку', ts_funnel_btn_off: 'Закрыть ссылку',
+      ts_hostname: 'Имя устройства в Tailnet',
+      cf_title: 'Временный туннель (Cloudflare / Pinggy Free)',
+      cf_hint: 'Создаёт временную публичную HTTPS-ссылку (*.trycloudflare.com) без аккаунта и домена. При HTTP 429 от Cloudflare автоматически переключается на Pinggy Free (лимит 60 мин). В Telegram: /cf on 60 · /cf off.',
+      cf_send_tg: 'Отправить в Telegram', cf_btn_start: 'Создать временную ссылку', cf_btn_stop: 'Остановить туннель',
+      cf_provider_lbl: 'Провайдер туннеля',
+      cf_proto_lbl: 'Протокол транспорта',
+      remote_pause_bat: 'Приостанавливать туннель при работе от батареи',
+      remote_allow_dav: 'Разрешить WebDAV (/dav/) через туннель',
+      remote_allow_media: 'Разрешить медиа-клиенты (ABS / Subsonic / OPDS / Komga)',
+      remote_allow_admin: 'Разрешить системные операции (OTA, SSH, Firewall, питание)',
+      tg_title: 'Уведомления и бот Telegram',
+      tg_hint: 'Создайте бота у @BotFather, вставьте токен, отправьте боту /start и нажмите «Определить Chat ID». Поддерживает алерты и команды (/status, /cf on, /cf off, /ts on|off, /logout).',
+      tg_enable: 'Включить уведомления Telegram', tg_token_lbl: 'Токен бота (от @BotFather)', tg_chat_lbl: 'Chat ID владельца (2FA и команды)', tg_channel_lbl: 'ID канала для алертов (опционально, -100...)',
+      tg_btn_detect: 'Определить Chat ID', tg_btn_test: 'Тест',
+      tg_cmds_lbl: 'Интерактивные команды бота (/status, /cf, /ts, /logout)',
+      tg_poll_bat: 'Опрашивать команды бота при работе от батареи',
+      tg_a_power: 'Питание и батарея', tg_a_thermal: 'Перегрев / Температуры', tg_a_storage: 'SSD / SMART / Место',
+      tg_a_security: 'Безопасность и входы', tg_a_services: 'Сервисы и Syncthing', tg_a_import: 'Импорт SD / USB',
+      tg_th_ssd: 'SSD °C', tg_th_cpu: 'CPU °C', tg_th_disk: 'Свободно %', tg_th_bat: 'Батарея %', tg_recent_lbl: 'Последние уведомления',
+      tfa_title: 'Двухфакторная авторизация (Telegram 2FA)',
+      tfa_hint: 'Требует подтверждения кнопкой в Telegram или 6-значного кода при входе. Офлайн резервные коды и аппаратный сброс (Power + SD Copy 10с) защищают от блокировки.',
+      tfa_pol_lbl: 'Требовать 2FA для',
+      tfa_pol_remote: 'Только интернет-туннели (Tailscale и Cloudflare) — Рекомендуется',
+      tfa_pol_always: 'Всегда (Интернет + домашний LAN / Wi-Fi AP)',
+      tfa_trust_lbl: 'Запоминать доверенный браузер',
+      tfa_trust_0: 'Выкл (спрашивать каждый вход)', tfa_trust_7: '7 дней', tfa_trust_30: '30 дней',
+      tfa_btn_enable: 'Включить Telegram 2FA', tfa_btn_confirm: 'Подтвердить и активировать',
+      tfa_codes_hdr: 'Сохраните эти одноразовые офлайн резервные коды сейчас (показываются 1 раз!):',
+      tfa_copy_codes: 'Скопировать коды', tfa_trusted_hdr: 'Доверенные браузеры', tfa_revoke_all: 'Отозвать все',
+      tfa_btn_regen: 'Новые резервные коды', tfa_btn_disable: 'Отключить 2FA',
       sys_logs_title: 'Системные логи и ядро', sys_logs_noise: 'Скрыть шум DVFS/I2C', sys_logs_auto: 'Авто (5с)', sys_logs_dl: 'Скачать',
       card_cpu: 'Процессор и нагрузка', card_ram: 'Оперативная память',
       card_storage: 'SSD Накопитель', card_power: 'Батарея и температура', card_zram: 'ZRAM и Swap',
@@ -82,7 +124,7 @@
       btn_fsck_sched: 'Проверить при следующей перезагрузке',
       btn_refresh: 'Обновить', btn_scan: 'Сканировать Wi-Fi', btn_import_now: 'Запустить импорт', btn_import_stop: 'Остановить импорт', btn_import_eject: '⏏ Извлечь карту',
       services_title: 'Системные службы', pw_title: 'Пароль администратора',
-      pw_cur: 'Текущий пароль', pw_new: 'Новый пароль (мин. 6)', btn_save: 'Сохранить', btn_save_pw: 'Сохранить пароль',
+      pw_cur: 'Текущий пароль', pw_new: 'Новый пароль (мин. 6)', pw_new2: 'Подтвердите новый пароль', btn_save: 'Сохранить', btn_save_pw: 'Сохранить пароль',
       network_title: 'Wi-Fi и интерфейсы',
       network_hint: 'Двухдиапазонный Wi-Fi 5 ГГц (8811au) + 2.4 ГГц (8189es). Конфигурация в /config/korraos/network/.',
       wifi_join_title: 'Подключение к Wi-Fi сети',
@@ -294,6 +336,9 @@
     if (musicScanTimer) { clearTimeout(musicScanTimer); musicScanTimer = null; }
     if (fsckTimer) { clearInterval(fsckTimer); fsckTimer = null; }
     if (booksScanPoll) { clearInterval(booksScanPoll); booksScanPoll = null; }
+    if (typeof stopLogin2faPoll === 'function') showLoginPasswordStep();
+    if (typeof stopTfaSetupPoll === 'function') stopTfaSetupPoll();
+    if (typeof cfCountdownTimer !== 'undefined' && cfCountdownTimer) { clearInterval(cfCountdownTimer); cfCountdownTimer = null; }
     if (vaultState && vaultState.open) lockVault();
     $('app').classList.add('hidden');
     $('login-screen').classList.remove('hidden');
@@ -303,6 +348,17 @@
   function updateDefaultCredBanner(st) {
     const el = $('sec-default-banner');
     const msg = $('sec-default-msg');
+    const rp = $('pill-remote');
+    if (rp) {
+      if (st && st.remote) {
+        rp.textContent = st.remote_kind === 'cloudflare' ? '🌐 Quick Tunnel'
+          : st.remote_kind === 'tailscale_funnel' ? '🌐 Tailscale Funnel'
+          : '🔒 Tailscale';
+        rp.classList.remove('hidden');
+      } else {
+        rp.classList.add('hidden');
+      }
+    }
     if (!el || !msg) return;
     if (secBannerDismissed || !st || (!st.default_password && !st.default_ap_pass)) {
       el.classList.add('hidden');
@@ -2013,7 +2069,11 @@
       }
       if (tab === 'storage') { if (lastStorageVol) renderStorageVol(lastStorageVol); refreshStorage(); refreshFsck(); refreshDiskUsage(false); }
       else { duStopPoll(); }
-      if (tab === 'network') refreshNetwork();
+      if (tab === 'network') {
+        refreshNetwork();
+        const activeNet = document.querySelector('#net-subtabs .subtab.active');
+        if (activeNet && activeNet.dataset.netTab === 'remote') refreshRemoteAll();
+      }
       if (tab === 'import') refreshImport(true); else stopImportPoll();
       if (tab === 'slsk') {
         refreshSlsk(); refreshSlskTransfers(); refreshSlskWishlist(); refreshSlskChat();
@@ -2044,6 +2104,7 @@
         else if (k === 'memory') refreshMemory();
         else if (k === 'services') { refreshSsh(); refreshSmb(); refreshWebdav(); }
         else if (k === 'security') { refreshTls(); refreshFirewall(); refreshAppPasswords(); }
+        else if (k === 'telegram') { refreshTelegram(); refresh2fa(); }
         else if (k === 'logs') { refreshSystemLogs(true); if ($('sys-logs-auto') && $('sys-logs-auto').checked) startSysLogsAuto(); }
       } else {
         stopSysLogsAuto();
@@ -2808,7 +2869,11 @@
         [tr('DHCP Server (dnsmasq)', 'DHCP-сервер (dnsmasq)'), d.dnsmasq],
         [tr('SMB3 File Server (smbd)', 'Файловый сервер SMB3 (smbd)'), d.smbd],
         ['Soulseek (korra-slskd)', d.korra_slskd],
+        ['Syncthing', d.syncthing],
         ['mDNS / Bonjour (korra-mdnsd)', d.korra_mdnsd],
+        ['Telegram Bot (korra-tgd)', d.korra_tgd],
+        ['Tailscale (tailscaled)', d.tailscaled],
+        ['Cloudflare Tunnel (cloudflared)', d.cloudflared],
       ];
       fillKv($('services-detail'), names.map(([label, ok]) => [label, ok ? tr('Running', 'Работает') : tr('Stopped', 'Остановлен'), ok ? 'ok-txt' : 'err-txt']));
     } catch (_) {}
@@ -3732,12 +3797,41 @@
   if ($('btn-import-refresh')) $('btn-import-refresh').onclick = () => { setImportMsg('', 'muted'); refreshImport(true); };
   $('pw-form').onsubmit = async (ev) => {
     ev.preventDefault();
+    const curPw = $('pw-cur').value;
+    const newPw = $('pw-new').value;
+    const newPw2 = $('pw-new2') ? $('pw-new2').value : newPw;
+    const msgEl = $('pw-msg');
+    if (newPw !== newPw2) {
+      msgEl.className = 'err-txt';
+      msgEl.textContent = tr('New passwords do not match.', 'Новые пароли не совпадают.');
+      return;
+    }
+    if (newPw.length < 6) {
+      msgEl.className = 'err-txt';
+      msgEl.textContent = tr('Password must be at least 6 characters.', 'Пароль должен быть не короче 6 символов.');
+      return;
+    }
+    msgEl.className = 'muted';
     const res = await api('/api/auth/password', {
       method: 'POST',
-      body: JSON.stringify({ current_password: $('pw-cur').value, new_password: $('pw-new').value })
+      body: JSON.stringify({ current_password: curPw, new_password: newPw, confirm_password: newPw2 })
     });
-    $('pw-msg').textContent = res.ok ? 'Password updated.' : `Error: ${res.error || 'failed'}`;
-    if (res.ok) { $('pw-cur').value = ''; $('pw-new').value = ''; checkDefaultCredStatus(); }
+    if (res.ok) {
+      msgEl.className = 'ok-txt';
+      msgEl.textContent = tr('Password updated.', 'Пароль обновлён.');
+      $('pw-cur').value = '';
+      $('pw-new').value = '';
+      if ($('pw-new2')) $('pw-new2').value = '';
+      checkDefaultCredStatus();
+    } else {
+      msgEl.className = 'err-txt';
+      const errMap = {
+        wrong_current_password: tr('Wrong current password.', 'Неверный текущий пароль.'),
+        password_too_short: tr('Password must be at least 6 characters.', 'Пароль должен быть не короче 6 символов.'),
+        password_mismatch: tr('New passwords do not match.', 'Новые пароли не совпадают.'),
+      };
+      msgEl.textContent = errMap[res.error] || `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
+    }
   };
   $('ssh-form').onsubmit = async (ev) => {
     ev.preventDefault();
@@ -8131,6 +8225,7 @@
           else if (k === 'memory') refreshMemory();
           else if (k === 'services') { refreshSsh(); refreshSmb(); refreshWebdav(); }
           else if (k === 'security') { refreshTls(); refreshFirewall(); refreshAppPasswords(); }
+          else if (k === 'telegram') { refreshTelegram(); refresh2fa(); }
           else if (k === 'logs') refreshSystemLogs(false);
         }
       }
@@ -8480,6 +8575,7 @@
       if (k === 'memory') refreshMemory();
       if (k === 'services') { refreshSsh(); refreshSmb(); refreshWebdav(); }
       if (k === 'security') { refreshTls(); refreshFirewall(); refreshAppPasswords(); }
+      if (k === 'telegram') { refreshTelegram(); refresh2fa(); }
       if (k === 'logs') {
         refreshSystemLogs(true);
         if ($('sys-logs-auto') && $('sys-logs-auto').checked) startSysLogsAuto();
@@ -13416,6 +13512,614 @@
     if (confirm('Power off KorraOS?')) await api('/api/system/power', { method: 'POST', body: JSON.stringify({ action: 'poweroff' }) });
   };
 
+  // ---- Remote Access (Tailscale & Cloudflare Quick Tunnel) + Telegram + 2FA ----
+  let cfCountdownTimer = null;
+  let tfaSetupCid = '';
+  let tfaSetupPoll = null;
+  let login2faCid = '';
+  let login2faPoll = null;
+  let login2faRem = 0;
+
+  function stopLogin2faPoll() {
+    if (login2faPoll) { clearInterval(login2faPoll); login2faPoll = null; }
+  }
+  function stopTfaSetupPoll() {
+    if (tfaSetupPoll) { clearInterval(tfaSetupPoll); tfaSetupPoll = null; }
+  }
+  function showLoginPasswordStep() {
+    stopLogin2faPoll();
+    login2faCid = '';
+    if ($('login-2fa-form')) $('login-2fa-form').classList.add('hidden');
+    if ($('login-form')) $('login-form').classList.remove('hidden');
+    if ($('login-2fa-err')) $('login-2fa-err').classList.add('hidden');
+  }
+
+  function renderTailscale(d) {
+    if (!d) return;
+    const warn = $('remote-defpw-warn');
+    if (warn) warn.classList.toggle('hidden', !d.default_password_blocked);
+    const stTxt = !d.installed ? tr('Not installed', 'Не установлен')
+      : d.paused_on_battery ? tr('Paused on battery', 'Пауза (от батареи)')
+      : d.running ? `${d.backend_state || 'Running'}${d.online ? ' · Online' : ''}`
+      : tr('Stopped', 'Остановлен');
+    const fnTxt = d.funnel_active
+      ? (d.funnel_expires_at > 0
+        ? `${tr('Active', 'Активна')} (${fmtRemSec(d.funnel_remaining_sec || 0)})`
+        : tr('Active (No timeout)', 'Активна (без таймера)'))
+      : tr('Off', 'Выключена');
+    fillKv($('ts-detail'), [
+      [tr('Status', 'Статус'), stTxt, d.running && d.backend_state === 'Running' ? 'ok-txt' : ''],
+      ['Tailscale IP', d.ip || '—', ''],
+      ['MagicDNS', d.dns_name || '—', ''],
+      [tr('Public Funnel', 'Публичный Funnel'), fnTxt, d.funnel_active ? 'ok-txt' : ''],
+      [tr('Relay / Peers', 'Релей / Узлы'), `${d.relay || 'direct'} · ${d.peers_online || 0}/${d.peers_total || 0}`, ''],
+    ]);
+    if ($('ts-hostname') && d.hostname) $('ts-hostname').value = d.hostname;
+    if ($('ts-pause-bat')) $('ts-pause-bat').checked = !!d.pause_on_battery;
+    if ($('ts-allow-dav')) $('ts-allow-dav').checked = d.allow_webdav !== false;
+    if ($('ts-allow-media')) $('ts-allow-media').checked = d.allow_media !== false;
+    if ($('ts-allow-admin')) $('ts-allow-admin').checked = !!d.allow_admin_ops;
+
+    const ubox = $('ts-url-box'), ulink = $('ts-url-link');
+    if (ubox && ulink) {
+      if (d.running && d.serve_url) {
+        ulink.href = d.serve_url; ulink.textContent = d.serve_url;
+        ubox.classList.remove('hidden');
+      } else ubox.classList.add('hidden');
+    }
+    const abox = $('ts-auth-box'), alink = $('ts-auth-link');
+    if (abox && alink) {
+      if (d.running && d.auth_url && d.backend_state !== 'Running') {
+        alink.href = d.auth_url; alink.textContent = d.auth_url;
+        abox.classList.remove('hidden');
+      } else abox.classList.add('hidden');
+    }
+    const fubox = $('ts-funnel-url-box'), fulink = $('ts-funnel-url-link');
+    if (fubox && fulink) {
+      if (d.running && d.funnel_active && d.funnel_url) {
+        fulink.href = d.funnel_url; fulink.textContent = d.funnel_url;
+        fubox.classList.remove('hidden');
+      } else fubox.classList.add('hidden');
+    }
+    const fabox = $('ts-funnel-auth-box'), falink = $('ts-funnel-auth-link');
+    if (fabox && falink) {
+      if (d.running && !d.funnel_active && d.funnel_auth_url) {
+        falink.href = d.funnel_auth_url; falink.textContent = d.funnel_auth_url;
+        fabox.classList.remove('hidden');
+      } else fabox.classList.add('hidden');
+    }
+    const tsReady = !!(d.running && d.backend_state === 'Running');
+    if ($('btn-ts-funnel-on')) $('btn-ts-funnel-on').disabled = !tsReady;
+    if ($('btn-ts-funnel-off')) $('btn-ts-funnel-off').disabled = !tsReady && !d.funnel_active;
+  }
+
+  function fmtRemSec(s) {
+    if (!s || s <= 0) return tr('No auto-stop', 'Без таймера');
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+    return h > 0 ? `${h}h ${m}m` : `${m}m ${String(sec).padStart(2, '0')}s`;
+  }
+
+  function renderCloudflare(d) {
+    if (!d) return;
+    if (cfCountdownTimer) { clearInterval(cfCountdownTimer); cfCountdownTimer = null; }
+    const warn = $('remote-defpw-warn');
+    if (warn && d.default_password_blocked) warn.classList.remove('hidden');
+    let rem = d.remaining_sec || 0;
+    const provLbl = d.active_provider === 'pinggy'
+      ? tr('Pinggy Free (fallback)', 'Pinggy Free (авто-fallback)')
+      : d.active_provider === 'cloudflare'
+        ? 'Cloudflare'
+        : (d.provider === 'pinggy' ? 'Pinggy Free' : d.provider === 'cloudflare' ? 'Cloudflare' : 'Auto (CF → Pinggy)');
+    const renderRows = () => {
+      fillKv($('cf-detail'), [
+        [tr('Status', 'Статус'), !d.installed ? tr('Not installed', 'Не установлен')
+          : d.running ? tr('Active (Public HTTPS)', 'Активен (публичный HTTPS)') : tr('Stopped', 'Остановлен'),
+          d.running ? 'ok-txt' : ''],
+        [tr('Provider', 'Провайдер'), provLbl, ''],
+        [tr('Time remaining', 'Осталось'), d.running ? (d.expires_at > 0 ? fmtRemSec(rem) : tr('Manual stop', 'Ручная остановка')) : '—', ''],
+        [tr('Protocol', 'Протокол'), d.active_provider === 'pinggy' ? 'SSH / TCP 443' : (d.protocol || 'http2').toUpperCase(), ''],
+        [tr('Last error', 'Последняя ошибка'), d.last_error || '—', d.last_error ? 'err-txt' : ''],
+      ]);
+    };
+    renderRows();
+    if (d.running && d.expires_at > 0 && rem > 0) {
+      cfCountdownTimer = setInterval(() => {
+        rem = Math.max(0, rem - 1);
+        renderRows();
+        if (rem <= 0) { clearInterval(cfCountdownTimer); cfCountdownTimer = null; refreshCloudflare(); }
+      }, 1000);
+    }
+    if ($('cf-provider') && d.provider) $('cf-provider').value = d.provider;
+    if ($('cf-proto') && d.protocol) $('cf-proto').value = d.protocol;
+    if ($('cf-pause-bat')) $('cf-pause-bat').checked = !!d.pause_on_battery;
+    if ($('cf-allow-dav')) $('cf-allow-dav').checked = d.allow_webdav !== false;
+    if ($('cf-allow-media')) $('cf-allow-media').checked = d.allow_media !== false;
+    if ($('cf-allow-admin')) $('cf-allow-admin').checked = !!d.allow_admin_ops;
+
+    const ubox = $('cf-url-box'), ulink = $('cf-url-link');
+    if (ubox && ulink) {
+      if (d.running && d.url) {
+        ulink.href = d.url; ulink.textContent = d.url;
+        ubox.classList.remove('hidden');
+      } else ubox.classList.add('hidden');
+    }
+  }
+
+  async function refreshTailscale() {
+    try { renderTailscale(await api('/api/remote/tailscale/status')); } catch (_) {}
+  }
+  async function refreshCloudflare() {
+    try { renderCloudflare(await api('/api/remote/cloudflare/status')); } catch (_) {}
+  }
+  function refreshRemoteAll() { refreshTailscale(); refreshCloudflare(); }
+
+  document.querySelectorAll('#net-subtabs .subtab').forEach((btn) => {
+    btn.onclick = () => {
+      document.querySelectorAll('#net-subtabs .subtab').forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('#tab-network .subpanel').forEach((p) => p.classList.remove('active'));
+      btn.classList.add('active');
+      const k = btn.dataset.netTab;
+      const pane = $(`net-pane-${k}`);
+      if (pane) pane.classList.add('active');
+      if (k === 'wifi') refreshNetwork();
+      if (k === 'remote') refreshRemoteAll();
+    };
+  });
+
+  if ($('btn-remote-goto-pw')) {
+    $('btn-remote-goto-pw').onclick = () => {
+      const sb = document.querySelector('#nav button[data-tab="system"]');
+      if (sb) sb.click();
+      const sec = document.querySelector('#sys-subtabs [data-sys-tab="security"]');
+      if (sec) sec.click();
+    };
+  }
+  if ($('btn-ts-refresh')) $('btn-ts-refresh').onclick = refreshTailscale;
+  if ($('btn-ts-copy')) $('btn-ts-copy').onclick = () => navigator.clipboard && navigator.clipboard.writeText($('ts-url-link').textContent);
+  if ($('btn-ts-funnel-copy')) $('btn-ts-funnel-copy').onclick = () => navigator.clipboard && navigator.clipboard.writeText($('ts-funnel-url-link').textContent);
+  async function runTsAction(payload, busyText) {
+    $('ts-msg').textContent = busyText || tr('Working...', 'Выполняется...');
+    try {
+      const d = await api('/api/remote/tailscale/action', { method: 'POST', body: JSON.stringify(payload) });
+      if (d.ok) { renderTailscale(d); $('ts-msg').textContent = tr('Done', 'Готово'); }
+      else {
+        if (d.funnel_auth_url && $('ts-funnel-auth-box') && $('ts-funnel-auth-link')) {
+          $('ts-funnel-auth-link').href = d.funnel_auth_url;
+          $('ts-funnel-auth-link').textContent = d.funnel_auth_url;
+          $('ts-funnel-auth-box').classList.remove('hidden');
+        }
+        $('ts-msg').textContent = d.detail ? `${d.error}: ${d.detail}` : (d.error || 'Error');
+      }
+    } catch (e) { $('ts-msg').textContent = e.message || 'Error'; }
+  }
+  if ($('btn-ts-funnel-on')) $('btn-ts-funnel-on').onclick = () => runTsAction(
+    { action: 'funnel_on', ttl_min: parseInt($('ts-funnel-ttl') ? $('ts-funnel-ttl').value : '0', 10) || 0 },
+    tr('Opening Tailscale Funnel...', 'Открытие Tailscale Funnel...')
+  );
+  if ($('btn-ts-funnel-off')) $('btn-ts-funnel-off').onclick = () => runTsAction(
+    { action: 'funnel_off' },
+    tr('Closing Funnel...', 'Закрытие Funnel...')
+  );
+  if ($('btn-ts-up')) $('btn-ts-up').onclick = () => runTsAction({ action: 'up' }, tr('Starting Tailscale...', 'Запуск Tailscale...'));
+  if ($('btn-ts-disable')) $('btn-ts-disable').onclick = () => runTsAction({ action: 'disable' }, tr('Stopping...', 'Остановка...'));
+  if ($('btn-ts-logout')) $('btn-ts-logout').onclick = () => {
+    if (confirm(tr('Logout and clear Tailscale device state?', 'Выйти из Tailscale и очистить ключи устройства?')))
+      runTsAction({ action: 'logout' }, tr('Logging out...', 'Выход...'));
+  };
+  if ($('ts-authkey-form')) {
+    $('ts-authkey-form').onsubmit = async (ev) => {
+      ev.preventDefault();
+      const k = ($('ts-authkey').value || '').trim();
+      if (!k) return;
+      $('ts-authkey').value = '';
+      await runTsAction({ action: 'up', authkey: k }, tr('Authenticating...', 'Авторизация...'));
+    };
+  }
+  if ($('ts-cfg-form')) {
+    $('ts-cfg-form').onsubmit = async (ev) => {
+      ev.preventDefault();
+      $('ts-msg').textContent = tr('Saving...', 'Сохранение...');
+      try {
+        const d = await api('/api/remote/tailscale/config', {
+          method: 'POST',
+          body: JSON.stringify({
+            hostname: $('ts-hostname').value.trim(),
+            pause_on_battery: $('ts-pause-bat').checked,
+            allow_webdav: $('ts-allow-dav').checked,
+            allow_media: $('ts-allow-media').checked,
+            allow_admin_ops: $('ts-allow-admin').checked
+          })
+        });
+        if (d.ok) { renderTailscale(d); $('ts-msg').textContent = tr('Saved', 'Сохранено'); }
+        else $('ts-msg').textContent = d.error || 'Error';
+      } catch (e) { $('ts-msg').textContent = e.message || 'Error'; }
+    };
+  }
+
+  if ($('btn-cf-refresh')) $('btn-cf-refresh').onclick = refreshCloudflare;
+  if ($('btn-cf-copy')) $('btn-cf-copy').onclick = () => navigator.clipboard && navigator.clipboard.writeText($('cf-url-link').textContent);
+  if ($('btn-cf-start')) {
+    $('btn-cf-start').onclick = async () => {
+      $('cf-msg').textContent = tr('Creating temporary Cloudflare link (4-10s)...', 'Создание временной ссылки Cloudflare (4–10 сек)...');
+      try {
+        const ttl_min = parseInt($('cf-ttl-sel').value, 10);
+        const d = await api('/api/remote/cloudflare/start', { method: 'POST', body: JSON.stringify({ ttl_min }) });
+        if (d.ok) { renderCloudflare(d); $('cf-msg').textContent = tr('Tunnel active!', 'Туннель запущен!'); }
+        else $('cf-msg').textContent = d.detail ? `${d.error}: ${d.detail}` : (d.error || 'Error');
+      } catch (e) { $('cf-msg').textContent = e.message || 'Error'; }
+    };
+  }
+  if ($('btn-cf-stop')) {
+    $('btn-cf-stop').onclick = async () => {
+      $('cf-msg').textContent = tr('Stopping...', 'Остановка...');
+      try {
+        const d = await api('/api/remote/cloudflare/stop', { method: 'POST', body: '{}' });
+        renderCloudflare(d);
+        $('cf-msg').textContent = tr('Stopped', 'Остановлен');
+      } catch (e) { $('cf-msg').textContent = e.message || 'Error'; }
+    };
+  }
+  if ($('btn-cf-send-tg')) {
+    $('btn-cf-send-tg').onclick = async () => {
+      $('cf-msg').textContent = tr('Sending to Telegram...', 'Отправка в Telegram...');
+      try {
+        const d = await api('/api/remote/cloudflare/send-tg', { method: 'POST', body: '{}' });
+        $('cf-msg').textContent = d.ok ? tr('Link sent to Telegram', 'Ссылка отправлена в Telegram') : (d.error || 'Error');
+      } catch (e) { $('cf-msg').textContent = e.message || 'Error'; }
+    };
+  }
+  if ($('cf-cfg-form')) {
+    $('cf-cfg-form').onsubmit = async (ev) => {
+      ev.preventDefault();
+      $('cf-msg').textContent = tr('Saving...', 'Сохранение...');
+      try {
+        const d = await api('/api/remote/cloudflare/config', {
+          method: 'POST',
+          body: JSON.stringify({
+            default_ttl_min: parseInt($('cf-ttl-sel').value, 10),
+            provider: $('cf-provider') ? $('cf-provider').value : 'auto',
+            protocol: $('cf-proto').value,
+            pause_on_battery: $('cf-pause-bat').checked,
+            allow_webdav: $('cf-allow-dav').checked,
+            allow_media: $('cf-allow-media').checked,
+            allow_admin_ops: $('cf-allow-admin').checked
+          })
+        });
+        if (d.ok) { renderCloudflare(d); $('cf-msg').textContent = tr('Saved', 'Сохранено'); }
+        else $('cf-msg').textContent = d.error || 'Error';
+      } catch (e) { $('cf-msg').textContent = e.message || 'Error'; }
+    };
+  }
+
+  function renderTelegram(d) {
+    if (!d) return;
+    const dm = d.daemon || {};
+    fillKv($('tg-status-kv'), [
+      [tr('Daemon (korra-tgd)', 'Демон (korra-tgd)'), dm.running ? tr('Running', 'Работает') : tr('Stopped', 'Остановлен'), dm.running ? 'ok-txt' : 'err-txt'],
+      [tr('Bot Token', 'Токен бота'), d.has_token ? d.token_hint : tr('Not set', 'Не задан'), d.has_token ? 'ok-txt' : ''],
+      [tr('Sent / Failed / Queue', 'Отправлено / Ошибок / Очередь'), `${dm.sent_total || 0} / ${dm.failed_total || 0} / ${dm.queue_len || 0}`, ''],
+      [tr('Last Error', 'Последняя ошибка'), dm.last_error || '—', dm.last_error ? 'err-txt' : ''],
+    ]);
+    $('tg-en').checked = !!d.enabled;
+    if (d.chat_id && d.chat_id !== '0') $('tg-chat').value = d.chat_id;
+    if ($('tg-channel')) $('tg-channel').value = (d.channel_id && d.channel_id !== '0') ? d.channel_id : '';
+    $('tg-cmds').checked = d.bot_commands !== false;
+    $('tg-poll-bat').checked = !!d.poll_on_battery;
+    $('tg-a-power').checked = d.alert_power !== false;
+    $('tg-a-thermal').checked = d.alert_thermal !== false;
+    $('tg-a-storage').checked = d.alert_storage !== false;
+    $('tg-a-security').checked = d.alert_security !== false;
+    $('tg-a-services').checked = d.alert_services !== false;
+    $('tg-a-import').checked = d.alert_import !== false;
+    if (d.thresh_ssd_temp) $('tg-th-ssd').value = d.thresh_ssd_temp;
+    if (d.thresh_cpu_temp) $('tg-th-cpu').value = d.thresh_cpu_temp;
+    if (d.thresh_disk_free_pct) $('tg-th-disk').value = d.thresh_disk_free_pct;
+    if (d.thresh_bat_low) $('tg-th-bat').value = d.thresh_bat_low;
+    const rec = dm.recent || [];
+    $('tg-recent-wrap').classList.toggle('hidden', rec.length === 0);
+    if (rec.length) {
+      fillKv($('tg-recent-list'), rec.slice(-6).reverse().map((r) => [
+        new Date((r.ts || 0) * 1000).toLocaleTimeString(), r.text || ''
+      ]));
+    }
+  }
+  async function refreshTelegram() {
+    try { renderTelegram(await api('/api/telegram/status')); } catch (_) {}
+  }
+  if ($('tg-form')) {
+    $('tg-form').onsubmit = async (ev) => {
+      ev.preventDefault();
+      $('tg-msg').textContent = tr('Saving...', 'Сохранение...');
+      try {
+        const body = {
+          enabled: $('tg-en').checked,
+          chat_id: ($('tg-chat').value || '').trim(),
+          channel_id: ($('tg-channel') ? $('tg-channel').value : '').trim(),
+          bot_commands: $('tg-cmds').checked,
+          poll_on_battery: $('tg-poll-bat').checked,
+          alert_power: $('tg-a-power').checked,
+          alert_thermal: $('tg-a-thermal').checked,
+          alert_storage: $('tg-a-storage').checked,
+          alert_security: $('tg-a-security').checked,
+          alert_services: $('tg-a-services').checked,
+          alert_import: $('tg-a-import').checked,
+          thresh_ssd_temp: parseInt($('tg-th-ssd').value, 10) || 60,
+          thresh_cpu_temp: parseInt($('tg-th-cpu').value, 10) || 78,
+          thresh_disk_free_pct: parseInt($('tg-th-disk').value, 10) || 5,
+          thresh_bat_low: parseInt($('tg-th-bat').value, 10) || 15
+        };
+        const tok = ($('tg-token').value || '').trim();
+        if (tok) body.bot_token = tok;
+        const d = await api('/api/telegram/config', { method: 'POST', body: JSON.stringify(body) });
+        if (d.ok) {
+          $('tg-token').value = '';
+          renderTelegram(d);
+          refresh2fa();
+          $('tg-msg').textContent = tr('Saved', 'Сохранено');
+        } else $('tg-msg').textContent = d.error || 'Error';
+      } catch (e) { $('tg-msg').textContent = e.message || 'Error'; }
+    };
+  }
+  if ($('btn-tg-detect')) {
+    $('btn-tg-detect').onclick = async () => {
+      $('tg-msg').textContent = tr('Checking recent bot messages...', 'Поиск последнего сообщения боту...');
+      try {
+        const d = await api('/api/telegram/detect-chat', {
+          method: 'POST',
+          body: JSON.stringify({ bot_token: ($('tg-token').value || '').trim() })
+        });
+        if (d.ok && d.chat_id) {
+          $('tg-chat').value = d.chat_id;
+          $('tg-msg').textContent = `${tr('Found', 'Найден')}: ${d.chat_id} (${d.username ? '@' + d.username : d.first_name || 'chat'})`;
+        } else {
+          $('tg-msg').textContent = d.error === 'no_messages_yet'
+            ? tr('Send /start to your bot in Telegram first, then click again.', 'Сначала напишите боту /start в Telegram, затем нажмите снова.')
+            : (d.error || 'Error');
+        }
+      } catch (e) { $('tg-msg').textContent = e.message || 'Error'; }
+    };
+  }
+  if ($('btn-tg-test')) {
+    $('btn-tg-test').onclick = async () => {
+      $('tg-msg').textContent = tr('Sending test message...', 'Отправка теста...');
+      try {
+        const d = await api('/api/telegram/test', {
+          method: 'POST',
+          body: JSON.stringify({
+            bot_token: ($('tg-token').value || '').trim(),
+            chat_id: ($('tg-chat').value || '').trim()
+          })
+        });
+        $('tg-msg').textContent = d.ok ? tr('Test message delivered!', 'Тестовое сообщение доставлено!') : (d.error || 'Error');
+      } catch (e) { $('tg-msg').textContent = e.message || 'Error'; }
+    };
+  }
+
+  function render2fa(d) {
+    if (!d) return;
+    fillKv($('tfa-status-kv'), [
+      [tr('Status', 'Статус'), d.enabled ? tr('Enabled', 'Включено') : tr('Disabled', 'Отключено'), d.enabled ? 'ok-txt' : ''],
+      [tr('Telegram Bot', 'Бот Telegram'), d.telegram_ready ? tr('Ready', 'Настроен') : tr('Configure bot first', 'Сначала настройте бота'), d.telegram_ready ? 'ok-txt' : 'err-txt'],
+      [tr('Offline Backup Codes', 'Офлайн резервные коды'), d.enabled ? `${d.backup_remaining} / 8` : '—', d.enabled && d.backup_remaining <= 2 ? 'err-txt' : ''],
+      [tr('Trusted Browsers', 'Доверенные браузеры'), String(d.trusted_count || 0), ''],
+    ]);
+    if ($('tfa-policy')) $('tfa-policy').value = d.policy || 'remote_only';
+    if ($('tfa-trust-days')) $('tfa-trust-days').value = String(d.trust_days ?? 7);
+    $('btn-tfa-begin').classList.toggle('hidden', !!d.enabled);
+    $('btn-tfa-save-cfg').classList.toggle('hidden', !d.enabled);
+    $('tfa-active-box').classList.toggle('hidden', !d.enabled);
+
+    const tl = $('tfa-trusted-list');
+    tl.textContent = '';
+    const devs = d.trusted_devices || [];
+    if (!devs.length) {
+      tl.textContent = tr('No trusted browsers', 'Нет доверенных браузеров');
+    } else {
+      devs.forEach((dev) => {
+        const row = document.createElement('div'); row.className = 'kv-row';
+        const k = document.createElement('span'); k.className = 'kv-k';
+        k.textContent = `${dev.label || 'Browser'} · ${dev.ip}`;
+        const v = document.createElement('span'); v.className = 'kv-v';
+        const b = document.createElement('button'); b.type = 'button'; b.className = 'btn sm ghost';
+        b.textContent = tr('Revoke', 'Отозвать');
+        b.onclick = async () => {
+          const r = await api('/api/2fa/trusted/revoke', { method: 'POST', body: JSON.stringify({ id: dev.id }) });
+          render2fa(r);
+        };
+        v.appendChild(b);
+        row.append(k, v);
+        tl.appendChild(row);
+      });
+    }
+  }
+  async function refresh2fa() {
+    try { render2fa(await api('/api/2fa/status')); } catch (_) {}
+  }
+  function showBackupCodes(codes) {
+    if (!codes || !codes.length) return;
+    $('tfa-codes-pre').textContent = codes.join('\n');
+    $('tfa-codes-box').classList.remove('hidden');
+  }
+  if ($('btn-tfa-copy-codes')) {
+    $('btn-tfa-copy-codes').onclick = () => navigator.clipboard && navigator.clipboard.writeText($('tfa-codes-pre').textContent);
+  }
+  async function confirm2faSetup(code) {
+    const d = await api('/api/2fa/setup/confirm', {
+      method: 'POST',
+      body: JSON.stringify({
+        challenge_id: tfaSetupCid,
+        code: code || '',
+        policy: $('tfa-policy').value,
+        trust_days: parseInt($('tfa-trust-days').value, 10) || 0
+      })
+    });
+    if (d.ok) {
+      stopTfaSetupPoll();
+      tfaSetupCid = '';
+      $('tfa-verify-box').classList.add('hidden');
+      showBackupCodes(d.backup_codes);
+      $('tfa-msg').textContent = tr('Telegram 2FA enabled!', 'Telegram 2FA включён!');
+      refresh2fa();
+    } else {
+      $('tfa-msg').textContent = d.error || 'Error';
+    }
+  }
+  if ($('btn-tfa-begin')) {
+    $('btn-tfa-begin').onclick = async () => {
+      $('tfa-msg').textContent = tr('Sending verification to Telegram...', 'Отправка проверки в Telegram...');
+      try {
+        const d = await api('/api/2fa/setup/begin', { method: 'POST', body: '{}' });
+        if (!d.ok) { $('tfa-msg').textContent = d.error || 'Error'; return; }
+        tfaSetupCid = d.challenge_id;
+        $('tfa-verify-code').value = '';
+        $('tfa-verify-status').textContent = tr('Tap "✅ Approve" in Telegram or enter the 6-digit code below:', 'Нажмите «✅ Approve» в Telegram или введите 6-значный код ниже:');
+        $('tfa-verify-box').classList.remove('hidden');
+        $('tfa-msg').textContent = '';
+        stopTfaSetupPoll();
+        tfaSetupPoll = setInterval(async () => {
+          if (!tfaSetupCid) { stopTfaSetupPoll(); return; }
+          try {
+            const p = await api('/api/2fa/setup/poll', { method: 'POST', body: JSON.stringify({ challenge_id: tfaSetupCid }) });
+            if (p.status === 'approved') {
+              stopTfaSetupPoll();
+              await confirm2faSetup('');
+            } else if (p.status === 'denied' || p.status === 'expired') {
+              stopTfaSetupPoll();
+              $('tfa-verify-box').classList.add('hidden');
+              $('tfa-msg').textContent = tr('Verification canceled/expired', 'Проверка отменена или истекла');
+            }
+          } catch (_) { stopTfaSetupPoll(); }
+        }, 2000);
+      } catch (e) { $('tfa-msg').textContent = e.message || 'Error'; }
+    };
+  }
+  if ($('btn-tfa-confirm')) $('btn-tfa-confirm').onclick = () => confirm2faSetup($('tfa-verify-code').value.trim());
+  if ($('btn-tfa-cancel')) $('btn-tfa-cancel').onclick = () => { stopTfaSetupPoll(); tfaSetupCid = ''; $('tfa-verify-box').classList.add('hidden'); };
+  if ($('btn-tfa-save-cfg')) {
+    $('btn-tfa-save-cfg').onclick = async () => {
+      const d = await api('/api/2fa/config', {
+        method: 'POST',
+        body: JSON.stringify({ policy: $('tfa-policy').value, trust_days: parseInt($('tfa-trust-days').value, 10) || 0 })
+      });
+      render2fa(d);
+      $('tfa-msg').textContent = tr('Saved', 'Сохранено');
+    };
+  }
+  if ($('btn-tfa-revoke-all')) {
+    $('btn-tfa-revoke-all').onclick = async () => {
+      render2fa(await api('/api/2fa/trusted/revoke', { method: 'POST', body: JSON.stringify({ all: true }) }));
+    };
+  }
+  if ($('btn-tfa-regen')) {
+    $('btn-tfa-regen').onclick = async () => {
+      const pw = $('tfa-admin-pw').value;
+      if (!pw) { $('tfa-msg').textContent = tr('Enter current password', 'Введите текущий пароль'); return; }
+      const d = await api('/api/2fa/backup/regenerate', { method: 'POST', body: JSON.stringify({ current_password: pw }) });
+      $('tfa-admin-pw').value = '';
+      if (d.ok) { showBackupCodes(d.backup_codes); refresh2fa(); $('tfa-msg').textContent = tr('Backup codes regenerated', 'Коды обновлены'); }
+      else $('tfa-msg').textContent = d.error || 'Error';
+    };
+  }
+  if ($('btn-tfa-disable')) {
+    $('btn-tfa-disable').onclick = async () => {
+      const pw = $('tfa-admin-pw').value;
+      if (!pw) { $('tfa-msg').textContent = tr('Enter current password', 'Введите текущий пароль'); return; }
+      if (!confirm(tr('Disable Telegram 2FA?', 'Отключить Telegram 2FA?'))) return;
+      const d = await api('/api/2fa/disable', { method: 'POST', body: JSON.stringify({ current_password: pw }) });
+      $('tfa-admin-pw').value = '';
+      if (d.ok) { $('tfa-codes-box').classList.add('hidden'); render2fa(d); $('tfa-msg').textContent = tr('2FA disabled', '2FA отключено'); }
+      else $('tfa-msg').textContent = d.error || 'Error';
+    };
+  }
+
+  function enterLogin2faStep(d) {
+    login2faCid = d.challenge_id;
+    login2faRem = d.expires_in || 120;
+    $('login-form').classList.add('hidden');
+    $('login-2fa-form').classList.remove('hidden');
+    $('login-2fa-err').classList.add('hidden');
+    $('login-2fa-code').value = '';
+    $('login-2fa-status').textContent = d.tg_sent
+      ? tr(`Telegram approval sent (${d.source || 'Remote'}). Tap Approve in Telegram or enter the 6-digit / backup code:`,
+           `Запрос отправлен в Telegram (${d.source || 'Remote'}). Нажмите «Approve» в чате или введите 6-значный / резервный код:`)
+      : tr('Telegram unreachable — enter an offline backup recovery code:', 'Telegram недоступен — введите одноразовый офлайн резервный код:');
+    const tw = $('login-2fa-trust-wrap');
+    if (tw) {
+      tw.classList.toggle('hidden', !d.allow_trust);
+      if (d.allow_trust) {
+        $('login-2fa-trust').checked = true;
+        $('login-2fa-trust-lbl').textContent = tr(`Trust this browser for ${d.trust_days} days`, `Запомнить этот браузер на ${d.trust_days} дн.`);
+      }
+    }
+    const updTimer = () => {
+      const m = Math.floor(login2faRem / 60), s = login2faRem % 60;
+      $('login-2fa-timer').textContent = `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    };
+    updTimer();
+    stopLogin2faPoll();
+    let tick = 0;
+    login2faPoll = setInterval(async () => {
+      login2faRem = Math.max(0, login2faRem - 1);
+      updTimer();
+      tick++;
+      if (login2faRem <= 0) {
+        stopLogin2faPoll();
+        $('login-2fa-err').textContent = tr('2FA request expired. Sign in again.', 'Время запроса истекло. Войдите снова.');
+        $('login-2fa-err').classList.remove('hidden');
+        return;
+      }
+      if (tick % 2 !== 0) return;
+      try {
+        const r = await fetch('/api/auth/2fa/poll', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ challenge_id: login2faCid, trust_device: !!($('login-2fa-trust') && $('login-2fa-trust').checked) })
+        });
+        const p = await r.json();
+        if (r.ok && p.status === 'approved') {
+          showLoginPasswordStep();
+          showApp();
+        } else if (p.status === 'denied' || r.status === 403) {
+          stopLogin2faPoll();
+          $('login-2fa-err').textContent = tr('Login denied in Telegram.', 'Вход отклонён в Telegram.');
+          $('login-2fa-err').classList.remove('hidden');
+        } else if (p.status === 'expired' || r.status === 410) {
+          stopLogin2faPoll();
+          $('login-2fa-err').textContent = tr('2FA request expired.', 'Срок запроса 2FA истёк.');
+          $('login-2fa-err').classList.remove('hidden');
+        }
+      } catch (_) {}
+    }, 1000);
+  }
+
+  if ($('login-2fa-back')) $('login-2fa-back').onclick = showLoginPasswordStep;
+  if ($('login-2fa-form')) {
+    $('login-2fa-form').onsubmit = async (ev) => {
+      ev.preventDefault();
+      const code = ($('login-2fa-code').value || '').trim();
+      if (!code || !login2faCid) return;
+      const r = await fetch('/api/auth/2fa/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          challenge_id: login2faCid,
+          code,
+          trust_device: !!($('login-2fa-trust') && $('login-2fa-trust').checked)
+        })
+      });
+      const d = await r.json();
+      if (r.ok && d.ok) {
+        showLoginPasswordStep();
+        showApp();
+      } else {
+        $('login-2fa-err').textContent = r.status === 429
+          ? tr('Too many invalid codes. IP temporarily blocked.', 'Слишком много неверных кодов. IP временно заблокирован.')
+          : tr('Invalid or expired code', 'Неверный или просроченный код');
+        $('login-2fa-err').classList.remove('hidden');
+      }
+    };
+  }
+
   $('login-form').onsubmit = async (ev) => {
     ev.preventDefault();
     const r = await fetch('/api/auth/login', {
@@ -13424,7 +14128,10 @@
       body: JSON.stringify({ username: $('login-user').value, password: $('login-pass').value })
     });
     const d = await r.json();
-    if (d.ok) { $('login-err').classList.add('hidden'); showApp(); }
+    if (d.ok && d.requires_2fa) {
+      $('login-err').classList.add('hidden');
+      enterLogin2faStep(d);
+    } else if (d.ok) { $('login-err').classList.add('hidden'); showApp(); }
     else {
       $('login-err').textContent = r.status === 429
         ? tr('Too many failed attempts. Wait 60 seconds.', 'Слишком много попыток. Подождите 60 секунд.')
