@@ -10,4 +10,5 @@ menu "KorraOS packages"
 	source "$BR2_EXTERNAL_KORRAOS_PATH/package/korra-tailscale/Config.in"
 	source "$BR2_EXTERNAL_KORRAOS_PATH/package/korra-cloudflared/Config.in"
 	source "$BR2_EXTERNAL_KORRAOS_PATH/package/korra-tgd/Config.in"
+	source "$BR2_EXTERNAL_KORRAOS_PATH/package/korra-cloudd/Config.in"
 endmenu

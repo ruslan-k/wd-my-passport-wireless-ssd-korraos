@@ -51,6 +51,9 @@ jobs:
           cc ${SAN_FLAGS:--O2} -D_FILE_OFFSET_BITS=64 tests/test_korra_jacred.c -larchive -lz -lsqlite3 -lcurl -lgnutls -o "$RUNNER_TEMP/check-jacred" && "$RUNNER_TEMP/check-jacred"
           python3 tests/test_korra_knowledge.py
           python3 tests/test_korra_photos.py
+          make -C src/korra-cloudd all
+          python3 tests/test_korra_cloud.py
+          make -C src/korra-cloudd clean
           make -C src/korra-slskd all
           python3 tests/test_korra_security_v2.py
           make -C src/korra-slskd clean
@@ -106,6 +109,9 @@ jobs:
           cc ${SAN_FLAGS:--O2} -D_FILE_OFFSET_BITS=64 tests/test_korra_jacred.c -larchive -lz -lsqlite3 -lcurl -lgnutls -o "$RUNNER_TEMP/check-jacred" && "$RUNNER_TEMP/check-jacred"
           python3 tests/test_korra_knowledge.py
           python3 tests/test_korra_photos.py
+          make -C src/korra-cloudd all CFLAGS="$SAN_FLAGS"
+          python3 tests/test_korra_cloud.py
+          make -C src/korra-cloudd clean
           make -C src/korra-slskd all
           python3 tests/test_korra_security_v2.py
           make -C src/korra-slskd clean

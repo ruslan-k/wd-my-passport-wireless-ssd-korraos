@@ -370,6 +370,7 @@ static void summarize_user_agent(const char *hdrs, char *out, size_t out_sz) {
 
 static bool remote_is_admin_op(const char *method, const char *target) {
     if (strcmp(target, "/api/system/backup") == 0) return true;
+    if (strcmp(target, "/api/cloud/recovery-config") == 0) return true;
     if (strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0 || strcmp(method, "OPTIONS") == 0)
         return false;
     if (strcmp(target, "/api/system/ota") == 0 ||
@@ -387,7 +388,8 @@ static bool remote_is_admin_op(const char *method, const char *target) {
         strcmp(target, "/api/auth/password") == 0 ||
         strncmp(target, "/api/2fa/", 9) == 0 ||
         strncmp(target, "/api/telegram/", 14) == 0 ||
-        strncmp(target, "/api/remote/", 12) == 0) {
+        strncmp(target, "/api/remote/", 12) == 0 ||
+        strncmp(target, "/api/cloud/", 11) == 0) {
         return true;
     }
     return false;

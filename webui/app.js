@@ -2,7 +2,7 @@
   const I18N = {
     ru: {
       login_sub: 'Портативный NAS · WD My Passport Wireless SSD', sign_in: 'Войти',
-      nav_dashboard: 'Панель', nav_files: 'Файлы', nav_sync: 'Syncthing', nav_vault: 'Пароли', nav_storage: 'Накопитель',
+      nav_dashboard: 'Панель', nav_files: 'Файлы', nav_sync: 'Syncthing', nav_cloud: 'Облачный бэкап', nav_vault: 'Пароли', nav_storage: 'Накопитель',
       vault_save: 'Сохранить базу', vault_lock: 'Заблокировать', vault_tab_vault: 'Хранилище KeePass', vault_tab_gen: 'Генератор', vault_tab_sync: 'WebDAV и клиенты',
       vault_files_title: 'Базы KeePass (.kdbx)', vault_new: '+ Новая база', vault_unlock_title: 'Открыть базу (Zero-Knowledge)',
       vault_zk_hint: 'KDBX 3.1 и 4.x (Argon2id / Argon2d / AES-KDF) расшифровываются на 100% локально в браузере. Мастер-пароль никогда не отправляется на WD.',
@@ -242,6 +242,21 @@
       time_hint: 'Синхронизируется по SNTP (UDP 123) с резервным HTTP каждые 6 часов, либо задаётся из браузера при работе офлайн.',
       time_tz_lbl: 'Часовой пояс', time_ntp_lbl: 'NTP-сервер', time_ntp_en_lbl: 'Автосинхронизация времени по NTP / HTTP (каждые 6 ч)',
       btn_time_save: 'Сохранить время', btn_time_sync: 'Синхронизировать (NTP)', btn_time_browser: 'Взять из браузера',
+      cl_stop: 'Стоп', cl_tab_jobs: 'Задания и синк', cl_tab_snaps: 'Снимки и восстановление', cl_tab_accs: 'Провайдеры и аккаунты',
+      cl_jobs_title: 'Задания бэкапа', cl_new_job: '+ Новое задание', cl_rebuild: 'Пересобрать индекс', cl_prune: 'Очистить старые',
+      cl_restore_all: 'Восстановить папку', cl_col_name: 'Имя', cl_col_size: 'Размер', cl_col_mod: 'Изменён', cl_col_act: 'Действия',
+      cl_accs_title: 'Подключённые аккаунты', cl_dev_hint: 'Откройте ссылку на телефоне/ПК или сканируйте QR и введите код:',
+      cl_open_oauth: 'Открыть страницу входа', cl_connect: 'Подключить', cl_add_acc: 'Добавить / изменить аккаунт',
+      cl_provider: 'Провайдер', cl_acc_name: 'Название', cl_csec: 'OAuth Client Secret (пусто — оставить)',
+      cl_setup_sum: 'Как получить Google Drive OAuth Client ID (бесплатно, 2 мин)',
+      cl_setup_txt: 'Google Cloud Console → включить Google Drive API → OAuth consent screen (External, добавьте Test User или нажмите Publish App, чтобы токен не сбрасывался через 7 дней) → Credentials → Create OAuth client ID: Web application (вставьте Callback URL выше для автовхода), TV/Limited Input (QR) или Desktop app (PKCE). Право: drive.file.',
+      cl_cb_lbl: 'OAuth Callback URL:', cl_oauth_creds: 'OAuth Client ID / Secret', cl_save_def: 'Сохранить как OAuth-клиент по умолчанию (вход в 1 клик)',
+      cl_acc_lbl: 'Аккаунт', cl_lpath: 'Папка на SSD (/mnt/data/...)', cl_browse: 'Обзор', cl_pick_here: 'Выбрать',
+      cl_rpref: 'Префикс в облаке', cl_sched: 'Расписание', cl_shour: 'Час запуска (0-23)',
+      cl_rdays: 'Хранить старые версии (дней, 0=всегда)', cl_maxs: 'Макс. снимков версий (0=без лимита)', cl_bw: 'Лимит скорости (КиБ/с, 0=без)',
+      cl_ssids: 'Доверенные Wi-Fi SSID (через запятую)', cl_ex_pat: 'Доп. исключения (glob через запятую)',
+      cl_ex_hid: 'Исключать скрытые файлы и папки (.*)', cl_pguard: 'Пауза на низкой батарее', cl_enabled: 'Включено',
+      cl_enc: 'Шифрование', cl_cpw: 'Пароль шифрования (пусто — оставить)', cl_csalt: 'Соль (password2, опционально)',
       btn_reboot: 'Перезагрузить', btn_poweroff: 'Выключить'
     }
   };
@@ -328,6 +343,7 @@
     stopSlskAuto();
     stopDebridAuto();
     stopSyncAuto();
+    stopCloudAuto();
     stopSysLogsAuto();
     stopImportPoll();
     duStopPoll();
@@ -2060,6 +2076,11 @@
         startSyncAuto();
       } else {
         stopSyncAuto();
+      }
+      if (tab === 'cloud') {
+        refreshCloudStatus();
+      } else {
+        stopCloudAuto();
       }
       if (tab === 'vault') {
         refreshVaultList();
@@ -14119,6 +14140,410 @@
       }
     };
   }
+
+  /* ---- Cloud Backup (Multi-provider, rclone crypt, zero-idle-RAM) ---- */
+  let clTimer = null, clAuthTimer = null, clData = null, clAuthAcc = '', clSnPath = '', clPkPath = '', clPkParent = '', clDefInit = false, clAuthPop = null;
+  const clFmtTs = (t) => (t ? new Date(t * 1000).toLocaleString() : '—');
+  const clMsg = (t, err) => { const e = $('cl-msg'); if (e) { e.textContent = t || ''; e.className = err ? 'err-msg' : 'muted'; } };
+  function stopCloudAuto() {
+    if (clTimer) { clearInterval(clTimer); clTimer = null; }
+    if (clAuthTimer) { clearInterval(clAuthTimer); clAuthTimer = null; }
+  }
+  function clSyncPoll(running) {
+    if (running && $('tab-cloud') && $('tab-cloud').classList.contains('active') && !clTimer) {
+      clTimer = setInterval(() => {
+        if (!document.hidden && $('tab-cloud').classList.contains('active')) refreshCloudStatus();
+      }, 2000);
+    } else if (!running && clTimer) { clearInterval(clTimer); clTimer = null; }
+  }
+  function clSwitchTab(name) {
+    document.querySelectorAll('#cl-subtabs .subtab').forEach((b) => b.classList.toggle('active', b.dataset.clTab === name));
+    ['jobs', 'snaps', 'accs'].forEach((k) => { const p = $(`cl-pane-${k}`); if (p) p.classList.toggle('active', k === name); });
+    if (name === 'snaps') clLoadSnaps();
+  }
+  async function refreshCloudStatus() {
+    try {
+      const d = await api('/api/cloud/status');
+      if (!d || !d.ok) return;
+      clData = d;
+      const w = d.worker || {}, run = !!w.running;
+      $('cl-badge').textContent = run ? tr('Running', 'Выполняется') : (w.phase === 'error' ? tr('Error', 'Ошибка') : tr('Idle', 'Ожидание'));
+      $('cl-badge').className = `pill ${run ? 'ok-txt' : (w.phase === 'error' ? 'warn-txt' : '')}`;
+      $('cl-val-ram').textContent = run && w.speed_bps > 0 ? `${fmtBytes(w.speed_bps)}/s` : tr('0 B idle', '0 Б в простое');
+      $('cl-val-jobs').textContent = `${(d.jobs || []).length} ${tr('jobs', 'зад.')}`;
+      $('cl-val-accs').textContent = `${(d.accounts || []).length} ${tr('accounts', 'акк.')}`;
+      $('cl-stop').classList.toggle('hidden', !run);
+      const pc = $('cl-prog-card');
+      if (run || w.phase === 'error') {
+        pc.classList.remove('hidden');
+        $('cl-prog-phase').textContent = `${w.phase || 'sync'} · ${w.job_id || ''}`;
+        $('cl-prog-file').textContent = w.error || w.file || '';
+        const pct = w.bytes_total > 0 ? Math.min(100, Math.round((w.bytes_done * 100) / w.bytes_total)) : (w.files_total > 0 ? Math.round((w.files_done * 100) / w.files_total) : (run ? 5 : 0));
+        $('cl-prog-bar').style.width = `${pct}%`;
+        $('cl-prog-meta').textContent = `${w.files_done || 0}/${w.files_total || 0} · ${fmtBytes(w.bytes_done || 0)} / ${fmtBytes(w.bytes_total || 0)}`;
+      } else {
+        pc.classList.add('hidden');
+      }
+      clRenderProviders();
+      clRenderAccounts();
+      clRenderJobs();
+      clFillSnapJobs();
+      clSyncPoll(run);
+    } catch (_) {}
+  }
+  function clRenderProviders() {
+    const sel = $('cl-acc-prov');
+    if (!sel || !clData) return;
+    const prev = sel.value || 'gdrive';
+    sel.innerHTML = (clData.providers || []).map((p) => `<option value="${escHtml(p.id)}">${escHtml(p.name)}</option>`).join('');
+    if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+  }
+  function clRenderAccounts() {
+    const list = $('cl-accs-list');
+    if (!list || !clData) return;
+    const cbs = clData.callback_urls || [];
+    const cbBox = $('cl-cb-box');
+    if (cbBox) {
+      cbBox.classList.toggle('hidden', !cbs.length);
+      if (cbs.length) $('cl-cb-url').textContent = cbs[0];
+    }
+    const def = (clData.oauth_defaults && clData.oauth_defaults.gdrive) || {};
+    const defNote = $('cl-def-note');
+    if (defNote) {
+      defNote.classList.toggle('hidden', !def.configured);
+      if (def.configured) defNote.textContent = `${tr('Default OAuth client active', 'Активен OAuth-клиент по умолчанию')} (${def.source === 'builtin' ? tr('built-in', 'встроенный') : def.client_id_hint || 'saved'})`;
+    }
+    if (!clDefInit && $('cl-acc-adv')) {
+      $('cl-acc-adv').open = !def.configured;
+      clDefInit = true;
+    }
+    const accs = clData.accounts || [];
+    if (!accs.length) {
+      list.innerHTML = `<div class="muted" style="font-size:13px">${tr('No cloud accounts added yet. Configure one below.', 'Аккаунты не добавлены. Добавьте ниже.')}</div>`;
+      return;
+    }
+    const hasCb = cbs.length > 0;
+    list.innerHTML = accs.map((a) => {
+      const pct = a.quota_total > 0 ? Math.min(100, Math.round((a.quota_used * 100) / a.quota_total)) : 0;
+      return `<div class="cl-row"><div class="cl-row-main">
+        <div class="cl-meta"><strong>${escHtml(a.name)}</strong><span class="pill">${escHtml(a.provider)}</span>
+          <span class="pill ${a.has_token ? 'ok-txt' : 'warn-txt'}">${a.has_token ? tr('Authorized', 'Подключён') : tr('Needs Auth', 'Нужен вход')}</span>
+          ${a.use_default_client ? `<span class="pill">${tr('Default OAuth', 'По умолч.')}</span>` : ''}
+          ${a.email ? `<span class="muted">${escHtml(a.email)}</span>` : ''}</div>
+        ${a.quota_total > 0 ? `<div style="max-width:340px"><div class="cl-bar"><i style="width:${pct}%"></i></div><div class="muted" style="font-size:11px;margin-top:2px">${fmtBytes(a.quota_used)} / ${fmtBytes(a.quota_total)} (${pct}%)</div></div>` : ''}
+      </div><div class="actions">
+        ${hasCb ? `<button type="button" class="btn sm primary" data-cl-auth="callback" data-id="${escHtml(a.id)}">${tr('Sign in', 'Войти')}</button>` : ''}
+        <button type="button" class="btn sm ${hasCb ? '' : 'primary'}" data-cl-auth="device" data-id="${escHtml(a.id)}">${tr('QR / Code', 'QR / Код')}</button>
+        <button type="button" class="btn sm" data-cl-auth="pkce" data-id="${escHtml(a.id)}">PKCE</button>
+        ${a.has_token ? `<button type="button" class="btn sm" data-cl-quota="${escHtml(a.id)}">${tr('Quota', 'Квота')}</button>` : ''}
+        <button type="button" class="btn sm" data-cl-aedit="${escHtml(a.id)}">${tr('Edit', 'Изм.')}</button>
+        <button type="button" class="btn sm danger" data-cl-adel="${escHtml(a.id)}">${tr('Delete', 'Удал.')}</button>
+      </div></div>`;
+    }).join('');
+    list.querySelectorAll('[data-cl-auth]').forEach((b) => { b.onclick = () => clStartAuth(b.dataset.id, b.dataset.clAuth); });
+    list.querySelectorAll('[data-cl-quota]').forEach((b) => { b.onclick = async () => {
+      clMsg(tr('Refreshing quota...', 'Обновление квоты...'));
+      const r = await api('/api/cloud/quota', { method: 'POST', body: JSON.stringify({ account_id: b.dataset.clQuota }) });
+      clMsg(r.ok ? `${fmtBytes(r.quota_used)} / ${fmtBytes(r.quota_total)}` : (r.error || 'error'), !r.ok);
+      refreshCloudStatus();
+    }; });
+    list.querySelectorAll('[data-cl-aedit]').forEach((b) => { b.onclick = () => {
+      const a = (clData.accounts || []).find((x) => x.id === b.dataset.clAedit);
+      if (!a) return;
+      $('cl-acc-id').value = a.id; $('cl-acc-prov').value = a.provider;
+      $('cl-acc-name').value = a.name; $('cl-acc-cid').value = a.client_id || '';
+      $('cl-acc-csec').value = ''; $('cl-acc-cancel').classList.remove('hidden');
+      if ($('cl-acc-adv') && a.client_id) $('cl-acc-adv').open = true;
+    }; });
+    list.querySelectorAll('[data-cl-adel]').forEach((b) => { b.onclick = async () => {
+      if (!confirm(tr('Delete this cloud account?', 'Удалить этот облачный аккаунт?'))) return;
+      const r = await api('/api/cloud/accounts/delete', { method: 'POST', body: JSON.stringify({ id: b.dataset.clAdel }) });
+      clMsg(r.ok ? tr('Deleted', 'Удалено') : (r.error || 'error'), !r.ok);
+      refreshCloudStatus();
+    }; });
+  }
+  async function clStartAuth(aid, mode) {
+    clAuthAcc = aid;
+    if (clAuthTimer) { clearInterval(clAuthTimer); clAuthTimer = null; }
+    $('cl-auth-box').classList.remove('hidden');
+    $('cl-auth-status').textContent = tr('Starting OAuth...', 'Запуск OAuth...');
+    const isPkce = mode === 'pkce', isCb = mode === 'callback';
+    $('cl-auth-dev-row').classList.toggle('hidden', isPkce || isCb);
+    $('cl-auth-qr').classList.toggle('hidden', isPkce || isCb);
+    $('cl-pkce-row').classList.toggle('hidden', !isPkce);
+    if ($('cl-cb-wait')) $('cl-cb-wait').classList.toggle('hidden', !isCb);
+    const payload = { account_id: aid, mode };
+    if (isCb && clData && (clData.callback_urls || []).length) payload.redirect_uri = clData.callback_urls[0];
+    const r = await api('/api/cloud/auth/start', { method: 'POST', body: JSON.stringify(payload) });
+    if (!r || !r.ok) { $('cl-auth-status').textContent = r && r.error ? r.error : 'oauth_start_failed'; return; }
+    if (isCb) {
+      if ($('cl-cb-open')) $('cl-cb-open').href = r.auth_url;
+      try { clAuthPop = window.open(r.auth_url, 'korra_oauth', 'width=560,height=720'); } catch (_) { clAuthPop = null; }
+      $('cl-auth-status').textContent = tr('Approve in the Google window — KorraOS will connect automatically.', 'Подтвердите доступ в окне Google — KorraOS подключится автоматически.');
+      const stKey = r.state;
+      clAuthTimer = setInterval(async () => {
+        const p = await api(`/api/cloud/auth/callback-status?state=${encodeURIComponent(stKey)}`);
+        if (p && p.ok && p.status === 'authorized') {
+          clearInterval(clAuthTimer); clAuthTimer = null;
+          if (clAuthPop) { try { clAuthPop.close(); } catch (_) {} clAuthPop = null; }
+          $('cl-auth-status').textContent = `${tr('Authorized', 'Подключено')}: ${p.email || ''}`;
+          refreshCloudStatus();
+        } else if (p && (!p.ok || p.status === 'error')) {
+          clearInterval(clAuthTimer); clAuthTimer = null;
+          $('cl-auth-status').textContent = (p && p.error) || 'auth_failed';
+        }
+      }, 1500);
+    } else if (isPkce) {
+      $('cl-pkce-url').href = r.auth_url;
+      $('cl-pkce-in').value = '';
+      $('cl-auth-status').textContent = tr('Open consent page, approve, then paste redirected URL or code.', 'Откройте страницу, подтвердите и вставьте URL или код.');
+    } else {
+      $('cl-auth-code').textContent = r.user_code;
+      $('cl-auth-url').href = r.verification_url;
+      $('cl-auth-qr').innerHTML = makeQrSvg(r.verification_url, 148);
+      $('cl-auth-status').textContent = tr('Waiting for approval...', 'Ожидание подтверждения...');
+      const iv = Math.max(4, Number(r.interval) || 5) * 1000;
+      clAuthTimer = setInterval(async () => {
+        const p = await api('/api/cloud/auth/poll', { method: 'POST', body: JSON.stringify({ account_id: clAuthAcc }) });
+        if (p && p.ok && p.status === 'authorized') {
+          clearInterval(clAuthTimer); clAuthTimer = null;
+          $('cl-auth-status').textContent = `${tr('Authorized', 'Подключено')}: ${p.email || ''}`;
+          refreshCloudStatus();
+        } else if (p && !p.ok) {
+          clearInterval(clAuthTimer); clAuthTimer = null;
+          $('cl-auth-status').textContent = p.error || 'auth_failed';
+        }
+      }, iv);
+    }
+  }
+  function clRenderJobs() {
+    const list = $('cl-jobs-list');
+    if (!list || !clData) return;
+    const jobs = clData.jobs || [], accMap = {};
+    (clData.accounts || []).forEach((a) => { accMap[a.id] = a; });
+    if (!jobs.length) {
+      list.innerHTML = `<div class="muted" style="font-size:13px">${tr('No backup jobs yet. Add an account, then click "+ New Backup Job".', 'Заданий нет. Добавьте аккаунт и нажмите «+ Новое задание».')}</div>`;
+      return;
+    }
+    list.innerHTML = jobs.map((j) => {
+      const a = accMap[j.account_id];
+      const stCls = j.last_status === 'ok' ? 'ok-txt' : (j.last_status === 'error' ? 'warn-txt' : '');
+      return `<div class="cl-row"><div class="cl-row-main">
+        <div class="cl-meta"><strong>${escHtml(j.name)}</strong>
+          <span class="pill">${escHtml(a ? a.name : j.account_id)}</span>
+          <span class="pill">${escHtml(j.sync_mode)}</span>
+          <span class="pill ${j.encrypt_mode === 'rclone_crypt' ? 'ok-txt' : ''}">${j.encrypt_mode === 'rclone_crypt' ? 'E2E Crypt' : tr('Plain', 'Без шифр.')}</span>
+          ${j.exclude_hidden ? `<span class="pill">${tr('No .*', 'Без .*')}</span>` : ''}
+          ${j.last_status ? `<span class="pill ${stCls}">${escHtml(j.last_status)}</span>` : ''}</div>
+        <div class="muted" style="font-size:12px;word-break:break-all">${escHtml(j.local_path)} → ${escHtml(j.remote_prefix)} · ${j.tracked_files} ${tr('files', 'ф.')} (${fmtBytes(j.tracked_bytes)}) · ${j.snapshot_count} ${tr('snaps', 'сн.')} (${fmtBytes(j.versions_bytes)}) · ${escHtml(j.schedule)} · ${clFmtTs(j.last_run_at)}</div>
+        ${j.last_error ? `<div class="err-msg" style="font-size:11px">${escHtml(j.last_error)}</div>` : ''}
+      </div><div class="actions">
+        <button type="button" class="btn sm primary" data-cl-run="${escHtml(j.id)}">${tr('Sync Now', 'Синк')}</button>
+        <button type="button" class="btn sm" data-cl-browse="${escHtml(j.id)}">${tr('Browse', 'Снимки')}</button>
+        <a class="btn sm" href="/api/cloud/recovery-config?job_id=${encodeURIComponent(j.id)}">rclone.conf</a>
+        <button type="button" class="btn sm" data-cl-jedit="${escHtml(j.id)}">${tr('Edit', 'Изм.')}</button>
+        <button type="button" class="btn sm danger" data-cl-jdel="${escHtml(j.id)}">${tr('Delete', 'Удал.')}</button>
+      </div></div>`;
+    }).join('');
+    list.querySelectorAll('[data-cl-run]').forEach((b) => { b.onclick = async () => {
+      const r = await api('/api/cloud/jobs/run', { method: 'POST', body: JSON.stringify({ job_id: b.dataset.clRun }) });
+      clMsg(r.ok ? tr('Sync started', 'Синхронизация запущена') : (r.error || 'error'), !r.ok);
+      refreshCloudStatus();
+    }; });
+    list.querySelectorAll('[data-cl-browse]').forEach((b) => { b.onclick = () => {
+      clFillSnapJobs(b.dataset.clBrowse); clSnPath = ''; clSwitchTab('snaps');
+    }; });
+    list.querySelectorAll('[data-cl-jedit]').forEach((b) => { b.onclick = () => clOpenJobModal(b.dataset.clJedit); });
+    list.querySelectorAll('[data-cl-jdel]').forEach((b) => { b.onclick = async () => {
+      if (!confirm(tr('Delete this job config? (Cloud files remain intact.)', 'Удалить задание? (Файлы в облаке останутся.)'))) return;
+      const r = await api('/api/cloud/jobs/delete', { method: 'POST', body: JSON.stringify({ id: b.dataset.clJdel }) });
+      clMsg(r.ok ? tr('Deleted', 'Удалено') : (r.error || 'error'), !r.ok);
+      refreshCloudStatus();
+    }; });
+  }
+  function clFillSnapJobs(forceId) {
+    const sel = $('cl-sn-job');
+    if (!sel || !clData) return;
+    const prev = forceId || sel.value;
+    const jobs = clData.jobs || [];
+    sel.innerHTML = jobs.map((j) => `<option value="${escHtml(j.id)}">${escHtml(j.name)}</option>`).join('');
+    if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
+  }
+  async function clLoadSnaps() {
+    const jid = $('cl-sn-job').value;
+    const ssel = $('cl-sn-sel');
+    if (!jid) { ssel.innerHTML = ''; $('cl-sn-body').innerHTML = ''; return; }
+    const r = await api(`/api/cloud/snapshots?job_id=${encodeURIComponent(jid)}`);
+    if (!r || !r.ok) return;
+    const prev = ssel.value || 'current';
+    let opts = `<option value="current">${tr('Current', 'Текущие')} (${r.current_files} · ${fmtBytes(r.current_bytes)})</option>`;
+    (r.snapshots || []).forEach((s) => {
+      opts += `<option value="${s.id}">${escHtml(s.ts_label)} (+${s.files_added} ~${s.files_modified} -${s.files_deleted} · ${fmtBytes(s.bytes_versions)})</option>`;
+    });
+    ssel.innerHTML = opts;
+    if ([...ssel.options].some((o) => o.value === prev)) ssel.value = prev;
+    clLoadTree();
+  }
+  async function clLoadTree() {
+    const jid = $('cl-sn-job').value, snap = $('cl-sn-sel').value || 'current';
+    if (!jid) return;
+    const r = await api(`/api/cloud/tree?job_id=${encodeURIComponent(jid)}&snapshot=${encodeURIComponent(snap)}&path=${encodeURIComponent(clSnPath)}`);
+    if (!r || !r.ok) return;
+    const parts = clSnPath ? clSnPath.split('/') : [];
+    const jobObj = clData && (clData.jobs || []).find((x) => x.id === jid);
+    const rootLbl = (jobObj && jobObj.name) || tr('Root', 'Корень');
+    let acc = '', ch = `<button type="button" class="cl-crumb${parts.length ? '' : ' cur'}" data-cl-cp="">☁ ${escHtml(rootLbl)}</button>`;
+    parts.forEach((pt, idx) => {
+      acc = acc ? `${acc}/${pt}` : pt;
+      const isLast = idx === parts.length - 1;
+      ch += `<span class="cl-csep">›</span><button type="button" class="cl-crumb${isLast ? ' cur' : ''}" data-cl-cp="${escHtml(acc)}">${escHtml(pt)}</button>`;
+    });
+    $('cl-sn-crumbs').innerHTML = ch;
+    $('cl-sn-crumbs').querySelectorAll('[data-cl-cp]').forEach((b) => { b.onclick = () => { if (!b.classList.contains('cur')) { clSnPath = b.dataset.clCp; clLoadTree(); } }; });
+    const rows = [];
+    (r.dirs || []).forEach((d) => {
+      rows.push(`<tr><td><button type="button" class="cl-dir-btn" data-cl-dir="${escHtml(d.path)}">📁 ${escHtml(d.name)}</button></td><td>—</td><td>—</td><td style="text-align:right"><button type="button" class="btn sm" data-cl-rst="${escHtml(d.path)}">${tr('Restore', 'Восст.')}</button></td></tr>`);
+    });
+    (r.files || []).forEach((f) => {
+      const rsn = f.reason ? ` <span class="pill">${escHtml(f.reason)}</span>` : '';
+      const dl = `/api/cloud/download?job_id=${encodeURIComponent(jid)}&snapshot=${encodeURIComponent(snap)}&path=${encodeURIComponent(f.path)}`;
+      rows.push(`<tr><td style="word-break:break-all">${escHtml(f.name)}${rsn}</td><td>${fmtBytes(f.size)}</td><td class="muted">${clFmtTs(f.mtime)}</td><td style="text-align:right;white-space:nowrap"><button type="button" class="btn sm" data-cl-rst="${escHtml(f.path)}">${tr('Restore', 'Восст.')}</button> <a class="btn sm" href="${dl}">${tr('Download', 'Скачать')}</a></td></tr>`);
+    });
+    $('cl-sn-body').innerHTML = rows.length ? rows.join('') : `<tr><td colspan="4" class="muted">${tr('Empty', 'Пусто')}</td></tr>`;
+    $('cl-sn-body').querySelectorAll('[data-cl-dir]').forEach((b) => { b.onclick = () => { clSnPath = b.dataset.clDir; clLoadTree(); }; });
+    $('cl-sn-body').querySelectorAll('[data-cl-rst]').forEach((b) => { b.onclick = () => clDoRestore(b.dataset.clRst); });
+  }
+  async function clDoRestore(path) {
+    const jid = $('cl-sn-job').value, snap = $('cl-sn-sel').value || 'current';
+    if (!jid) return;
+    const ow = confirm(tr('OK = Safe restore to /mnt/data/Restored/...\nCancel = Choose overwrite?', 'OK = Безопасно в /mnt/data/Restored/...\nОтмена = Перезаписать?'));
+    let mode = 'safe';
+    if (!ow) {
+      if (!confirm(tr('OVERWRITE original files in job folder?', 'ПЕРЕЗАПИСАТЬ исходные файлы в папке задания?'))) return;
+      mode = 'overwrite';
+    }
+    const r = await api('/api/cloud/restore', { method: 'POST', body: JSON.stringify({ job_id: jid, snapshot: snap, path, mode }) });
+    clMsg(r.ok ? tr('Restore started', 'Восстановление запущено') : (r.error || 'error'), !r.ok);
+    refreshCloudStatus();
+  }
+  function clOpenJobModal(editId) {
+    const accs = (clData && clData.accounts) || [];
+    if (!accs.length) { clSwitchTab('accs'); clMsg(tr('Add an account first.', 'Сначала добавьте аккаунт.'), true); return; }
+    $('cl-j-acc').innerHTML = accs.map((a) => `<option value="${escHtml(a.id)}">${escHtml(a.name)}</option>`).join('');
+    const j = editId ? (clData.jobs || []).find((x) => x.id === editId) : null;
+    $('cl-jm-title').textContent = j ? tr('Edit Backup Job', 'Изменить задание') : tr('New Backup Job', 'Новое задание');
+    $('cl-j-id').value = j ? j.id : '';
+    $('cl-j-name').value = j ? j.name : '';
+    $('cl-j-acc').value = j ? j.account_id : accs[0].id;
+    $('cl-j-lpath').value = j ? j.local_path : '/mnt/data';
+    $('cl-j-rpref').value = j ? j.remote_prefix : 'KorraOS-Backup';
+    $('cl-j-smode').value = j ? j.sync_mode : 'versioned';
+    $('cl-j-sched').value = j ? j.schedule : 'manual';
+    $('cl-j-shour').value = j ? j.sched_hour : 3;
+    $('cl-j-rdays').value = j ? j.retain_days : 30;
+    $('cl-j-maxs').value = j ? j.max_snapshots : 30;
+    $('cl-j-bw').value = j ? j.bwlimit_kbps : 0;
+    $('cl-j-ssids').value = j ? j.trusted_ssids : '';
+    $('cl-j-epat').value = j ? j.exclude_patterns : '';
+    $('cl-j-exhid').checked = j ? !!j.exclude_hidden : true;
+    $('cl-j-pguard').checked = j ? !!j.power_guard : true;
+    $('cl-j-en').checked = j ? !!j.enabled : true;
+    $('cl-j-emode').value = j ? j.encrypt_mode : 'rclone_crypt';
+    $('cl-j-pw').value = ''; $('cl-j-salt').value = '';
+    $('cl-j-crypt-row').classList.toggle('hidden', $('cl-j-emode').value !== 'rclone_crypt');
+    if ($('cl-j-ver-row')) $('cl-j-ver-row').classList.toggle('hidden', $('cl-j-smode').value !== 'versioned');
+    $('cl-j-err').classList.add('hidden');
+    $('cl-j-picker').classList.add('hidden');
+    $('cl-job-modal').classList.remove('hidden');
+  }
+  async function clLoadPicker(rel) {
+    const r = await api(`/api/cloud/folders?path=${encodeURIComponent(rel || '')}`);
+    if (!r || !r.ok) return;
+    clPkPath = r.abs_path; clPkParent = r.parent || '';
+    $('cl-j-pk-cur').textContent = r.abs_path;
+    $('cl-j-pk-list').innerHTML = (r.folders || []).length
+      ? r.folders.map((f) => `<div class="cl-pk-item" data-cl-pf="${escHtml(f.rel_path)}">📁 ${escHtml(f.name)}</div>`).join('')
+      : `<div class="muted" style="font-size:12px;padding:4px">${tr('No subfolders', 'Нет подпапок')}</div>`;
+    $('cl-j-pk-list').querySelectorAll('[data-cl-pf]').forEach((el) => { el.onclick = () => clLoadPicker(el.dataset.clPf); });
+  }
+  document.querySelectorAll('#cl-subtabs .subtab').forEach((b) => { b.onclick = () => clSwitchTab(b.dataset.clTab); });
+  if ($('cl-refresh')) $('cl-refresh').onclick = () => refreshCloudStatus();
+  if ($('cl-stop')) $('cl-stop').onclick = async () => { await api('/api/cloud/jobs/stop', { method: 'POST' }); clMsg(tr('Stopping...', 'Остановка...')); };
+  if ($('cl-add-job')) $('cl-add-job').onclick = () => clOpenJobModal('');
+  if ($('cl-jm-close')) $('cl-jm-close').onclick = () => $('cl-job-modal').classList.add('hidden');
+  if ($('cl-jm-cancel')) $('cl-jm-cancel').onclick = () => $('cl-job-modal').classList.add('hidden');
+  if ($('cl-j-emode')) $('cl-j-emode').onchange = () => $('cl-j-crypt-row').classList.toggle('hidden', $('cl-j-emode').value !== 'rclone_crypt');
+  if ($('cl-j-smode')) $('cl-j-smode').onchange = () => { if ($('cl-j-ver-row')) $('cl-j-ver-row').classList.toggle('hidden', $('cl-j-smode').value !== 'versioned'); };
+  if ($('cl-j-pick-btn')) $('cl-j-pick-btn').onclick = () => {
+    const p = $('cl-j-picker'); p.classList.toggle('hidden');
+    if (!p.classList.contains('hidden')) clLoadPicker($('cl-j-lpath').value || '');
+  };
+  if ($('cl-j-pk-up')) $('cl-j-pk-up').onclick = () => clLoadPicker(clPkParent);
+  if ($('cl-j-pk-sel')) $('cl-j-pk-sel').onclick = () => { $('cl-j-lpath').value = clPkPath; $('cl-j-picker').classList.add('hidden'); };
+  if ($('cl-sn-job')) $('cl-sn-job').onchange = () => { clSnPath = ''; clLoadSnaps(); };
+  if ($('cl-sn-sel')) $('cl-sn-sel').onchange = () => { clSnPath = ''; clLoadTree(); };
+  if ($('cl-sn-restore-dir')) $('cl-sn-restore-dir').onclick = () => clDoRestore(clSnPath);
+  if ($('cl-sn-import')) $('cl-sn-import').onclick = async () => {
+    const jid = $('cl-sn-job').value; if (!jid) return;
+    clMsg(tr('Rebuilding index...', 'Пересборка индекса...'));
+    const r = await api('/api/cloud/import-tree', { method: 'POST', body: JSON.stringify({ job_id: jid }) });
+    clMsg(r.ok ? `${tr('Imported', 'Импортировано')}: ${r.imported}` : (r.error || 'error'), !r.ok);
+    clLoadSnaps(); refreshCloudStatus();
+  };
+  if ($('cl-sn-prune')) $('cl-sn-prune').onclick = async () => {
+    const jid = $('cl-sn-job').value; if (!jid) return;
+    const d = await api('/api/cloud/jobs/prune', { method: 'POST', body: JSON.stringify({ job_id: jid, dry_run: true }) });
+    if (!d || !d.ok) { clMsg(d && d.error ? d.error : 'prune_failed', true); return; }
+    if (!d.deleted_snapshots) { clMsg(tr('Nothing to prune', 'Нечего удалять')); return; }
+    if (!confirm(`${tr('Delete', 'Удалить')} ${d.deleted_snapshots} ${tr('old snapshot(s)', 'старых снимков')} (${fmtBytes(d.freed_bytes)})?`)) return;
+    const r = await api('/api/cloud/jobs/prune', { method: 'POST', body: JSON.stringify({ job_id: jid, dry_run: false }) });
+    clMsg(r.ok ? `${tr('Pruned', 'Удалено')}: ${r.deleted_snapshots} (${fmtBytes(r.freed_bytes)})` : (r.error || 'error'), !r.ok);
+    clLoadSnaps(); refreshCloudStatus();
+  };
+  if ($('cl-auth-close')) $('cl-auth-close').onclick = () => {
+    if (clAuthTimer) { clearInterval(clAuthTimer); clAuthTimer = null; }
+    $('cl-auth-box').classList.add('hidden');
+  };
+  if ($('cl-pkce-submit')) $('cl-pkce-submit').onclick = async () => {
+    const code = $('cl-pkce-in').value.trim(); if (!code || !clAuthAcc) return;
+    const r = await api('/api/cloud/auth/exchange', { method: 'POST', body: JSON.stringify({ account_id: clAuthAcc, code }) });
+    $('cl-auth-status').textContent = r.ok ? `${tr('Authorized', 'Подключено')}: ${r.email || ''}` : (r.error || 'exchange_failed');
+    if (r.ok) refreshCloudStatus();
+  };
+  if ($('cl-acc-cancel')) $('cl-acc-cancel').onclick = () => {
+    $('cl-acc-form').reset(); $('cl-acc-id').value = ''; $('cl-acc-cancel').classList.add('hidden');
+  };
+  if ($('cl-cb-copy')) $('cl-cb-copy').onclick = () => {
+    const t = $('cl-cb-url').textContent;
+    if (t && navigator.clipboard) navigator.clipboard.writeText(t).then(() => clMsg(tr('Copied', 'Скопировано'))).catch(() => {});
+  };
+  if ($('cl-acc-form')) $('cl-acc-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const r = await api('/api/cloud/accounts', { method: 'POST', body: JSON.stringify({
+      id: $('cl-acc-id').value, provider: $('cl-acc-prov').value,
+      name: $('cl-acc-name').value.trim(), client_id: $('cl-acc-cid').value.trim(),
+      client_secret: $('cl-acc-csec').value.trim(),
+      save_as_default: !!($('cl-acc-def') && $('cl-acc-def').checked)
+    }) });
+    $('cl-acc-msg').textContent = r.ok ? tr('Saved', 'Сохранено') : (r.error || 'save_failed');
+    if (r.ok) { clDefInit = false; $('cl-acc-form').reset(); $('cl-acc-id').value = ''; $('cl-acc-cancel').classList.add('hidden'); refreshCloudStatus(); }
+  };
+  if ($('cl-job-form')) $('cl-job-form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const r = await api('/api/cloud/jobs', { method: 'POST', body: JSON.stringify({
+      id: $('cl-j-id').value, name: $('cl-j-name').value.trim(), account_id: $('cl-j-acc').value,
+      local_path: $('cl-j-lpath').value.trim(), remote_prefix: $('cl-j-rpref').value.trim(),
+      sync_mode: $('cl-j-smode').value, encrypt_mode: $('cl-j-emode').value,
+      crypt_password: $('cl-j-pw').value, crypt_salt: $('cl-j-salt').value,
+      exclude_hidden: $('cl-j-exhid').checked, exclude_patterns: $('cl-j-epat').value.trim(),
+      retain_days: Number($('cl-j-rdays').value) || 0, max_snapshots: Number($('cl-j-maxs').value) || 0,
+      schedule: $('cl-j-sched').value, sched_hour: Number($('cl-j-shour').value) || 0,
+      power_guard: $('cl-j-pguard').checked, trusted_ssids: $('cl-j-ssids').value.trim(),
+      bwlimit_kbps: Number($('cl-j-bw').value) || 0, enabled: $('cl-j-en').checked
+    }) });
+    if (r && r.ok) { $('cl-job-modal').classList.add('hidden'); clMsg(tr('Job saved', 'Задание сохранено')); refreshCloudStatus(); }
+    else { $('cl-j-err').textContent = (r && r.error) || 'save_failed'; $('cl-j-err').classList.remove('hidden'); }
+  };
 
   $('login-form').onsubmit = async (ev) => {
     ev.preventDefault();

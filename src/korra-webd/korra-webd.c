@@ -13923,6 +13923,7 @@ static void handle_import_eject(int fd, const char *body) {
 #include "korra_radio.inc"
 #include "korra_subsonic.inc"
 #include "korra_remote.inc"
+#include "korra_cloud.inc"
 
 static void remote_close_listeners(void) {
     if (g_ts_tunnel_sfd >= 0) { close(g_ts_tunnel_sfd); g_ts_tunnel_sfd = -1; }
@@ -14183,6 +14184,10 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         } else {
             send_json(cfd, 200, "OK", "{\"authenticated\":false}");
         }
+        return;
+    }
+    if (strcmp(method, "GET") == 0 && strcmp(target, "/api/cloud/oauth/callback") == 0) {
+        cloud_handle_oauth_callback(cfd, qs);
         return;
     }
 
@@ -14697,6 +14702,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_remote_cf_config(cfd, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/remote/cloudflare/send-tg") == 0) {
         handle_remote_cf_send_tg(cfd);
+    } else if (cloud_dispatch(cfd, method, target, qs, body)) {
+        /* handled */
     } else {
         send_json(cfd, 404, "Not Found", "{\"ok\":false,\"error\":\"unknown_endpoint\"}");
     }

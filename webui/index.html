@@ -53,6 +53,7 @@
       <button data-tab="dashboard" class="active" data-i18n="nav_dashboard">Dashboard</button>
       <button data-tab="files" data-i18n="nav_files">Files</button>
       <button data-tab="sync" data-i18n="nav_sync">Syncthing</button>
+      <button data-tab="cloud" data-i18n="nav_cloud">Cloud Backup</button>
       <button data-tab="vault" data-i18n="nav_vault">Passwords</button>
       <button data-tab="storage" data-i18n="nav_storage">Storage</button>
       <button data-tab="network" data-i18n="nav_network">Network</button>
@@ -1665,6 +1666,223 @@
             <div class="actions" style="justify-content:flex-end">
               <span id="sync-ign-err" class="err-msg hidden" style="margin-right:auto"></span>
               <button type="button" id="sync-ign-mcancel" class="btn sm" data-i18n="btn_cancel">Cancel</button>
+              <button type="submit" class="btn primary sm" data-i18n="btn_save">Save</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <section id="tab-cloud" class="tab">
+      <div class="slsk-bar">
+        <div class="top-pills">
+          <span id="cl-badge" class="pill">Idle</span>
+          <span id="cl-val-ram" class="pill">0 B idle</span>
+          <span id="cl-val-jobs" class="pill">0 jobs</span>
+          <span id="cl-val-accs" class="pill">0 accounts</span>
+        </div>
+        <div class="actions">
+          <span id="cl-msg" class="muted" style="font-size:12px"></span>
+          <button id="cl-stop" type="button" class="btn sm danger hidden" data-i18n="cl_stop">Stop</button>
+          <button id="cl-refresh" type="button" class="btn sm ghost" data-i18n="btn_refresh">Refresh</button>
+        </div>
+      </div>
+
+      <div id="cl-prog-card" class="card hidden" style="margin-bottom:12px">
+        <div class="sync-head" style="margin-bottom:6px">
+          <strong id="cl-prog-phase" style="font-size:13px">—</strong>
+          <span id="cl-prog-meta" class="muted" style="font-size:12px"></span>
+        </div>
+        <div id="cl-prog-file" class="muted" style="font-size:12px;margin-bottom:6px;word-break:break-all"></div>
+        <div class="cl-bar"><i id="cl-prog-bar"></i></div>
+      </div>
+
+      <div id="cl-subtabs" class="subtabs">
+        <button type="button" class="subtab active" data-cl-tab="jobs" data-i18n="cl_tab_jobs">Jobs &amp; Sync</button>
+        <button type="button" class="subtab" data-cl-tab="snaps" data-i18n="cl_tab_snaps">Snapshots &amp; Restore</button>
+        <button type="button" class="subtab" data-cl-tab="accs" data-i18n="cl_tab_accs">Providers &amp; Accounts</button>
+      </div>
+
+      <div id="cl-pane-jobs" class="subpanel active">
+        <div class="card">
+          <div class="sync-head" style="margin-bottom:10px">
+            <div class="card-h" style="margin:0" data-i18n="cl_jobs_title">Backup Jobs</div>
+            <button id="cl-add-job" type="button" class="btn primary sm" data-i18n="cl_new_job">+ New Backup Job</button>
+          </div>
+          <div id="cl-jobs-list" class="cl-jobs"></div>
+        </div>
+      </div>
+
+      <div id="cl-pane-snaps" class="subpanel">
+        <div class="card">
+          <div class="sync-head" style="gap:8px;flex-wrap:wrap;margin-bottom:10px">
+            <select id="cl-sn-job" class="fm-sel" style="min-width:170px"></select>
+            <select id="cl-sn-sel" class="fm-sel" style="min-width:210px"></select>
+            <button id="cl-sn-import" type="button" class="btn sm" data-i18n="cl_rebuild">Rebuild Index</button>
+            <button id="cl-sn-prune" type="button" class="btn sm" data-i18n="cl_prune">Prune Old</button>
+            <button id="cl-sn-restore-dir" type="button" class="btn sm primary" data-i18n="cl_restore_all">Restore Folder</button>
+          </div>
+          <div id="cl-sn-crumbs" class="cl-crumbs"></div>
+          <div style="overflow-x:auto">
+            <table class="tbl" style="width:100%">
+              <thead><tr>
+                <th data-i18n="cl_col_name">Name</th>
+                <th style="width:100px" data-i18n="cl_col_size">Size</th>
+                <th style="width:150px" data-i18n="cl_col_mod">Modified</th>
+                <th style="width:210px;text-align:right" data-i18n="cl_col_act">Actions</th>
+              </tr></thead>
+              <tbody id="cl-sn-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div id="cl-pane-accs" class="subpanel">
+        <div class="card" style="margin-bottom:12px">
+          <div class="card-h" data-i18n="cl_accs_title">Connected Accounts</div>
+          <div id="cl-accs-list" class="cl-jobs"></div>
+        </div>
+
+        <div id="cl-auth-box" class="card hidden" style="margin-bottom:12px;border-color:var(--accent)">
+          <div class="sync-head" style="margin-bottom:8px">
+            <div id="cl-auth-title" class="card-h" style="margin:0">Authorize Account</div>
+            <button id="cl-auth-close" type="button" class="btn sm ghost">✕</button>
+          </div>
+          <div class="cl-auth-grid">
+            <div id="cl-auth-qr" class="sync-qr-wrap"></div>
+            <div style="flex:1;min-width:220px;display:flex;flex-direction:column;gap:8px">
+              <div id="cl-auth-dev-row">
+                <div class="muted" style="font-size:12px" data-i18n="cl_dev_hint">Open the link on your phone/PC or scan QR and enter code:</div>
+                <div style="display:flex;align-items:center;gap:8px;margin-top:6px;flex-wrap:wrap">
+                  <code id="cl-auth-code" class="cl-code">—</code>
+                  <a id="cl-auth-url" href="#" target="_blank" rel="noopener" class="btn sm primary">Open Google</a>
+                </div>
+              </div>
+              <div id="cl-pkce-row" class="hidden" style="display:flex;flex-direction:column;gap:6px">
+                <a id="cl-pkce-url" href="#" target="_blank" rel="noopener" class="btn sm primary" style="align-self:flex-start" data-i18n="cl_open_oauth">Open Consent Page</a>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <input id="cl-pkce-in" type="text" placeholder="Paste full http://127.0.0.1:53682/?code=... URL or code" style="flex:1;min-width:220px">
+                  <button id="cl-pkce-submit" type="button" class="btn sm primary" data-i18n="cl_connect">Connect</button>
+                </div>
+              </div>
+              <div id="cl-cb-wait" class="hidden" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <a id="cl-cb-open" href="#" target="_blank" rel="noopener" class="btn sm primary" data-i18n="cl_open_oauth">Open Consent Page</a>
+              </div>
+              <div id="cl-auth-status" class="muted" style="font-size:12px"></div>
+            </div>
+          </div>
+        </div>
+
+        <form id="cl-acc-form" class="card">
+          <div class="card-h" data-i18n="cl_add_acc">Add / Edit Cloud Account</div>
+          <input type="hidden" id="cl-acc-id">
+          <div id="cl-cb-box" class="cl-meta hidden" style="margin-bottom:8px">
+            <span class="muted" data-i18n="cl_cb_lbl">OAuth Callback URL:</span>
+            <code id="cl-cb-url" class="sync-id-code" style="font-size:11px"></code>
+            <button id="cl-cb-copy" type="button" class="btn sm" data-i18n="sync_copy">Copy</button>
+          </div>
+          <div id="cl-def-note" class="muted hidden" style="font-size:12px;margin-bottom:8px"></div>
+          <div class="sync-cfg-grid">
+            <label class="field"><span data-i18n="cl_provider">Provider</span>
+              <select id="cl-acc-prov" class="fm-sel">
+                <option value="gdrive">Google Drive (API v3)</option>
+              </select>
+            </label>
+            <label class="field"><span data-i18n="cl_acc_name">Display Name</span><input id="cl-acc-name" type="text" placeholder="My Google Drive"></label>
+          </div>
+          <details id="cl-acc-adv" open style="margin-top:8px">
+            <summary class="muted" style="cursor:pointer;font-size:12px" data-i18n="cl_oauth_creds">OAuth Client ID / Secret</summary>
+            <div class="sync-cfg-grid" style="margin-top:8px">
+              <label class="field"><span>OAuth Client ID</span><input id="cl-acc-cid" type="text" placeholder="xxxx.apps.googleusercontent.com"></label>
+              <label class="field"><span data-i18n="cl_csec">OAuth Client Secret (blank keeps saved)</span><input id="cl-acc-csec" type="password" autocomplete="new-password" placeholder="GOCSPX-..."></label>
+            </div>
+            <label class="row" style="margin-top:6px"><input id="cl-acc-def" type="checkbox" checked> <span data-i18n="cl_save_def">Save as default OAuth Client (1-click login)</span></label>
+          </details>
+          <details class="muted" style="font-size:12px;margin-top:8px">
+            <summary style="cursor:pointer" data-i18n="cl_setup_sum">How to get Google Drive OAuth Client ID (free, 2 min)</summary>
+            <div style="margin-top:4px;line-height:1.45" data-i18n="cl_setup_txt">Google Cloud Console → enable Google Drive API → OAuth consent screen (External, add Test User or click Publish App so tokens never expire after 7 days) → Credentials → Create OAuth client ID: Web application (paste Callback URL above for automatic return), TV/Limited Input (QR), or Desktop app (manual PKCE). Scope: drive.file.</div>
+          </details>
+          <div class="actions" style="margin-top:10px">
+            <button type="submit" class="btn primary sm" data-i18n="btn_save">Save</button>
+            <button id="cl-acc-cancel" type="button" class="btn sm hidden" data-i18n="btn_cancel">Cancel</button>
+            <span id="cl-acc-msg" class="muted" style="font-size:12px"></span>
+          </div>
+        </form>
+      </div>
+
+      <div id="cl-job-modal" class="fm-modal hidden">
+        <form id="cl-job-form" class="fm-modal-box" style="width:min(620px,96vw)">
+          <div class="fm-modal-head">
+            <span id="cl-jm-title" class="fm-m-title">New Backup Job</span>
+            <button type="button" id="cl-jm-close" class="btn sm" style="margin-left:auto">✕</button>
+          </div>
+          <div style="padding:14px;overflow:auto;max-height:80vh;display:flex;flex-direction:column;gap:10px">
+            <input type="hidden" id="cl-j-id">
+            <div class="sync-cfg-grid">
+              <label class="field"><span data-i18n="sync_fld_label">Label</span><input id="cl-j-name" type="text" placeholder="Photos Backup" required></label>
+              <label class="field"><span data-i18n="cl_acc_lbl">Account</span><select id="cl-j-acc" class="fm-sel" required></select></label>
+            </div>
+            <div class="field">
+              <span data-i18n="cl_lpath">Local SSD Folder (/mnt/data/...)</span>
+              <div style="display:flex;gap:6px">
+                <input id="cl-j-lpath" type="text" placeholder="/mnt/data/Photos" style="flex:1" required>
+                <button id="cl-j-pick-btn" type="button" class="btn sm" data-i18n="cl_browse">Browse</button>
+              </div>
+              <div id="cl-j-picker" class="cl-picker hidden">
+                <div class="sync-head" style="margin-bottom:6px;gap:6px">
+                  <button id="cl-j-pk-up" type="button" class="btn sm">↑</button>
+                  <code id="cl-j-pk-cur" class="muted" style="flex:1;font-size:11px;overflow:hidden;text-overflow:ellipsis">/</code>
+                  <button id="cl-j-pk-sel" type="button" class="btn sm primary" data-i18n="cl_pick_here">Select</button>
+                </div>
+                <div id="cl-j-pk-list" class="cl-pk-list"></div>
+              </div>
+            </div>
+            <div class="sync-cfg-grid">
+              <label class="field"><span data-i18n="cl_rpref">Remote Folder Prefix</span><input id="cl-j-rpref" type="text" value="KorraOS-Backup"></label>
+              <label class="field"><span data-i18n="sync_fld_type">Sync Mode</span>
+                <select id="cl-j-smode" class="fm-sel">
+                  <option value="versioned">Versioned (current/ + versions/)</option>
+                  <option value="mirror">Mirror (exact 1-way sync)</option>
+                  <option value="copy">Copy Only (never delete remote)</option>
+                </select>
+              </label>
+              <label class="field"><span data-i18n="cl_sched">Schedule</span>
+                <select id="cl-j-sched" class="fm-sel">
+                  <option value="manual">Manual</option>
+                  <option value="hourly">Hourly</option>
+                  <option value="every_6h">Every 6 hours</option>
+                  <option value="daily">Daily</option>
+                </select>
+              </label>
+              <label class="field"><span data-i18n="cl_shour">Daily Hour (0-23)</span><input id="cl-j-shour" type="number" min="0" max="23" value="3"></label>
+              <label class="field"><span data-i18n="cl_bw">Speed Limit (KiB/s, 0=unlim)</span><input id="cl-j-bw" type="number" min="0" max="200000" value="0"></label>
+              <label class="field"><span data-i18n="cl_ssids">Trusted Wi-Fi SSIDs (comma-sep)</span><input id="cl-j-ssids" type="text" placeholder="HomeWiFi"></label>
+            </div>
+            <div id="cl-j-ver-row" class="sync-cfg-grid">
+              <label class="field"><span data-i18n="cl_rdays">Keep Old Versions (days, 0=forever)</span><input id="cl-j-rdays" type="number" min="0" max="3650" value="30"></label>
+              <label class="field"><span data-i18n="cl_maxs">Max Version Snapshots (0=unlim)</span><input id="cl-j-maxs" type="number" min="0" max="500" value="30"></label>
+            </div>
+            <label class="field"><span data-i18n="cl_ex_pat">Extra Exclude Patterns (comma-sep globs)</span><input id="cl-j-epat" type="text" placeholder="*.tmp,*.bak,Cache"></label>
+            <div class="sync-cfg-grid">
+              <label class="row"><input id="cl-j-exhid" type="checkbox" checked> <span data-i18n="cl_ex_hid">Exclude hidden files &amp; folders (.*)</span></label>
+              <label class="row"><input id="cl-j-pguard" type="checkbox" checked> <span data-i18n="cl_pguard">Battery power guard</span></label>
+              <label class="row"><input id="cl-j-en" type="checkbox" checked> <span data-i18n="cl_enabled">Enabled</span></label>
+            </div>
+            <div class="sync-cfg-grid">
+              <label class="field"><span data-i18n="cl_enc">Encryption</span>
+                <select id="cl-j-emode" class="fm-sel">
+                  <option value="rclone_crypt">rclone crypt (XSalsa20-Poly1305 + EME)</option>
+                  <option value="none">None (plaintext)</option>
+                </select>
+              </label>
+            </div>
+            <div id="cl-j-crypt-row" class="sync-cfg-grid">
+              <label class="field"><span data-i18n="cl_cpw">Encryption Password (blank keeps saved)</span><input id="cl-j-pw" type="password" autocomplete="new-password"></label>
+              <label class="field"><span data-i18n="cl_csalt">Optional Salt (password2)</span><input id="cl-j-salt" type="password" autocomplete="new-password"></label>
+            </div>
+            <div class="actions" style="justify-content:flex-end;margin-top:4px">
+              <span id="cl-j-err" class="err-msg hidden" style="margin-right:auto"></span>
+              <button type="button" id="cl-jm-cancel" class="btn sm" data-i18n="btn_cancel">Cancel</button>
               <button type="submit" class="btn primary sm" data-i18n="btn_save">Save</button>
             </div>
           </div>

@@ -1,0 +1,7 @@
+config BR2_PACKAGE_KORRA_CLOUDD
+	bool "korra-cloudd"
+	depends on BR2_PACKAGE_LIBCURL
+	depends on BR2_PACKAGE_SQLITE
+	help
+	  Zero-idle-RAM native C encrypted cloud backup worker (Google Drive API v3,
+	  rclone crypt-compatible encryption, zero-bandwidth cloud versioning, resumable uploads).
