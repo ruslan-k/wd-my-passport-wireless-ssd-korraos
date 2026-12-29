@@ -5,6 +5,7 @@ and Offline Radio Engine (Artist Radio, Style/Era Radio, Mood Radio).
 """
 
 import base64
+import hashlib
 import http.client
 import http.server
 import json
@@ -579,7 +580,7 @@ def main():
 
     test_homonym_enricher()
     test_listenbrainz_scrobbling()
-    print("ALL OPENSUBSONIC, RADIO & LISTENBRAINZ TESTS PASSED (6/6)!")
+    print("ALL OPENSUBSONIC, RADIO, LISTENBRAINZ & LAST.FM TESTS PASSED (7/7)!")
 
 
 def test_homonym_enricher():
@@ -1071,10 +1072,28 @@ def test_homonym_enricher():
 
 
 def test_listenbrainz_scrobbling():
-    """T6: ListenBrainz scrobbling (Music root ONLY, Downloads/Soulseek excluded, offline queue & batch flush)."""
+    """T6 & T7: ListenBrainz + Last.fm scrobbling (Music root ONLY, Downloads/Soulseek excluded, offline queue & batch flush)."""
     mock_port = free_port()
-    state = {"fail_503": False, "submits": [], "lock": threading.Lock()}
+    lfm_key = "11223344556677889900aabbccddeeff"
+    lfm_sec = "ffeeddccbbaa00998877665544332211"
+    lfm_tok = "tok_test_99887766554433221100"
+    lfm_sk  = "lfm_sess_1234567890abcdef12345678"
+    state = {
+        "fail_503": False,
+        "submits": [],
+        "lfm_authorized": False,
+        "lfm_fail_temp": False,
+        "lfm_now": [],
+        "lfm_scrobbles": [],
+        "lock": threading.Lock(),
+    }
     valid_tok = "lb-test-secret-token-12345"
+
+    def verify_lfm_sig(params):
+        sig = params.get("api_sig", "")
+        raw_s = "".join(f"{k}{params[k]}" for k in sorted(params) if k not in ("api_sig", "format", "callback"))
+        exp = hashlib.md5((raw_s + lfm_sec).encode("utf-8")).hexdigest()
+        return sig == exp
 
     class MockLBHandler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -1112,6 +1131,47 @@ def test_listenbrainz_scrobbling():
                     js = json.loads(raw.decode("utf-8"))
                     state["submits"].append(js)
                 return self._send_json({"status": "ok"})
+            if u.path == "/lfm-api/2.0/":
+                parsed = urllib.parse.parse_qs(raw.decode("utf-8"), keep_blank_values=True)
+                params = {k: v[0] for k, v in parsed.items()}
+                if params.get("api_key") != lfm_key:
+                    return self._send_json({"error": 10, "message": "Invalid API key"}, 403)
+                if not verify_lfm_sig(params):
+                    return self._send_json({"error": 13, "message": "Invalid method signature supplied"}, 403)
+                meth = params.get("method", "")
+                if meth == "auth.getToken":
+                    return self._send_json({"token": lfm_tok})
+                if meth == "auth.getSession":
+                    if params.get("token") != lfm_tok:
+                        return self._send_json({"error": 15, "message": "Token expired"}, 403)
+                    with state["lock"]:
+                        authed = state["lfm_authorized"]
+                    if not authed:
+                        return self._send_json({"error": 14, "message": "This token has not been authorized"}, 403)
+                    return self._send_json({"session": {"name": "ruslan_lfm", "key": lfm_sk, "subscriber": 0}})
+                if params.get("sk") != lfm_sk:
+                    return self._send_json({"error": 9, "message": "Invalid session key"}, 403)
+                with state["lock"]:
+                    if state["lfm_fail_temp"]:
+                        return self._send_json({"error": 16, "message": "Service temporarily unavailable"}, 503)
+                    if meth == "track.updateNowPlaying":
+                        state["lfm_now"].append(dict(params))
+                        return self._send_json({"nowplaying": {"track": {"#text": params.get("track", "")}}})
+                    if meth == "track.scrobble":
+                        batch = []
+                        idx = 0
+                        while f"artist[{idx}]" in params:
+                            batch.append({
+                                "artist": params[f"artist[{idx}]"],
+                                "track": params[f"track[{idx}]"],
+                                "timestamp": int(params[f"timestamp[{idx}]"]),
+                                "album": params.get(f"album[{idx}]", ""),
+                                "duration": int(params.get(f"duration[{idx}]", "0")),
+                            })
+                            idx += 1
+                        state["lfm_scrobbles"].append(batch)
+                        return self._send_json({"scrobbles": {"@attr": {"accepted": len(batch), "ignored": 0}}})
+                return self._send_json({"error": 3, "message": "Invalid method"}, 400)
             self.send_response(404)
             self.end_headers()
 
@@ -1310,6 +1370,148 @@ def test_listenbrainz_scrobbling():
                 assert st == 200 and not clr["has_token"] and not clr["enabled"] and clr["user"] == ""
 
                 print("  [PASS] T6: ListenBrainz scrobbling (Music-only, Soulseek exclusion, offline batch queue, Subsonic fwd)")
+
+                # ---- T7: Last.fm API 2.0 Scrobbling (MD5 api_sig, auth flow, Music-only, Soulseek exclusion, offline batch queue, Subsonic fwd) ----
+                st, _, lst = req_json(port, "GET", "/api/music/scrobble/status", headers=auth_h)
+                lf = lst["lastfm"]
+                assert st == 200 and not lf["has_api_key"] and not lf["has_session"] and not lf["enabled"]
+
+                # 1. Invalid API key rejected by Last.fm
+                st, _, bad = req_json(port, "POST", "/api/music/scrobble/lastfm/auth-start",
+                                      {"api_key": "00000000000000000000000000000000", "api_secret": lfm_sec}, headers=auth_h)
+                assert st == 400 and not bad["ok"] and bad["error"] == "invalid_api_key", bad
+
+                # 2. Valid auth-start -> pending (error 14) -> authorized session, secrets NEVER leaked in JSON
+                st, _, astart = req_json(port, "POST", "/api/music/scrobble/lastfm/auth-start",
+                                         {"api_key": lfm_key, "api_secret": lfm_sec}, headers=auth_h)
+                assert st == 200 and astart["ok"] and astart["token"] == lfm_tok
+                assert f"api_key={lfm_key}" in astart["auth_url"] and f"token={lfm_tok}" in astart["auth_url"]
+
+                st, _, ap1 = req_json(port, "POST", "/api/music/scrobble/lastfm/auth-poll",
+                                      {"token": lfm_tok}, headers=auth_h)
+                assert st == 200 and ap1["ok"] and ap1["status"] == "pending", ap1
+
+                with state["lock"]:
+                    state["lfm_authorized"] = True
+                st, _, ap2 = req_json(port, "POST", "/api/music/scrobble/lastfm/auth-poll",
+                                      {"token": lfm_tok}, headers=auth_h)
+                assert st == 200 and ap2["ok"] and ap2["status"] == "authorized" and ap2["user"] == "ruslan_lfm", ap2
+
+                st, _, lst = req_json(port, "GET", "/api/music/scrobble/status", headers=auth_h)
+                lf = lst["lastfm"]
+                raw_st = json.dumps(lst)
+                assert lf["enabled"] and lf["has_api_key"] and lf["has_secret"] and lf["has_session"]
+                assert lf["user"] == "ruslan_lfm" and lf["subsonic_fwd"] is False
+                assert lfm_sec not in raw_st and lfm_sk not in raw_st and lfm_key not in raw_st
+
+                # 3. track.updateNowPlaying for Music track
+                st, _, pn = req_json(port, "POST", "/api/music/scrobble",
+                                     {"id": t_aeon["id"], "submission": False}, headers=auth_h)
+                assert st == 200 and pn["ok"] and not pn["ignored"], pn
+                for _ in range(40):
+                    with state["lock"]:
+                        if len(state["lfm_now"]) >= 1:
+                            break
+                    time.sleep(0.05)
+                with state["lock"]:
+                    assert len(state["lfm_now"]) == 1
+                    np0 = state["lfm_now"][0]
+                    assert np0["artist"] == "Neurosis" and np0["track"] == "Aeon"
+                    assert np0["album"] == "Through Silver in Blood" and np0["duration"] == "180"
+
+                # 4. Single scrobble for Music track
+                ts_l1 = int(time.time()) - 150
+                st, _, sc1 = req_json(port, "POST", "/api/music/scrobble",
+                                      {"id": t_aeon["id"], "submission": True, "ts": ts_l1}, headers=auth_h)
+                assert st == 200 and sc1["ok"] and not sc1["ignored"]
+                for _ in range(40):
+                    _, _, lst = req_json(port, "GET", "/api/music/scrobble/status", headers=auth_h)
+                    lf = lst["lastfm"]
+                    if lf["sent"] == 1 and lf["queued"] == 0 and not lf["flushing"]:
+                        break
+                    time.sleep(0.05)
+                assert lf["sent"] == 1 and lf["queued"] == 0 and lf["error"] == "", lf
+                with state["lock"]:
+                    assert state["lfm_scrobbles"][-1] == [{
+                        "artist": "Neurosis", "track": "Aeon", "timestamp": ts_l1,
+                        "album": "Through Silver in Blood", "duration": 180,
+                    }]
+
+                # 5. STRICT exclusion of Downloads/Soulseek (playing_now AND submission!)
+                now_before = len(state["lfm_now"])
+                sc_before = len(state["lfm_scrobbles"])
+                for subm in (False, True):
+                    st, _, ig = req_json(port, "POST", "/api/music/scrobble",
+                                         {"id": t_slsk["id"], "submission": subm, "ts": int(time.time())}, headers=auth_h)
+                    assert st == 200 and ig["ok"] and ig["ignored"] is True and ig["reason"] == "excluded_root"
+                time.sleep(0.2)
+                with state["lock"]:
+                    assert len(state["lfm_now"]) == now_before and len(state["lfm_scrobbles"]) == sc_before, \
+                        "Soulseek Downloads track leaked to Last.fm!"
+
+                # 6. Temporary Last.fm outage (error 16) -> offline queue -> recovery batch scrobble!
+                with state["lock"]:
+                    state["lfm_fail_temp"] = True
+                ts_l2 = int(time.time()) - 90
+                ts_l3 = int(time.time()) - 45
+                req_json(port, "POST", "/api/music/scrobble", {"id": t_suffer["id"], "submission": True, "ts": ts_l2}, headers=auth_h)
+                for _ in range(40):
+                    _, _, lst = req_json(port, "GET", "/api/music/scrobble/status", headers=auth_h)
+                    lf = lst["lastfm"]
+                    if not lf["flushing"] and lf["error"]:
+                        break
+                    time.sleep(0.05)
+                assert lf["queued"] == 1 and "16" in lf["error"], lf
+
+                req_json(port, "POST", "/api/music/scrobble", {"id": t_bath["id"], "submission": True, "ts": ts_l3}, headers=auth_h)
+                _, _, lst = req_json(port, "GET", "/api/music/scrobble/status", headers=auth_h)
+                assert lst["lastfm"]["queued"] == 2, lst["lastfm"]
+
+                with state["lock"]:
+                    state["lfm_fail_temp"] = False
+                req_json(port, "POST", "/api/music/scrobble/lastfm/flush", {}, headers=auth_h)
+                for _ in range(40):
+                    _, _, lst = req_json(port, "GET", "/api/music/scrobble/status", headers=auth_h)
+                    lf = lst["lastfm"]
+                    if lf["sent"] == 3 and lf["queued"] == 0 and not lf["flushing"]:
+                        break
+                    time.sleep(0.05)
+                assert lf["sent"] == 3 and lf["queued"] == 0 and lf["error"] == "", lf
+                with state["lock"]:
+                    last_batch = state["lfm_scrobbles"][-1]
+                    assert [x["track"] for x in last_batch] == ["You Suffer", "Destroyer of Worlds"], last_batch
+
+                # 7. OpenSubsonic scrobble forwarding (default OFF -> ON; Soulseek STILL excluded)
+                sc_before = len(state["lfm_scrobbles"])
+                sub_get(port, "scrobble", {**ap, "id": t_aeon["id"], "submission": "true", "time": str((int(time.time()) - 20) * 1000)})
+                time.sleep(0.2)
+                with state["lock"]:
+                    assert len(state["lfm_scrobbles"]) == sc_before, "Subsonic scrobble forwarded to Last.fm while subsonic_fwd=false!"
+
+                st, _, cfg_lfwd = req_json(port, "POST", "/api/music/scrobble/lastfm/config",
+                                           {"subsonic_fwd": True}, headers=auth_h)
+                assert st == 200 and cfg_lfwd["lastfm"]["subsonic_fwd"] is True
+                sub_get(port, "scrobble", {**ap, "id": t_slsk["id"], "submission": "true"})
+                sub_get(port, "scrobble", {**ap, "id": t_aeon["id"], "submission": "true", "time": str((int(time.time()) - 15) * 1000)})
+                for _ in range(40):
+                    _, _, lst = req_json(port, "GET", "/api/music/scrobble/status", headers=auth_h)
+                    lf = lst["lastfm"]
+                    if lf["sent"] == 4 and lf["queued"] == 0 and not lf["flushing"]:
+                        break
+                    time.sleep(0.05)
+                assert lf["sent"] == 4 and lf["queued"] == 0
+                with state["lock"]:
+                    assert all(x["artist"] != "Unsorted Band" for b in state["lfm_scrobbles"] for x in b)
+
+                # 8. Disconnect keeps API key/secret; clear removes all credentials
+                st, _, disc = req_json(port, "POST", "/api/music/scrobble/lastfm/config",
+                                       {"disconnect": True}, headers=auth_h)
+                assert st == 200 and disc["lastfm"]["has_api_key"] and not disc["lastfm"]["has_session"] and not disc["lastfm"]["enabled"]
+                st, _, clr2 = req_json(port, "POST", "/api/music/scrobble/lastfm/config",
+                                       {"clear": True}, headers=auth_h)
+                assert st == 200 and not clr2["lastfm"]["has_api_key"] and not clr2["lastfm"]["has_secret"] and not clr2["lastfm"]["has_session"]
+
+                print("  [PASS] T7: Last.fm API 2.0 scrobbling (MD5 api_sig, auth, Music-only, Soulseek exclusion, offline batch queue, Subsonic fwd)")
             finally:
                 proc.terminate()
                 try:

@@ -12,6 +12,7 @@
 
 #define _GNU_SOURCE
 #include "korra_music.h"
+#include "korra_books.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -2238,10 +2239,11 @@ static void url_encode_s(const char *in, char *out, size_t osz) {
     if (osz) out[w] = '\0';
 }
 
-static uint8_t *http_req_raw(const char *method, const char *url, const char *extra_hdr,
-                             const uint8_t *req_body, size_t req_body_len,
-                             size_t max_bytes, size_t *out_len, int *http_code_out,
-                             char *ctype_out, size_t csz, char *err, size_t esz) {
+static uint8_t *http_req_raw_ex(const char *method, const char *url, const char *extra_hdr,
+                                const uint8_t *req_body, size_t req_body_len,
+                                size_t max_bytes, size_t *out_len, int *http_code_out,
+                                char *ctype_out, size_t csz, bool allow_err_body,
+                                char *err, size_t esz) {
     if (out_len) *out_len = 0;
     if (http_code_out) *http_code_out = 0;
     if (ctype_out && csz) ctype_out[0] = '\0';
@@ -2467,7 +2469,7 @@ static uint8_t *http_req_raw(const char *method, const char *url, const char *ex
                 }
             }
         }
-        if (code < 200 || code >= 300) {
+        if (!allow_err_body && (code < 200 || code >= 300)) {
             snprintf(err, esz, "http_%d", code);
             free(raw);
             return NULL;
@@ -2514,6 +2516,14 @@ static uint8_t *http_req_raw(const char *method, const char *url, const char *ex
     }
     snprintf(err, esz, "too_many_redirects");
     return NULL;
+}
+
+static uint8_t *http_req_raw(const char *method, const char *url, const char *extra_hdr,
+                             const uint8_t *req_body, size_t req_body_len,
+                             size_t max_bytes, size_t *out_len, int *http_code_out,
+                             char *ctype_out, size_t csz, char *err, size_t esz) {
+    return http_req_raw_ex(method, url, extra_hdr, req_body, req_body_len,
+                           max_bytes, out_len, http_code_out, ctype_out, csz, false, err, esz);
 }
 
 static uint8_t *http_get_raw(const char *url, const char *extra_hdr, size_t max_bytes,
@@ -3492,6 +3502,373 @@ int korra_lb_submit_json(const char *api_base_override, const char *token,
     }
     if (err_out && esz) snprintf(err_out, esz, "%s", lerr[0] ? lerr : "network_error");
     return -1;
+}
+
+/* ---- Last.fm API 2.0 Native Scrobbling Client ---- */
+
+typedef struct {
+    char  *b;
+    size_t len;
+    size_t cap;
+    bool   oom;
+} lfm_buf_t;
+
+static void lfm_buf_append(lfm_buf_t *sb, const char *s, size_t n) {
+    if (sb->oom || !s || n == 0) return;
+    if (sb->len + n + 1 > sb->cap) {
+        size_t nc = sb->cap ? sb->cap * 2 : 512;
+        while (nc < sb->len + n + 1) nc *= 2;
+        char *nb = realloc(sb->b, nc);
+        if (!nb) { sb->oom = true; return; }
+        sb->b = nb;
+        sb->cap = nc;
+    }
+    memcpy(sb->b + sb->len, s, n);
+    sb->len += n;
+    sb->b[sb->len] = '\0';
+}
+
+static void lfm_buf_puts(lfm_buf_t *sb, const char *s) {
+    if (s) lfm_buf_append(sb, s, strlen(s));
+}
+
+static void lfm_buf_append_urlenc(lfm_buf_t *sb, const char *s) {
+    static const char hx[] = "0123456789ABCDEF";
+    if (!s || sb->oom) return;
+    for (const unsigned char *p = (const unsigned char *)s; *p && !sb->oom; p++) {
+        if (isalnum(*p) || *p == '-' || *p == '_' || *p == '.' || *p == '~') {
+            char c = (char)*p;
+            lfm_buf_append(sb, &c, 1);
+        } else {
+            char enc[3] = { '%', hx[*p >> 4], hx[*p & 0xF] };
+            lfm_buf_append(sb, enc, 3);
+        }
+    }
+}
+
+typedef struct {
+    const char *k;
+    const char *v;
+} lfm_kv_t;
+
+static int cmp_lfm_kv(const void *a, const void *b) {
+    const lfm_kv_t *ka = (const lfm_kv_t *)a;
+    const lfm_kv_t *kb = (const lfm_kv_t *)b;
+    return strcmp(ka->k, kb->k);
+}
+
+static uint8_t *lfm_api_post(const char *api_base_override,
+                             lfm_kv_t *params, size_t nparams,
+                             const char *api_secret,
+                             size_t *out_len, int *http_code_out,
+                             char *err_out, size_t esz) {
+    if (out_len) *out_len = 0;
+    if (http_code_out) *http_code_out = 0;
+    if (err_out && esz) err_out[0] = '\0';
+    if (!params || nparams == 0 || !api_secret || !api_secret[0]) {
+        if (err_out && esz) snprintf(err_out, esz, "invalid_args");
+        return NULL;
+    }
+
+    qsort(params, nparams, sizeof(lfm_kv_t), cmp_lfm_kv);
+
+    /* Last.fm api_sig = md5(sorted(raw_k + raw_v) + api_secret) */
+    lfm_buf_t sig_in = {0};
+    lfm_buf_t form = {0};
+    for (size_t i = 0; i < nparams; i++) {
+        lfm_buf_puts(&sig_in, params[i].k);
+        lfm_buf_puts(&sig_in, params[i].v);
+        if (i > 0) lfm_buf_puts(&form, "&");
+        lfm_buf_append_urlenc(&form, params[i].k);
+        lfm_buf_puts(&form, "=");
+        lfm_buf_append_urlenc(&form, params[i].v);
+    }
+    lfm_buf_puts(&sig_in, api_secret);
+    if (sig_in.oom || form.oom || !sig_in.b || !form.b) {
+        if (sig_in.b) { lb_zero_mem(sig_in.b, sig_in.cap); free(sig_in.b); }
+        if (form.b) { lb_zero_mem(form.b, form.cap); free(form.b); }
+        if (err_out && esz) snprintf(err_out, esz, "oom");
+        return NULL;
+    }
+    char sig_hex[33];
+    korra_md5_hex_digest(sig_in.b, sig_in.len, sig_hex);
+    lb_zero_mem(sig_in.b, sig_in.cap);
+    free(sig_in.b);
+
+    lfm_buf_puts(&form, "&api_sig=");
+    lfm_buf_puts(&form, sig_hex);
+    lfm_buf_puts(&form, "&format=json");
+    if (form.oom) {
+        lb_zero_mem(form.b, form.cap);
+        free(form.b);
+        if (err_out && esz) snprintf(err_out, esz, "oom");
+        return NULL;
+    }
+
+    char url[640];
+    if (api_base_override && api_base_override[0])
+        snprintf(url, sizeof(url), "%.500s/lfm-api/2.0/", api_base_override);
+    else
+        snprintf(url, sizeof(url), "https://ws.audioscrobbler.com/2.0/");
+
+    const char *hdr = "Content-Type: application/x-www-form-urlencoded\r\n";
+    uint8_t *raw = http_req_raw_ex("POST", url, hdr,
+                                   (const uint8_t *)form.b, form.len,
+                                   65536, out_len, http_code_out, NULL, 0, true, err_out, esz);
+    lb_zero_mem(form.b, form.cap);
+    free(form.b);
+    return raw;
+}
+
+static int lfm_classify_api_error(int lfm_err, int http_code, const char *msg, char *err_out, size_t esz) {
+    if (lfm_err == 9) {
+        if (err_out && esz) snprintf(err_out, esz, "invalid_session_key");
+        return 401;
+    }
+    if (lfm_err == 10 || lfm_err == 26) {
+        if (err_out && esz) snprintf(err_out, esz, "invalid_api_key");
+        return 401;
+    }
+    if (lfm_err == 13) {
+        if (err_out && esz) snprintf(err_out, esz, "invalid_signature");
+        return 401;
+    }
+    if (lfm_err == 4) {
+        if (err_out && esz) snprintf(err_out, esz, "auth_failed");
+        return 401;
+    }
+    if (lfm_err == 6) {
+        if (err_out && esz) snprintf(err_out, esz, "invalid_params");
+        return 400;
+    }
+    if (lfm_err == 29 || http_code == 429) {
+        if (err_out && esz) snprintf(err_out, esz, "rate_limited");
+        return 429;
+    }
+    if (lfm_err == 8 || lfm_err == 11 || lfm_err == 16 || http_code >= 500) {
+        if (err_out && esz) snprintf(err_out, esz, "lastfm_temp_err_%d", lfm_err ? lfm_err : http_code);
+        return 503;
+    }
+    if (lfm_err > 0) {
+        if (err_out && esz) {
+            if (msg && msg[0]) snprintf(err_out, esz, "lfm_%d: %.70s", lfm_err, msg);
+            else snprintf(err_out, esz, "lfm_err_%d", lfm_err);
+        }
+        return (http_code >= 400 && http_code < 500) ? http_code : 400;
+    }
+    if (http_code >= 400) {
+        if (err_out && esz) snprintf(err_out, esz, "http_%d", http_code);
+        return http_code;
+    }
+    return 200;
+}
+
+bool korra_lfm_get_token(const char *api_base_override,
+                         const char *api_key, const char *api_secret,
+                         char *token_out, size_t tsz,
+                         char *err_out, size_t esz) {
+    if (token_out && tsz) token_out[0] = '\0';
+    if (err_out && esz) err_out[0] = '\0';
+    if (!api_key || !api_key[0] || !api_secret || !api_secret[0]) {
+        if (err_out && esz) snprintf(err_out, esz, "missing_api_credentials");
+        return false;
+    }
+    lfm_kv_t kv[2] = {
+        { "api_key", api_key },
+        { "method", "auth.getToken" }
+    };
+    size_t rlen = 0;
+    int hcode = 0;
+    uint8_t *raw = lfm_api_post(api_base_override, kv, 2, api_secret, &rlen, &hcode, err_out, esz);
+    if (!raw) return false;
+
+    const char *js = (const char *)raw;
+    const char *end = js + rlen;
+    int lerr = 0;
+    if (j_int_in(js, end, "error", &lerr) && lerr != 0) {
+        char msg[96] = "";
+        (void)j_str_in(js, end, "message", msg, sizeof(msg));
+        (void)lfm_classify_api_error(lerr, hcode, msg, err_out, esz);
+        free(raw);
+        return false;
+    }
+    char tok[96] = "";
+    bool got = j_str_in(js, end, "token", tok, sizeof(tok)) && tok[0] != '\0';
+    free(raw);
+    if (!got) {
+        if (err_out && esz) snprintf(err_out, esz, hcode >= 400 ? "http_error" : "missing_token");
+        return false;
+    }
+    if (token_out && tsz) snprintf(token_out, tsz, "%s", tok);
+    return true;
+}
+
+int korra_lfm_get_session(const char *api_base_override,
+                          const char *api_key, const char *api_secret,
+                          const char *token,
+                          char *sk_out, size_t sksz,
+                          char *user_out, size_t usz,
+                          char *err_out, size_t esz) {
+    if (sk_out && sksz) sk_out[0] = '\0';
+    if (user_out && usz) user_out[0] = '\0';
+    if (err_out && esz) err_out[0] = '\0';
+    if (!api_key || !api_key[0] || !api_secret || !api_secret[0] || !token || !token[0]) {
+        if (err_out && esz) snprintf(err_out, esz, "missing_params");
+        return -1;
+    }
+    lfm_kv_t kv[3] = {
+        { "api_key", api_key },
+        { "method", "auth.getSession" },
+        { "token", token }
+    };
+    size_t rlen = 0;
+    int hcode = 0;
+    uint8_t *raw = lfm_api_post(api_base_override, kv, 3, api_secret, &rlen, &hcode, err_out, esz);
+    if (!raw) return -1;
+
+    const char *js = (const char *)raw;
+    const char *end = js + rlen;
+    int lerr = 0;
+    if (j_int_in(js, end, "error", &lerr) && lerr != 0) {
+        if (lerr == 14) {
+            /* Error 14: Token has not been authorized yet — keep polling */
+            free(raw);
+            return 0;
+        }
+        char msg[96] = "";
+        (void)j_str_in(js, end, "message", msg, sizeof(msg));
+        if (lerr == 15) {
+            if (err_out && esz) snprintf(err_out, esz, "token_expired");
+        } else {
+            (void)lfm_classify_api_error(lerr, hcode, msg, err_out, esz);
+        }
+        free(raw);
+        return -1;
+    }
+    const char *sp = strstr(js, "\"session\"");
+    const char *scan = sp ? sp : js;
+    char sk[96] = "", uname[96] = "";
+    bool ok = j_str_in(scan, end, "key", sk, sizeof(sk)) && sk[0] != '\0';
+    (void)j_str_in(scan, end, "name", uname, sizeof(uname));
+    free(raw);
+    if (!ok) {
+        if (err_out && esz) snprintf(err_out, esz, "missing_session_key");
+        return -1;
+    }
+    if (sk_out && sksz) snprintf(sk_out, sksz, "%s", sk);
+    if (user_out && usz) snprintf(user_out, usz, "%s", uname);
+    lb_zero_mem(sk, sizeof(sk));
+    return 1;
+}
+
+int korra_lfm_update_now_playing(const char *api_base_override,
+                                 const char *api_key, const char *api_secret, const char *sk,
+                                 const korra_lfm_item_t *item,
+                                 char *err_out, size_t esz) {
+    if (err_out && esz) err_out[0] = '\0';
+    if (!api_key || !api_key[0] || !api_secret || !api_secret[0] || !sk || !sk[0] ||
+        !item || !item->artist[0] || !item->title[0]) {
+        if (err_out && esz) snprintf(err_out, esz, "invalid_args");
+        return -1;
+    }
+    lfm_kv_t kv[8];
+    size_t nk = 0;
+    char dur_s[24] = "", trk_s[16] = "";
+    kv[nk++] = (lfm_kv_t){ "api_key", api_key };
+    kv[nk++] = (lfm_kv_t){ "artist", item->artist };
+    kv[nk++] = (lfm_kv_t){ "method", "track.updateNowPlaying" };
+    kv[nk++] = (lfm_kv_t){ "sk", sk };
+    kv[nk++] = (lfm_kv_t){ "track", item->title };
+    if (item->album[0]) kv[nk++] = (lfm_kv_t){ "album", item->album };
+    if (item->dur_s > 0) {
+        snprintf(dur_s, sizeof(dur_s), "%u", (unsigned)item->dur_s);
+        kv[nk++] = (lfm_kv_t){ "duration", dur_s };
+    }
+    if (item->track_no > 0) {
+        snprintf(trk_s, sizeof(trk_s), "%u", (unsigned)item->track_no);
+        kv[nk++] = (lfm_kv_t){ "trackNumber", trk_s };
+    }
+    size_t rlen = 0;
+    int hcode = 0;
+    uint8_t *raw = lfm_api_post(api_base_override, kv, nk, api_secret, &rlen, &hcode, err_out, esz);
+    if (!raw) return -1;
+    const char *js = (const char *)raw;
+    const char *end = js + rlen;
+    int lerr = 0;
+    char msg[96] = "";
+    if (j_int_in(js, end, "error", &lerr) && lerr != 0)
+        (void)j_str_in(js, end, "message", msg, sizeof(msg));
+    free(raw);
+    return lfm_classify_api_error(lerr, hcode, msg, err_out, esz);
+}
+
+int korra_lfm_scrobble_batch(const char *api_base_override,
+                             const char *api_key, const char *api_secret, const char *sk,
+                             const korra_lfm_item_t *items, size_t count,
+                             char *err_out, size_t esz) {
+    if (err_out && esz) err_out[0] = '\0';
+    if (!api_key || !api_key[0] || !api_secret || !api_secret[0] || !sk || !sk[0] ||
+        !items || count == 0 || count > 50) {
+        if (err_out && esz) snprintf(err_out, esz, "invalid_args");
+        return -1;
+    }
+
+    /* Up to 6 params per item (50 * 6 = 300) + 3 fixed params = 303 */
+    lfm_kv_t *kv = calloc(count * 6 + 4, sizeof(lfm_kv_t));
+    char (*kbuf)[32] = calloc(count * 6, sizeof(*kbuf));
+    char (*vbuf)[32] = calloc(count * 3, sizeof(*vbuf)); /* timestamp, duration, trackNumber */
+    if (!kv || !kbuf || !vbuf) {
+        free(kv); free(kbuf); free(vbuf);
+        if (err_out && esz) snprintf(err_out, esz, "oom");
+        return -1;
+    }
+
+    size_t nk = 0, ki = 0, vi = 0;
+    kv[nk++] = (lfm_kv_t){ "api_key", api_key };
+    kv[nk++] = (lfm_kv_t){ "method", "track.scrobble" };
+    kv[nk++] = (lfm_kv_t){ "sk", sk };
+
+    for (size_t i = 0; i < count; i++) {
+        snprintf(kbuf[ki], sizeof(kbuf[ki]), "artist[%zu]", i);
+        kv[nk++] = (lfm_kv_t){ kbuf[ki++], items[i].artist };
+
+        snprintf(kbuf[ki], sizeof(kbuf[ki]), "track[%zu]", i);
+        kv[nk++] = (lfm_kv_t){ kbuf[ki++], items[i].title };
+
+        snprintf(kbuf[ki], sizeof(kbuf[ki]), "timestamp[%zu]", i);
+        snprintf(vbuf[vi], sizeof(vbuf[vi]), "%lld", (long long)items[i].listened_at);
+        kv[nk++] = (lfm_kv_t){ kbuf[ki++], vbuf[vi++] };
+
+        if (items[i].album[0]) {
+            snprintf(kbuf[ki], sizeof(kbuf[ki]), "album[%zu]", i);
+            kv[nk++] = (lfm_kv_t){ kbuf[ki++], items[i].album };
+        }
+        if (items[i].dur_s > 0) {
+            snprintf(kbuf[ki], sizeof(kbuf[ki]), "duration[%zu]", i);
+            snprintf(vbuf[vi], sizeof(vbuf[vi]), "%u", (unsigned)items[i].dur_s);
+            kv[nk++] = (lfm_kv_t){ kbuf[ki++], vbuf[vi++] };
+        }
+        if (items[i].track_no > 0) {
+            snprintf(kbuf[ki], sizeof(kbuf[ki]), "trackNumber[%zu]", i);
+            snprintf(vbuf[vi], sizeof(vbuf[vi]), "%u", (unsigned)items[i].track_no);
+            kv[nk++] = (lfm_kv_t){ kbuf[ki++], vbuf[vi++] };
+        }
+    }
+
+    size_t rlen = 0;
+    int hcode = 0;
+    uint8_t *raw = lfm_api_post(api_base_override, kv, nk, api_secret, &rlen, &hcode, err_out, esz);
+    free(kv); free(kbuf); free(vbuf);
+    if (!raw) return -1;
+
+    const char *js = (const char *)raw;
+    const char *end = js + rlen;
+    int lerr = 0;
+    char msg[96] = "";
+    if (j_int_in(js, end, "error", &lerr) && lerr != 0)
+        (void)j_str_in(js, end, "message", msg, sizeof(msg));
+    free(raw);
+    return lfm_classify_api_error(lerr, hcode, msg, err_out, esz);
 }
 
 #include "korra_music_enrich.inc"

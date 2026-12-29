@@ -1194,6 +1194,9 @@ static int run_single_job(const char *job_id, bool respect_guards) {
     }
 
     write_status(true, job->id, "scanning", "", 0, 0, 0, 0, 0, 0, 0, "");
+    snprintf(job->last_status, sizeof(job->last_status), "running");
+    job->last_error[0] = '\0';
+    (void)save_jobs();
     local_list_t loc = {0};
     walk_local_dir(job, abs_root, "", &loc, 0);
     if (loc.len > 1) qsort(loc.arr, loc.len, sizeof(*loc.arr), cmp_local);

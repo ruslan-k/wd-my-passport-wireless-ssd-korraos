@@ -208,6 +208,12 @@
       music_lb_enable_lbl: 'Включить скробблинг ListenBrainz (только папка Music)',
       music_lb_subfwd_lbl: 'Также пересылать скробблы OpenSubsonic (оставьте выкл., если плеер скробблит сам)',
       btn_lb_save: 'Сохранить и проверить', btn_lb_flush: 'Отправить очередь', btn_lb_clear: 'Удалить токен',
+      music_lfm_title: 'Скробблинг Last.fm',
+      music_lfm_hint: 'Скробблит только треки из основной папки Music (без Downloads/Soulseek) напрямую в Last.fm с офлайн-очередью.',
+      music_lfm_key_lbl: 'Last.fm API Key (0600, не попадает в бэкап)',
+      music_lfm_sec_lbl: 'Shared Secret',
+      music_lfm_enable_lbl: 'Включить скробблинг Last.fm (только папка Music)',
+      btn_lfm_connect: 'Подключить Last.fm', btn_lfm_clear: 'Отключить',
       music_enrich_hdr: 'Обогащение метаданных радио по альбомам (защита от однофамильцев)',
       music_enrich_hint: 'Собирает стили, настроения, BPM и похожих артистов для папки Music из бесплатных источников без ключа (Deezer · MusicBrainz · ListenBrainz · Bandcamp · TheAudioDB) и опционально Discogs — аудиофайлы не изменяются.',
       btn_radio_enrich: 'Обогатить метаданные', btn_radio_enrich_force: 'Обновить всё',
@@ -8100,6 +8106,137 @@
     $('mlb-stats').textContent = parts.join(' · ');
     $('btn-mlb-flush').disabled = !st.has_token || !st.enabled || !(st.queued > 0);
     $('btn-mlb-clear').disabled = !st.has_token;
+    if (st.lastfm) renderMusicLfmStatus(st.lastfm);
+  }
+
+  let musicLfmState = {};
+  let musicLfmPollTimer = null;
+  function stopMusicLfmPoll() {
+    if (musicLfmPollTimer) { clearInterval(musicLfmPollTimer); musicLfmPollTimer = null; }
+  }
+  function renderMusicLfmStatus(lf) {
+    if (!lf || !$('mlfm-status-pill')) return;
+    musicLfmState = lf;
+    const pill = $('mlfm-status-pill');
+    const ready = !!(lf.has_api_key && lf.has_secret && lf.has_session);
+    if (ready && lf.enabled) {
+      pill.textContent = lf.user ? `${tr('Connected', 'Подключено')}: ${lf.user}` : tr('Enabled', 'Включено');
+      pill.className = 'pill ok';
+    } else if (ready) {
+      pill.textContent = lf.user ? `${tr('Paused', 'Пауза')}: ${lf.user}` : tr('Paused', 'Пауза');
+      pill.className = 'pill warn';
+    } else if (lf.has_api_key && lf.has_secret) {
+      pill.textContent = tr('API key saved — click Connect', 'API-ключ сохранён — нажмите Подключить');
+      pill.className = 'pill warn';
+    } else {
+      pill.textContent = tr('Not configured', 'Не настроено');
+      pill.className = 'pill';
+    }
+    $('mlfm-enabled').checked = !!lf.enabled;
+    $('mlfm-subsonic-fwd').checked = !!lf.subsonic_fwd;
+    $('mlfm-key').placeholder = lf.has_api_key
+      ? `${tr('Saved', 'Сохранён')}${lf.api_key_hint ? ' (' + lf.api_key_hint + ')' : ''} — ${tr('leave blank to keep', 'оставьте пустым')}`
+      : tr('Paste Last.fm API key', 'Вставьте Last.fm API key');
+    $('mlfm-secret').placeholder = lf.has_secret
+      ? tr('Secret saved — leave blank to keep', 'Секрет сохранён — оставьте пустым')
+      : tr('Paste Shared Secret', 'Вставьте Shared Secret');
+    const parts = [
+      `${tr('Queued', 'В очереди')}: ${lf.queued || 0}`,
+      `${tr('Sent', 'Отправлено')}: ${lf.sent || 0}`,
+    ];
+    if (lf.flushing) parts.push(tr('Syncing…', 'Отправка…'));
+    if (lf.error) parts.push(`${tr('Error', 'Ошибка')}: ${lf.error}`);
+    $('mlfm-stats').textContent = parts.join(' · ');
+    $('btn-mlfm-flush').disabled = !ready || !lf.enabled || !(lf.queued > 0);
+    $('btn-mlfm-clear').disabled = !(lf.has_session || lf.has_api_key || lf.has_secret);
+    $('btn-mlfm-clear').textContent = lf.has_session
+      ? tr('Disconnect', 'Отключить')
+      : tr('Clear Keys', 'Удалить ключи');
+  }
+
+  if ($('music-lfm-form')) {
+    $('music-lfm-form').onsubmit = async (ev) => {
+      ev.preventDefault();
+      const payload = {
+        enabled: $('mlfm-enabled').checked,
+        subsonic_fwd: $('mlfm-subsonic-fwd').checked,
+      };
+      const k = $('mlfm-key').value.trim(), s = $('mlfm-secret').value.trim();
+      if (k) payload.api_key = k;
+      if (s) payload.api_secret = s;
+      $('mlfm-msg').textContent = tr('Saving…', 'Сохранение…');
+      const r = await api('/api/music/scrobble/lastfm/config', { method: 'POST', body: JSON.stringify(payload) });
+      if (r && r.ok) {
+        $('mlfm-key').value = '';
+        $('mlfm-secret').value = '';
+        renderMusicScrobbleStatus(r);
+        $('mlfm-msg').textContent = tr('Saved.', 'Сохранено.');
+      } else {
+        $('mlfm-msg').textContent = `${tr('Error', 'Ошибка')}: ${(r && r.error) || 'save_failed'}`;
+      }
+    };
+    $('btn-mlfm-connect').onclick = async () => {
+      stopMusicLfmPoll();
+      const payload = {};
+      const k = $('mlfm-key').value.trim(), s = $('mlfm-secret').value.trim();
+      if (k) payload.api_key = k;
+      if (s) payload.api_secret = s;
+      $('mlfm-msg').textContent = tr('Requesting Last.fm token…', 'Запрос токена Last.fm…');
+      const r = await api('/api/music/scrobble/lastfm/auth-start', { method: 'POST', body: JSON.stringify(payload) });
+      if (!r || !r.ok || !r.auth_url) {
+        $('mlfm-msg').textContent = `${tr('Error', 'Ошибка')}: ${(r && r.error) || 'auth_start_failed'}`;
+        return;
+      }
+      $('mlfm-key').value = '';
+      $('mlfm-secret').value = '';
+      const box = $('mlfm-auth-box');
+      box.classList.remove('hidden');
+      box.innerHTML = `${tr('Approve access on Last.fm, then return here:', 'Подтвердите доступ на Last.fm и вернитесь сюда:')} <a href="${escHtml(r.auth_url)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);word-break:break-all">${escHtml(r.auth_url)}</a>`;
+      $('mlfm-msg').textContent = tr('Waiting for Last.fm authorization…', 'Ожидание подтверждения на Last.fm…');
+      try { window.open(r.auth_url, '_blank', 'noopener,noreferrer'); } catch (_) {}
+      let tries = 0;
+      musicLfmPollTimer = setInterval(async () => {
+        if (++tries > 100) {
+          stopMusicLfmPoll();
+          $('mlfm-msg').textContent = tr('Authorization timed out. Click Connect Last.fm again.', 'Время ожидания истекло. Нажмите «Подключить Last.fm» снова.');
+          return;
+        }
+        try {
+          const p = await api('/api/music/scrobble/lastfm/auth-poll', { method: 'POST', body: JSON.stringify({ token: r.token }) });
+          if (p && p.ok && p.status === 'authorized') {
+            stopMusicLfmPoll();
+            box.classList.add('hidden');
+            $('mlfm-msg').textContent = `${tr('Connected as', 'Подключено как')} ${p.user || 'Last.fm'}.`;
+            refreshMusicScrobbleStatus();
+          } else if (p && !p.ok) {
+            stopMusicLfmPoll();
+            $('mlfm-msg').textContent = `${tr('Error', 'Ошибка')}: ${p.error || 'auth_failed'}`;
+          }
+        } catch (_) {}
+      }, 3000);
+    };
+    $('btn-mlfm-flush').onclick = async () => {
+      $('mlfm-msg').textContent = tr('Flushing queue…', 'Отправка очереди…');
+      const r = await api('/api/music/scrobble/lastfm/flush', { method: 'POST', body: '{}' });
+      if (r && r.ok) {
+        renderMusicScrobbleStatus(r);
+        setTimeout(() => { refreshMusicScrobbleStatus(); $('mlfm-msg').textContent = ''; }, 1200);
+      }
+    };
+    $('btn-mlfm-clear').onclick = async () => {
+      stopMusicLfmPoll();
+      $('mlfm-auth-box').classList.add('hidden');
+      const body = musicLfmState.has_session ? { disconnect: true } : { clear: true };
+      const r = await api('/api/music/scrobble/lastfm/config', { method: 'POST', body: JSON.stringify(body) });
+      if (r && r.ok) {
+        $('mlfm-key').value = '';
+        $('mlfm-secret').value = '';
+        renderMusicScrobbleStatus(r);
+        $('mlfm-msg').textContent = musicLfmState.has_api_key
+          ? tr('Session disconnected (API key kept).', 'Сессия отключена (API-ключ сохранён).')
+          : tr('Last.fm credentials removed.', 'Ключи Last.fm удалены.');
+      }
+    };
   }
 
   async function refreshMusicScrobbleStatus() {
@@ -14193,7 +14330,8 @@
       const pc = $('cl-prog-card');
       if (run || w.phase === 'error') {
         pc.classList.remove('hidden');
-        $('cl-prog-phase').textContent = `${w.phase || 'sync'} · ${w.job_id || ''}`;
+        const rj = (d.jobs || []).find((x) => x.id === w.job_id);
+        $('cl-prog-phase').textContent = `${w.phase || 'sync'} · ${rj ? rj.name : (w.job_id || '')}`;
         $('cl-prog-file').textContent = w.error || w.file || '';
         const pct = w.bytes_total > 0 ? Math.min(100, Math.round((w.bytes_done * 100) / w.bytes_total)) : (w.files_total > 0 ? Math.round((w.files_done * 100) / w.files_total) : (run ? 5 : 0));
         $('cl-prog-bar').style.width = `${pct}%`;
@@ -14342,18 +14480,21 @@
       list.innerHTML = `<div class="muted" style="font-size:13px">${tr('No backup jobs yet. Add an account, then click "+ New Backup Job".', 'Заданий нет. Добавьте аккаунт и нажмите «+ Новое задание».')}</div>`;
       return;
     }
+    const w = clData.worker || {};
     list.innerHTML = jobs.map((j) => {
       const a = accMap[j.account_id];
-      const stCls = j.last_status === 'ok' ? 'ok-txt' : (j.last_status === 'error' ? 'warn-txt' : '');
+      const isRun = !!w.running && w.job_id === j.id;
+      const stTxt = isRun ? tr('running', 'идёт') : j.last_status;
+      const stCls = (isRun || j.last_status === 'ok') ? 'ok-txt' : (j.last_status === 'error' ? 'warn-txt' : '');
       return `<div class="cl-row"><div class="cl-row-main">
         <div class="cl-meta"><strong>${escHtml(j.name)}</strong>
           <span class="pill">${escHtml(a ? a.name : j.account_id)}</span>
           <span class="pill">${escHtml(j.sync_mode)}</span>
           <span class="pill ${j.encrypt_mode === 'rclone_crypt' ? 'ok-txt' : ''}">${j.encrypt_mode === 'rclone_crypt' ? 'E2E Crypt' : tr('Plain', 'Без шифр.')}</span>
           ${j.exclude_hidden ? `<span class="pill">${tr('No .*', 'Без .*')}</span>` : ''}
-          ${j.last_status ? `<span class="pill ${stCls}">${escHtml(j.last_status)}</span>` : ''}</div>
+          ${stTxt ? `<span class="pill ${stCls}">${escHtml(stTxt)}</span>` : ''}</div>
         <div class="muted" style="font-size:12px;word-break:break-all">${escHtml(j.local_path)} → ${escHtml(j.remote_prefix)} · ${j.tracked_files} ${tr('files', 'ф.')} (${fmtBytes(j.tracked_bytes)}) · ${j.snapshot_count} ${tr('snaps', 'сн.')} (${fmtBytes(j.versions_bytes)}) · ${escHtml(j.schedule)} · ${clFmtTs(j.last_run_at)}</div>
-        ${j.last_error ? `<div class="err-msg" style="font-size:11px">${escHtml(j.last_error)}</div>` : ''}
+        ${(!isRun && j.last_error) ? `<div class="err-msg" style="font-size:11px">${escHtml(j.last_error)}</div>` : ''}
       </div><div class="actions">
         <button type="button" class="btn sm primary" data-cl-run="${escHtml(j.id)}">${tr('Sync Now', 'Синк')}</button>
         <button type="button" class="btn sm" data-cl-browse="${escHtml(j.id)}">${tr('Browse', 'Снимки')}</button>

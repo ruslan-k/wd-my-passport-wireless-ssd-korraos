@@ -19,6 +19,8 @@
 
 static bool korra_lb_submit_track(const korra_track_t *tr, int64_t ts,
                                   bool is_submission, const char **reason_out);
+static bool korra_lfm_submit_track(const korra_track_t *tr, int64_t ts,
+                                   bool is_submission, const char **reason_out);
 
 /* ---- Persistent Starred & Scrobble State ---- */
 
@@ -2138,9 +2140,12 @@ static void handle_subsonic(int fd, const char *method, const char *target,
                 if (is_subm) sub_scrob_record(id, ts);
                 web_music_cfg_t lbc;
                 web_music_cfg_load(&lbc);
-                bool fwd = (lbc.lb_enabled && lbc.lb_subsonic_fwd && lbc.lb_token[0] != '\0');
+                bool lb_fwd = (lbc.lb_enabled && lbc.lb_subsonic_fwd && lbc.lb_token[0] != '\0');
+                bool lfm_fwd = (lbc.lfm_enabled && lbc.lfm_subsonic_fwd &&
+                                lbc.lfm_api_key[0] != '\0' && lbc.lfm_api_secret[0] != '\0' && lbc.lfm_sk[0] != '\0');
                 secure_zero(&lbc, sizeof(lbc));
-                if (fwd) (void)korra_lb_submit_track(&tr, ts, is_subm, NULL);
+                if (lb_fwd) (void)korra_lb_submit_track(&tr, ts, is_subm, NULL);
+                if (lfm_fwd) (void)korra_lfm_submit_track(&tr, ts, is_subm, NULL);
             }
         }
         abs_sb_t sb; sub_sb_begin(&sb, true); sub_send_sb(fd, &sb, fmt_p);
@@ -2694,6 +2699,18 @@ static pid_t    g_lb_now_pid = -1;
 static time_t   g_lb_retry_at = 0;
 static uint64_t g_lb_seq_counter = 0;
 
+static pid_t    g_lfm_flush_pid = -1;
+static pid_t    g_lfm_now_pid = -1;
+static time_t   g_lfm_retry_at = 0;
+static uint64_t g_lfm_seq_counter = 0;
+static char     g_lfm_pending_token[64] = "";
+static time_t   g_lfm_pending_exp = 0;
+
+static bool korra_lfm_submit_track(const korra_track_t *tr, int64_t ts,
+                                   bool is_submission, const char **reason_out);
+static void music_lfm_init(void);
+static void music_lfm_poll(void);
+
 static void lb_tsv_clean(const char *in, char *out, size_t osz) {
     if (!osz) return;
     size_t w = 0;
@@ -3095,6 +3112,7 @@ static void music_lb_init(void) {
     secure_zero(&cfg, sizeof(cfg));
     if (ready && lb_queue_count_quick() > 0)
         g_lb_retry_at = time(NULL) + (g_music_api_base[0] ? 1 : 15);
+    music_lfm_init();
 }
 
 static void music_lb_poll(void) {
@@ -3104,6 +3122,7 @@ static void music_lb_poll(void) {
         g_lb_retry_at = 0;
         (void)music_lb_spawn_flush(false);
     }
+    music_lfm_poll();
 }
 
 static bool korra_lb_submit_track(const korra_track_t *tr, int64_t ts,
@@ -3213,8 +3232,470 @@ static bool korra_lb_submit_track(const korra_track_t *tr, int64_t ts,
     return true;
 }
 
+/* ---- Last.fm API 2.0 Offline Queue, Worker & Strict Primary-Music Scrobbler ---- */
+
+static bool lfm_cred_valid(const char *s, size_t max_len) {
+    if (!s) return false;
+    size_t len = strlen(s);
+    if (len < 8 || len > max_len) return false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!(isalnum(c) || c == '_' || c == '-')) return false;
+    }
+    return true;
+}
+
+static int lfm_lock_acquire(void) {
+    sub_ensure_cache_dir();
+    char path[600];
+    sub_state_path(".lfm-queue.lock", path, sizeof(path));
+    int fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    while (flock(fd, LOCK_EX) != 0) {
+        if (errno != EINTR) { close(fd); return -1; }
+    }
+    return fd;
+}
+
+static void lfm_lock_release(int fd) {
+    if (fd < 0) return;
+    (void)flock(fd, LOCK_UN);
+    close(fd);
+}
+
+static void lfm_status_read_locked(lb_status_t *st) {
+    memset(st, 0, sizeof(*st));
+    char path[600];
+    sub_state_path("lfm-status.tsv", path, sizeof(path));
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return;
+    char buf[256] = "";
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = '\0';
+    buf[strcspn(buf, "\r\n")] = '\0';
+    char *t1 = strchr(buf, '\t');
+    if (!t1) return;
+    *t1++ = '\0';
+    char *t2 = strchr(t1, '\t');
+    if (t2) *t2++ = '\0';
+    st->sent = strtoull(buf, NULL, 10);
+    st->last_ok = strtoll(t1, NULL, 10);
+    if (t2 && t2[0]) lb_tsv_clean(t2, st->error, sizeof(st->error));
+}
+
+static void lfm_status_write_locked(const lb_status_t *st) {
+    sub_ensure_cache_dir();
+    char path[600], tmp[624];
+    sub_state_path("lfm-status.tsv", path, sizeof(path));
+    snprintf(tmp, sizeof(tmp), "%.590s.tmp.%d", path, (int)getpid());
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+    char eclean[96], line[256];
+    lb_tsv_clean(st->error, eclean, sizeof(eclean));
+    int n = snprintf(line, sizeof(line), "%llu\t%lld\t%s\n",
+                     (unsigned long long)st->sent, (long long)st->last_ok, eclean);
+    bool ok = (n > 0 && write_all(fd, line, (size_t)n) == n);
+    (void)fsync(fd);
+    close(fd);
+    if (!ok || rename(tmp, path) != 0) unlink(tmp);
+    else chmod(path, 0600);
+}
+
+static size_t lfm_queue_load_locked(lb_queue_item_t **out_items) {
+    *out_items = NULL;
+    char path[600];
+    sub_state_path("lfm-queue.tsv", path, sizeof(path));
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    FILE *f = fdopen(fd, "r");
+    if (!f) { close(fd); return 0; }
+    lb_queue_item_t *arr = NULL;
+    size_t len = 0, cap = 0;
+    char line[768];
+    while (len < LB_MAX_QUEUE && fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (!line[0]) continue;
+        char *f0 = line;
+        char *f1 = strchr(f0, '\t'); if (!f1) continue; *f1++ = '\0';
+        char *f2 = strchr(f1, '\t'); if (!f2) continue; *f2++ = '\0';
+        char *f3 = strchr(f2, '\t'); if (!f3) continue; *f3++ = '\0';
+        char *f4 = strchr(f3, '\t'); if (!f4) continue; *f4++ = '\0';
+        char *f5 = strchr(f4, '\t'); if (!f5) continue; *f5++ = '\0';
+        char *f6 = strchr(f5, '\t'); if (!f6) continue; *f6++ = '\0';
+        if (!f4[0] || !f5[0]) continue;
+        if (len >= cap) {
+            size_t nc = cap ? cap * 2 : 32;
+            if (nc > LB_MAX_QUEUE) nc = LB_MAX_QUEUE;
+            lb_queue_item_t *na = realloc(arr, nc * sizeof(lb_queue_item_t));
+            if (!na) break;
+            arr = na; cap = nc;
+        }
+        lb_queue_item_t *it = &arr[len++];
+        memset(it, 0, sizeof(*it));
+        it->seq = strtoull(f0, NULL, 10);
+        it->listened_at = strtoll(f1, NULL, 10);
+        it->dur_ms = (uint32_t)strtoul(f2, NULL, 10);
+        it->track_no = (uint16_t)strtoul(f3, NULL, 10);
+        snprintf(it->artist, sizeof(it->artist), "%.127s", f4);
+        snprintf(it->title, sizeof(it->title), "%.191s", f5);
+        snprintf(it->album, sizeof(it->album), "%.159s", f6);
+    }
+    fclose(f);
+    *out_items = arr;
+    return len;
+}
+
+static bool lfm_queue_save_locked(const lb_queue_item_t *items, size_t len) {
+    sub_ensure_cache_dir();
+    char path[600], tmp[624];
+    sub_state_path("lfm-queue.tsv", path, sizeof(path));
+    if (len == 0) {
+        unlink(path);
+        return true;
+    }
+    snprintf(tmp, sizeof(tmp), "%.590s.tmp.%d", path, (int)getpid());
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    bool ok = true;
+    for (size_t i = 0; i < len && ok; i++) {
+        char line[768];
+        int n = snprintf(line, sizeof(line), "%llu\t%lld\t%u\t%u\t%s\t%s\t%s\n",
+                         (unsigned long long)items[i].seq,
+                         (long long)items[i].listened_at,
+                         (unsigned)items[i].dur_ms,
+                         (unsigned)items[i].track_no,
+                         items[i].artist, items[i].title, items[i].album);
+        if (n <= 0 || (size_t)n >= sizeof(line) || write_all(fd, line, (size_t)n) != n) ok = false;
+    }
+    (void)fsync(fd);
+    close(fd);
+    if (!ok || rename(tmp, path) != 0) { unlink(tmp); return false; }
+    chmod(path, 0600);
+    return true;
+}
+
+static size_t lfm_queue_count_quick(void) {
+    char path[600];
+    sub_state_path("lfm-queue.tsv", path, sizeof(path));
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    FILE *f = fdopen(fd, "r");
+    if (!f) { close(fd); return 0; }
+    size_t cnt = 0;
+    char line[768];
+    while (fgets(line, sizeof(line), f)) {
+        if (line[0] && line[0] != '\n' && line[0] != '\r') cnt++;
+    }
+    fclose(f);
+    return cnt;
+}
+
+static void lfm_queue_remove_seqs_locked(const uint64_t *seqs, size_t nseqs,
+                                         uint64_t add_sent, bool set_last_ok, const char *err_msg) {
+    lb_queue_item_t *cur = NULL;
+    size_t ncur = lfm_queue_load_locked(&cur);
+    size_t out_n = 0;
+    for (size_t i = 0; i < ncur; i++) {
+        bool drop = false;
+        for (size_t j = 0; j < nseqs; j++) {
+            if (cur[i].seq == seqs[j]) { drop = true; break; }
+        }
+        if (!drop) cur[out_n++] = cur[i];
+    }
+    (void)lfm_queue_save_locked(cur, out_n);
+    free(cur);
+
+    lb_status_t st;
+    lfm_status_read_locked(&st);
+    st.sent += add_sent;
+    if (set_last_ok) st.last_ok = (int64_t)time(NULL);
+    if (err_msg) snprintf(st.error, sizeof(st.error), "%.95s", err_msg);
+    lfm_status_write_locked(&st);
+}
+
+static void lfm_item_from_queue(const lb_queue_item_t *q, korra_lfm_item_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->listened_at = q->listened_at;
+    out->dur_s = q->dur_ms / 1000U;
+    out->track_no = q->track_no;
+    snprintf(out->artist, sizeof(out->artist), "%.127s", q->artist);
+    snprintf(out->title, sizeof(out->title), "%.191s", q->title);
+    snprintf(out->album, sizeof(out->album), "%.159s", q->album);
+}
+
+static int lfm_flush_worker_main(void) {
+    web_music_cfg_t cfg;
+    web_music_cfg_load(&cfg);
+    if (!cfg.lfm_enabled || !cfg.lfm_api_key[0] || !cfg.lfm_api_secret[0] || !cfg.lfm_sk[0]) {
+        secure_zero(&cfg, sizeof(cfg));
+        return 0;
+    }
+    const char *api_base = g_music_api_base[0] ? g_music_api_base : NULL;
+    int exit_rc = 0;
+
+    for (int round = 0; round < 42; round++) {
+        int lfd = lfm_lock_acquire();
+        if (lfd < 0) { exit_rc = 1; break; }
+        lb_queue_item_t *all = NULL;
+        size_t nall = lfm_queue_load_locked(&all);
+        if (nall == 0) {
+            free(all);
+            lfm_lock_release(lfd);
+            break;
+        }
+        size_t bn = nall > LB_BATCH_MAX ? LB_BATCH_MAX : nall;
+        korra_lfm_item_t batch[LB_BATCH_MAX];
+        uint64_t seqs[LB_BATCH_MAX];
+        for (size_t i = 0; i < bn; i++) {
+            lfm_item_from_queue(&all[i], &batch[i]);
+            seqs[i] = all[i].seq;
+        }
+        free(all);
+        lfm_lock_release(lfd);
+
+        char err[96] = "";
+        int code = korra_lfm_scrobble_batch(api_base, cfg.lfm_api_key, cfg.lfm_api_secret,
+                                            cfg.lfm_sk, batch, bn, err, sizeof(err));
+        if (code >= 200 && code < 300) {
+            lfd = lfm_lock_acquire();
+            if (lfd >= 0) {
+                lfm_queue_remove_seqs_locked(seqs, bn, (uint64_t)bn, true, "");
+                lfm_lock_release(lfd);
+            }
+            continue;
+        }
+        if (code == 400 && bn > 1) {
+            bool transient = false;
+            for (size_t i = 0; i < bn; i++) {
+                char e1[96] = "";
+                int c1 = korra_lfm_scrobble_batch(api_base, cfg.lfm_api_key, cfg.lfm_api_secret,
+                                                  cfg.lfm_sk, &batch[i], 1, e1, sizeof(e1));
+                if (c1 >= 200 && c1 < 300) {
+                    lfd = lfm_lock_acquire();
+                    if (lfd >= 0) { lfm_queue_remove_seqs_locked(&seqs[i], 1, 1, true, ""); lfm_lock_release(lfd); }
+                } else if (c1 == 400) {
+                    lfd = lfm_lock_acquire();
+                    if (lfd >= 0) { lfm_queue_remove_seqs_locked(&seqs[i], 1, 0, false, "bad_payload_dropped"); lfm_lock_release(lfd); }
+                } else {
+                    lfd = lfm_lock_acquire();
+                    if (lfd >= 0) {
+                        lb_status_t st; lfm_status_read_locked(&st);
+                        snprintf(st.error, sizeof(st.error), "%.95s", e1[0] ? e1 : "network_error");
+                        lfm_status_write_locked(&st);
+                        lfm_lock_release(lfd);
+                    }
+                    exit_rc = (c1 == 401 || c1 == 403) ? 2 : 1;
+                    transient = true;
+                    break;
+                }
+            }
+            if (transient) break;
+            continue;
+        }
+        if (code == 400 && bn == 1) {
+            lfd = lfm_lock_acquire();
+            if (lfd >= 0) {
+                lfm_queue_remove_seqs_locked(seqs, 1, 0, false, "bad_payload_dropped");
+                lfm_lock_release(lfd);
+            }
+            continue;
+        }
+        lfd = lfm_lock_acquire();
+        if (lfd >= 0) {
+            lb_status_t st;
+            lfm_status_read_locked(&st);
+            snprintf(st.error, sizeof(st.error), "%.95s", err[0] ? err : "network_error");
+            lfm_status_write_locked(&st);
+            lfm_lock_release(lfd);
+        }
+        exit_rc = (code == 401 || code == 403) ? 2 : 1;
+        break;
+    }
+
+    secure_zero(&cfg, sizeof(cfg));
+    return exit_rc;
+}
+
+static void music_lfm_reap_now(void) {
+    if (g_lfm_now_pid <= 0) return;
+    pid_t r = waitpid(g_lfm_now_pid, NULL, WNOHANG);
+    if (r == g_lfm_now_pid || (r < 0 && errno == ECHILD)) g_lfm_now_pid = -1;
+}
+
+static bool music_lfm_is_flushing(void) {
+    if (g_lfm_flush_pid <= 0) return false;
+    int st = 0;
+    pid_t r = waitpid(g_lfm_flush_pid, &st, WNOHANG);
+    if (r == g_lfm_flush_pid || (r < 0 && errno == ECHILD)) {
+        g_lfm_flush_pid = -1;
+        int code = (r > 0 && WIFEXITED(st)) ? WEXITSTATUS(st) : 1;
+        if (code == 2) {
+            g_lfm_retry_at = time(NULL) + (g_music_api_base[0] ? 5 : 900);
+        } else if (code != 0) {
+            g_lfm_retry_at = time(NULL) + (g_music_api_base[0] ? 2 : 300);
+        } else if (lfm_queue_count_quick() > 0) {
+            g_lfm_retry_at = time(NULL) + (g_music_api_base[0] ? 1 : 10);
+        } else {
+            g_lfm_retry_at = 0;
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool music_lfm_spawn_flush(bool force_now) {
+    if (music_lfm_is_flushing()) return true;
+    web_music_cfg_t cfg;
+    web_music_cfg_load(&cfg);
+    bool ready = (cfg.lfm_enabled && cfg.lfm_api_key[0] && cfg.lfm_api_secret[0] && cfg.lfm_sk[0]);
+    secure_zero(&cfg, sizeof(cfg));
+    if (!ready) return false;
+    if (lfm_queue_count_quick() == 0) return false;
+    if (!force_now && !g_music_api_base[0] && !music_enrich_has_route()) {
+        g_lfm_retry_at = time(NULL) + 120;
+        return false;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        close_extra_fds();
+        int rc = lfm_flush_worker_main();
+        _exit(rc);
+    } else if (pid > 0) {
+        g_lfm_flush_pid = pid;
+        g_lfm_retry_at = 0;
+        return true;
+    }
+    return false;
+}
+
+static void music_lfm_init(void) {
+    web_music_cfg_t cfg;
+    web_music_cfg_load(&cfg);
+    bool ready = (cfg.lfm_enabled && cfg.lfm_api_key[0] && cfg.lfm_api_secret[0] && cfg.lfm_sk[0]);
+    secure_zero(&cfg, sizeof(cfg));
+    if (ready && lfm_queue_count_quick() > 0)
+        g_lfm_retry_at = time(NULL) + (g_music_api_base[0] ? 1 : 15);
+}
+
+static void music_lfm_poll(void) {
+    music_lfm_reap_now();
+    (void)music_lfm_is_flushing();
+    if (g_lfm_retry_at > 0 && time(NULL) >= g_lfm_retry_at) {
+        g_lfm_retry_at = 0;
+        (void)music_lfm_spawn_flush(false);
+    }
+}
+
+static bool korra_lfm_submit_track(const korra_track_t *tr, int64_t ts,
+                                   bool is_submission, const char **reason_out) {
+    if (reason_out) *reason_out = "";
+    /* Strict primary Music folder only — NEVER scrobble Downloads/Soulseek (root_idx == 1) */
+    if (!tr || tr->root_idx != 0) {
+        if (reason_out) *reason_out = "excluded_root";
+        return false;
+    }
+    const char *raw_artist = tr->artist[0] ? tr->artist : tr->album_artist;
+    lb_queue_item_t item;
+    memset(&item, 0, sizeof(item));
+    lb_tsv_clean(raw_artist, item.artist, sizeof(item.artist));
+    lb_tsv_clean(tr->title, item.title, sizeof(item.title));
+    lb_tsv_clean(tr->album, item.album, sizeof(item.album));
+    item.dur_ms = tr->duration_s > 0 ? tr->duration_s * 1000U : 0;
+    item.track_no = tr->track_no;
+    if (!item.artist[0] || !item.title[0]) {
+        if (reason_out) *reason_out = "missing_meta";
+        return false;
+    }
+
+    web_music_cfg_t cfg;
+    web_music_cfg_load(&cfg);
+    if (!cfg.lfm_enabled || !cfg.lfm_api_key[0] || !cfg.lfm_api_secret[0] || !cfg.lfm_sk[0]) {
+        secure_zero(&cfg, sizeof(cfg));
+        if (reason_out) *reason_out = "disabled";
+        return false;
+    }
+
+    if (!is_submission) {
+        music_lfm_reap_now();
+        if (g_lfm_now_pid > 0) {
+            secure_zero(&cfg, sizeof(cfg));
+            if (reason_out) *reason_out = "busy";
+            return false;
+        }
+        if (!g_music_api_base[0] && !music_enrich_has_route()) {
+            secure_zero(&cfg, sizeof(cfg));
+            if (reason_out) *reason_out = "offline";
+            return false;
+        }
+        pid_t pid = fork();
+        if (pid == 0) {
+            close_extra_fds();
+            korra_lfm_item_t li;
+            lfm_item_from_queue(&item, &li);
+            char err[96] = "";
+            (void)korra_lfm_update_now_playing(g_music_api_base[0] ? g_music_api_base : NULL,
+                                               cfg.lfm_api_key, cfg.lfm_api_secret, cfg.lfm_sk,
+                                               &li, err, sizeof(err));
+            secure_zero(&cfg, sizeof(cfg));
+            _exit(0);
+        }
+        secure_zero(&cfg, sizeof(cfg));
+        if (pid > 0) { g_lfm_now_pid = pid; return true; }
+        if (reason_out) *reason_out = "fork_failed";
+        return false;
+    }
+
+    secure_zero(&cfg, sizeof(cfg));
+    if (ts <= 0) ts = (int64_t)time(NULL);
+    if (ts > 100000000000LL) ts /= 1000;
+    item.listened_at = ts;
+
+    int lfd = lfm_lock_acquire();
+    if (lfd < 0) {
+        if (reason_out) *reason_out = "lock_failed";
+        return false;
+    }
+    lb_queue_item_t *all = NULL;
+    size_t nall = lfm_queue_load_locked(&all);
+    uint64_t max_seq = g_lfm_seq_counter;
+    bool dup = false;
+    size_t chk_start = nall > 8 ? nall - 8 : 0;
+    for (size_t i = 0; i < nall; i++) {
+        if (all[i].seq > max_seq) max_seq = all[i].seq;
+        if (i >= chk_start &&
+            strcmp(all[i].artist, item.artist) == 0 &&
+            strcmp(all[i].title, item.title) == 0 &&
+            llabs((long long)(all[i].listened_at - item.listened_at)) <= 5) {
+            dup = true;
+        }
+    }
+    if (!dup) {
+        g_lfm_seq_counter = max_seq + 1;
+        item.seq = g_lfm_seq_counter;
+        if (nall >= LB_MAX_QUEUE) {
+            memmove(all, all + 1, (LB_MAX_QUEUE - 1) * sizeof(lb_queue_item_t));
+            nall = LB_MAX_QUEUE - 1;
+        }
+        lb_queue_item_t *na = realloc(all, (nall + 1) * sizeof(lb_queue_item_t));
+        if (na) {
+            all = na;
+            all[nall++] = item;
+            (void)lfm_queue_save_locked(all, nall);
+        }
+    }
+    free(all);
+    lfm_lock_release(lfd);
+
+    if (g_lfm_retry_at == 0 || time(NULL) >= g_lfm_retry_at)
+        (void)music_lfm_spawn_flush(false);
+    return true;
+}
+
 static void handle_music_scrobble_status(int fd) {
     bool flushing = music_lb_is_flushing();
+    bool lfm_flushing = music_lfm_is_flushing();
     web_music_cfg_t cfg;
     web_music_cfg_load(&cfg);
     bool has_tok = (cfg.lb_token[0] != '\0');
@@ -3222,6 +3703,17 @@ static void handle_music_scrobble_status(int fd) {
     bool sub_fwd = cfg.lb_subsonic_fwd;
     char user_e[200];
     json_escape(cfg.lb_user, user_e, sizeof(user_e));
+
+    bool lfm_has_key = (cfg.lfm_api_key[0] != '\0');
+    bool lfm_has_sec = (cfg.lfm_api_secret[0] != '\0');
+    bool lfm_has_sk  = (cfg.lfm_sk[0] != '\0');
+    bool lfm_enabled = cfg.lfm_enabled;
+    bool lfm_sub_fwd = cfg.lfm_subsonic_fwd;
+    char lfm_hint[32] = "";
+    size_t kl = strlen(cfg.lfm_api_key);
+    if (kl >= 8) snprintf(lfm_hint, sizeof(lfm_hint), "%.4s...%s", cfg.lfm_api_key, cfg.lfm_api_key + kl - 4);
+    char lfm_user_e[200];
+    json_escape(cfg.lfm_user, lfm_user_e, sizeof(lfm_user_e));
     secure_zero(&cfg, sizeof(cfg));
 
     lb_status_t st;
@@ -3235,16 +3727,259 @@ static void handle_music_scrobble_status(int fd) {
         free(tmp);
         lb_lock_release(lfd);
     }
-    char err_e[200], out[768];
+
+    lb_status_t lst;
+    memset(&lst, 0, sizeof(lst));
+    size_t lfm_queued = 0;
+    int llfd = lfm_lock_acquire();
+    if (llfd >= 0) {
+        lfm_status_read_locked(&lst);
+        lb_queue_item_t *tmp = NULL;
+        lfm_queued = lfm_queue_load_locked(&tmp);
+        free(tmp);
+        lfm_lock_release(llfd);
+    }
+
+    char err_e[200], lfm_err_e[200], out[2048];
     json_escape(st.error, err_e, sizeof(err_e));
+    json_escape(lst.error, lfm_err_e, sizeof(lfm_err_e));
     snprintf(out, sizeof(out),
              "{\"ok\":true,\"enabled\":%s,\"has_token\":%s,\"user\":\"%s\","
              "\"subsonic_fwd\":%s,\"queued\":%zu,\"sent\":%llu,"
-             "\"last_ok\":%lld,\"error\":\"%s\",\"flushing\":%s}",
+             "\"last_ok\":%lld,\"error\":\"%s\",\"flushing\":%s,"
+             "\"lastfm\":{\"enabled\":%s,\"has_api_key\":%s,\"has_secret\":%s,"
+             "\"has_session\":%s,\"api_key_hint\":\"%s\",\"user\":\"%s\","
+             "\"subsonic_fwd\":%s,\"queued\":%zu,\"sent\":%llu,"
+             "\"last_ok\":%lld,\"error\":\"%s\",\"flushing\":%s}}",
              enabled ? "true" : "false", has_tok ? "true" : "false", user_e,
              sub_fwd ? "true" : "false", queued, (unsigned long long)st.sent,
-             (long long)st.last_ok, err_e, flushing ? "true" : "false");
+             (long long)st.last_ok, err_e, flushing ? "true" : "false",
+             lfm_enabled ? "true" : "false", lfm_has_key ? "true" : "false",
+             lfm_has_sec ? "true" : "false", lfm_has_sk ? "true" : "false",
+             lfm_hint, lfm_user_e, lfm_sub_fwd ? "true" : "false",
+             lfm_queued, (unsigned long long)lst.sent,
+             (long long)lst.last_ok, lfm_err_e, lfm_flushing ? "true" : "false");
     send_json(fd, 200, "OK", out);
+}
+
+static void handle_music_lfm_config(int fd, const char *body) {
+    web_music_cfg_t cfg;
+    web_music_cfg_load(&cfg);
+
+    bool clear_all = false, disconnect = false;
+    (void)book_json_get_bool(body, "clear", &clear_all);
+    (void)book_json_get_bool(body, "disconnect", &disconnect);
+
+    bool has_en = false, val_en = false;
+    has_en = book_json_get_bool(body, "enabled", &val_en);
+    bool val_fwd = cfg.lfm_subsonic_fwd;
+    if (book_json_get_bool(body, "subsonic_fwd", &val_fwd)) cfg.lfm_subsonic_fwd = val_fwd;
+
+    char new_key[64] = "", new_sec[64] = "", new_sk[64] = "", new_usr[96] = "";
+    bool got_key = json_get_str(body, "api_key", new_key, sizeof(new_key)) && new_key[0] != '\0';
+    bool got_sec = json_get_str(body, "api_secret", new_sec, sizeof(new_sec)) && new_sec[0] != '\0';
+    bool got_sk  = json_get_str(body, "session_key", new_sk, sizeof(new_sk)) && new_sk[0] != '\0';
+    bool got_usr = json_get_str(body, "user", new_usr, sizeof(new_usr)) && new_usr[0] != '\0';
+
+    if (clear_all) {
+        secure_zero(cfg.lfm_api_key, sizeof(cfg.lfm_api_key));
+        secure_zero(cfg.lfm_api_secret, sizeof(cfg.lfm_api_secret));
+        secure_zero(cfg.lfm_sk, sizeof(cfg.lfm_sk));
+        cfg.lfm_user[0] = '\0';
+        cfg.lfm_enabled = false;
+        g_lfm_pending_token[0] = '\0';
+        g_lfm_retry_at = 0;
+    } else if (disconnect) {
+        secure_zero(cfg.lfm_sk, sizeof(cfg.lfm_sk));
+        cfg.lfm_user[0] = '\0';
+        cfg.lfm_enabled = false;
+        g_lfm_pending_token[0] = '\0';
+        g_lfm_retry_at = 0;
+    } else {
+        if (got_key) {
+            if (!lfm_cred_valid(new_key, 63)) {
+                secure_zero(new_key, sizeof(new_key)); secure_zero(new_sec, sizeof(new_sec));
+                secure_zero(new_sk, sizeof(new_sk)); secure_zero(&cfg, sizeof(cfg));
+                send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_api_key_format\"}");
+                return;
+            }
+            snprintf(cfg.lfm_api_key, sizeof(cfg.lfm_api_key), "%.63s", new_key);
+        }
+        if (got_sec) {
+            if (!lfm_cred_valid(new_sec, 63)) {
+                secure_zero(new_key, sizeof(new_key)); secure_zero(new_sec, sizeof(new_sec));
+                secure_zero(new_sk, sizeof(new_sk)); secure_zero(&cfg, sizeof(cfg));
+                send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_api_secret_format\"}");
+                return;
+            }
+            snprintf(cfg.lfm_api_secret, sizeof(cfg.lfm_api_secret), "%.63s", new_sec);
+        }
+        if (got_sk) {
+            if (!lfm_cred_valid(new_sk, 63)) {
+                secure_zero(new_key, sizeof(new_key)); secure_zero(new_sec, sizeof(new_sec));
+                secure_zero(new_sk, sizeof(new_sk)); secure_zero(&cfg, sizeof(cfg));
+                send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_session_key_format\"}");
+                return;
+            }
+            snprintf(cfg.lfm_sk, sizeof(cfg.lfm_sk), "%.63s", new_sk);
+        }
+        if (got_usr) lb_tsv_clean(new_usr, cfg.lfm_user, sizeof(cfg.lfm_user));
+        if (has_en) {
+            cfg.lfm_enabled = val_en && cfg.lfm_api_key[0] && cfg.lfm_api_secret[0] && cfg.lfm_sk[0];
+        }
+    }
+    secure_zero(new_key, sizeof(new_key));
+    secure_zero(new_sec, sizeof(new_sec));
+    secure_zero(new_sk, sizeof(new_sk));
+
+    bool saved = web_music_cfg_save(&cfg);
+    bool should_flush = (saved && cfg.lfm_enabled && cfg.lfm_api_key[0] && cfg.lfm_api_secret[0] && cfg.lfm_sk[0]);
+    secure_zero(&cfg, sizeof(cfg));
+    if (!saved) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
+        return;
+    }
+    if (should_flush) {
+        g_lfm_retry_at = 0;
+        (void)music_lfm_spawn_flush(false);
+    }
+    handle_music_scrobble_status(fd);
+}
+
+static void handle_music_lfm_auth_start(int fd, const char *body) {
+    web_music_cfg_t cfg;
+    web_music_cfg_load(&cfg);
+
+    char new_key[64] = "", new_sec[64] = "";
+    bool changed = false;
+    if (json_get_str(body, "api_key", new_key, sizeof(new_key)) && new_key[0]) {
+        if (!lfm_cred_valid(new_key, 63)) {
+            secure_zero(new_key, sizeof(new_key)); secure_zero(&cfg, sizeof(cfg));
+            send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_api_key_format\"}");
+            return;
+        }
+        snprintf(cfg.lfm_api_key, sizeof(cfg.lfm_api_key), "%.63s", new_key);
+        changed = true;
+    }
+    if (json_get_str(body, "api_secret", new_sec, sizeof(new_sec)) && new_sec[0]) {
+        if (!lfm_cred_valid(new_sec, 63)) {
+            secure_zero(new_key, sizeof(new_key)); secure_zero(new_sec, sizeof(new_sec)); secure_zero(&cfg, sizeof(cfg));
+            send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_api_secret_format\"}");
+            return;
+        }
+        snprintf(cfg.lfm_api_secret, sizeof(cfg.lfm_api_secret), "%.63s", new_sec);
+        changed = true;
+    }
+    secure_zero(new_key, sizeof(new_key));
+    secure_zero(new_sec, sizeof(new_sec));
+
+    if (!cfg.lfm_api_key[0] || !cfg.lfm_api_secret[0]) {
+        secure_zero(&cfg, sizeof(cfg));
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_api_credentials\"}");
+        return;
+    }
+    if (changed && !web_music_cfg_save(&cfg)) {
+        secure_zero(&cfg, sizeof(cfg));
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"save_failed\"}");
+        return;
+    }
+
+    char tok[64] = "", err[96] = "";
+    const char *api_base = g_music_api_base[0] ? g_music_api_base : NULL;
+    bool ok = korra_lfm_get_token(api_base, cfg.lfm_api_key, cfg.lfm_api_secret,
+                                  tok, sizeof(tok), err, sizeof(err));
+    char akey_cp[64];
+    snprintf(akey_cp, sizeof(akey_cp), "%.63s", cfg.lfm_api_key);
+    secure_zero(&cfg, sizeof(cfg));
+
+    if (!ok) {
+        char ee[200], resp[320];
+        json_escape(err[0] ? err : "token_failed", ee, sizeof(ee));
+        snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}", ee);
+        send_json(fd, 400, "Bad Request", resp);
+        return;
+    }
+    snprintf(g_lfm_pending_token, sizeof(g_lfm_pending_token), "%.63s", tok);
+    g_lfm_pending_exp = time(NULL) + 1800;
+
+    char etok[140], eurl[420], raw_url[256], out[640];
+    snprintf(raw_url, sizeof(raw_url), "https://www.last.fm/api/auth/?api_key=%s&token=%s", akey_cp, tok);
+    json_escape(tok, etok, sizeof(etok));
+    json_escape(raw_url, eurl, sizeof(eurl));
+    snprintf(out, sizeof(out), "{\"ok\":true,\"token\":\"%s\",\"auth_url\":\"%s\"}", etok, eurl);
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_music_lfm_auth_poll(int fd, const char *body) {
+    char tok[64] = "";
+    if (!json_get_str(body, "token", tok, sizeof(tok)) || !tok[0]) {
+        if (g_lfm_pending_token[0] && time(NULL) <= g_lfm_pending_exp)
+            snprintf(tok, sizeof(tok), "%.63s", g_lfm_pending_token);
+    }
+    if (!tok[0]) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"status\":\"error\",\"error\":\"missing_token\"}");
+        return;
+    }
+    web_music_cfg_t cfg;
+    web_music_cfg_load(&cfg);
+    if (!cfg.lfm_api_key[0] || !cfg.lfm_api_secret[0]) {
+        secure_zero(&cfg, sizeof(cfg));
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"status\":\"error\",\"error\":\"missing_api_credentials\"}");
+        return;
+    }
+
+    char sk[64] = "", uname[96] = "", err[96] = "";
+    const char *api_base = g_music_api_base[0] ? g_music_api_base : NULL;
+    int rc = korra_lfm_get_session(api_base, cfg.lfm_api_key, cfg.lfm_api_secret, tok,
+                                   sk, sizeof(sk), uname, sizeof(uname), err, sizeof(err));
+    if (rc == 0) {
+        secure_zero(&cfg, sizeof(cfg));
+        send_json(fd, 200, "OK", "{\"ok\":true,\"status\":\"pending\"}");
+        return;
+    }
+    if (rc < 0) {
+        secure_zero(&cfg, sizeof(cfg));
+        char ee[200], resp[320];
+        json_escape(err[0] ? err : "auth_failed", ee, sizeof(ee));
+        snprintf(resp, sizeof(resp), "{\"ok\":false,\"status\":\"error\",\"error\":\"%s\"}", ee);
+        send_json(fd, 400, "Bad Request", resp);
+        return;
+    }
+
+    snprintf(cfg.lfm_sk, sizeof(cfg.lfm_sk), "%.63s", sk);
+    lb_tsv_clean(uname, cfg.lfm_user, sizeof(cfg.lfm_user));
+    cfg.lfm_enabled = true;
+    secure_zero(sk, sizeof(sk));
+    bool saved = web_music_cfg_save(&cfg);
+    secure_zero(&cfg, sizeof(cfg));
+    if (!saved) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"status\":\"error\",\"error\":\"save_failed\"}");
+        return;
+    }
+    g_lfm_pending_token[0] = '\0';
+    g_lfm_pending_exp = 0;
+
+    int lfd = lfm_lock_acquire();
+    if (lfd >= 0) {
+        lb_status_t st;
+        lfm_status_read_locked(&st);
+        st.error[0] = '\0';
+        lfm_status_write_locked(&st);
+        lfm_lock_release(lfd);
+    }
+    g_lfm_retry_at = 0;
+    (void)music_lfm_spawn_flush(false);
+
+    char eu[200], out[320];
+    json_escape(uname, eu, sizeof(eu));
+    snprintf(out, sizeof(out), "{\"ok\":true,\"status\":\"authorized\",\"user\":\"%s\"}", eu);
+    send_json(fd, 200, "OK", out);
+}
+
+static void handle_music_lfm_flush(int fd) {
+    g_lfm_retry_at = 0;
+    (void)music_lfm_spawn_flush(true);
+    handle_music_scrobble_status(fd);
 }
 
 static void handle_music_scrobble_config(int fd, const char *body) {
@@ -3360,13 +4095,16 @@ static void handle_music_scrobble_submit(int fd, const char *body) {
         return;
     }
     if (submission) sub_scrob_record(tr.id, ts);
-    const char *reason = "";
-    bool ok = korra_lb_submit_track(&tr, ts, submission, &reason);
+    const char *lb_reason = "", *lfm_reason = "";
+    bool lb_ok = korra_lb_submit_track(&tr, ts, submission, &lb_reason);
+    bool lfm_ok = korra_lfm_submit_track(&tr, ts, submission, &lfm_reason);
+    bool any_ok = lb_ok || lfm_ok;
+    const char *reason = any_ok ? "" : (lb_reason[0] ? lb_reason : lfm_reason);
     char out[256];
     snprintf(out, sizeof(out),
              "{\"ok\":true,\"mode\":\"%s\",\"ignored\":%s,\"reason\":\"%s\"}",
              submission ? "scrobble" : "playing_now",
-             ok ? "false" : "true",
-             ok ? "" : reason);
+             any_ok ? "false" : "true",
+             reason);
     send_json(fd, 200, "OK", out);
 }

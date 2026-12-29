@@ -1321,6 +1321,28 @@
           </div>
           <div id="mlb-msg" class="muted" style="margin-top:4px"></div>
         </form>
+        <form id="music-lfm-form" class="card" style="margin-top:12px">
+          <div class="card-h" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <span data-i18n="music_lfm_title">Last.fm Scrobbling</span>
+            <span id="mlfm-status-pill" class="pill">Not configured</span>
+          </div>
+          <p class="muted" data-i18n="music_lfm_hint">Scrobbles tracks from your primary Music folder only (never Downloads/Soulseek) directly to Last.fm with an offline queue.</p>
+          <div class="row" style="gap:10px;flex-wrap:wrap">
+            <label class="field" style="flex:1;min-width:200px"><span data-i18n="music_lfm_key_lbl">Last.fm API Key (0600, excluded from backups)</span><input id="mlfm-key" type="text" autocomplete="off" placeholder="Paste Last.fm API key"></label>
+            <label class="field" style="flex:1;min-width:200px"><span data-i18n="music_lfm_sec_lbl">Shared Secret</span><input id="mlfm-secret" type="password" autocomplete="off" placeholder="Paste Shared Secret"></label>
+          </div>
+          <label class="row"><input id="mlfm-enabled" type="checkbox"> <span data-i18n="music_lfm_enable_lbl">Enable Last.fm scrobbling (Music folder only)</span></label>
+          <label class="row"><input id="mlfm-subsonic-fwd" type="checkbox"> <span data-i18n="music_lb_subfwd_lbl">Also forward OpenSubsonic scrobbles (leave off if your DAP scrobbles directly)</span></label>
+          <div class="actions" style="margin-top:8px;flex-wrap:wrap">
+            <button id="btn-mlfm-connect" type="button" class="btn primary sm" data-i18n="btn_lfm_connect">Connect Last.fm</button>
+            <button type="submit" class="btn sm" data-i18n="btn_save">Save</button>
+            <button id="btn-mlfm-flush" type="button" class="btn sm" data-i18n="btn_lb_flush">Flush Queue</button>
+            <button id="btn-mlfm-clear" type="button" class="btn sm danger" data-i18n="btn_lfm_clear">Disconnect</button>
+            <span id="mlfm-stats" class="muted"></span>
+          </div>
+          <div id="mlfm-auth-box" class="hidden" style="margin-top:8px;padding:8px 10px;background:var(--panel-2);border-radius:8px;font-size:12px"></div>
+          <div id="mlfm-msg" class="muted" style="margin-top:4px"></div>
+        </form>
       </div>
     </section>
 
