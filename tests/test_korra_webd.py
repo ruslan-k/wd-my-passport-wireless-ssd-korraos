@@ -358,6 +358,87 @@ def main():
         j_api = json.loads(raw_api)
         assert j_api["ok"] and len(j_api["entries"]) == 25
         shutil.rmtree(gdir)
+
+        # 6c. Recycle Bin / Trash: move-to-trash, hidden guard, restore w/ missing parent, conflict auto-rename, permanent delete & empty
+        op.open(urllib.request.Request(f"{base}/api/files/trash/empty", data=b"{}", method="POST"))
+        os.makedirs(os.path.join(tmpd, "data", "trdir", "sub"), exist_ok=True)
+        tp_data = b"trash-restore-payload-0123456789" * 40
+        tp_sha = hashlib.sha256(tp_data).hexdigest()
+        with open(os.path.join(tmpd, "data", "trdir", "sub", "note.txt"), "wb") as f:
+            f.write(tp_data)
+        d1 = json.loads(op.open(urllib.request.Request(
+            f"{base}/api/files/delete", data=b'{"path":"/trdir/sub/note.txt"}', method="POST"
+        )).read())
+        assert d1["ok"] and d1["trashed"] and d1["id"], d1
+        assert not os.path.exists(os.path.join(tmpd, "data", "trdir", "sub", "note.txt"))
+        # .korra-trash must stay hidden even with hidden=1 and blocked on direct read/delete
+        lst_root = json.loads(op.open(f"{base}/api/files/list?path=/&hidden=1").read())
+        assert all(e["name"] != ".korra-trash" for e in lst_root["entries"]), lst_root
+        srch_root = json.loads(op.open(f"{base}/api/files/search?path=/&q=korra-trash&hidden=1&recursive=1").read())
+        assert srch_root["total"] == 0, srch_root
+        for bad_t in ("/api/files/raw?path=/.korra-trash/info/" + d1["id"],
+                      "/api/files/download?path=/.korra-trash/files/" + d1["id"],
+                      "/api/files/list?path=/.korra-trash"):
+            try:
+                op.open(f"{base}{bad_t}")
+                raise AssertionError(f"Expected 403 on {bad_t}")
+            except urllib.error.HTTPError as e:
+                assert e.code == 403, (bad_t, e.code)
+        # Trash dir deletion & listing
+        d2 = json.loads(op.open(urllib.request.Request(
+            f"{base}/api/files/delete", data=b'{"path":"/trdir","recursive":1}', method="POST"
+        )).read())
+        assert d2["ok"] and d2["trashed"], d2
+        tl = json.loads(op.open(f"{base}/api/files/trash/list").read())
+        assert tl["ok"] and tl["count"] == 2 and tl["total_bytes"] == len(tp_data), tl
+        # Restore note.txt after /trdir/sub was removed (recreates parents)
+        rr = json.loads(op.open(urllib.request.Request(
+            f"{base}/api/files/trash/restore", data=json.dumps({"id": d1["id"]}).encode(), method="POST"
+        )).read())
+        assert rr["ok"] and rr["path"] == "/trdir/sub/note.txt", rr
+        assert hashlib.sha256(open(os.path.join(tmpd, "data", "trdir", "sub", "note.txt"), "rb").read()).hexdigest() == tp_sha
+        # Re-delete note.txt, recreate colliding file, verify 409 then auto_rename=1
+        d3 = json.loads(op.open(urllib.request.Request(
+            f"{base}/api/files/delete", data=b'{"path":"/trdir/sub/note.txt"}', method="POST"
+        )).read())
+        with open(os.path.join(tmpd, "data", "trdir", "sub", "note.txt"), "wb") as f:
+            f.write(b"new-content")
+        try:
+            op.open(urllib.request.Request(
+                f"{base}/api/files/trash/restore", data=json.dumps({"id": d3["id"]}).encode(), method="POST"
+            ))
+            raise AssertionError("Expected 409 on restore conflict")
+        except urllib.error.HTTPError as e:
+            assert e.code == 409, e.code
+        rr2 = json.loads(op.open(urllib.request.Request(
+            f"{base}/api/files/trash/restore",
+            data=json.dumps({"id": d3["id"], "auto_rename": 1}).encode(), method="POST"
+        )).read())
+        assert rr2["ok"] and rr2["path"] == "/trdir/sub/note (restored).txt", rr2
+        assert hashlib.sha256(open(os.path.join(tmpd, "data", "trdir", "sub", "note (restored).txt"), "rb").read()).hexdigest() == tp_sha
+        # Permanent delete bypasses trash
+        dp = json.loads(op.open(urllib.request.Request(
+            f"{base}/api/files/delete", data=b'{"path":"/trdir","recursive":1,"permanent":1}', method="POST"
+        )).read())
+        assert dp["ok"] and dp["trashed"] is False, dp
+        # Invalid trash ID rejected 400
+        try:
+            op.open(urllib.request.Request(f"{base}/api/files/trash/restore", data=b'{"id":"../evil"}', method="POST"))
+            raise AssertionError("Expected 400 on invalid trash id")
+        except urllib.error.HTTPError as e:
+            assert e.code == 400, e.code
+        # SD root guard rejects trash mutations 403
+        try:
+            op.open(urllib.request.Request(f"{base}/api/files/trash/empty?root=sd", data=b"{}", method="POST"))
+            raise AssertionError("Expected 403 on SD trash empty")
+        except urllib.error.HTTPError as e:
+            assert e.code == 403, e.code
+        # Empty Trash removes remaining items cleanly
+        em = json.loads(op.open(urllib.request.Request(f"{base}/api/files/trash/empty", data=b"{}", method="POST")).read())
+        assert em["ok"] and em["deleted"] == 1, em
+        tl_end = json.loads(op.open(f"{base}/api/files/trash/list").read())
+        assert tl_end["ok"] and tl_end["count"] == 0 and tl_end["total_bytes"] == 0, tl_end
+        print("6c. Recycle Bin / Trash (move, hide, restore, conflict, permanent, empty): PASS")
         print(f"6b. Quantum Files APIs + dynamic JSON gzip ({len(gz_api)}/{len(raw_api)} B): PASS")
 
         # 7. Storage, network, import, services, SSH, config backup endpoints

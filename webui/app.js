@@ -112,6 +112,7 @@
       fm_t_all: 'Все типы', fm_t_dir: 'Папки', fm_t_img: 'Фото', fm_t_aud: 'Аудио', fm_t_vid: 'Видео', fm_t_doc: 'Документы', fm_t_arc: 'Архивы',
       fm_root_ssd: 'SSD', fm_root_sd: 'SD-карта', sd_read_only: 'Только чтение', btn_sd_mount: 'Подключить SD', btn_sd_unmount: '⏏ Извлечь SD',
       fm_recursive: 'Подпапки', fm_exit_search: 'Назад в папку', fm_drop_hint: 'Перетащите файлы сюда для загрузки', col_mtime: 'Изменён',
+      fm_trash_back: 'К файлам', fm_trash_empty: 'Очистить корзину', btn_restore: 'Восстановить',
       col_name: 'Имя', col_size: 'Размер', col_actions: 'Действия',
       storage_title: 'Внутренний SSD и ФС', smart_title: 'Здоровье SMART и ресурс SSD',
       du_title: 'Анализ занятости диска', du_rescan: 'Пересканировать', du_col_folder: 'Папка', du_col_items: 'Элементов',
@@ -1130,6 +1131,7 @@
   let fmSearchTimer = null;
   let fmActiveVidSave = null;
   let fmRoot = 'ssd'; // 'ssd' | 'sd'
+  let fmInTrash = false, fmTrashItems = [], fmTrashCount = 0, fmTrashBytes = 0;
   let phSource = 'ssd'; // 'ssd' | 'sd'
   let sdState = { present: false, mounted: false, importing: false, device: '', label: '', size_bytes: 0, used_bytes: 0, avail_bytes: 0, usb_present: false, usb_mounted: false, usb_device: '' };
   let sdBusy = false;
@@ -1173,8 +1175,9 @@
         }
       }
     }
-    if ($('fm-mkdir')) $('fm-mkdir').classList.toggle('hidden', fmRoot === 'sd');
-    if ($('fm-upload-lbl')) $('fm-upload-lbl').classList.toggle('hidden', fmRoot === 'sd');
+    if ($('fm-mkdir')) $('fm-mkdir').classList.toggle('hidden', fmRoot === 'sd' || fmInTrash);
+    if ($('fm-upload-lbl')) $('fm-upload-lbl').classList.toggle('hidden', fmRoot === 'sd' || fmInTrash);
+    if ($('fm-trash-btn')) $('fm-trash-btn').classList.toggle('hidden', fmRoot === 'sd');
 
     const phWrap = $('ph-src-wrap');
     if (phWrap) {
@@ -1324,6 +1327,7 @@
       const ok = await mountSdCard();
       if (!ok) return;
     }
+    if (fmInTrash) setFmTrashMode(false, false);
     sdNotice = '';
     fmRoot = nextRoot;
     curPath = '/';
@@ -1358,9 +1362,50 @@
     const p = (n) => String(n).padStart(2, '0');
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
   }
-  function fmEntryPath(e) {
-    if (e.path) return e.path;
-    return curPath === '/' ? `/${e.name}` : `${curPath}/${e.name}`;
+  function fmEntryPath(e) { return fmInTrash ? e.id : (e.path || (curPath === '/' ? `/${e.name}` : `${curPath}/${e.name}`)); }
+  function updFmTrashBadge() {
+    const b = $('fm-trash-btn'); if (!b) return;
+    b.textContent = fmTrashCount ? `🗑 ${fmTrashCount}` : '🗑'; b.title = tr('Trash', 'Корзина');
+    b.classList.toggle('active-toggle', fmInTrash); b.classList.toggle('hidden', fmRoot === 'sd');
+    if ($('fm-trash-msg')) $('fm-trash-msg').textContent = `${tr('Trash', 'Корзина')} · ${fmTrashCount} · ${fmtBytes(fmTrashBytes)}`;
+    if ($('fm-trash-empty')) $('fm-trash-empty').disabled = !fmTrashCount;
+  }
+  async function refreshFmTrash(render) {
+    const d = await api('/api/files/trash/list'); if (!d || !d.ok) return;
+    fmTrashItems = d.items || []; fmTrashCount = d.count || 0; fmTrashBytes = d.total_bytes || 0;
+    updFmTrashBadge(); if (render && fmInTrash) renderFilesTable();
+  }
+  function setFmTrashMode(on, load = true) {
+    fmInTrash = !!on && fmRoot !== 'sd'; fmSelected.clear(); fmLastClickedIdx = -1;
+    if (fmInTrash) exitFmSearch(false);
+    $('fm-trash-bar')?.classList.toggle('hidden', !fmInTrash);
+    document.querySelectorAll('.fm-search-mid,#fm-mkdir,#fm-upload-lbl,#fm-up,.fm-seg').forEach((el) => {
+      if (!el.closest('#fm-sd-bar')) el.classList.toggle('hidden', fmInTrash || (fmRoot === 'sd' && /mkdir|upload/.test(el.id)));
+    });
+    $('fm-hidden')?.closest('label')?.classList.toggle('hidden', fmInTrash);
+    updFmTrashBadge(); if (load) fmInTrash ? refreshFmTrash(true) : loadFiles(curPath);
+  }
+  async function restoreFmTrash(ids) {
+    if (!ids.length) return;
+    const errs = [], url = '/api/files/trash/restore';
+    for (const id of ids) {
+      let r = await api(url, { method: 'POST', body: JSON.stringify({ id }) });
+      if (r && r.error === 'target_exists' && confirm(tr('Target exists. Restore with a new name?', 'Файл уже существует. Восстановить с новым именем?')))
+        r = await api(url, { method: 'POST', body: JSON.stringify({ id, auto_rename: 1 }) });
+      if (!r || !r.ok) errs.push((r && r.error) || 'error');
+      fmSelected.delete(id);
+    }
+    if (errs.length) alert(`${tr('Restore failed', 'Ошибка')}: ${errs.join(', ')}`);
+    refreshFmTrash(true);
+  }
+  async function purgeFmTrash(ids) {
+    if (!ids.length || !confirm(tr(`Permanently delete ${ids.length} item(s)?`, `Удалить навсегда (${ids.length})?`))) return;
+    for (const id of ids) { await api('/api/files/trash/delete', { method: 'POST', body: JSON.stringify({ id }) }); fmSelected.delete(id); }
+    refreshFmTrash(true);
+  }
+  async function emptyFmTrash() {
+    if (!fmTrashCount || !confirm(tr(`Permanently delete all ${fmTrashCount} items?`, `Очистить корзину навсегда (${fmTrashCount})?`))) return;
+    await api('/api/files/trash/empty', { method: 'POST', body: '{}' }); fmSelected.clear(); refreshFmTrash(true);
   }
   function fmCanPasteInto(dstDir) {
     if (!fmClip || !fmClip.items.length) return false;
@@ -1399,7 +1444,7 @@
     const isSd = fmRoot === 'sd';
     const selItems = fmRendered.filter((e) => fmSelected.has(fmEntryPath(e)));
     const selCount = selItems.length;
-    const hasClip = !isSd && !!(fmClip && fmClip.items.length);
+    const hasClip = !isSd && !fmInTrash && !!(fmClip && fmClip.items.length);
 
     if (selCount === 0 && !hasClip) {
       bar.classList.add('hidden');
@@ -1410,13 +1455,16 @@
       ? `${selCount} ${tr('selected', 'выбрано')}`
       : (fmClip.op === 'copy' ? tr('Clipboard (Copy)', 'Буфер (Копировать)') : tr('Clipboard (Cut)', 'Буфер (Вырезать)'));
     $('fm-sel-clr').classList.toggle('hidden', selCount === 0);
-    $('fm-act-rename').classList.toggle('hidden', isSd || selCount !== 1);
-    $('fm-act-move').classList.toggle('hidden', isSd || selCount === 0);
-    $('fm-act-copy').classList.toggle('hidden', isSd || selCount === 0);
-    $('fm-act-cut').classList.toggle('hidden', isSd || selCount === 0);
-    $('fm-act-info').classList.toggle('hidden', selCount !== 1);
-    $('fm-act-dl').classList.toggle('hidden', !(selCount === 1 && selItems[0].type !== 'dir'));
+    const hideStd = isSd || fmInTrash;
+    $('fm-act-rename').classList.toggle('hidden', hideStd || selCount !== 1);
+    $('fm-act-move').classList.toggle('hidden', hideStd || selCount === 0);
+    $('fm-act-copy').classList.toggle('hidden', hideStd || selCount === 0);
+    $('fm-act-cut').classList.toggle('hidden', hideStd || selCount === 0);
+    $('fm-act-info').classList.toggle('hidden', fmInTrash || selCount !== 1);
+    $('fm-act-dl').classList.toggle('hidden', fmInTrash || !(selCount === 1 && selItems[0].type !== 'dir'));
+    $('fm-act-restore').classList.toggle('hidden', !fmInTrash || selCount === 0);
     $('fm-act-del').classList.toggle('hidden', isSd || selCount === 0);
+    $('fm-act-del').textContent = fmInTrash ? tr('Delete Permanently', 'Удалить навсегда') : tr('Delete', 'Удалить');
 
     if (hasClip) {
       const lbl = fmClip.items.length === 1
@@ -1471,10 +1519,11 @@
 
   async function deleteFmItems(items) {
     if (!items.length) return;
+    if (fmInTrash) { purgeFmTrash(items.map((x) => x.id)); return; }
     const summary = items.length === 1 ? `"${items[0].name}"` : `${items.length} ${tr('items', 'объект(ов)')}`;
     const hasDir = items.some((x) => x.type === 'dir');
     const warn = hasDir ? tr(' (including folder contents)', ' (включая содержимое папок)') : '';
-    if (!confirm(`${tr('Delete', 'Удалить')} ${summary}${warn}?`)) return;
+    if (!confirm(`${tr('Move to Trash', 'Переместить в корзину')}: ${summary}${warn}?`)) return;
     for (const it of items) {
       await api('/api/files/delete', {
         method: 'POST',
@@ -1486,6 +1535,7 @@
       }
       fmSelected.delete(it.path);
     }
+    refreshFmTrash(false);
     if (fmInSearch) runFmSearch();
     else loadFiles(curPath);
   }
@@ -1783,6 +1833,30 @@
   }
 
   function renderFilesTable() {
+    if (fmInTrash) {
+      const box = $('fm-crumb');
+      if (box) box.innerHTML = `<span class="fm-crumb-btn">🗑 ${tr('Trash', 'Корзина')}</span>`;
+      $('fm-table-wrap').classList.remove('hidden'); $('fm-grid').classList.add('hidden');
+      fmRendered = fmTrashItems.slice(); updateFmCtxBar();
+      if ($('fm-pager')) $('fm-pager').textContent = '';
+      const tb = $('fm-body'); tb.textContent = '';
+      if (!fmRendered.length) { tb.innerHTML = `<tr><td colspan="5" class="muted" style="text-align:center;padding:18px">${tr('Trash is empty', 'Корзина пуста')}</td></tr>`; return; }
+      const frag = document.createDocumentFragment();
+      const mk = (t, c, txt) => { const x = document.createElement(t); if (c) x.className = c; if (txt != null) x.textContent = txt; return x; };
+      fmRendered.forEach((e, idx) => {
+        const r = mk('tr', fmSelected.has(e.id) ? 'fm-row-sel' : ''); r.dataset.fmPath = e.id;
+        const c = mk('td'), chk = mk('input'); chk.type = 'checkbox'; chk.checked = fmSelected.has(e.id);
+        chk.onclick = (ev) => { ev.stopPropagation(); toggleFmSelect(idx, chk.checked, ev.shiftKey); }; c.appendChild(chk);
+        const n = mk('td'); n.append(mk('div', '', `${fmIcon(e)} ${e.name}`), mk('div', 't-sub', e.path));
+        const s = mk('td', 'muted', `${fmtBytes(e.size || 0)}${e.partial ? '+' : ''}`);
+        const m = mk('td', 'muted', fmFmtDate(e.deleted_at)); m.style.fontSize = '12px';
+        const a = mk('td'), ac = mk('div', 'fm-row-acts'); a.style.whiteSpace = 'nowrap';
+        const rb = mk('button', 'btn ghost sm', '↩'); rb.type = 'button'; rb.title = tr('Restore', 'Восстановить'); rb.onclick = () => restoreFmTrash([e.id]);
+        const db = mk('button', 'btn ghost sm', '×'); db.type = 'button'; db.title = tr('Delete Permanently', 'Удалить навсегда'); db.onclick = () => purgeFmTrash([e.id]);
+        ac.append(rb, db); a.appendChild(ac); r.append(c, n, s, m, a); frag.appendChild(r);
+      });
+      tb.appendChild(frag); return;
+    }
     renderFmCrumbs();
     $('fm-view-list').classList.toggle('active-toggle', fmView === 'list');
     $('fm-view-grid').classList.toggle('active-toggle', fmView === 'grid');
@@ -2092,7 +2166,7 @@
       pt._en = btn._en !== undefined ? btn._en : btn.textContent;
       pt.textContent = btn.textContent;
       if (tab === 'dashboard' && lastOverviewHw) refreshResources(lastOverviewHw);
-      if (tab === 'files') { refreshSdStatus(); loadFiles(curPath); }
+      if (tab === 'files') { refreshSdStatus(); refreshFmTrash(fmInTrash); if (!fmInTrash) loadFiles(curPath); }
       if (tab === 'sync') {
         refreshSyncStatus(true); refreshSyncLogs();
         startSyncAuto();
@@ -8413,7 +8487,11 @@
     localStorage.setItem('korra_show_hidden', showHiddenFiles ? '1' : '0');
     if (fmInSearch) runFmSearch(); else loadFiles(curPath, 0);
   };
-  $('fm-refresh').onclick = () => { refreshSdStatus(); if (fmInSearch) runFmSearch(); else loadFiles(curPath); };
+  $('fm-refresh').onclick = () => { refreshSdStatus(); refreshFmTrash(fmInTrash); if (!fmInTrash) { if (fmInSearch) runFmSearch(); else loadFiles(curPath); } };
+  if ($('fm-trash-btn')) $('fm-trash-btn').onclick = () => setFmTrashMode(!fmInTrash);
+  if ($('fm-trash-back')) $('fm-trash-back').onclick = () => setFmTrashMode(false);
+  if ($('fm-trash-empty')) $('fm-trash-empty').onclick = emptyFmTrash;
+  if ($('fm-act-restore')) $('fm-act-restore').onclick = () => restoreFmTrash(fmRendered.filter((e) => fmSelected.has(e.id)).map((e) => e.id));
   if ($('fm-root-ssd')) $('fm-root-ssd').onclick = () => switchFmRoot('ssd');
   if ($('fm-root-sd')) $('fm-root-sd').onclick = () => switchFmRoot('sd');
   if ($('fm-sd-mount')) $('fm-sd-mount').onclick = () => mountSdCard();
@@ -8438,6 +8516,7 @@
   $('fm-view-grid').onclick = () => { fmView = 'grid'; localStorage.setItem('korra_fm_view', 'grid'); renderFilesTable(); };
   document.querySelectorAll('.fm-sort').forEach((th) => {
     th.onclick = () => {
+      if (fmInTrash) return;
       const k = th.dataset.sort;
       if (fmSortKey === k) fmSortDir = fmSortDir === 'asc' ? 'desc' : 'asc';
       else { fmSortKey = k; fmSortDir = 'asc'; }
@@ -8569,6 +8648,7 @@
     if (sel.length === 1 && sel[0].type !== 'dir') window.location = `/api/files/download?path=${encodeURIComponent(fmEntryPath(sel[0]))}${fmRootQs('&')}`;
   };
   $('fm-act-del').onclick = () => {
+    if (fmInTrash) { purgeFmTrash(fmRendered.filter((e) => fmSelected.has(e.id)).map((e) => e.id)); return; }
     const items = fmRendered.filter((e) => fmSelected.has(fmEntryPath(e))).map((e) => ({ path: fmEntryPath(e), name: e.name, type: e.type }));
     deleteFmItems(items);
   };
@@ -8586,11 +8666,11 @@
   let fmDragDepth = 0;
   const dz = $('fm-dropzone');
   if (dz) {
-    dz.addEventListener('dragenter', (ev) => { if (fmRoot === 'sd') return; ev.preventDefault(); fmDragDepth++; $('fm-drop-overlay').classList.remove('hidden'); });
-    dz.addEventListener('dragover', (ev) => { if (fmRoot === 'sd') return; ev.preventDefault(); });
+    dz.addEventListener('dragenter', (ev) => { if (fmRoot === 'sd' || fmInTrash) return; ev.preventDefault(); fmDragDepth++; $('fm-drop-overlay').classList.remove('hidden'); });
+    dz.addEventListener('dragover', (ev) => { if (fmRoot === 'sd' || fmInTrash) return; ev.preventDefault(); });
     dz.addEventListener('dragleave', () => { fmDragDepth = Math.max(0, fmDragDepth - 1); if (fmDragDepth === 0) $('fm-drop-overlay').classList.add('hidden'); });
     dz.addEventListener('drop', (ev) => {
-      if (fmRoot === 'sd') return;
+      if (fmRoot === 'sd' || fmInTrash) return;
       ev.preventDefault(); fmDragDepth = 0; $('fm-drop-overlay').classList.add('hidden');
       if (ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length) uploadFmFiles(ev.dataTransfer.files);
     });
@@ -8611,9 +8691,9 @@
       if (ev.key === 'Escape' && ev.target === $('fm-search')) { $('fm-search').blur(); exitFmSearch(true); }
       return;
     }
-    if (ev.key === '/') { ev.preventDefault(); $('fm-search').focus(); }
-    else if (ev.key === 'Backspace') { ev.preventDefault(); $('fm-up').click(); }
-    else if (ev.key === 'Escape') { if (fmSelected.size) { fmSelected.clear(); syncFmSelectionDom(); } else if (fmInSearch) exitFmSearch(true); }
+    if (ev.key === '/' && !fmInTrash) { ev.preventDefault(); $('fm-search').focus(); }
+    else if (ev.key === 'Backspace' && !fmInTrash) { ev.preventDefault(); $('fm-up').click(); }
+    else if (ev.key === 'Escape') { if (fmSelected.size) { fmSelected.clear(); syncFmSelectionDom(); } else if (fmInTrash) setFmTrashMode(false); else if (fmInSearch) exitFmSearch(true); }
     else if (ev.key === 'Delete' && fmSelected.size && fmRoot !== 'sd') { $('fm-act-del').click(); }
   });
 

@@ -141,6 +141,8 @@ def main():
         # 6. Security: block .korra-syncthing, root DELETE, traversal, chunked PUT 411, copy-into-self 400, CSRF 403, CSP sandbox, '+' literal
         st, _, _ = dav_req("GET", "/dav/.korra-syncthing/secret.db")
         assert st == 403, st
+        st, _, _ = dav_req("GET", "/dav/.korra-trash")
+        assert st == 403, st
         st, _, _ = dav_req("DELETE", "/dav/")
         assert st == 403, st
         st, _, _ = dav_req("GET", "/dav/%2e%2e/%2e%2e/etc/passwd")

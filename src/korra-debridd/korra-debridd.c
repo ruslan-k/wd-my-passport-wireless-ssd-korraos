@@ -266,6 +266,7 @@ static bool debrid_path_jailed(const char *dir) {
     while (*rel == '/') rel++;
     if ((strncmp(rel, ".korraos", 8) == 0 && (rel[8] == '\0' || rel[8] == '/')) ||
         (strncmp(rel, ".korra-vault", 12) == 0 && (rel[12] == '\0' || rel[12] == '/')) ||
+        (strncmp(rel, ".korra-trash", 12) == 0 && (rel[12] == '\0' || rel[12] == '/')) ||
         (strncmp(rel, ".korra-syncthing", 16) == 0 && (rel[16] == '\0' || rel[16] == '/'))) {
         return false;
     }

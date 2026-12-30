@@ -983,7 +983,7 @@ static void cloud_handle_folders(int fd, const char *qs) {
     while ((de = readdir(d)) != NULL && shown < 400) {
         if (de->d_name[0] == '.') continue; /* Strictly hide hidden folders & . / .. */
         if (!strcmp(de->d_name, ".korraos") || !strcmp(de->d_name, ".korra-syncthing") ||
-            !strcmp(de->d_name, ".korra-vaults")) continue;
+            !strcmp(de->d_name, ".korra-vaults") || !strcmp(de->d_name, ".korra-trash")) continue;
         char child[PATH_MAX];
         int cn = snprintf(child, sizeof(child), "%.3500s/%.512s", target_real, de->d_name);
         if (cn <= 0 || (size_t)cn >= sizeof(child)) continue;

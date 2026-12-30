@@ -222,6 +222,7 @@
             <span data-i18n="fm_show_hidden">Hidden</span>
           </label>
           <button id="fm-refresh" type="button" class="btn sm ghost" title="Refresh">↻</button>
+          <button id="fm-trash-btn" type="button" class="btn sm ghost" title="Trash">🗑</button>
           <button id="fm-mkdir" type="button" class="btn sm" data-i18n="btn_mkdir">New Folder</button>
           <label id="fm-upload-lbl" class="btn primary sm" style="cursor:pointer">
             <span data-i18n="btn_upload">Upload</span>
@@ -242,6 +243,7 @@
           <button id="fm-paste-cancel" type="button" class="btn sm ghost hidden" title="Clear clipboard">×</button>
           <button id="fm-act-info" type="button" class="btn sm ghost" data-i18n="btn_info">Info</button>
           <button id="fm-act-dl" type="button" class="btn sm ghost" data-i18n="btn_download">Download</button>
+          <button id="fm-act-restore" type="button" class="btn sm hidden" data-i18n="btn_restore">Restore</button>
           <button id="fm-act-del" type="button" class="btn sm danger" data-i18n="btn_delete">Delete</button>
         </div>
       </div>
@@ -250,6 +252,8 @@
         <span id="fm-search-msg" class="muted"></span>
         <button id="fm-search-exit" type="button" class="btn sm ghost" data-i18n="fm_exit_search">Back to folder</button>
       </div>
+
+      <div id="fm-trash-bar" class="fm-banner hidden"><span id="fm-trash-msg" class="muted"></span><div class="actions" style="margin:0;gap:6px"><button id="fm-trash-back" type="button" class="btn sm ghost" data-i18n="fm_trash_back">Back to Files</button><button id="fm-trash-empty" type="button" class="btn sm danger" data-i18n="fm_trash_empty">Empty Trash</button></div></div>
 
       <div id="fm-prog-wrap" class="hidden" style="margin-bottom:8px">
         <div id="fm-prog-lbl" class="muted" style="font-size:12px;margin-bottom:4px"></div>

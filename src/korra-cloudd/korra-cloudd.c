@@ -632,7 +632,8 @@ static bool match_exclude_patterns(const char *patterns, const char *base, const
 }
 
 static bool is_excluded(const cloud_job_t *job, const char *rel, const char *base, bool is_dir) {
-    if (!strcmp(base, ".korraos") || !strcmp(base, ".korra-syncthing") || !strcmp(base, ".korra-vaults"))
+    if (!strcmp(base, ".korraos") || !strcmp(base, ".korra-syncthing") ||
+        !strcmp(base, ".korra-vaults") || !strcmp(base, ".korra-trash"))
         return true;
     if (job->exclude_hidden && base[0] == '.')
         return true;

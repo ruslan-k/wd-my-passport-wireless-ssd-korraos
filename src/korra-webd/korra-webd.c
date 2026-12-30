@@ -643,11 +643,12 @@ static bool json_get_int(const char *json, const char *key, long *out) {
 }
 
 #define VAULT_STORE ".korra-vaults"
+#define TRASH_STORE ".korra-trash"
 
 static bool path_has_forbidden_internal_dir(const char *sub) {
     if (!sub) return false;
     static const char *const k_forbid[] = {
-        "/" VAULT_STORE, "/.korraos", "/.korra-syncthing", NULL
+        "/" VAULT_STORE, "/" TRASH_STORE, "/.korraos", "/.korra-syncthing", NULL
     };
     for (int i = 0; k_forbid[i]; i++) {
         size_t fl = strlen(k_forbid[i]);
@@ -661,8 +662,8 @@ static bool path_has_forbidden_internal_dir(const char *sub) {
 }
 
 static bool leaf_is_forbidden_internal(const char *leaf) {
-    return !leaf || !strcmp(leaf, VAULT_STORE) || !strcmp(leaf, ".korraos") ||
-           !strcmp(leaf, ".korra-syncthing");
+    return !leaf || !strcmp(leaf, VAULT_STORE) || !strcmp(leaf, TRASH_STORE) ||
+           !strcmp(leaf, ".korraos") || !strcmp(leaf, ".korra-syncthing");
 }
 
 /* Safe canonical path resolution inside a root directory (prevents ../ and symlink escape) */
@@ -2266,7 +2267,7 @@ static void handle_files_list(int fd, const char *qs) {
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-        if (!strcmp(de->d_name, VAULT_STORE)) continue;
+        if (!strcmp(de->d_name, VAULT_STORE) || !strcmp(de->d_name, TRASH_STORE)) continue;
         if (!show_hidden && de->d_name[0] == '.') continue;
         if (count >= FM_LIST_MAX) break;
 
@@ -2738,14 +2739,193 @@ static int remove_tree_jailed(const char *path, int depth) {
     return rmdir(path);
 }
 
+static bool trash_valid_id(const char *id) {
+    if (!id || !id[0]) return false;
+    size_t n = strlen(id);
+    if (n < 10 || n > 40) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)id[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || c == '_')) return false;
+    }
+    return true;
+}
+
+static bool trash_gen_id(char out[40]) {
+    uint8_t rnd[6] = {0};
+    if (!read_urandom(rnd, sizeof(rnd))) return false;
+    unsigned long long ts = (unsigned long long)time(NULL);
+    snprintf(out, 40, "%llx_%02x%02x%02x%02x%02x%02x",
+             ts, rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5]);
+    return true;
+}
+
+static bool trash_mkdir_checked(const char *path, mode_t mode) {
+    struct stat st;
+    if (lstat(path, &st) == 0) return S_ISDIR(st.st_mode);
+    if (mkdir(path, mode) != 0 && errno != EEXIST) return false;
+    if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    (void)chmod(path, mode);
+    return true;
+}
+
+static bool trash_ensure_dirs(char *files_dir, size_t fsz, char *info_dir, size_t isz) {
+    char root_real[PATH_MAX], tdir[PATH_MAX];
+    if (!realpath(g_data_root, root_real)) return false;
+    if (snprintf(tdir, sizeof(tdir), "%s/%s", root_real, TRASH_STORE) >= (int)sizeof(tdir)) return false;
+    if (snprintf(files_dir, fsz, "%s/files", tdir) >= (int)fsz) return false;
+    if (snprintf(info_dir, isz, "%s/info", tdir) >= (int)isz) return false;
+    return trash_mkdir_checked(tdir, 0700) &&
+           trash_mkdir_checked(files_dir, 0700) &&
+           trash_mkdir_checked(info_dir, 0700);
+}
+
+static void trash_calc_size_bounded(const char *path, int64_t *bytes, int *entries, int depth) {
+    if (depth > 16 || *entries >= 2048) return;
+    struct stat st;
+    if (lstat(path, &st) != 0 || S_ISLNK(st.st_mode)) return;
+    (*entries)++;
+    if (!S_ISDIR(st.st_mode)) {
+        if (st.st_size > 0) *bytes += (int64_t)st.st_size;
+        return;
+    }
+    DIR *d = opendir(path);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && *entries < 2048) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char ch[PATH_MAX];
+        int n = snprintf(ch, sizeof(ch), "%s/%s", path, de->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(ch)) continue;
+        trash_calc_size_bounded(ch, bytes, entries, depth + 1);
+    }
+    closedir(d);
+}
+
+typedef struct {
+    char    id[48];
+    char    path[PATH_MAX];
+    char    name[NAME_MAX + 1];
+    int     is_dir;
+    int64_t size;
+    int64_t deleted_at;
+    int     size_partial;
+} trash_item_t;
+
+static int trash_item_cmp(const void *a, const void *b) {
+    const trash_item_t *x = (const trash_item_t *)a;
+    const trash_item_t *y = (const trash_item_t *)b;
+    if (x->deleted_at != y->deleted_at) return (x->deleted_at > y->deleted_at) ? -1 : 1;
+    return strcmp(x->id, y->id);
+}
+
+static bool trash_write_info(const char *info_path, const char *orig_rel, const char *name,
+                             bool is_dir, int64_t size, bool partial, int64_t deleted_at) {
+    int fd = open(info_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    char buf[PATH_MAX + NAME_MAX + 160];
+    int n = snprintf(buf, sizeof(buf),
+                     "path=%s\nname=%s\ntype=%s\nsize=%lld\npartial=%d\ndeleted_at=%lld\n",
+                     orig_rel, name, is_dir ? "dir" : "file",
+                     (long long)size, partial ? 1 : 0, (long long)deleted_at);
+    bool ok = (n > 0 && (size_t)n < sizeof(buf) && write_all(fd, buf, (size_t)n) == (ssize_t)n);
+    close(fd);
+    if (!ok) unlink(info_path);
+    return ok;
+}
+
+static bool trash_read_info(const char *info_path, const char *id, trash_item_t *it) {
+    memset(it, 0, sizeof(*it));
+    snprintf(it->id, sizeof(it->id), "%s", id);
+    int fd = open(info_path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return false;
+    char buf[PATH_MAX + NAME_MAX + 256];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    char *save = NULL;
+    for (char *ln = strtok_r(buf, "\n", &save); ln; ln = strtok_r(NULL, "\n", &save)) {
+        if (strncmp(ln, "path=", 5) == 0) snprintf(it->path, sizeof(it->path), "%s", ln + 5);
+        else if (strncmp(ln, "name=", 5) == 0) snprintf(it->name, sizeof(it->name), "%s", ln + 5);
+        else if (strncmp(ln, "type=", 5) == 0) it->is_dir = (strcmp(ln + 5, "dir") == 0) ? 1 : 0;
+        else if (strncmp(ln, "size=", 5) == 0) it->size = strtoll(ln + 5, NULL, 10);
+        else if (strncmp(ln, "partial=", 8) == 0) it->size_partial = atoi(ln + 8) ? 1 : 0;
+        else if (strncmp(ln, "deleted_at=", 11) == 0) it->deleted_at = strtoll(ln + 11, NULL, 10);
+    }
+    if (!it->path[0] || !it->name[0]) return false;
+    if (it->path[0] != '/') {
+        size_t pl = strlen(it->path);
+        if (pl >= sizeof(it->path) - 1) pl = sizeof(it->path) - 2;
+        memmove(it->path + 1, it->path, pl);
+        it->path[0] = '/';
+        it->path[pl + 1] = '\0';
+    }
+    return true;
+}
+
+static bool trash_mkdir_parents_jailed(const char *root_real, const char *rel) {
+    char buf[PATH_MAX];
+    snprintf(buf, sizeof(buf), "%s", rel);
+    char *slash = strrchr(buf, '/');
+    if (!slash || slash == buf) return true;
+    *slash = '\0';
+    size_t rlen = strlen(root_real);
+    char cur[PATH_MAX];
+    if (rlen >= sizeof(cur)) return false;
+    memcpy(cur, root_real, rlen + 1);
+    char *save = NULL;
+    for (char *seg = strtok_r(buf, "/", &save); seg; seg = strtok_r(NULL, "/", &save)) {
+        if (!seg[0] || strcmp(seg, ".") == 0 || strcmp(seg, "..") == 0) return false;
+        if (leaf_is_forbidden_internal(seg)) return false;
+        size_t cl = strlen(cur), sl = strlen(seg);
+        if (cl + 1 + sl >= sizeof(cur)) return false;
+        cur[cl] = '/';
+        memcpy(cur + cl + 1, seg, sl + 1);
+        struct stat st;
+        if (lstat(cur, &st) == 0) {
+            if (!S_ISDIR(st.st_mode)) return false;
+            continue;
+        }
+        if (mkdir(cur, 0775) != 0 && errno != EEXIST) return false;
+        if (lstat(cur, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+        fm_align_shared_path(cur);
+    }
+    return true;
+}
+
+static bool trash_pick_free_dest(const char *orig_full, bool is_dir, char *out, size_t osz) {
+    const char *sl = strrchr(orig_full, '/');
+    if (!sl || !sl[1]) return false;
+    size_t plen = (size_t)(sl - orig_full);
+    const char *leaf = sl + 1;
+    const char *dot = is_dir ? NULL : strrchr(leaf, '.');
+    if (dot == leaf) dot = NULL;
+    size_t stem_len = dot ? (size_t)(dot - leaf) : strlen(leaf);
+    const char *ext = dot ? dot : "";
+    for (int i = 1; i <= 99; i++) {
+        int n;
+        if (i == 1)
+            n = snprintf(out, osz, "%.*s/%.*s (restored)%s", (int)plen, orig_full, (int)stem_len, leaf, ext);
+        else
+            n = snprintf(out, osz, "%.*s/%.*s (restored %d)%s", (int)plen, orig_full, (int)stem_len, leaf, i, ext);
+        if (n <= 0 || (size_t)n >= osz) return false;
+        struct stat st;
+        if (lstat(out, &st) != 0) return true;
+    }
+    return false;
+}
+
 static void handle_files_delete(int fd, const char *body) {
     char rel[PATH_MAX] = "";
-    long recursive = 0;
+    long recursive = 0, permanent = 0;
     if (!json_get_str(body, "path", rel, sizeof(rel)) || strcmp(rel, "/") == 0) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_path\"}");
         return;
     }
     (void)json_get_int(body, "recursive", &recursive);
+    if (!json_get_int(body, "permanent", &permanent)) {
+        if (strstr(body, "\"permanent\":true") || strstr(body, "\"permanent\": true")) permanent = 1;
+    }
     char full[PATH_MAX], root_real[PATH_MAX];
     if (!realpath(g_data_root, root_real) ||
         !resolve_jailed_path(g_data_root, rel, full, sizeof(full), false) ||
@@ -2753,9 +2933,254 @@ static void handle_files_delete(int fd, const char *body) {
         send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
         return;
     }
-    int rc = recursive ? remove_tree_jailed(full, 0) : remove(full);
-    send_json(fd, rc == 0 ? 200 : 409, rc == 0 ? "OK" : "Conflict",
-              rc == 0 ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"remove_failed\"}");
+    if (permanent) {
+        int rc = recursive ? remove_tree_jailed(full, 0) : remove(full);
+        send_json(fd, rc == 0 ? 200 : 409, rc == 0 ? "OK" : "Conflict",
+                  rc == 0 ? "{\"ok\":true,\"trashed\":false}" : "{\"ok\":false,\"error\":\"remove_failed\"}");
+        return;
+    }
+    struct stat st;
+    if (lstat(full, &st) != 0 || S_ISLNK(st.st_mode)) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}");
+        return;
+    }
+    char files_dir[PATH_MAX], info_dir[PATH_MAX], id[40];
+    if (!trash_ensure_dirs(files_dir, sizeof(files_dir), info_dir, sizeof(info_dir)) || !trash_gen_id(id)) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"trash_init_failed\"}");
+        return;
+    }
+    size_t rlen = strlen(root_real);
+    const char *orig_rel = (strlen(full) > rlen && full[rlen] == '/') ? (full + rlen) : "/";
+    const char *sl = strrchr(orig_rel, '/');
+    const char *leaf = (sl && sl[1]) ? (sl + 1) : orig_rel;
+    bool is_dir = S_ISDIR(st.st_mode);
+    int64_t sz = 0;
+    int entries = 0;
+    bool partial = false;
+    if (is_dir) {
+        trash_calc_size_bounded(full, &sz, &entries, 0);
+        if (entries >= 2048) partial = true;
+    } else if (st.st_size > 0) {
+        sz = (int64_t)st.st_size;
+    }
+    char dst_file[PATH_MAX], info_path[PATH_MAX];
+    if (snprintf(dst_file, sizeof(dst_file), "%s/%s", files_dir, id) >= (int)sizeof(dst_file) ||
+        snprintf(info_path, sizeof(info_path), "%s/%s", info_dir, id) >= (int)sizeof(info_path)) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"path_too_long\"}");
+        return;
+    }
+    if (rename(full, dst_file) != 0) {
+        send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"trash_failed\"}");
+        return;
+    }
+    if (!trash_write_info(info_path, orig_rel, leaf, is_dir, sz, partial, (int64_t)time(NULL))) {
+        (void)rename(dst_file, full);
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"trash_meta_failed\"}");
+        return;
+    }
+    char resp[128];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"trashed\":true,\"id\":\"%s\"}", id);
+    send_json(fd, 200, "OK", resp);
+}
+
+static void handle_files_trash_list(int fd) {
+    char files_dir[PATH_MAX], info_dir[PATH_MAX];
+    if (!trash_ensure_dirs(files_dir, sizeof(files_dir), info_dir, sizeof(info_dir))) {
+        send_json(fd, 200, "OK", "{\"ok\":true,\"count\":0,\"total_bytes\":0,\"items\":[]}");
+        return;
+    }
+    DIR *d = opendir(info_dir);
+    if (!d) {
+        send_json(fd, 200, "OK", "{\"ok\":true,\"count\":0,\"total_bytes\":0,\"items\":[]}");
+        return;
+    }
+    size_t cap = 64, n = 0;
+    int64_t total_bytes = 0;
+    trash_item_t *items = calloc(cap, sizeof(*items));
+    if (!items) { closedir(d); send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && n < 2000) {
+        if (!trash_valid_id(de->d_name)) continue;
+        char fpath[PATH_MAX], ipath[PATH_MAX];
+        if (snprintf(fpath, sizeof(fpath), "%s/%s", files_dir, de->d_name) >= (int)sizeof(fpath) ||
+            snprintf(ipath, sizeof(ipath), "%s/%s", info_dir, de->d_name) >= (int)sizeof(ipath)) continue;
+        struct stat fst;
+        if (lstat(fpath, &fst) != 0) { unlink(ipath); continue; }
+        trash_item_t it;
+        if (!trash_read_info(ipath, de->d_name, &it)) continue;
+        if (n == cap) {
+            size_t nc = cap * 2;
+            trash_item_t *ni = realloc(items, nc * sizeof(*items));
+            if (!ni) break;
+            items = ni;
+            cap = nc;
+        }
+        items[n++] = it;
+        if (it.size > 0) total_bytes += it.size;
+    }
+    closedir(d);
+    if (n > 1) qsort(items, n, sizeof(*items), trash_item_cmp);
+
+    size_t show = n > 1000 ? 1000 : n;
+    size_t bcap = 4096, blen = 0;
+    char *buf = malloc(bcap);
+    if (!buf) { free(items); send_json(fd, 500, "Error", "{\"ok\":false}"); return; }
+    blen = (size_t)snprintf(buf, bcap, "{\"ok\":true,\"count\":%zu,\"total_bytes\":%lld,\"items\":[",
+                            n, (long long)total_bytes);
+    for (size_t i = 0; i < show; i++) {
+        char eid[96], ep[PATH_MAX + 256], en[NAME_MAX * 2 + 64], row[PATH_MAX * 2];
+        json_escape(items[i].id, eid, sizeof(eid));
+        json_escape(items[i].path, ep, sizeof(ep));
+        json_escape(items[i].name, en, sizeof(en));
+        int rn = snprintf(row, sizeof(row),
+            "%s{\"id\":\"%s\",\"path\":\"%s\",\"name\":\"%s\",\"type\":\"%s\",\"size\":%lld,\"partial\":%s,\"deleted_at\":%lld}",
+            i ? "," : "", eid, ep, en, items[i].is_dir ? "dir" : "file",
+            (long long)items[i].size, items[i].size_partial ? "true" : "false",
+            (long long)items[i].deleted_at);
+        if (rn <= 0 || (size_t)rn >= sizeof(row)) continue;
+        if (blen + (size_t)rn + 16 > bcap) {
+            size_t nc = bcap * 2;
+            while (nc < blen + (size_t)rn + 16) nc *= 2;
+            char *nb = realloc(buf, nc);
+            if (!nb) break;
+            buf = nb; bcap = nc;
+        }
+        memcpy(buf + blen, row, (size_t)rn);
+        blen += (size_t)rn;
+    }
+    memcpy(buf + blen, "]}", 3);
+    blen += 2;
+    free(items);
+    send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, buf, blen);
+    free(buf);
+}
+
+static void handle_files_trash_restore(int fd, const char *body) {
+    char id[48] = "";
+    long auto_rename = 0;
+    if (!json_get_str(body, "id", id, sizeof(id)) || !trash_valid_id(id)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_id\"}");
+        return;
+    }
+    if (!json_get_int(body, "auto_rename", &auto_rename)) {
+        if (strstr(body, "\"auto_rename\":true") || strstr(body, "\"auto_rename\": true")) auto_rename = 1;
+    }
+    char files_dir[PATH_MAX], info_dir[PATH_MAX], root_real[PATH_MAX];
+    if (!realpath(g_data_root, root_real) ||
+        !trash_ensure_dirs(files_dir, sizeof(files_dir), info_dir, sizeof(info_dir))) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"trash_init_failed\"}");
+        return;
+    }
+    char fpath[PATH_MAX], ipath[PATH_MAX];
+    if (snprintf(fpath, sizeof(fpath), "%s/%s", files_dir, id) >= (int)sizeof(fpath) ||
+        snprintf(ipath, sizeof(ipath), "%s/%s", info_dir, id) >= (int)sizeof(ipath)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_id\"}");
+        return;
+    }
+    struct stat fst;
+    if (lstat(fpath, &fst) != 0) {
+        unlink(ipath);
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}");
+        return;
+    }
+    trash_item_t it;
+    if (!trash_read_info(ipath, id, &it)) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"meta_missing\"}");
+        return;
+    }
+    if (strstr(it.path, "..") != NULL || path_has_forbidden_internal_dir(it.path) ||
+        !trash_mkdir_parents_jailed(root_real, it.path)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_dest\"}");
+        return;
+    }
+    char dst_full[PATH_MAX];
+    if (!resolve_jailed_path(g_data_root, it.path, dst_full, sizeof(dst_full), true) ||
+        strcmp(dst_full, root_real) == 0) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_dest\"}");
+        return;
+    }
+    struct stat dst_st;
+    if (lstat(dst_full, &dst_st) == 0) {
+        if (!auto_rename) {
+            send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"target_exists\"}");
+            return;
+        }
+        char alt[PATH_MAX];
+        if (!trash_pick_free_dest(dst_full, it.is_dir != 0, alt, sizeof(alt))) {
+            send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"target_exists\"}");
+            return;
+        }
+        snprintf(dst_full, sizeof(dst_full), "%s", alt);
+    }
+    vault_watch(dst_full);
+    if (rename(fpath, dst_full) != 0) {
+        send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"restore_failed\"}");
+        return;
+    }
+    fm_align_shared_path(dst_full);
+    unlink(ipath);
+    size_t rlen = strlen(root_real);
+    const char *out_rel = (strlen(dst_full) > rlen && dst_full[rlen] == '/') ? (dst_full + rlen) : "/";
+    char erel[PATH_MAX + 256], resp[PATH_MAX + 320];
+    json_escape(out_rel, erel, sizeof(erel));
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"path\":\"%s\"}", erel);
+    send_json(fd, 200, "OK", resp);
+}
+
+static void handle_files_trash_delete(int fd, const char *body) {
+    char id[48] = "";
+    if (!json_get_str(body, "id", id, sizeof(id)) || !trash_valid_id(id)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_id\"}");
+        return;
+    }
+    char files_dir[PATH_MAX], info_dir[PATH_MAX], fpath[PATH_MAX], ipath[PATH_MAX];
+    if (!trash_ensure_dirs(files_dir, sizeof(files_dir), info_dir, sizeof(info_dir)) ||
+        snprintf(fpath, sizeof(fpath), "%s/%s", files_dir, id) >= (int)sizeof(fpath) ||
+        snprintf(ipath, sizeof(ipath), "%s/%s", info_dir, id) >= (int)sizeof(ipath)) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"trash_init_failed\"}");
+        return;
+    }
+    struct stat st;
+    if (lstat(fpath, &st) == 0 && remove_tree_jailed(fpath, 0) != 0) {
+        send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"remove_failed\"}");
+        return;
+    }
+    unlink(ipath);
+    send_json(fd, 200, "OK", "{\"ok\":true}");
+}
+
+static void handle_files_trash_empty(int fd) {
+    char files_dir[PATH_MAX], info_dir[PATH_MAX];
+    if (!trash_ensure_dirs(files_dir, sizeof(files_dir), info_dir, sizeof(info_dir))) {
+        send_json(fd, 200, "OK", "{\"ok\":true,\"deleted\":0}");
+        return;
+    }
+    size_t deleted = 0;
+    DIR *d = opendir(files_dir);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            char fpath[PATH_MAX];
+            if (snprintf(fpath, sizeof(fpath), "%s/%s", files_dir, de->d_name) >= (int)sizeof(fpath)) continue;
+            if (remove_tree_jailed(fpath, 0) == 0) deleted++;
+        }
+        closedir(d);
+    }
+    DIR *di = opendir(info_dir);
+    if (di) {
+        struct dirent *de;
+        while ((de = readdir(di)) != NULL) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            char ipath[PATH_MAX];
+            if (snprintf(ipath, sizeof(ipath), "%s/%s", info_dir, de->d_name) >= (int)sizeof(ipath)) continue;
+            unlink(ipath);
+        }
+        closedir(di);
+    }
+    char resp[64];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"deleted\":%zu}", deleted);
+    send_json(fd, 200, "OK", resp);
 }
 
 static void handle_files_move(int fd, const char *body) {
@@ -3259,7 +3684,7 @@ static void search_walk(search_ctx_t *sc, const char *abs_dir, const char *rel_d
     unsigned ticks = 0;
     while ((de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-        if (!strcmp(de->d_name, VAULT_STORE)) continue;
+        if (!strcmp(de->d_name, VAULT_STORE) || !strcmp(de->d_name, TRASH_STORE)) continue;
         if (!sc->show_hidden && de->d_name[0] == '.') continue;
         if (sc->count >= sc->limit || ((++ticks & 63U) == 0 && mono_ms_now() > sc->deadline_ms)) {
             sc->truncated = true; break;
@@ -4620,6 +5045,7 @@ static bool debrid_dest_allowed(const char *dir) {
     while (*rel == '/') rel++;
     if ((strncmp(rel, ".korraos", 8) == 0 && (rel[8] == '\0' || rel[8] == '/')) ||
         (strncmp(rel, ".korra-vault", 12) == 0 && (rel[12] == '\0' || rel[12] == '/')) ||
+        (strncmp(rel, TRASH_STORE, 12) == 0 && (rel[12] == '\0' || rel[12] == '/')) ||
         (strncmp(rel, ".korra-syncthing", 16) == 0 && (rel[16] == '\0' || rel[16] == '/'))) {
         return false;
     }
@@ -10185,7 +10611,11 @@ static bool dav_is_forbidden_rel(const char *rel) {
     if (strncmp(p, VAULT_STORE, strlen(VAULT_STORE)) == 0 &&
         (p[strlen(VAULT_STORE)] == '\0' || p[strlen(VAULT_STORE)] == '/'))
         return true;
-    if (strstr(p, "/.korra-syncthing") != NULL || strstr(p, "/.korraos") != NULL) return true;
+    if (strncmp(p, TRASH_STORE, strlen(TRASH_STORE)) == 0 &&
+        (p[strlen(TRASH_STORE)] == '\0' || p[strlen(TRASH_STORE)] == '/'))
+        return true;
+    if (strstr(p, "/.korra-syncthing") != NULL || strstr(p, "/.korraos") != NULL ||
+        strstr(p, "/" TRASH_STORE) != NULL) return true;
     if (strstr(p, VAULT_STORE) || strstr(p, ".korra-dav-tmp-")) return true;
     return false;
 }
@@ -14884,6 +15314,26 @@ static void handle_client(int cfd, uint32_t peer_ip) {
             send_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"read_only_root\"}");
         } else {
             handle_files_delete(cfd, body);
+        }
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/files/trash/list") == 0) {
+        handle_files_trash_list(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/files/trash/restore") == 0) {
+        if (qs_is_sd_root(qs) || body_is_sd_root(body)) {
+            send_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"read_only_root\"}");
+        } else {
+            handle_files_trash_restore(cfd, body);
+        }
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/files/trash/delete") == 0) {
+        if (qs_is_sd_root(qs) || body_is_sd_root(body)) {
+            send_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"read_only_root\"}");
+        } else {
+            handle_files_trash_delete(cfd, body);
+        }
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/files/trash/empty") == 0) {
+        if (qs_is_sd_root(qs) || body_is_sd_root(body)) {
+            send_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"read_only_root\"}");
+        } else {
+            handle_files_trash_empty(cfd);
         }
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/files/move") == 0) {
         if (qs_is_sd_root(qs) || body_is_sd_root(body)) {
