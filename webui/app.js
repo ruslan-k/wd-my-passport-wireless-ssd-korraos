@@ -5999,7 +5999,8 @@
       ['Miatrix', 'miatrix.com'], ['Newz69', 'newz69.keagaming.com'], ['NinjaCentral', 'ninjacentral.co.za'],
       ['Nzb.life', 'api.nzb.life'], ['NZBCat', 'nzb.cat'], ['NZBFinder', 'nzbfinder.ws'],
       ['NZBGeek', 'api.nzbgeek.info'], ['NZBNest', 'nzbnest.com'], ['NZBNDX', 'www.nzbndx.com'],
-      ['NZBNoob', 'nzbnoob.com'], ['NzbPlanet', 'api.nzbplanet.net'], ['NZBStars', 'nzbstars.com'],
+      ['NZBNoob', 'nzbnoob.com'], ['NzbPlanet', 'api.nzbplanet.net'], ['nzbRAGE', 'nzbrage.com'],
+      ['NZBStars', 'nzbstars.com'],
       ['Tabula Rasa', 'www.tabula-rasa.pw/api/v1'], ['Treasure Map', 'treasure-maps.com'],
       ['UsenetCrawler', 'www.usenet-crawler.com']
     ].map(([name, host]) => [name, 'newznab', `https://${host}/api`])
@@ -6074,7 +6075,7 @@
     key.placeholder = ix.has_key ? tr('Leave blank to keep the key','Пустое поле сохранит ключ') : '';
     $('ix-apply').textContent = adding ? tr('Add','Добавить') : tr('Apply','Применить');
     feedback.className = 'ix-result muted';
-    feedback.textContent = ix.type === 'jacred' ? tr('Daily update · Trackers are detected from the snapshot.', 'Обновление раз в сутки. Трекеры определяются по снимку.') : url.readOnly ? tr('Yandex Disk · checked daily after saving. Test checks the local cache.', 'Яндекс Диск · проверка раз в сутки после сохранения. Тест проверяет локальный кэш.') : '';
+    feedback.textContent = ix.type === 'jacred' ? tr('Weekly update · Trackers are detected from the snapshot.', 'Обновление раз в неделю. Трекеры определяются по снимку.') : url.readOnly ? tr('Yandex Disk · checked daily after saving. Test checks the local cache.', 'Яндекс Диск · проверка раз в сутки после сохранения. Тест проверяет локальный кэш.') : '';
     editor.oninput = () => { feedback.textContent = ''; };
     const draft = () => {
       if (!editor.reportValidity()) return null;

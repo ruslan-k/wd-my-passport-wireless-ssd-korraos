@@ -5225,10 +5225,15 @@ static void handle_debrid_add(int fd, const char *body) {
             path = path ? strchr(path + 3, '/') : NULL;
             const char *grab = path ? strcasestr(path, "/getnzb/") : NULL;
             size_t plen = strcspn(source, "?&#");
-            char mode[16];
+            char mode[16], nid[32];
+            bool api_path = (plen >= 4 && !strncasecmp(source + plen - 4, "/api", 4)) ||
+                            (plen >= 8 && !strncasecmp(source + plen - 8, "/api.php", 8));
             bool nzb = (plen > 4 && !strncasecmp(source + plen - 4, ".nzb", 4)) ||
                        (grab && (!q || grab < q)) ||
-                       (q && query_param(q + 1, "t", mode, sizeof(mode)) && !strcasecmp(mode, "nzb"));
+                       (q && query_param(q + 1, "t", mode, sizeof(mode)) &&
+                        (!strcasecmp(mode, "nzb") ||
+                         (api_path && !strcasecmp(mode, "get") &&
+                          query_param(q + 1, "id", nid, sizeof(nid)) && nid[0])));
             snprintf(kind, sizeof(kind), nzb ? "nzb" : "url");
         }
     } else if (strcmp(kind, "magnet") != 0 && strcmp(kind, "nzb") != 0 && strcmp(kind, "url") != 0) {

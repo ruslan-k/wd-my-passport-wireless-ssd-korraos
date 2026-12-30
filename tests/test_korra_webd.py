@@ -776,7 +776,8 @@ def main():
                     cmd = stream.readline(4800).decode().split('\t')
                     conn.sendall(json.dumps({"kind": cmd[1]}).encode() + b'\n')
             for suffix, expected in [('/getnzb/item.nzb&i=123&r=test', 'nzb'), ('/getnzb/id?r=test', 'nzb'),
-                                     ('/api?t=nzb&id=123', 'nzb'), ('/file.NZB?token=test', 'nzb'),
+                                     ('/api?t=nzb&id=123', 'nzb'), ('/api?t=get&id=123&apikey=test', 'nzb'),
+                                     ('/file.NZB?token=test', 'nzb'), ('/file?t=get&id=123', 'url'),
                                      ('/file.nzb.html', 'url'), ('/file?format=nzb', 'url'), ('/file', 'url')]:
                 thread = threading.Thread(target=echo_kind)
                 thread.start()
