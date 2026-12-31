@@ -7312,15 +7312,45 @@ static void handle_books_comic_page(int fd, const char *qs) {
         return;
     }
     size_t pidx = (size_t)strtoul(idx_s, NULL, 10);
+    /* Inflating + sending multi-MB pages blocks the single-threaded event loop (Webtoon
+     * mode requests many pages at once). Offload to a short-lived worker; cap concurrent
+     * comic workers to bound RAM (~2x page size each) on 512 MiB hardware. */
+    reap_workers();
+    if (g_active_workers >= 3) {
+        send_http(fd, 503, "Service Unavailable", "text/plain", "Retry-After: 1\r\n", "Busy\n", 5);
+        return;
+    }
+    pid_t pid = fork();
+    if (pid > 0) {
+        register_worker_pid(pid);
+        g_client_conn.handed_off = true;
+        return;
+    }
+    bool in_child = (pid == 0);
+    if (in_child) {
+        close_worker_inherited_fds();
+        struct timeval tv = { .tv_sec = 30, .tv_usec = 0 };
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
     uint8_t *data = NULL;
     size_t dlen = 0;
     char mime[64] = "";
     if (!korra_books_comic_page(full, is_cbr, pidx, &data, &dlen, mime, sizeof(mime)) || !data) {
         send_http(fd, 404, "Not Found", "text/plain", NULL, "Page Not Found\n", 15);
-        return;
+    } else {
+        send_http(fd, 200, "OK", mime, "Cache-Control: private, max-age=3600\r\n", data, dlen);
+        free(data);
     }
-    send_http(fd, 200, "OK", mime, "Cache-Control: private, max-age=3600\r\n", data, dlen);
-    free(data);
+    if (in_child) {
+#ifdef KORRA_TLS
+        if (g_client_conn.is_tls) {
+            (void)gnutls_bye(g_client_conn.tls, GNUTLS_SHUT_WR);
+            gnutls_deinit(g_client_conn.tls);
+        }
+#endif
+        graceful_close_fd(fd);
+        _exit(0);
+    }
 }
 
 static void handle_books_mobi_content(int fd, const char *qs) {

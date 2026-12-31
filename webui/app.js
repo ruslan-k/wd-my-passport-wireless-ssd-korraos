@@ -5421,17 +5421,34 @@
     wrap.className = `br-comic mode-${br.comicMode}` + (br.comicFit === 'width' ? ' fit-width' : '');
 
     if (br.comicMode === 'webtoon') {
-      const imgs = [];
+      // Load pages only near the viewport, max 2 at a time (device inflates each page)
+      const imgs = [], q = [], bid = br.book.id;
+      let busy = 0;
+      const pump = () => {
+        while (busy < 2 && q.length) {
+          const im = q.shift(); busy++;
+          const done = (ok) => {
+            busy--; im.onload = im.onerror = null;
+            if (ok) im.classList.add('ld');
+            else if (br.book && br.book.id === bid && (im._t = (im._t || 0) + 1) < 6) setTimeout(() => { q.push(im); pump(); }, 800 * im._t);
+            pump();
+          };
+          im.onload = () => done(1); im.onerror = () => done(0);
+          im.src = `/api/books/comic/page?id=${bid}&idx=${im.dataset.pidx - 1}${im._t ? '&r=' + im._t : ''}`;
+        }
+      };
+      const near = new IntersectionObserver((es) => es.forEach((e) => {
+        if (e.isIntersecting && !e.target._q) { e.target._q = 1; q.push(e.target); near.unobserve(e.target); }
+      }) || pump(), { root: st, rootMargin: '150% 0px' });
       for (let i = 0; i < total; i++) {
         const im = document.createElement('img');
-        im.loading = 'lazy';
         im.dataset.pidx = String(i + 1);
-        im.src = `/api/books/comic/page?id=${br.book.id}&idx=${i}`;
         im.alt = `Page ${i + 1}`;
         wrap.appendChild(im);
         imgs.push(im);
       }
       st.appendChild(wrap);
+      imgs.forEach((im) => near.observe(im));
       br.webtoonObs = new IntersectionObserver((entries) => {
         for (const e of entries) {
           if (e.isIntersecting) {
@@ -5445,6 +5462,8 @@
           }
         }
       }, { root: st, threshold: 0.35 });
+      const odis = br.webtoonObs.disconnect.bind(br.webtoonObs);
+      br.webtoonObs.disconnect = () => { near.disconnect(); q.length = 0; odis(); };
       imgs.forEach((im) => br.webtoonObs.observe(im));
       if (br.page > 1 && imgs[br.page - 1]) {
         requestAnimationFrame(() => imgs[br.page - 1].scrollIntoView());
@@ -5744,17 +5763,19 @@
   $('br-comic-mode').onchange = () => {
     br.comicMode = $('br-comic-mode').value;
     localStorage.setItem('korra_br_comic_mode', br.comicMode);
-    brRenderComic();
+    if (br.comicPages.length) brRenderComic();
   };
   $('br-comic-rtl').onclick = () => {
     br.comicRtl = !br.comicRtl;
     localStorage.setItem('korra_br_comic_rtl', br.comicRtl ? '1' : '0');
-    brRenderComic();
+    if (br.comicPages.length) brRenderComic();
   };
   $('br-comic-fit').onclick = () => {
     br.comicFit = br.comicFit === 'width' ? 'contain' : 'width';
     localStorage.setItem('korra_br_comic_fit', br.comicFit);
-    brRenderComic();
+    $('br-comic-fit').textContent = br.comicFit === 'width' ? tr('Width', 'Ширина') : tr('Fit', 'Экран');
+    $('br-comic-fit').classList.toggle('active-toggle', br.comicFit === 'width');
+    if (br.comicPages.length) brRenderComic();
   };
   $('br-pdf-zout').onclick = () => { br.pdfZoom = Math.max(0.5, +(br.pdfZoom - 0.2).toFixed(2)); brRenderPdfPage(br.page); };
   $('br-pdf-zin').onclick = () => { br.pdfZoom = Math.min(3.0, +(br.pdfZoom + 0.2).toFixed(2)); brRenderPdfPage(br.page); };
