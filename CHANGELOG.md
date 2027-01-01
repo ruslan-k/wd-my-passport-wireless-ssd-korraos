@@ -2,6 +2,21 @@
 
 All notable changes to KorraOS are documented here.
 
+## [1.9.0] — 2027-01-02 (Lightweight Videos Player, Zero-Reencode CMAF Remux, Stremio-Style Subtitles & Self-Hosted Offline Fonts)
+
+- **Dedicated `Videos` Tab (`korra_video.inc`, strictly jailed to `/mnt/data/Videos` / `~/Videos`):**
+  - Folder posters, natural episode sorting, live search, Continue Watching strip, chapter markers, and external player handoff (`M3U`, `VLC`, `IINA`, `Infuse`, Copy URL with short-lived single-file tokens).
+  - **Direct Play + Zero-Reencode CMAF/fMP4 Remux:** direct playback for browser-native MP4/WebM and live zero-reencode remux (`-c:v copy`, FLAC/AAC/MP3 audio copy when supported or lightweight AAC stereo fallback, `-frag_duration 1000000`, keyframe-aligned seeking via `video_find_keyframe_time()` + `X-Video-Start`, `SO_SNDBUF=512 KiB`, single-contiguous write buffer, single-active-PID process manager, and hardened MSE buffering/eviction).
+- **Slim LGPL-Only Buildroot FFmpeg `6.1.5` (`ffmpeg` + `ffprobe`, `3.47 MiB` stripped ARMv7 total):**
+  - Built with `--enable-small --disable-network --disable-avdevice --disable-hwaccels --disable-autodetect --disable-gnutls` and H.264/HEVC/VP9/AV1 parsers/decoders for accurate 10-bit/codec metadata and zero DTS monotonicity warnings.
+  - Added `0001-matroska-skip-attachments.patch` to skip embedded CJK font attachments (dropping peak RSS from `~142 MiB` to `9–28 MiB`).
+- **Subtitles, Stremio-Style Styling, Persistence & 7 Offline Fonts:**
+  - External sidecar audio & subtitle auto-discovery (same folder + `Sound*`/`Audio*`/`Subs*`/`Subtitles*`), streaming WebVTT extraction, 5s smooth auto-hiding controls, click-to-play/pause & double-click fullscreen.
+  - Live Stremio-style Subtitle Settings & Sync popover (`Aa`): size, bottom position, text color, outline, background/padding, bold toggle, reset, `G`/`H`/`[`/`]` (`Shift` = ±0.5s) sync hotkeys, and top-center OSD pill.
+  - Per-video audio track, subtitle track, and sync offset persisted in `.korraos/video/state.conf`; global subtitle appearance persisted across all videos and devices in `.korraos/video/sub-style.json` (`POST /api/video/sub-style` + `GET /api/video/probe`).
+  - **7 Self-Hosted Offline Variable WOFF2 Subtitle Fonts (Cyrillic + Latin, weights `400–700`, SIL OFL 1.1, `425.8 KB` total):** `Rubik`, `Golos Text`, `Open Sans`, `Nunito`, `Roboto Condensed`, `Literata`, and `JetBrains Mono` (plus System Default `sans`), lazy-loaded via `/fonts/sub.css` with zero external CDN requests.
+- **CI Coverage:** added `tests/test_korra_video.py` (with `ffmpeg` installed) to both normal and ASan/UBSan GitHub Actions jobs.
+
 ## [1.8.0] — 2026-12-29 (Remote Access: Tailscale + Funnel, Cloudflare/Pinggy Quick Tunnels, Telegram Alerts/ChatOps & Telegram 2FA)
 
 - **Remote Access Without Public IP (`Network → Remote Access`):**

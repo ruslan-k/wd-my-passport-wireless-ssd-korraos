@@ -11,7 +11,7 @@
 
 #define SUB_API_VERSION    "1.16.1"
 #define SUB_SERVER_TYPE    "KorraOS"
-#define SUB_SERVER_VERSION "1.8.0"
+#define SUB_SERVER_VERSION "1.9.0"
 
 #define SUB_MAX_STARRED    4096
 #define SUB_MAX_SCROBBLES  8192

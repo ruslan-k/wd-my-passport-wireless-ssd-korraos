@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install GnuTLS, zlib, zstd, lzma and sqlite3 dev headers
-        run: sudo apt-get update && sudo apt-get install -y libgnutls28-dev zlib1g-dev libzstd-dev liblzma-dev libsqlite3-dev libarchive-dev libcurl4-gnutls-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libgnutls28-dev zlib1g-dev libzstd-dev liblzma-dev libsqlite3-dev libarchive-dev libcurl4-gnutls-dev pkg-config ffmpeg
       - name: Build and test korra-hwd
         run: make -C src/korra-hwd test all clean
       - name: Build and test korra-mdnsd (mDNS / Bonjour responder)
@@ -51,6 +51,7 @@ jobs:
           cc ${SAN_FLAGS:--O2} -D_FILE_OFFSET_BITS=64 tests/test_korra_jacred.c -larchive -lz -lsqlite3 -lcurl -lgnutls -o "$RUNNER_TEMP/check-jacred" && "$RUNNER_TEMP/check-jacred"
           python3 tests/test_korra_knowledge.py
           python3 tests/test_korra_photos.py
+          python3 tests/test_korra_video.py
           make -C src/korra-cloudd all
           python3 tests/test_korra_cloud.py
           make -C src/korra-cloudd clean
@@ -109,6 +110,7 @@ jobs:
           cc ${SAN_FLAGS:--O2} -D_FILE_OFFSET_BITS=64 tests/test_korra_jacred.c -larchive -lz -lsqlite3 -lcurl -lgnutls -o "$RUNNER_TEMP/check-jacred" && "$RUNNER_TEMP/check-jacred"
           python3 tests/test_korra_knowledge.py
           python3 tests/test_korra_photos.py
+          python3 tests/test_korra_video.py
           make -C src/korra-cloudd all CFLAGS="$SAN_FLAGS"
           python3 tests/test_korra_cloud.py
           make -C src/korra-cloudd clean

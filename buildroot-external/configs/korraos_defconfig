@@ -101,6 +101,25 @@ BR2_PACKAGE_ZSTD=y
 BR2_PACKAGE_XZ=y
 BR2_PACKAGE_SQLITE=y
 
+# Minimal FFmpeg (remux + audio-only transcode + probe + WebVTT subtitles; zero video transcoding)
+BR2_PACKAGE_FFMPEG=y
+# BR2_PACKAGE_FFMPEG_GPL is not set
+# BR2_PACKAGE_FFMPEG_NONFREE is not set
+BR2_PACKAGE_FFMPEG_FFMPEG=y
+BR2_PACKAGE_FFMPEG_FFPROBE=y
+# BR2_PACKAGE_FFMPEG_SWSCALE is not set
+# BR2_PACKAGE_FFMPEG_INDEVS is not set
+# BR2_PACKAGE_FFMPEG_OUTDEVS is not set
+BR2_PACKAGE_FFMPEG_ENCODERS="aac webvtt"
+BR2_PACKAGE_FFMPEG_DECODERS="h264 hevc vp9 av1 ac3 eac3 dca truehd mlp flac alac mp3 aac aac_latm opus vorbis pcm_s16le pcm_s24le pcm_s32le pcm_f32le pcm_s16be pcm_s24be pcm_bluray pcm_dvd subrip srt ass ssa mov_text webvtt"
+BR2_PACKAGE_FFMPEG_MUXERS="mp4 webm webvtt adts"
+BR2_PACKAGE_FFMPEG_DEMUXERS="matroska mov mpegts avi mpeg flv ogg ac3 eac3 dts aac flac mp3 wav srt ass webvtt"
+BR2_PACKAGE_FFMPEG_PARSERS="h264 hevc av1 vp8 vp9 mpeg4video mpegvideo vc1 aac aac_latm ac3 dca flac mpegaudio opus vorbis"
+BR2_PACKAGE_FFMPEG_BSFS="aac_adtstoasc extract_extradata h264_mp4toannexb hevc_mp4toannexb vp9_superframe dca_core null"
+BR2_PACKAGE_FFMPEG_PROTOCOLS="file pipe"
+BR2_PACKAGE_FFMPEG_FILTERS="abuffer abuffersink aformat aresample anull"
+BR2_PACKAGE_FFMPEG_EXTRACONF="--enable-small --disable-network --disable-avdevice --disable-hwaccels --disable-autodetect --disable-gnutls"
+
 # KorraOS native daemons
 BR2_PACKAGE_KORRA_HWD=y
 BR2_PACKAGE_KORRA_WEBD=y

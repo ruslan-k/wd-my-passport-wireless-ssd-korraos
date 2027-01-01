@@ -64,6 +64,7 @@
 <button data-tab="audiobooks" data-i18n="nav_audiobooks">Audiobooks</button>
 <button data-tab="books" data-i18n="nav_books">Books</button>
 <button data-tab="photos" data-i18n="nav_photos">Photos</button>
+<button data-tab="video" data-i18n="nav_video">Videos</button>
 <button data-tab="knowledge" data-i18n="nav_knowledge">Knowledge</button>
 <button data-tab="system" data-i18n="nav_system">System</button>
 </nav>
@@ -2351,6 +2352,53 @@
 <div id="ph-view-folders" class="hidden">
 <div id="ph-folders" class="ph-folders"></div>
 </div>
+</section>
+
+<section id="tab-video" class="tab">
+<div class="card" style="margin-bottom:10px"><div class="debrid-form-row" style="align-items:center;gap:8px">
+<input id="vid-search" type="search" autocomplete="off" spellcheck="false" placeholder="Search ~/Videos..." style="flex:1;min-width:150px">
+<span class="badge">~/Videos</span><span id="vid-remux-badge" class="badge hidden">Remux</span>
+<button id="btn-vid-refresh" type="button" class="btn sm" data-i18n="btn_refresh">Refresh</button>
+</div></div>
+<div id="vid-cont-wrap" class="hidden" style="margin-bottom:10px"><div class="card-h" style="margin-bottom:6px" data-i18n="vid_cont">Continue Watching</div><div id="vid-cont-row" class="vid-cont-row"></div></div>
+<div id="vid-crumbs" class="books-crumbs" style="margin-bottom:8px"></div>
+<div id="vid-empty" class="card hidden" style="text-align:center;padding:24px 14px"><div style="font-size:15px;font-weight:600;margin-bottom:4px" data-i18n="vid_empty_t">No videos in ~/Videos</div><div class="muted" style="font-size:13px" data-i18n="vid_empty_h">Place MP4, MKV, WebM, MOV, AVI or BDMV folders in /mnt/data/Videos.</div></div>
+<div id="vid-folders" class="vid-folders"></div>
+<div id="vid-list" class="vid-list"></div>
+<div id="vid-modal" class="vid-modal hidden">
+<div class="vid-m-top">
+<div class="vid-m-head"><div id="vid-m-title" class="vid-m-title"></div><div class="vid-m-sub"><span id="vid-m-meta" class="muted"></span> <span id="vid-m-mode" class="badge"></span></div></div>
+<div class="actions" style="margin:0;gap:5px;position:relative">
+<button id="vid-prev" type="button" class="btn sm ghost">⏮</button><button id="vid-next" type="button" class="btn sm ghost">⏭</button>
+<button id="vid-ext-btn" type="button" class="btn sm" data-i18n="vid_ext">External</button>
+<div id="vid-ext-menu" class="vid-ext-menu hidden"><button type="button" data-ve="m3u">M3U</button><button type="button" data-ve="vlc">VLC</button><button type="button" data-ve="iina">IINA</button><button type="button" data-ve="infuse">Infuse</button><button type="button" data-ve="copy">Copy URL</button></div>
+<button id="vid-close" type="button" class="btn sm ghost">✕</button>
+</div></div>
+<div id="vid-stage" class="vid-stage">
+<video id="vid-el" playsinline></video>
+<div id="vid-sub-box" class="vid-sub-box"></div>
+<div id="vid-osd" class="vid-osd hidden"></div>
+<div id="vid-sub-pop" class="vid-sub-pop hidden">
+<div class="vid-sp-h"><span data-i18n="vid_sub_t">Subtitles</span><div class="vid-ctrl-grp"><button id="vid-sc-rst" type="button" class="btn sm ghost" data-i18n="vid_sub_rst">Reset</button><button id="vid-sc-x" type="button" class="btn sm ghost">✕</button></div></div>
+<div class="vid-sp-g"><div class="vid-sp-r"><span data-i18n="vid_sub_sync">Sync</span><span id="vid-sc-ov" class="vid-sp-v">+0.0s</span><span class="muted">G / H</span></div><div class="vid-sp-sync"><button type="button" class="btn sm ghost" data-vso="-1">-1s</button><button type="button" class="btn sm ghost" data-vso="-0.5">-0.5</button><button type="button" class="btn sm ghost" data-vso="-0.1">-0.1</button><button type="button" class="btn sm ghost" data-vso="0">0</button><button type="button" class="btn sm ghost" data-vso="0.1">+0.1</button><button type="button" class="btn sm ghost" data-vso="0.5">+0.5</button><button type="button" class="btn sm ghost" data-vso="1">+1s</button></div><input id="vid-sc-or" type="range" min="-10" max="10" step="0.1" value="0"></div>
+<div class="vid-sp-g"><div class="vid-sp-r"><span data-i18n="vid_sub_sz">Size</span><span id="vid-sc-szv" class="vid-sp-v">22px</span></div><input id="vid-sc-sz" type="range" min="12" max="48" step="1" value="22"></div>
+<div class="vid-sp-g"><div class="vid-sp-r"><span data-i18n="vid_sub_fn">Font</span><select id="vid-sc-fn" class="vid-sel"><option value="sans" data-i18n="vid_fn_sans">Default (System)</option><option value="rubik" data-i18n="vid_fn_rubik">Rubik (Cinema)</option><option value="golos" data-i18n="vid_fn_golos">Golos Text (Crisp)</option><option value="opensans" data-i18n="vid_fn_os">Open Sans (Reader)</option><option value="nunito" data-i18n="vid_fn_nunito">Nunito (Soft Rounded)</option><option value="cond" data-i18n="vid_fn_cond">Roboto Condensed (Compact)</option><option value="serif" data-i18n="vid_fn_serif">Literata (Book Serif)</option><option value="mono" data-i18n="vid_fn_mono">JetBrains Mono</option></select></div></div>
+<div class="vid-sp-g"><div class="vid-sp-r"><span data-i18n="vid_sub_pos">Position</span><span id="vid-sc-posv" class="vid-sp-v">6%</span></div><input id="vid-sc-pos" type="range" min="2" max="35" step="1" value="6"></div>
+<div class="vid-sp-g"><div class="vid-sp-r"><span data-i18n="vid_sub_col">Text color</span><div class="vid-sp-sw"><button type="button" data-vsc="#ffffff" style="background:#ffffff"></button><button type="button" data-vsc="#ffe066" style="background:#ffe066"></button><button type="button" data-vsc="#7dd3fc" style="background:#7dd3fc"></button><button type="button" data-vsc="#86efac" style="background:#86efac"></button><button type="button" data-vsc="#f9a8d4" style="background:#f9a8d4"></button><input id="vid-sc-col" type="color" value="#ffffff"></div></div></div>
+<div class="vid-sp-g"><div class="vid-sp-r"><span data-i18n="vid_sub_out">Outline</span><span id="vid-sc-owv" class="vid-sp-v">2px</span><input id="vid-sc-oc" type="color" value="#000000"></div><input id="vid-sc-ow" type="range" min="0" max="4" step="1" value="2"></div>
+<div class="vid-sp-g"><div class="vid-sp-r"><span data-i18n="vid_sub_bg">Background</span><span id="vid-sc-bov" class="vid-sp-v">0%</span><input id="vid-sc-bc" type="color" value="#000000"></div><input id="vid-sc-bo" type="range" min="0" max="100" step="5" value="0"></div>
+<div class="vid-sp-g"><div class="vid-sp-r"><span data-i18n="vid_sub_pad">Padding</span><span id="vid-sc-padv" class="vid-sp-v">8px</span></div><input id="vid-sc-pad" type="range" min="0" max="20" step="1" value="8"></div>
+<label class="vid-sp-chk"><input id="vid-sc-b" type="checkbox" checked><span data-i18n="vid_sub_bold">Bold text</span></label>
+</div>
+<div id="vid-spinner" class="vid-spinner hidden"></div>
+<div id="vid-resume-pill" class="vid-resume-pill hidden"></div>
+<div id="vid-warn" class="vid-warn hidden"><div id="vid-warn-txt" style="margin-bottom:8px"></div><div class="actions" style="margin:0;justify-content:center;flex-wrap:wrap;gap:5px"><button type="button" class="btn sm primary" data-ve="m3u">M3U</button><button type="button" class="btn sm" data-ve="vlc">VLC</button><button type="button" class="btn sm" data-ve="iina">IINA</button><button type="button" class="btn sm" data-ve="infuse">Infuse</button><button type="button" class="btn sm" data-ve="copy">URL</button><button id="vid-try-anyway" type="button" class="btn sm ghost" data-i18n="vid_try">Try Play Anyway</button></div></div>
+<div id="vid-ctrl" class="vid-ctrl">
+<div id="vid-seek-wrap" class="vid-seek-wrap"><div class="vid-seek-bg"><div id="vid-seek-buf" class="vid-seek-buf"></div><div id="vid-seek-fill" class="vid-seek-fill"></div><div id="vid-seek-chaps" class="vid-seek-chaps"></div></div><div id="vid-seek-tip" class="vid-seek-tip hidden">0:00</div></div>
+<div class="vid-ctrl-row">
+<div class="vid-ctrl-grp"><button id="vid-play" type="button" class="btn sm ghost">▶</button><button id="vid-rw" type="button" class="btn sm ghost">-10</button><button id="vid-ff" type="button" class="btn sm ghost">+10</button><span id="vid-time" class="vid-time">0:00 / 0:00</span><button id="vid-mute" type="button" class="btn sm ghost">🔊</button><input id="vid-vol" type="range" min="0" max="1" step="0.05" value="1" class="vid-vol"></div>
+<div class="vid-ctrl-grp"><select id="vid-spd" class="vid-sel"><option value="0.75">0.75×</option><option value="1" selected>1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select><select id="vid-aud-sel" class="vid-sel"></select><select id="vid-sub-sel" class="vid-sel"></select><button id="vid-sub-cfg" type="button" class="btn sm ghost">Aa</button><select id="vid-chap-sel" class="vid-sel hidden"></select><button id="vid-fs" type="button" class="btn sm ghost">⛶</button></div>
+</div></div></div></div>
 </section>
 
 <section id="tab-system" class="tab">

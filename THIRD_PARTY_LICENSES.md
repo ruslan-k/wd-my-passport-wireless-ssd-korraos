@@ -16,6 +16,8 @@ KorraOS release images (`rootfs.tar.gz`) are built using **Buildroot 2025.02.20 
 | Syncthing | v2.2.0 | MPL-2.0 |
 | Tailscale (`tailscaled` / `tailscale`) | 1.106.6 | BSD-3-Clause |
 | Cloudflare Tunnel (`cloudflared`) | 2026.12.2 | Apache-2.0 |
+| FFmpeg (`ffmpeg` / `ffprobe`, LGPL-only build) | 6.1.5 | LGPL-2.1-or-later |
+| Bundled Subtitle Fonts (Rubik, Golos Text, Open Sans, Nunito, Roboto Condensed, Literata, JetBrains Mono) | variable WOFF2 | SIL OFL-1.1 |
 | Midnight Commander (`mc`) | 4.8.x | GPL-3.0-or-later |
 | ncurses | 6.x | MIT-like |
 | hostapd / wpa_supplicant | 2.12 | BSD-3-Clause |
@@ -42,7 +44,8 @@ KorraOS release images (`rootfs.tar.gz`) are built using **Buildroot 2025.02.20 
 
 All open-source packages shipped in KorraOS binary releases can be reproduced from source using this repository:
 
-- **Buildroot & all userspace packages:** built unmodified (plus the single patch in `buildroot-external/board/wd/korra/patches/`) from upstream **Buildroot 2025.02.20 LTS** (`https://buildroot.org/downloads/buildroot-2025.02.20.tar.xz`) using `buildroot-external/configs/korraos_defconfig` and `scripts/build.sh`.
+- **Buildroot & all userspace packages:** built unmodified (plus the patches in `buildroot-external/board/wd/korra/patches/`, including `ffmpeg/0001-matroska-skip-attachments.patch`) from upstream **Buildroot 2025.02.20 LTS** (`https://buildroot.org/downloads/buildroot-2025.02.20.tar.xz`) using `buildroot-external/configs/korraos_defconfig` and `scripts/build.sh`.
+- **Bundled Subtitle Fonts (SIL OFL-1.1):** variable Cyrillic + Latin WOFF2 subsets (`400–700`) sourced from Google Fonts; attribution and license notices are in `webui/fonts/OFL-NOTICE.txt`.
 - **Syncthing v2.2.0 (MPL-2.0):** official unmodified upstream release binary (`syncthing-linux-arm-v2.2.0.tar.gz`, SHA-256 verified in `buildroot-external/package/korra-syncthing/korra-syncthing.hash`); corresponding upstream source is available at `https://github.com/syncthing/syncthing/releases/tag/v2.2.0`.
 - **Tailscale 1.106.6 (BSD-3-Clause):** official unmodified upstream static ARM binary (`tailscale_1.106.6_arm.tgz`, SHA-256 verified in `buildroot-external/package/korra-tailscale/korra-tailscale.hash`); upstream source at `https://github.com/tailscale/tailscale`.
 - **cloudflared 2026.12.2 (Apache-2.0):** official unmodified upstream static ARM binary (`cloudflared-linux-arm`, SHA-256 verified in `buildroot-external/package/korra-cloudflared/korra-cloudflared.hash`); upstream source at `https://github.com/cloudflare/cloudflared`.

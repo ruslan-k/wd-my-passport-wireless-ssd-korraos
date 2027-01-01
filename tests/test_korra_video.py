@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+"""End-to-end tests for KorraOS Video Library, Direct Play, Remux & Subtitles API."""
+import http.client
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WEBD_BIN = os.path.join(REPO_ROOT, "src", "korra-webd", "korra-webd")
+WEBUI_DIR = os.path.join(REPO_ROOT, "webui")
+
+
+def find_free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def req(port, method, path, body=None, headers=None, read_limit=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    hdrs = dict(headers or {})
+    data = None
+    if body is not None:
+        if isinstance(body, (dict, list)):
+            data = json.dumps(body).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        elif isinstance(body, str):
+            data = body.encode("utf-8")
+        else:
+            data = body
+        hdrs.setdefault("Content-Length", str(len(data)))
+    conn.request(method, path, body=data, headers=hdrs)
+    resp = conn.getresponse()
+    if read_limit is not None:
+        raw = resp.read(read_limit)
+    else:
+        raw = resp.read()
+    hdr_map = {k.lower(): v for k, v in resp.getheaders()}
+    status = resp.status
+    conn.close()
+    return status, hdr_map, raw
+
+
+def has_bin(name):
+    return shutil.which(name) is not None
+
+
+def ffmpeg_has_encoder(enc):
+    try:
+        out = subprocess.check_output(["ffmpeg", "-hide_banner", "-encoders"], text=True, stderr=subprocess.DEVNULL)
+        return any(line.split()[1] == enc for line in out.splitlines() if len(line.split()) >= 2 and line.split()[0].startswith(("V", "A", "S")))
+    except Exception:
+        return False
+
+
+def main():
+    if not os.path.isfile(WEBD_BIN):
+        print(f"ERROR: {WEBD_BIN} not found", file=sys.stderr)
+        return 1
+    if not has_bin("ffmpeg") or not has_bin("ffprobe"):
+        print("SKIP: ffmpeg/ffprobe not installed on host")
+        return 0
+
+    with tempfile.TemporaryDirectory(prefix="korra_video_test_") as tmp:
+        data_root = os.path.join(tmp, "data")
+        cfg_dir = os.path.join(tmp, "cfg")
+        videos = os.path.join(data_root, "Videos")
+        music = os.path.join(data_root, "Music")
+        os.makedirs(videos)
+        os.makedirs(music)
+        os.makedirs(cfg_dir)
+
+        # Create dummy outside file & symlink escape
+        outside_mkv = os.path.join(music, "secret.mkv")
+        with open(outside_mkv, "wb") as f:
+            f.write(b"NOT_ALLOWED" * 100)
+        os.symlink(outside_mkv, os.path.join(videos, "escape.mkv"))
+
+        # Hidden dir & hidden file & non-video file
+        os.makedirs(os.path.join(videos, ".hidden_dir"))
+        with open(os.path.join(videos, ".hidden.mkv"), "wb") as f:
+            f.write(b"HIDDEN")
+        with open(os.path.join(videos, "notes.txt"), "w") as f:
+            f.write("hello")
+
+        # Show folder with natural sort, sidecar audio folder, Subs folder, poster
+        show_dir = os.path.join(videos, "Show")
+        snd_dir = os.path.join(show_dir, "Sound rus")
+        sub_dir = os.path.join(show_dir, "Subs")
+        other_dir = os.path.join(videos, "Other")
+        os.makedirs(snd_dir)
+        os.makedirs(sub_dir)
+        os.makedirs(other_dir)
+
+        # Minimal valid PNG poster (1x1)
+        poster_path = os.path.join(show_dir, "poster.png")
+        with open(poster_path, "wb") as f:
+            f.write(bytes.fromhex(
+                "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
+                "0000000c4944415408d763f8cfc000000301010018dd8db00000000049454e44ae426082"
+            ))
+
+        # BDMV folder layout
+        bdmv_stream = os.path.join(videos, "BDMovie", "BDMV", "STREAM")
+        bdmv_cert = os.path.join(videos, "BDMovie", "CERTIFICATE")
+        os.makedirs(bdmv_stream)
+        os.makedirs(bdmv_cert)
+        with open(os.path.join(bdmv_stream, "00001.m2ts"), "wb") as f:
+            f.write(b"\x47" * 188 * 10)
+        with open(os.path.join(bdmv_stream, "00000.m2ts"), "wb") as f:
+            f.write(b"\x47" * 188 * 50)
+
+        # External subtitle & audio sidecars
+        with open(os.path.join(show_dir, "Ep 2.srt"), "w", encoding="utf-8-sig") as f:
+            f.write("1\r\n00:00:00,500 --> 00:00:02,500\r\nHello external\r\n\r\n")
+        with open(os.path.join(sub_dir, "Ep 2.vtt"), "w", encoding="utf-8") as f:
+            f.write("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nChild sub\n")
+        with open(os.path.join(other_dir, "Other.srt"), "w", encoding="utf-8") as f:
+            f.write("1\n00:00:00,500 --> 00:00:01,500\nForbidden sub\n")
+
+        # Generate real tiny test videos via ffmpeg
+        srt_src = os.path.join(tmp, "emb.srt")
+        with open(srt_src, "w", encoding="utf-8") as f:
+            f.write("1\n00:00:01,000 --> 00:00:02,500\nEmbedded One\n\n2\n00:00:05,000 --> 00:00:07,500\nEmbedded Two\n")
+        ffmeta = os.path.join(tmp, "chaps.txt")
+        with open(ffmeta, "w", encoding="utf-8") as f:
+            f.write(";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=4000\ntitle=Intro\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=4000\nEND=8000\ntitle=Main\n")
+
+        ep2_mkv = os.path.join(show_dir, "Ep 2.mkv")
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25:duration=8",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=8",
+            "-i", srt_src, "-i", ffmeta,
+            "-map", "0:v", "-map", "1:a", "-map", "2:s", "-map_metadata", "3",
+            "-c:v", "libx264", "-g", "25", "-pix_fmt", "yuv420p",
+            "-c:a", "ac3", "-ac", "2",
+            "-c:s", "srt",
+            "-metadata:s:a:0", "language=eng", "-metadata:s:a:0", "title=Eng AC3",
+            "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=Eng Emb",
+            ep2_mkv
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        # Sibling external audio .mka in Sound rus/
+        ext_mka = os.path.join(snd_dir, "Ep 2.mka")
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "sine=frequency=880:duration=8",
+            "-c:a", "flac", ext_mka
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        # Ep 10 (natural sort check: Ep 2 < Ep 10)
+        ep10_mp4 = os.path.join(show_dir, "Ep 10.mp4")
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25:duration=3",
+            "-f", "lavfi", "-i", "sine=frequency=520:duration=3",
+            "-c:v", "libx264", "-g", "25", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ac", "2", "-movflags", "+faststart",
+            ep10_mp4
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        has_hevc = ffmpeg_has_encoder("libx265")
+        hevc_mkv = os.path.join(videos, "hevc_test.mkv")
+        if has_hevc:
+            subprocess.run([
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25:duration=4",
+                "-f", "lavfi", "-i", "sine=frequency=330:duration=4",
+                "-c:v", "libx265", "-x265-params", "log-level=error:keyint=25",
+                "-pix_fmt", "yuv420p10le",
+                "-c:a", "flac", hevc_mkv
+            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        # Start korra-webd with real auth
+        port = find_free_port()
+        proc = subprocess.Popen([
+            WEBD_BIN, "--port", str(port), "--tls-port", "0",
+            "--web-root", WEBUI_DIR, "--data-root", data_root, "--cfg-dir", cfg_dir
+        ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        try:
+            for _ in range(50):
+                try:
+                    st, _, _ = req(port, "GET", "/api/auth/status")
+                    if st == 200:
+                        break
+                except OSError:
+                    time.sleep(0.05)
+
+            # 0. CSP includes media-src 'self' blob: and nav tab renamed to Videos
+            st, hdrs, idx_html = req(port, "GET", "/")
+            assert st == 200, st
+            assert "media-src 'self' blob:" in hdrs.get("content-security-policy", ""), hdrs
+            assert b">Videos<" in idx_html, "Expected nav tab label Videos"
+
+            # 1. Unauthenticated access blocked (401)
+            for p in ["/api/video/list", "/api/video/probe?path=Show/Ep%202.mkv", "/api/video/direct?path=Show/Ep%202.mkv"]:
+                st, _, _ = req(port, "GET", p)
+                assert st == 401, (p, st)
+
+            # Login with default admin password (fresh cfg_dir)
+            st, hdrs, body = req(port, "POST", "/api/auth/login", {"username": "admin", "password": "korra"})
+            assert st == 200, (st, body)
+            cookie = hdrs["set-cookie"].split(";")[0]
+            auth = {"Cookie": cookie}
+
+            # 2. Strict ~/Videos jail tests
+            bad_paths = [
+                "../Music/secret.mkv",
+                "escape.mkv",
+                ".hidden.mkv",
+                ".hidden_dir/x.mkv",
+                "notes.txt",
+            ]
+            for bp in bad_paths:
+                q = urllib.parse.quote(bp)
+                st, _, _ = req(port, "GET", f"/api/video/probe?path={q}", headers=auth)
+                assert st in (400, 403, 404), (bp, st)
+                st, _, _ = req(port, "GET", f"/api/video/direct?path={q}", headers=auth)
+                assert st in (400, 403, 404), (bp, st)
+            st, _, _ = req(port, "GET", "/api/video/list?dir=../Music", headers=auth)
+            assert st in (400, 403, 404), st
+
+            # 3. Root listing: Show & BDMovie visible, .hidden_dir & pure-sidecar folders hidden
+            st, _, body = req(port, "GET", "/api/video/list", headers=auth)
+            assert st == 200, (st, body)
+            root_j = json.loads(body)
+            assert root_j["ok"] and root_j["exists"] and root_j["ffmpeg_available"]
+            fnames = [f["name"] for f in root_j["folders"]]
+            assert "Show" in fnames and "BDMovie" in fnames, fnames
+            assert ".hidden_dir" not in fnames and "Other" not in fnames, fnames
+            show_f = [f for f in root_j["folders"] if f["name"] == "Show"][0]
+            assert show_f["video_count"] == 2 and show_f["poster"] == "Show/poster.png", show_f
+
+            # Poster serving
+            st, hdrs, pbody = req(port, "GET", "/api/video/poster?path=Show/poster.png", headers=auth)
+            assert st == 200 and hdrs.get("content-type") == "image/png" and len(pbody) > 20, (st, hdrs)
+
+            # BDMV surfacing: picks largest m2ts (00000.m2ts)
+            st, _, body = req(port, "GET", "/api/video/list?dir=BDMovie", headers=auth)
+            bd_j = json.loads(body)
+            assert len(bd_j["items"]) == 1 and bd_j["items"][0]["bdmv"] is True
+            assert bd_j["items"][0]["path"] == "BDMovie/BDMV/STREAM/00000.m2ts", bd_j
+
+            # Show listing: Sound rus / Subs hidden; Ep 2 sorted before Ep 10!
+            st, _, body = req(port, "GET", "/api/video/list?dir=Show", headers=auth)
+            sh_j = json.loads(body)
+            assert len(sh_j["folders"]) == 0, sh_j["folders"]
+            item_names = [i["name"] for i in sh_j["items"]]
+            assert item_names == ["Ep 2.mkv", "Ep 10.mp4"], item_names
+
+            # Search filter
+            st, _, body = req(port, "GET", "/api/video/list?q=ep%2010", headers=auth)
+            sq_j = json.loads(body)
+            assert [i["name"] for i in sq_j["items"]] == ["Ep 10.mp4"], sq_j
+
+            # 4. Probe MKV (H.264 + AC3 + embedded SRT + chapters + external .srt/.vtt/.mka)
+            st, _, body = req(port, "GET", "/api/video/probe?path=Show/Ep%202.mkv", headers=auth)
+            assert st == 200, (st, body)
+            pr = json.loads(body)
+            assert pr["ok"] and pr["probed"] and pr["direct_play_possible"] is False, pr
+            assert pr["video"]["codec"] == "h264" and pr["video"]["width"] == 160 and pr["video"]["height"] == 120
+            assert pr["video"]["codec_string"].startswith("avc1."), pr["video"]
+            assert len(pr["audio"]) == 2, pr["audio"]
+            assert pr["audio"][0]["codec"] == "ac3" and pr["audio"][0]["can_copy"] is False
+            assert pr["audio"][1]["external"] == "Show/Sound rus/Ep 2.mka", pr["audio"]
+            assert len(pr["subtitles"]) == 3, pr["subtitles"]
+            sub_exts = {s["external"] for s in pr["subtitles"]}
+            assert "" in sub_exts and "Show/Ep 2.srt" in sub_exts and "Show/Subs/Ep 2.vtt" in sub_exts, sub_exts
+            assert len(pr["chapters"]) == 2 and pr["chapters"][1]["title"] == "Main", pr["chapters"]
+
+            # Probe MP4 (direct_play_possible: True)
+            st, _, body = req(port, "GET", "/api/video/probe?path=Show/Ep%2010.mp4", headers=auth)
+            pr_mp4 = json.loads(body)
+            assert pr_mp4["direct_play_possible"] is True, pr_mp4
+
+            # 5. Direct Play HEAD + Range 206
+            st, hdrs, body = req(port, "HEAD", "/api/video/direct?path=Show/Ep%2010.mp4", headers=auth)
+            assert st == 200 and hdrs.get("accept-ranges") == "bytes" and int(hdrs["content-length"]) > 1000 and body == b"", (st, hdrs)
+            st, hdrs, body = req(port, "GET", "/api/video/direct?path=Show/Ep%2010.mp4", headers={**auth, "Range": "bytes=0-127"})
+            assert st == 206 and len(body) == 128 and hdrs.get("content-range", "").startswith("bytes 0-127/"), (st, hdrs)
+
+            # 6. Remux stream (MKV -> fMP4 + seek + external audio .mka + exact 2 streams, no bin_data)
+            st, hdrs, body = req(port, "GET", "/api/video/stream?path=Show/Ep%202.mkv&t=4&a=0", headers=auth)
+            assert st == 200 and hdrs.get("content-type") == "video/mp4", (st, hdrs)
+            assert hdrs.get("accept-ranges") == "none" and hdrs.get("transfer-encoding") == "chunked", hdrs
+            assert b"ftyp" in body[:64] and b"moov" in body[:4096] and b"moof" in body, len(body)
+            rmx_path = os.path.join(tmp, "remux_check.mp4")
+            with open(rmx_path, "wb") as rf:
+                rf.write(body)
+            pr_rmx = json.loads(subprocess.check_output(
+                ["ffprobe", "-v", "error", "-print_format", "json", "-show_streams", rmx_path], text=True
+            ))
+            rmx_types = sorted(s["codec_type"] for s in pr_rmx["streams"])
+            assert rmx_types == ["audio", "video"], f"Expected exactly [audio, video], got {pr_rmx['streams']}"
+
+            # External .mka mux (also verify flac copy on direct FLAC MKV)
+            st, hdrs, body = req(port, "GET", "/api/video/stream?path=Show/Ep%202.mkv&t=2&ext_a=Show/Sound%20rus/Ep%202.mka", headers=auth)
+            assert st == 200 and b"ftyp" in body[:64] and b"moof" in body, (st, len(body))
+
+            flac_mkv = os.path.join(videos, "flac_test.mkv")
+            subprocess.run([
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25:duration=3",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                "-c:v", "libx264", "-g", "25", "-pix_fmt", "yuv420p",
+                "-c:a", "flac", "-ac", "2", flac_mkv
+            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            st, _, fp_body = req(port, "GET", "/api/video/probe?path=flac_test.mkv", headers=auth)
+            fpr = json.loads(fp_body)
+            assert st == 200 and fpr["audio"][0]["codec"] == "flac" and fpr["audio"][0]["can_copy"] is True, fpr
+            st, _, fc_body = req(port, "GET", "/api/video/stream?path=flac_test.mkv&t=0&a=0&acopy=1", headers=auth)
+            assert st == 200 and b"fLaC" in fc_body[:4096], (st, len(fc_body))
+            flac_out = os.path.join(tmp, "flac_remux.mp4")
+            with open(flac_out, "wb") as ff:
+                ff.write(fc_body)
+            pr_fl = json.loads(subprocess.check_output(
+                ["ffprobe", "-v", "error", "-print_format", "json", "-show_streams", flac_out], text=True
+            ))
+            assert [(s["codec_type"], s["codec_name"]) for s in pr_fl["streams"]] == [("video", "h264"), ("audio", "flac")], pr_fl["streams"]
+
+            # HEVC hvc1 tag check
+            if has_hevc:
+                st, _, pbody = req(port, "GET", "/api/video/probe?path=hevc_test.mkv", headers=auth)
+                hpr = json.loads(pbody)
+                assert hpr["video"]["codec"] == "hevc" and hpr["video"]["bit_depth"] == 10, hpr
+                assert hpr["video"]["codec_string"].startswith("hvc1."), hpr["video"]
+                st, _, body = req(port, "GET", "/api/video/stream?path=hevc_test.mkv&t=0&a=0&hevc=1", headers=auth)
+                assert st == 200 and b"hvc1" in body[:4096], (st, len(body))
+
+            # 6b. B-frame pyramid remux & mid-GOP seek alignment (0 video/audio DTS gaps, X-Video-Start)
+            bframe_cases = [
+                ("bf_h264.mkv", "libx264", ["-bf", "3", "-x264-params", "b-pyramid=normal", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0", "-pix_fmt", "yuv420p"], ""),
+            ]
+            if has_hevc:
+                bframe_cases.append(
+                    ("bf_hevc10.mkv", "libx265", ["-x265-params", "log-level=error:keyint=48:min-keyint=48:scenecut=0:bframes=4:b-pyramid=1", "-pix_fmt", "yuv420p10le"], "&hevc=1")
+                )
+            for fname, vcodec, vargs, qextra in bframe_cases:
+                fpath = os.path.join(videos, fname)
+                subprocess.run([
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24000/1001:duration=10",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=10",
+                    "-c:v", vcodec, *vargs,
+                    "-c:a", "ac3", "-ac", "2", fpath
+                ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                st, hdrs, body = req(port, "GET", f"/api/video/stream?path={fname}&t=3.50&a=0&acopy=0{qextra}", headers=auth)
+                assert st == 200, (fname, st)
+                xvs = hdrs.get("x-video-start")
+                assert xvs is not None, (fname, hdrs)
+                xvs_f = float(xvs)
+                assert 1.5 <= xvs_f <= 3.55, (fname, xvs_f)
+                assert body.count(b"moof") >= 5, (fname, "expected sub-GOP 1s fragments, got moof count:", body.count(b"moof"))
+                bf_out = os.path.join(tmp, f"out_{fname}.mp4")
+                with open(bf_out, "wb") as bf:
+                    bf.write(body)
+                pkt_lines = subprocess.check_output([
+                    "ffprobe", "-v", "error",
+                    "-show_entries", "packet=codec_type,pts_time,dts_time",
+                    "-of", "csv=p=0", bf_out
+                ], text=True).splitlines()
+                v_pts, v_dts, a_dts = [], [], []
+                for ln in pkt_lines:
+                    parts = ln.split(",")
+                    if len(parts) < 3:
+                        continue
+                    try:
+                        pt_f, dt_f = float(parts[1]), float(parts[2])
+                    except ValueError:
+                        continue
+                    if parts[0] == "video":
+                        v_pts.append(pt_f)
+                        v_dts.append(dt_f)
+                    elif parts[0] == "audio":
+                        a_dts.append(dt_f)
+                assert len(v_dts) >= 100, (fname, len(v_dts))
+                v_gaps = [(v_dts[i - 1], v_dts[i]) for i in range(1, len(v_dts)) if v_dts[i] < v_dts[i - 1] or v_dts[i] - v_dts[i - 1] >= 0.09]
+                assert not v_gaps, (fname, "video DTS gaps:", v_gaps[:5])
+                cts_nonzero = sum(1 for p_, d_ in zip(v_pts, v_dts) if abs(p_ - d_) > 1e-4)
+                assert cts_nonzero > 0, (fname, "expected non-zero B-frame CTS offsets")
+                assert len(a_dts) >= 150, (fname, len(a_dts))
+                a_gaps = [(a_dts[i - 1], a_dts[i]) for i in range(1, len(a_dts)) if a_dts[i] < a_dts[i - 1] or a_dts[i] - a_dts[i - 1] >= 0.09]
+                assert not a_gaps, (fname, "audio DTS gaps:", a_gaps[:5])
+
+            # 7. Subtitles: pure-C SRT -> WEBVTT, child VTT, embedded MKV stream + -ss -copyts + sub-cache
+            st, hdrs, body = req(port, "GET", "/api/video/subtitle?ext=Show/Ep%202.srt", headers=auth)
+            txt = body.decode("utf-8")
+            assert st == 200 and txt.startswith("WEBVTT") and "00:00:00.500 --> 00:00:02.500" in txt and "Hello external" in txt, txt
+
+            emb_idx = [s["stream_idx"] for s in pr["subtitles"] if not s["external"]][0]
+            st, _, body = req(port, "GET", f"/api/video/subtitle?path=Show/Ep%202.mkv&s={emb_idx}&t=4", headers=auth)
+            txt_seek = body.decode("utf-8")
+            assert st == 200 and "Embedded Two" in txt_seek and "00:05.000" in txt_seek, txt_seek
+
+            # Full extract populates sub-cache
+            st, _, body = req(port, "GET", f"/api/video/subtitle?path=Show/Ep%202.mkv&s={emb_idx}&t=0", headers=auth)
+            assert st == 200 and b"Embedded One" in body and b"Embedded Two" in body, body
+            sc_dir = os.path.join(data_root, ".korraos", "video", "sub-cache")
+            for _ in range(40):
+                if os.path.isdir(sc_dir) and len(os.listdir(sc_dir)) == 1:
+                    break
+                time.sleep(0.05)
+            assert os.path.isdir(sc_dir) and len(os.listdir(sc_dir)) == 1, os.listdir(sc_dir) if os.path.isdir(sc_dir) else []
+            # Cache hit serves instantly
+            st, _, body2 = req(port, "GET", f"/api/video/subtitle?path=Show/Ep%202.mkv&s={emb_idx}&t=0", headers=auth)
+            assert st == 200 and body2 == body, (st, len(body2))
+
+            # 8. Resume state + Continue Watching + per-video track/sync prefs + global sub_style
+            st, _, body = req(port, "POST", "/api/video/state", {
+                "path": "Show/Ep 2.mkv", "pos": 120.5, "dur": 1200.0,
+                "aud": "a1", "sub": "s0", "sub_off": -0.4
+            }, headers=auth)
+            assert st == 200, (st, body)
+            st, _, body = req(port, "GET", "/api/video/list", headers=auth)
+            cw = json.loads(body)["continue_watching"]
+            assert len(cw) == 1 and cw[0]["path"] == "Show/Ep 2.mkv" and abs(cw[0]["pos"] - 120.5) < 0.01, cw
+            st, _, body = req(port, "GET", "/api/video/probe?path=Show/Ep%202.mkv", headers=auth)
+            pr_res = json.loads(body)["resume"]
+            assert pr_res["aud"] == "a1" and pr_res["sub"] == "s0" and abs(pr_res["sub_off"] - (-0.4)) < 0.01, pr_res
+            # Clear Continue Watching: pos -> 0 removes from strip, while track/sync prefs persist!
+            st, _, _ = req(port, "POST", "/api/video/state", {"path": "Show/Ep 2.mkv", "pos": 0, "dur": 1200.0}, headers=auth)
+            assert st == 200
+            st, _, body = req(port, "GET", "/api/video/list", headers=auth)
+            assert json.loads(body)["continue_watching"] == []
+            st, _, body = req(port, "GET", "/api/video/probe?path=Show/Ep%202.mkv", headers=auth)
+            pr_res2 = json.loads(body)["resume"]
+            assert pr_res2["aud"] == "a1" and pr_res2["sub"] == "s0" and abs(pr_res2["sub_off"] - (-0.4)) < 0.01, pr_res2
+
+            # Global subtitle appearance style (shared across all videos, excludes sub_off)
+            st, _, body = req(port, "POST", "/api/video/sub-style", {
+                "sz": 30, "pos": 14, "col": "#FFE066", "ow": 3, "oc": "#111111",
+                "bo": 70, "bc": "#112233", "pad": 12, "b": 0, "f": "rubik", "sub_off": 9.9
+            }, headers=auth)
+            assert st == 200, (st, body)
+            ssj = json.loads(body)
+            assert ssj["ok"] and ssj["sub_style"]["col"] == "#ffe066" and ssj["sub_style"]["f"] == "rubik" and "sub_off" not in ssj["sub_style"], ssj
+            for vp in ("Show/Ep%202.mkv", "Show/Ep%2010.mp4"):
+                st, _, body = req(port, "GET", f"/api/video/probe?path={vp}", headers=auth)
+                pj = json.loads(body)
+                assert pj["sub_style"] == ssj["sub_style"], (vp, pj.get("sub_style"))
+                if "Ep%2010" in vp:
+                    assert abs(pj["resume"]["sub_off"]) < 0.01 and pj["resume"]["aud"] == "", pj["resume"]
+
+            # Invalid font key sanitizes safely to "sans"
+            st, _, body = req(port, "POST", "/api/video/sub-style", {
+                "sz": 22, "f": "bad;font()"
+            }, headers=auth)
+            assert st == 200, (st, body)
+            assert json.loads(body)["sub_style"]["f"] == "sans", body
+
+            # Static self-hosted subtitle fonts served with correct MIME & WOFF2 magic
+            st, hdrs, fcss = req(port, "GET", "/fonts/sub.css")
+            assert st == 200 and "text/css" in hdrs.get("content-type", "") and b"KorraRubik" in fcss, (st, hdrs)
+            st, hdrs, fbin = req(port, "GET", "/fonts/rubik-cyr.woff2")
+            assert st == 200 and "font/woff2" in hdrs.get("content-type", "") and fbin[:4] == b"wOF2", (st, hdrs, fbin[:4])
+
+            # 9. Single active PID & POST /api/video/stop
+            def hold_stream(out_list):
+                try:
+                    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    c.request("GET", "/api/video/stream?path=Show/Ep%202.mkv&t=0&a=0", headers=auth)
+                    r = c.getresponse()
+                    out_list.append(r.read(64))
+                    c.close()
+                except Exception:
+                    pass
+            res = []
+            t1 = threading.Thread(target=hold_stream, args=(res,))
+            t1.start()
+            time.sleep(0.15)
+            st, _, body = req(port, "POST", "/api/video/stop", headers=auth)
+            assert st == 200 and json.loads(body)["ok"], (st, body)
+            t1.join(timeout=3)
+
+            # 10. Single-file play token + M3U + logout invalidation
+            st, _, body = req(port, "POST", "/api/video/token", {"path": "Show/Ep 2.mkv"}, headers=auth)
+            assert st == 200, (st, body)
+            tj = json.loads(body)
+            tok = tj["token"]
+            assert len(tok) == 48
+            # Exact file works without cookie
+            st, _, _ = req(port, "HEAD", f"/api/video/direct?path=Show/Ep%202.mkv&tok={tok}")
+            assert st == 200, st
+            st, hdrs, body = req(port, "GET", f"/api/video/direct?path=Show/Ep%202.mkv&tok={tok}", headers={"Range": "bytes=0-31"})
+            assert st == 206 and len(body) == 32, st
+            # Same-dir & child-dir subtitle allowed with token; unrelated dir rejected!
+            st, _, _ = req(port, "GET", f"/api/video/subtitle?ext=Show/Ep%202.srt&tok={tok}")
+            assert st == 200, st
+            st, _, _ = req(port, "GET", f"/api/video/subtitle?ext=Show/Subs/Ep%202.vtt&tok={tok}")
+            assert st == 200, st
+            st, _, _ = req(port, "GET", f"/api/video/subtitle?ext=Other/Other.srt&tok={tok}")
+            assert st == 401, st
+            # Different video rejected!
+            st, _, _ = req(port, "GET", f"/api/video/direct?path=Show/Ep%2010.mp4&tok={tok}")
+            assert st == 401, st
+            # M3U playlist valid
+            st, hdrs, m3u = req(port, "GET", f"/api/video/playlist.m3u?path=Show/Ep%202.mkv&tok={tok}")
+            m3u_s = m3u.decode("utf-8")
+            assert st == 200 and m3u_s.startswith("#EXTM3U") and tok in m3u_s, m3u_s
+            # Logout invalidates play token!
+            st, _, _ = req(port, "POST", "/api/auth/logout", headers=auth)
+            assert st == 200
+            st, _, _ = req(port, "HEAD", f"/api/video/direct?path=Show/Ep%202.mkv&tok={tok}")
+            assert st == 401, st
+
+            print("PASS: all korra_video tests passed")
+            return 0
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

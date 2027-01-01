@@ -1,7 +1,7 @@
 # KorraOS — Project Status
 
-Last updated: 2026-12-29
-Current release: **`v1.8.0`**
+Last updated: 2027-01-02
+Current release: **`v1.9.0`**
 Target hardware: WD My Passport Wireless SSD (KORRA / Realtek RTD1195PN, dual-core ARMv7 Cortex-A7, 512 MiB RAM)
 Repository: https://github.com/ruslan-k/wd-my-passport-wireless-ssd-korraos
 
@@ -18,18 +18,19 @@ Repository: https://github.com/ruslan-k/wd-my-passport-wireless-ssd-korraos
 | `v1.1.0` – `v1.5.0` | **RELEASED & LIVE VERIFIED** | **Ed25519-signed A/B OTA**, default-deny **`iptables` firewall**, scoped revocable **App Passwords** (`webdav`, `opds`, `audiobookshelf`, `komga`), **Knowledge** offline survival library (ZIM encyclopedias, PMTiles vector World Map, durable lock-owning download queue), **Debrid native indexer search** (Torznab/Newznab/Apibay/YTS/Nyaa/RuTor, offline RuTracker SQLite FTS5, daily JacRed FileDB snapshot), **Audiobookshelf API**, **OPDS-PSE & Komga REST API** with unified comic progress, **Passwords → Versions** (up to 30 encrypted `.kdbx` snapshots beside each vault in `<folder>/.korra-vaults`), **Files** server-side sorting & pagination, live 12h battery sparkline, and 24h RAM SMART history. |
 | `v1.6.0` | **RELEASED & LIVE VERIFIED** | **Native Photos & Zero-Copy Camera RAW Gallery** (SQLite index, lightbox, EXIF/histogram/zebra, lossless ±90° rotation), **Storage Disk Usage Analyzer** (Sunburst & Treemap), 24h multi-sensor Temperature & Network Speed RAM charts, native ZIP64 **Lastbook** library with bounded ZIM LRU eviction, OTA downgrade guard, and DNS rebinding protection. |
 | `v1.7.0` | **RELEASED & LIVE VERIFIED** | **Native OpenSubsonic 1.16.1 REST API (`/rest/*`)** with scoped `subsonic` App Passwords, fast incremental Wi-Fi sync (`korraSyncManifest.view`) & offline radio catalog (`korraRadioCatalog.view`), **Offline Radio Engine** (Artist, Mood-only & Top-100 alphabetical Style/Era Radio with `< 1 ms` RAM cache), **Album-First Homonym-Safe Enricher** (free keyless sources, auto-resume, zero-write RAM status), **Native ListenBrainz Scrobbling** (`Music` folder only, offline queue), **Read-Only SD Card Browsing & Auto-Unmount** in Files & Photos (RAM index, bounded timeouts, sector-0 probe) + **in-RAM `rtksd_mod` `SDR50` 100 MHz + `400 ms` debounce patch** (`S05korra-modules`), and full >128-byte filename support in `music.idx`. |
-| `v1.8.0` (Current) | **RELEASED & LIVE VERIFIED** | **Remote Access Without Public IP**: **Tailscale `1.106.6`** (`userspace-networking`, 0 kernel `TUN`) with private HTTPS Serve + on-demand public **Tailscale Funnel** (no timeout/429/upload caps, no custom domain, `X-Forwarded-Host` & `Tailscale-Funnel-Request` security), **Quick Tunnels** (`cloudflared 2026.12.2` + automatic **Pinggy Free** SSH/443 fallback on HTTP 429, strict ephemeral `Host:` allowlist), **Native C Telegram Daemon (`korra-tgd`)** for 7-category alerts + owner-only ChatOps (`/status`, `/funnel`, `/cf`, `/ts`, `/logout`, `/alerts`), and **Telegram 2FA** (1-tap Push Approve/Deny + 6-digit OTP + 8 offline backup codes + Trusted Browsers + remote attack-surface controls + password confirmation UI). |
+| `v1.8.0` | **RELEASED & LIVE VERIFIED** | **Remote Access Without Public IP**: **Tailscale `1.106.6`** (`userspace-networking`, 0 kernel `TUN`) with private HTTPS Serve + on-demand public **Tailscale Funnel** (no timeout/429/upload caps, no custom domain, `X-Forwarded-Host` & `Tailscale-Funnel-Request` security), **Quick Tunnels** (`cloudflared 2026.12.2` + automatic **Pinggy Free** SSH/443 fallback on HTTP 429, strict ephemeral `Host:` allowlist), **Native C Telegram Daemon (`korra-tgd`)** for 7-category alerts + owner-only ChatOps (`/status`, `/funnel`, `/cf`, `/ts`, `/logout`, `/alerts`), and **Telegram 2FA** (1-tap Push Approve/Deny + 6-digit OTP + 8 offline backup codes + Trusted Browsers + remote attack-surface controls + password confirmation UI). |
+| `v1.9.0` (Current) | **RELEASED & LIVE VERIFIED** | **Lightweight Videos Player (`~/Videos` jail)**: Direct Play + zero-reencode live CMAF/fMP4 remux (`-c:v copy`, keyframe-aligned seeking with `X-Video-Start`, `SO_SNDBUF=512 KiB`, hardened MSE buffering, single-active-PID manager), slim LGPL-only Buildroot **FFmpeg `6.1.5`** (`3.47 MiB` stripped, Matroska attachment-skip patch cutting peak RSS from `~142 MiB` to `9–28 MiB`), external sidecar audio/subtitles, Stremio-style live subtitle styling & sync (`Aa`, `G`/`H` hotkeys, per-video track/sync & global style persistence), 5s auto-hiding controls, click-to-play/pause, and **7 self-hosted offline variable WOFF2 Cyrillic+Latin fonts** (`SIL OFL-1.1`). |
 
-## Measured Comparison: Stock WD 1.04.17 vs Live KorraOS `v1.8.0` (8 TB SSD)
+## Measured Comparison: Stock WD 1.04.17 vs Live KorraOS `v1.9.0` (8 TB SSD)
 
-| Metric | Stock WD 1.04.17 | Live KorraOS `v1.8.0` (Slot B) |
+| Metric | Stock WD 1.04.17 | Live KorraOS `v1.9.0` (Slot B) |
 |---|---|---|
 | Idle RAM (core NAS stack) | >120 MiB used (systemd, 7x Apache2, wdmcserver, twonky) | **`~24 MiB` used** (`~453 MiB` free; `~78 MiB` with active Tailscale Funnel + Telegram bot + Syncthing + media indexes) |
-| Rootfs tarball (`rootfs.tar.gz`) | 329 MiB on disk | **`~66.6 MiB`** compressed (`Thumb-2` + `zlib-ng` + full app suite incl. Tailscale, cloudflared, OpenSubsonic, Photos, ZIM/MapLibre, SQLite) |
+| Rootfs tarball (`rootfs.tar.gz`) | 329 MiB on disk | **`69.0 MiB`** compressed (`Thumb-2` + `zlib-ng` + full app suite incl. FFmpeg 6.1.5 LGPL, Tailscale, cloudflared, OpenSubsonic, Photos, ZIM/MapLibre, SQLite, offline fonts) |
 | Web daemon RSS | >40 MiB (7x Apache2 + PHP) | **`~3.2 MiB`** (`korra-webd`, GnuTLS TLS 1.3 + OpenSubsonic/Radio/Photos/WebDAV/OPDS-PSE/Komga/ABS/ZIM) |
 | Hardware / mDNS daemons RSS | Stock MCU daemon + Avahi | **`556 KiB`** (`korra-hwd`) / **`568 KiB`** (`korra-mdnsd`), `0.0 Hz` idle |
 | Samba 4.22.11 RSS | Legacy SMB1/SMB2 | **`~2.1 MiB`** (`Thumb-2` + `zlib-ng`, SMB2/SMB3 only) |
 | `zlib` on Cortex-A7 | Scalar `libzlib` (`9.6 MiB/s` deflate `-1`) | **`zlib-ng` NEON (`17.5 MiB/s`, `+82%` deflate / `+50%` inflate)** |
 | SSH / SFTP throughput | Legacy Dropbear small-code | **Up to `14.0 MB/s` SCP** (`Thumb-2` full-speed Dropbear `-W 262144`) |
 | ZRAM / SSD swap | 534 MiB SSD swap | **`256 MiB` ZRAM (`lzo`)**, SSD swap **OFF**, `noatime,nodiratime,commit=60`, weekly `fstrim` |
-| Automated CI tests | None | **14+ test suites green on GitHub Actions CI** (`hwd`, `mdnsd`, `sntp`, `slskd`, `webd`, `remote-2fa`, `security-v2`, `syncthing`, `webdav/vault`, `books/komga`, `audiobooks/abs`, `music/subsonic`, `debridd/search`, `photos`, `knowledge`, `ota-verify` + ASan/UBSan) |
+| Automated CI tests | None | **15+ test suites green on GitHub Actions CI** (`hwd`, `mdnsd`, `sntp`, `slskd`, `webd`, `remote-2fa`, `security-v2`, `syncthing`, `webdav/vault`, `books/komga`, `audiobooks/abs`, `music/subsonic`, `debridd/search`, `photos`, `video`, `knowledge`, `ota-verify` + ASan/UBSan) |

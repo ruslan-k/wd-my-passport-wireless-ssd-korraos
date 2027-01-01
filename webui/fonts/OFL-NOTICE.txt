@@ -1,0 +1,14 @@
+Bundled Subtitle Fonts — SIL Open Font License 1.1 (OFL-1.1)
+
+All subtitle fonts in this directory are self-hosted variable WOFF2
+subsets (Cyrillic + Latin, weights 400-700) sourced from Google Fonts
+under the SIL Open Font License, Version 1.1:
+https://openfontlicense.org/open-font-license-official-text/
+
+- Rubik (Hubert & Fischer / Google Fonts)
+- Golos Text (ParaType / Google Fonts)
+- Open Sans (Steve Matteson / Google Fonts)
+- Nunito (Vernon Adams et al. / Google Fonts)
+- Roboto Condensed (Christian Robertson / Google Fonts)
+- Literata (TypeTogether / Google Fonts)
+- JetBrains Mono (JetBrains / Google Fonts)

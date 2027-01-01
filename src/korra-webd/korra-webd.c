@@ -167,6 +167,8 @@ static int64_t mono_now_ms(void) {
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
 }
 
+static void video_reap_pids(void);
+
 static void reap_workers(void) {
     for (int i = 0; i < MAX_STREAM_WORKERS; i++) {
         if (g_worker_pids[i] > 0) {
@@ -177,6 +179,7 @@ static void reap_workers(void) {
             }
         }
     }
+    video_reap_pids();
 }
 
 static void register_worker_pid(pid_t pid) {
@@ -200,6 +203,13 @@ static int  trusted_devs_clear_all(void);
 static void remote_notify_async(const char *category, const char *severity,
                                 const char *dedup_key, int cooldown_s, const char *text);
 static void remote_close_listeners(void);
+static void video_kill_all(void);
+static void video_clear_tokens(void);
+static bool video_request_token_authorized(const char *target, const char *qs);
+static bool video_dispatch(int cfd, const char *method, const char *target, const char *qs, const char *hdrs, const char *body);
+static void handle_video_direct(int fd, const char *method, const char *qs, const char *hdrs);
+static void handle_video_playlist_m3u(int fd, const char *qs, const char *hdrs);
+static void handle_video_subtitle(int fd, const char *qs);
 
 static void ui_lang_read(char out[8], bool *saved_out) {
     snprintf(out, 8, "en");
@@ -475,7 +485,7 @@ static void send_http(int fd, int code, const char *status, const char *ctype,
     const char *cc = has_cc ? "" : "Cache-Control: no-store\r\n";
     const char *xfo = has_xfo ? "" : "X-Frame-Options: DENY\r\n";
     const char *csp = has_csp ? ""
-        : "Content-Security-Policy: default-src 'self'; script-src 'self'; worker-src 'self' blob:; child-src 'self' blob:; frame-src 'self'; connect-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'\r\n";
+        : "Content-Security-Policy: default-src 'self'; script-src 'self'; worker-src 'self' blob:; child-src 'self' blob:; frame-src 'self'; connect-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'\r\n";
     const char *conn_hdr = use_ka
         ? "Connection: keep-alive\r\nKeep-Alive: timeout=20, max=1000\r\n"
         : "Connection: close\r\n";
@@ -1273,6 +1283,7 @@ static void handle_logout(int fd, const char *hdrs) {
         secure_zero(sid, sizeof(sid));
     }
     basic_auth_cache_clear();
+    video_clear_tokens();
     char extra[160];
     snprintf(extra, sizeof(extra),
              "Set-Cookie: korra_sid=; Path=/; HttpOnly;%s SameSite=Strict; Max-Age=0\r\n",
@@ -1345,6 +1356,7 @@ static void handle_change_password(int fd, const char *hdrs, const char *body) {
     chmod(path, 0600);
     g_auth_ever_configured = true;
     basic_auth_cache_clear();
+    video_clear_tokens();
     tfa_clear_pending();
     (void)trusted_devs_clear_all();
 
@@ -10433,6 +10445,9 @@ typedef struct {
     double pos;
     double dur;
     long   updated;
+    char   aud[32];
+    char   sub[32];
+    double sub_off;
 } vid_prog_t;
 
 static bool vid_norm_rel(const char *in, char *out, size_t osz) {
@@ -10456,7 +10471,7 @@ static size_t vid_state_load(vid_prog_t *arr, size_t maxn) {
     FILE *f = fopen(path, "r");
     if (!f) return 0;
     size_t cnt = 0;
-    char line[1024];
+    char line[1280];
     while (cnt < maxn && fgets(line, sizeof(line), f)) {
         size_t n = strlen(line);
         while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = '\0';
@@ -10466,12 +10481,32 @@ static size_t vid_state_load(vid_prog_t *arr, size_t maxn) {
         char *f2 = strchr(f1, '\t'); if (!f2) continue; *f2++ = '\0';
         char *f3 = strchr(f2, '\t'); if (!f3) continue; *f3++ = '\0';
         if (!p[0]) continue;
+        char *f4 = strchr(f3, '\t');
+        if (f4) *f4++ = '\0';
         vid_prog_t *vp = &arr[cnt++];
         memset(vp, 0, sizeof(*vp));
         snprintf(vp->path, sizeof(vp->path), "%.767s", p);
         vp->pos = strtod(f1, NULL);
         vp->dur = strtod(f2, NULL);
         vp->updated = strtol(f3, NULL, 10);
+        if (f4) {
+            char *f5 = strchr(f4, '\t');
+            if (f5) *f5++ = '\0';
+            snprintf(vp->aud, sizeof(vp->aud), "%.31s", f4);
+            if (f5) {
+                char *f6 = strchr(f5, '\t');
+                if (f6) *f6++ = '\0';
+                snprintf(vp->sub, sizeof(vp->sub), "%.31s", f5);
+                if (f6 && f6[0]) {
+                    double so = strtod(f6, NULL);
+                    if (so == so) {
+                        if (so < -60.0) so = -60.0;
+                        if (so > 60.0) so = 60.0;
+                        vp->sub_off = so;
+                    }
+                }
+            }
+        }
         if (vp->pos < 0) vp->pos = 0;
         if (vp->dur < 0) vp->dur = 0;
     }
@@ -10490,8 +10525,14 @@ static bool vid_state_save(const vid_prog_t *arr, size_t cnt) {
     FILE *f = fdopen(fd, "w");
     if (!f) { close(fd); unlink(tmp); return false; }
     for (size_t i = 0; i < cnt; i++) {
-        fprintf(f, "VID\t%s\t%.2f\t%.2f\t%ld\n",
-                arr[i].path, arr[i].pos, arr[i].dur, arr[i].updated);
+        if (arr[i].aud[0] || arr[i].sub[0] || arr[i].sub_off <= -0.05 || arr[i].sub_off >= 0.05) {
+            fprintf(f, "VID\t%s\t%.2f\t%.2f\t%ld\t%s\t%s\t%.1f\n",
+                    arr[i].path, arr[i].pos, arr[i].dur, arr[i].updated,
+                    arr[i].aud, arr[i].sub, arr[i].sub_off);
+        } else {
+            fprintf(f, "VID\t%s\t%.2f\t%.2f\t%ld\n",
+                    arr[i].path, arr[i].pos, arr[i].dur, arr[i].updated);
+        }
     }
     int ferr = ferror(f);
     if (fflush(f) != 0) ferr = 1;
@@ -14609,6 +14650,7 @@ static void handle_import_eject(int fd, const char *body) {
 #include "korra_subsonic.inc"
 #include "korra_remote.inc"
 #include "korra_cloud.inc"
+#include "korra_video.inc"
 
 static void remote_close_listeners(void) {
     if (g_ts_tunnel_sfd >= 0) { close(g_ts_tunnel_sfd); g_ts_tunnel_sfd = -1; }
@@ -14985,6 +15027,26 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         if (strcmp(target, "/api/books/cover") == 0) handle_books_cover(cfd, qs);
         else handle_books_download(cfd, qs, hdrs);
         return;
+    }
+
+    /* Single-file scoped play tokens for external video players (VLC / IINA / Infuse / mpv) */
+    if (((strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0) && strcmp(target, "/api/video/direct") == 0) ||
+        (strcmp(method, "GET") == 0 && (strcmp(target, "/api/video/playlist.m3u") == 0 || strcmp(target, "/api/video/subtitle") == 0))) {
+        bool tok_ok = !is_authenticated(hdrs) && video_request_token_authorized(target, qs);
+        if (tok_ok) {
+            if (g_client_conn.is_tunnel) {
+                bool allow_media = true;
+                remote_load_policy(g_client_conn.tunnel_kind, NULL, &allow_media, NULL);
+                if (!allow_media) {
+                    send_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"remote_media_disabled\"}");
+                    return;
+                }
+            }
+            if (strcmp(target, "/api/video/direct") == 0) handle_video_direct(cfd, method, qs, hdrs);
+            else if (strcmp(target, "/api/video/playlist.m3u") == 0) handle_video_playlist_m3u(cfd, qs, hdrs);
+            else handle_video_subtitle(cfd, qs);
+            return;
+        }
     }
 
     /* Protected API endpoints */
@@ -15469,6 +15531,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/remote/cloudflare/send-tg") == 0) {
         handle_remote_cf_send_tg(cfd);
     } else if (cloud_dispatch(cfd, method, target, qs, body)) {
+        /* handled */
+    } else if (video_dispatch(cfd, method, target, qs, hdrs, body)) {
         /* handled */
     } else {
         send_json(cfd, 404, "Not Found", "{\"ok\":false,\"error\":\"unknown_endpoint\"}");
@@ -16063,6 +16127,7 @@ int main(int argc, char **argv) {
 #endif
     }
     pool_close_all();
+    video_kill_all();
     books_watch_free();
     music_watch_free();
     /* The transfer supervisor survives webd. The active row is already durable. */
