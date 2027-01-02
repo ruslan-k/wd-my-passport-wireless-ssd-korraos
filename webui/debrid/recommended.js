@@ -607,10 +607,52 @@
     renderList();
   }
 
+  function buildTopFacets() {
+    const counts = new Map();
+    const items = (data && Array.isArray(data.items)) ? data.items : [];
+    if (items.length > 0) {
+      for (const it of items) {
+        const raw = (it && it.interests) ? String(it.interests) : '';
+        if (!raw) continue;
+        const seen = new Set();
+        for (const part of raw.split(',')) {
+          const name = part.trim();
+          if (!name) continue;
+          const k = name.toLowerCase();
+          if (seen.has(k)) continue;
+          seen.add(k);
+          const cur = counts.get(k);
+          if (cur) cur.count++;
+          else counts.set(k, { name, count: 1 });
+        }
+      }
+    } else if (data && Array.isArray(data.interests_facets)) {
+      for (const f of data.interests_facets) {
+        const name = (f && f.name) ? String(f.name).trim() : '';
+        if (!name) continue;
+        const k = name.toLowerCase();
+        counts.set(k, { name, count: Number(f.count || 0) });
+      }
+    }
+    const sorted = Array.from(counts.values()).sort((a, b) =>
+      (b.count - a.count) || a.name.toLowerCase().localeCompare(b.name.toLowerCase())
+    );
+    const top = sorted.slice(0, 50);
+    const topKeys = new Set(top.map((f) => f.name.toLowerCase()));
+    for (const k of Object.keys(chipState)) {
+      if ((chipState[k] === 1 || chipState[k] === -1) && !topKeys.has(k)) {
+        const extra = counts.get(k) || { name: k, count: 0 };
+        top.push(extra);
+        topKeys.add(k);
+      }
+    }
+    return top;
+  }
+
   function renderChips() {
     const wrap = $('drc-chips-wrap'), bar = $('drc-chips');
     if (!wrap || !bar) return;
-    const facets = (data && Array.isArray(data.interests_facets)) ? data.interests_facets : [];
+    const facets = buildTopFacets();
     const activeKeys = Object.keys(chipState).filter((k) => chipState[k] === 1 || chipState[k] === -1);
     wrap.classList.toggle('hidden', facets.length === 0 && activeKeys.length === 0);
     if (!facets.length && !activeKeys.length) return;

@@ -2702,7 +2702,7 @@ static bool drec_refresh_all(char **json_out, size_t *json_len_out, char *err_ou
     if (n_merged > 1) qsort(merged, (size_t)n_merged, sizeof(*merged), drec_cmp_merged);
     if (n_merged > DREC_MAX_OUTPUT) n_merged = DREC_MAX_OUTPUT;
 
-    /* Compute top 40 IMDb interest facets across final kept items */
+    /* Compute top 50 IMDb interest facets across final kept items */
     DrecFacet *facets = calloc(512, sizeof(*facets));
     int n_facets = 0;
     if (facets) {
@@ -2729,7 +2729,7 @@ static bool drec_refresh_all(char **json_out, size_t *json_len_out, char *err_ou
             }
         }
         if (n_facets > 1) qsort(facets, (size_t)n_facets, sizeof(*facets), drec_cmp_facet);
-        if (n_facets > 40) n_facets = 40;
+        if (n_facets > 50) n_facets = 50;
     }
 
     /* Serialize items JSON */
@@ -2781,7 +2781,7 @@ static bool drec_refresh_all(char **json_out, size_t *json_len_out, char *err_ou
     free(merged);
 
     /* Serialize facets JSON */
-    char facets_j[4096];
+    char facets_j[6144];
     size_t fw = 0;
     facets_j[fw++] = '[';
     if (facets) {
