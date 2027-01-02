@@ -9,6 +9,7 @@ window.KorraWasmPlayer = (() => {
   function i32(b, o) { return (b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]; }
   function u16(b, o) { return (b[o] << 8) | b[o + 1]; }
   function u64(b, o) { return u32(b, o) * 4294967296 + u32(b, o + 4); }
+  function i64(b, o) { return i32(b, o) * 4294967296 + u32(b, o + 4); }
   function fcc(b, o) { return String.fromCharCode(b[o], b[o + 1], b[o + 2], b[o + 3]); }
 
   function readDescrLen(b, pos, end) {
@@ -84,9 +85,29 @@ window.KorraWasmPlayer = (() => {
     return 1;
   }
 
+  function isVc1KeyPacket(d, flags) {
+    if (!d || d.length < 5) return false;
+    // Non-Annex-E VC-1 (no 00 00 01 start code prefix): fall back to MP4 sync flag
+    if (!(d[0] === 0 && d[1] === 0 && d[2] === 1)) return !(flags & 0x10000);
+    const n = Math.min(d.length, 256);
+    for (let i = 0; i + 4 <= n; i++) {
+      if (d[i] === 0 && d[i + 1] === 0 && d[i + 2] === 1) {
+        const sc = d[i + 3];
+        if (sc === 0x0f || sc === 0x0e) return true; // SC_SEQ / SC_ENTRY
+        if (sc === 0x0d && i + 4 < d.length) {
+          const b = d[i + 4];
+          // Progressive PTYPE=110 (0xC0..0xDF), Interlace FCM=0+110 (0x60..0x6F), FCM=10+110 (0xB0..0xB7), FCM=11+000 (0xC0..0xC7)
+          return (b & 0xe0) === 0xc0 || (b & 0xf0) === 0x60 || (b & 0xf8) === 0xb0;
+        }
+      }
+    }
+    return false;
+  }
+
   function parseMoov(b, start, end) {
     const tracks = {};
     const defaults = {};
+    let mvhdTs = 1000;
     function walkChildren(s, e, cb) {
       let p = s;
       while (p + 8 <= e) {
@@ -101,7 +122,13 @@ window.KorraWasmPlayer = (() => {
       }
     }
     walkChildren(start, end, (type, s, e) => {
-      if (type === 'mvex') {
+      if (type === 'mvhd') {
+        if (s + 16 <= e) {
+          const ver = b[s];
+          const ts = ver === 1 ? (s + 24 <= e ? u32(b, s + 20) : 0) : u32(b, s + 12);
+          if (ts > 0) mvhdTs = ts;
+        }
+      } else if (type === 'mvex') {
         walkChildren(s, e, (t2, s2, e2) => {
           if (t2 === 'trex' && s2 + 24 <= e2) {
             const tid = u32(b, s2 + 4);
@@ -113,11 +140,27 @@ window.KorraWasmPlayer = (() => {
           }
         });
       } else if (type === 'trak') {
-        const tk = { id: 0, handler: '', timescale: 1000, w: 0, h: 0, extra: null, aacCfg: null, sampleName: '' };
+        const tk = { id: 0, handler: '', timescale: 1000, w: 0, h: 0, extra: null, aacCfg: null, sampleName: '', elst: [], startPresSec: 0, editShiftSec: 0 };
         walkChildren(s, e, (t2, s2, e2) => {
           if (t2 === 'tkhd' && s2 + 24 <= e2) {
             const ver = b[s2];
             tk.id = ver === 1 ? u32(b, s2 + 20) : u32(b, s2 + 12);
+          } else if (t2 === 'edts') {
+            walkChildren(s2, e2, (t3, s3, e3) => {
+              if (t3 === 'elst' && s3 + 8 <= e3) {
+                const ver = b[s3];
+                const cnt = u32(b, s3 + 4);
+                const entSz = ver === 1 ? 20 : 12;
+                let o = s3 + 8;
+                for (let i = 0; i < cnt && o + entSz <= e3; i++) {
+                  const dur = ver === 1 ? u64(b, o) : u32(b, o);
+                  o += ver === 1 ? 8 : 4;
+                  const mt = ver === 1 ? i64(b, o) : i32(b, o);
+                  o += (ver === 1 ? 8 : 4) + 4;
+                  tk.elst.push({ dur, mt });
+                }
+              }
+            });
           } else if (t2 === 'mdia') {
             walkChildren(s2, e2, (t3, s3, e3) => {
               if (t3 === 'mdhd' && s3 + 16 <= e3) {
@@ -161,7 +204,17 @@ window.KorraWasmPlayer = (() => {
         if (tk.id) tracks[tk.id] = tk;
       }
     });
-    return { tracks, defaults };
+    Object.values(tracks).forEach((tk) => {
+      if (!tk.elst.length) return;
+      let emptySec = 0, firstMt = null;
+      for (const en of tk.elst) {
+        if (en.mt < 0 && firstMt === null) emptySec += en.dur / mvhdTs;
+        else if (firstMt === null) firstMt = en.mt;
+      }
+      tk.startPresSec = emptySec;
+      tk.editShiftSec = emptySec - (firstMt !== null ? (firstMt / (tk.timescale || 1000)) : 0);
+    });
+    return { tracks, defaults, mvhdTs };
   }
 
   function parseMoof(b, start, end, defaults) {
@@ -385,8 +438,16 @@ window.KorraWasmPlayer = (() => {
     let aDecodedCount = 0;
 
     // Video queue
+    const vCodecId = codecIdFromName(opts.codecName);
     let vTrack = null, aTrack = null, defaults = {};
     let vFrames = []; // sorted by ptsSec
+    let vPktQ = []; // encoded packets [{ buf, ptsMs, size }]
+    let vPktBytes = 0;
+    let vPktLastPts = 0;
+    let vDrainSent = false;
+    let vSawKey = (vCodecId !== 6);
+    let vPreKeyMoofs = 0;
+    let aStartCut = -1;
     let vInFlight = 0;
     let vBufferedEnd = 0;
     let vOpened = false;
@@ -399,7 +460,30 @@ window.KorraWasmPlayer = (() => {
 
     const worker = ensureWorker();
 
+    function isHd() {
+      const w = (vTrack && vTrack.w) || opts.width || 0;
+      const h = (vTrack && vTrack.h) || opts.height || 0;
+      return w * h >= 1280 * 720;
+    }
+
+    function pumpVideoWorker() {
+      if (destroyed || !vOpened) return;
+      const maxDecoded = isHd() ? 36 : 60;
+      const maxInF = isHd() ? 8 : 12;
+      while (!destroyed && vPktQ.length > 0 && vInFlight < maxInF && (vFrames.length + vInFlight) < maxDecoded) {
+        const pkt = vPktQ.shift();
+        vPktBytes = Math.max(0, vPktBytes - pkt.size);
+        vInFlight++;
+        worker.postMessage({ type: 'pkt', seq: mySeq, data: pkt.buf, ptsMs: pkt.ptsMs }, [pkt.buf]);
+      }
+      if (eof && !vPktQ.length && !vDrainSent) {
+        vDrainSent = true;
+        worker.postMessage({ type: 'drain', seq: mySeq });
+      }
+    }
+
     function wakeStream() {
+      pumpVideoWorker();
       if (streamWake) { const fn = streamWake; streamWake = null; fn(); }
     }
 
@@ -534,9 +618,9 @@ window.KorraWasmPlayer = (() => {
         const targetWhen = clockAnchor + (pts - mediaBase) / rate;
         const hasChain = aSources.length > 0 && aNextCtxTime > nowT + 0.005;
         let when, off = 0;
-        if (hasChain && Math.abs(targetWhen - aNextCtxTime) <= 0.08) {
+        if (hasChain && Math.abs(targetWhen - aNextCtxTime) <= 0.035) {
           when = aNextCtxTime;
-        } else if (hasChain && targetWhen > aNextCtxTime + 0.08) {
+        } else if (hasChain && targetWhen > aNextCtxTime + 0.035) {
           when = Math.max(nowT + 0.02, targetWhen);
         } else if (!hasChain && targetWhen > nowT + 1.5) {
           when = nowT + 0.03;
@@ -562,7 +646,7 @@ window.KorraWasmPlayer = (() => {
 
     function flushAudioBatch(force) {
       if (!actx || !aBatch.length) return;
-      const minDur = aDecodedCount === 0 ? 0.35 : 0.7;
+      const minDur = aDecodedCount === 0 ? 0.35 : 1.2;
       if (!force && aBatchDur < minDur) return;
       const chunks = aBatch;
       const total = chunks.reduce((s, x) => s + x.length, 0);
@@ -661,7 +745,7 @@ window.KorraWasmPlayer = (() => {
     }
 
     function checkEof() {
-      if (eof && !vFrames.length && !vInFlight && !aSources.length && !aBatch.length && !aPending.length && !ended) {
+      if (eof && !vPktQ.length && !vFrames.length && !vInFlight && !aSources.length && !aBatch.length && !aPending.length && !ended) {
         ended = true;
         paused = true;
         buffering = false;
@@ -677,6 +761,7 @@ window.KorraWasmPlayer = (() => {
       if (m.type === 'opened') {
         vOpened = (m.rc === 0);
         if (!vOpened && opts.onError) opts.onError('wasm_open_' + m.rc);
+        else if (vOpened) wakeStream();
       } else if (m.type === 'frame') {
         const ptsSec = m.ptsMs / 1000;
         const fr = {
@@ -789,58 +874,76 @@ window.KorraWasmPlayer = (() => {
           if (opts.onReadyOffset) opts.onReadyOffset(xs);
         }
         const reader = r.body.getReader();
-        let buf = new Uint8Array(0);
+        let buf = new Uint8Array(262144);
+        let bufOff = 0;
+        let bufLen = 0;
         let pendingMoof = null;
         let moofStartInBuf = 0;
 
+        const compactBuf = () => {
+          if (bufOff > 0) {
+            if (bufLen > bufOff) buf.copyWithin(0, bufOff, bufLen);
+            if (pendingMoof) moofStartInBuf -= bufOff;
+            bufLen -= bufOff;
+            bufOff = 0;
+          }
+        };
         const append = (chunk) => {
-          const nb = new Uint8Array(buf.length + chunk.length);
-          nb.set(buf, 0);
-          nb.set(chunk, buf.length);
-          buf = nb;
+          const need = chunk.length;
+          const avail = bufLen - bufOff;
+          if (avail + need > buf.length) {
+            let ncap = buf.length || 262144;
+            while (ncap < avail + need) ncap *= 2;
+            const nb = new Uint8Array(ncap);
+            if (avail > 0) nb.set(buf.subarray(bufOff, bufLen), 0);
+            if (pendingMoof) moofStartInBuf -= bufOff;
+            buf = nb;
+            bufOff = 0;
+            bufLen = avail;
+          } else if (bufLen + need > buf.length) {
+            compactBuf();
+          }
+          buf.set(chunk, bufLen);
+          bufLen += need;
         };
 
-        const isHd = () => {
-          const w = (vTrack && vTrack.w) || opts.width || 0;
-          const h = (vTrack && vTrack.h) || opts.height || 0;
-          return w * h >= 1280 * 720;
-        };
-        const waitBackpressure = async () => {
-          const maxBuf = isHd() ? 24 : 60;
-          const maxInF = isHd() ? 8 : 12;
+        const waitReadBackpressure = async () => {
+          const maxPktQ = isHd() ? 120 : 240;
+          const maxPktBytes = isHd() ? 32 * 1024 * 1024 : 16 * 1024 * 1024;
           while (!destroyed && !ac.signal.aborted &&
-                 (vFrames.length + vInFlight > maxBuf || vInFlight > maxInF || (started && !buffering && vBufferedEnd - mediaTime() > 5 && (!hasAudio || aBufferedEnd - mediaTime() > 5)))) {
-            await new Promise((res) => { streamWake = res; setTimeout(res, 120); });
+                 (vPktQ.length >= maxPktQ || vPktBytes >= maxPktBytes ||
+                  (started && !buffering && vBufferedEnd - mediaTime() > 6 && vPktQ.length >= 48 && (!hasAudio || aBufferedEnd - mediaTime() > 6)))) {
+            await new Promise((res) => { streamWake = res; setTimeout(res, 100); });
           }
         };
 
         while (!destroyed && !ac.signal.aborted) {
-          // Backpressure so memory stays bounded on low-RAM clients
-          await waitBackpressure();
+          // Backpressure on encoded packet lookahead so memory stays bounded while keeping reader streaming
+          await waitReadBackpressure();
           if (destroyed || ac.signal.aborted) break;
 
           const { done, value } = await reader.read();
           if (done) {
             eof = true;
             flushAudioBatch(true);
-            worker.postMessage({ type: 'drain', seq: mySeq });
+            pumpVideoWorker();
             maybeExitBufferingFallback();
-            if (opts.onSpin) opts.onSpin(false);
+            if (opts.onSpin && !vPktQ.length) opts.onSpin(false);
             break;
           }
           if (value && value.byteLength) append(value);
 
           // Parse complete top-level MP4 boxes
-          let pos = 0;
-          while (!destroyed && !ac.signal.aborted && pos + 8 <= buf.length) {
+          let pos = bufOff;
+          while (!destroyed && !ac.signal.aborted && pos + 8 <= bufLen) {
             let sz = u32(buf, pos);
             const type = fcc(buf, pos + 4);
             let hdr = 8;
             if (sz === 1) {
-              if (pos + 16 > buf.length) break;
+              if (pos + 16 > bufLen) break;
               sz = u64(buf, pos + 8); hdr = 16;
             } else if (sz === 0) break;
-            if (pos + sz > buf.length) break;
+            if (pos + sz > bufLen) break;
 
             const bs = pos + hdr, be = pos + sz;
             if (type === 'moov') {
@@ -852,11 +955,13 @@ window.KorraWasmPlayer = (() => {
               });
               if (!aTrack) hasAudio = false;
               else if (aTrack.aacCfg) aCfg = aTrack.aacCfg;
+              aStartCut = (vTrack && aTrack && (vTrack.startPresSec || 0) > (aTrack.startPresSec || 0) + 0.04)
+                ? (vTrack.startPresSec - 0.005) : -1;
               if (vTrack) {
                 worker.postMessage({
                   type: 'open',
                   seq: mySeq,
-                  codecId: codecIdFromName(opts.codecName),
+                  codecId: vCodecId,
                   width: vTrack.w || opts.width || 0,
                   height: vTrack.h || opts.height || 0,
                   extra: vTrack.extra ? vTrack.extra.buffer.slice(0) : null,
@@ -866,46 +971,87 @@ window.KorraWasmPlayer = (() => {
               pendingMoof = parseMoof(buf, bs, be, defaults);
               moofStartInBuf = pos;
             } else if (type === 'mdat' && pendingMoof) {
-              await waitBackpressure();
-              if (destroyed || ac.signal.aborted) break;
-              for (const tf of pendingMoof) {
-                const tk = (vTrack && tf.tid === vTrack.id) ? vTrack : (aTrack && tf.tid === aTrack.id) ? aTrack : null;
-                if (!tk) continue;
-                const ts = tk.timescale || 1000;
-                let so = tf.dataOff ? (moofStartInBuf + tf.dataOff) : bs;
-                if (so < bs || so > be) so = bs;
-                for (const s of tf.samples) {
-                  if (destroyed || ac.signal.aborted) break;
-                  if (so + s.size > be) break;
-                  const sampleBytes = buf.subarray(so, so + s.size);
-                  const ptsSec = s.pts / ts;
-                  const durSec = s.dur / ts;
-                  so += s.size;
-                  if (tk.handler === 'vide') {
-                    await waitBackpressure();
-                    if (destroyed || ac.signal.aborted) break;
-                    const cp = sampleBytes.slice(0);
-                    vInFlight++;
-                    worker.postMessage({ type: 'pkt', seq: mySeq, data: cp.buffer, ptsMs: ptsSec * 1000 }, [cp.buffer]);
-                  } else if (tk.handler === 'soun' && actx && hasAudio) {
-                    const adts = makeAdtsHeader(sampleBytes.length, aCfg);
-                    const pkt = new Uint8Array(7 + sampleBytes.length);
-                    pkt.set(adts, 0);
-                    pkt.set(sampleBytes, 7);
-                    if (!aBatch.length) aBatchFirstPts = ptsSec;
-                    aBatch.push(pkt);
-                    aBatchDur += durSec > 0 ? durSec : (1024 / (SR_TBL[aCfg.srIdx] || 48000));
-                    flushAudioBatch(false);
+              let skipMoof = false;
+              if (!vSawKey && vTrack) {
+                let firstKeyPtsSec = -1;
+                for (const tf of pendingMoof) {
+                  if (tf.tid !== vTrack.id) continue;
+                  const ts = vTrack.timescale || 1000;
+                  const shift = vTrack.editShiftSec || 0;
+                  let so = tf.dataOff ? (moofStartInBuf + tf.dataOff) : bs;
+                  if (so < bs || so > be) so = bs;
+                  for (const s of tf.samples) {
+                    if (so + s.size > be) break;
+                    const sampleBytes = buf.subarray(so, so + s.size);
+                    so += s.size;
+                    if (isVc1KeyPacket(sampleBytes, s.flags)) {
+                      firstKeyPtsSec = s.pts / ts + shift;
+                      break;
+                    }
+                  }
+                  if (firstKeyPtsSec >= 0) break;
+                }
+                if (firstKeyPtsSec >= 0) {
+                  aStartCut = Math.max(aStartCut, firstKeyPtsSec - 0.005);
+                } else {
+                  vPreKeyMoofs++;
+                  if (vPreKeyMoofs <= 4) skipMoof = true;
+                  else vSawKey = true;
+                }
+              }
+              if (!skipMoof) {
+                // 2-pass demux: ALL audio trafs before video trafs, zero awaits inside mdat
+                for (let pass = 0; pass < 2; pass++) {
+                  const want = pass === 0 ? 'soun' : 'vide';
+                  for (const tf of pendingMoof) {
+                    const tk = (vTrack && tf.tid === vTrack.id) ? vTrack : (aTrack && tf.tid === aTrack.id) ? aTrack : null;
+                    if (!tk || tk.handler !== want) continue;
+                    const ts = tk.timescale || 1000;
+                    const shift = tk.editShiftSec || 0;
+                    let so = tf.dataOff ? (moofStartInBuf + tf.dataOff) : bs;
+                    if (so < bs || so > be) so = bs;
+                    for (const s of tf.samples) {
+                      if (destroyed || ac.signal.aborted) break;
+                      if (so + s.size > be) break;
+                      const sampleBytes = buf.subarray(so, so + s.size);
+                      const ptsSec = s.pts / ts + shift;
+                      const durSec = s.dur / ts;
+                      so += s.size;
+                      if (want === 'soun' && actx && hasAudio) {
+                        const effDur = durSec > 0 ? durSec : (1024 / (SR_TBL[aCfg.srIdx] || 48000));
+                        if (aStartCut >= 0 && ptsSec + effDur <= aStartCut) continue;
+                        const adts = makeAdtsHeader(sampleBytes.length, aCfg);
+                        const pkt = new Uint8Array(7 + sampleBytes.length);
+                        pkt.set(adts, 0);
+                        pkt.set(sampleBytes, 7);
+                        if (!aBatch.length) aBatchFirstPts = ptsSec;
+                        aBatch.push(pkt);
+                        aBatchDur += effDur;
+                        flushAudioBatch(false);
+                      } else if (want === 'vide') {
+                        if (!vSawKey) {
+                          if (!isVc1KeyPacket(sampleBytes, s.flags)) continue;
+                          vSawKey = true;
+                        }
+                        const cp = sampleBytes.slice(0);
+                        vPktQ.push({ buf: cp.buffer, ptsMs: ptsSec * 1000, size: cp.byteLength });
+                        vPktBytes += cp.byteLength;
+                        if (ptsSec > vPktLastPts) vPktLastPts = ptsSec;
+                      }
+                    }
                   }
                 }
               }
               pendingMoof = null;
+              if (!skipMoof) pumpVideoWorker();
             }
             pos += sz;
           }
-          if (pos > 0) {
-            buf = buf.slice(pos);
-            if (pendingMoof) moofStartInBuf -= pos;
+          bufOff = pos;
+          if (bufOff >= bufLen) {
+            if (pendingMoof) moofStartInBuf -= bufOff;
+            bufOff = 0;
+            bufLen = 0;
           }
         }
       } catch (_) {
@@ -948,7 +1094,7 @@ window.KorraWasmPlayer = (() => {
       },
       isPaused: () => paused,
       currentTime: () => baseOffset + mediaTime(),
-      bufferedEnd: () => baseOffset + Math.max(vBufferedEnd, aBufferedEnd),
+      bufferedEnd: () => baseOffset + Math.max(vBufferedEnd, vPktLastPts, aBufferedEnd),
       setVolume(v) { volume = Math.max(0, Math.min(1, v)); syncAudioGain(); },
       setMuted(m) { muted = !!m; syncAudioGain(); },
       setRate(r) {
@@ -987,6 +1133,8 @@ window.KorraWasmPlayer = (() => {
         stopAllAudioSources();
         aPending = [];
         vFrames = [];
+        vPktQ = [];
+        vPktBytes = 0;
         lastVideoFrame = null;
         if (activeHandler === myHandler) activeHandler = null;
         if (actx) { try { actx.close(); } catch (_) {} actx = null; }

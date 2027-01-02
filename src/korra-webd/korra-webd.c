@@ -652,6 +652,150 @@ static bool json_get_int(const char *json, const char *key, long *out) {
     return true;
 }
 
+static const char *webd_find_matching_delim(const char *open, const char *limit, char open_ch, char close_ch) {
+    if (!open || *open != open_ch) return NULL;
+    int depth = 0;
+    bool in_str = false, esc = false;
+    for (const char *p = open; *p && (!limit || p < limit); p++) {
+        if (in_str) {
+            if (esc) esc = false;
+            else if (*p == '\\') esc = true;
+            else if (*p == '"') in_str = false;
+        } else {
+            if (*p == '"') in_str = true;
+            else if (*p == open_ch) depth++;
+            else if (*p == close_ch) {
+                depth--;
+                if (depth == 0) return p;
+            }
+        }
+    }
+    return NULL;
+}
+
+static const char *json_decode_str_range(const char *p, const char *end, char *out, size_t osz) {
+    if (osz) out[0] = '\0';
+    if (!p || p >= end || *p != '"') return NULL;
+    p++;
+    size_t j = 0;
+    while (p < end && *p && *p != '"') {
+        if (*p == '\\' && p + 1 < end) {
+            p++;
+            if (*p == 'u' && p + 4 < end &&
+                isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2]) &&
+                isxdigit((unsigned char)p[3]) && isxdigit((unsigned char)p[4])) {
+                char hex[5] = { p[1], p[2], p[3], p[4], '\0' };
+                unsigned int cp = (unsigned int)strtoul(hex, NULL, 16);
+                p += 5;
+                if (cp < 0x80) {
+                    if (j + 1 < osz) out[j++] = (char)cp;
+                } else if (cp < 0x800) {
+                    if (j + 2 < osz) {
+                        out[j++] = (char)(0xC0 | (cp >> 6));
+                        out[j++] = (char)(0x80 | (cp & 0x3F));
+                    }
+                } else if (j + 3 < osz) {
+                    out[j++] = (char)(0xE0 | (cp >> 12));
+                    out[j++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                    out[j++] = (char)(0x80 | (cp & 0x3F));
+                }
+                continue;
+            }
+            if (j + 1 < osz) {
+                if (*p == 'n') out[j++] = '\n';
+                else if (*p == 'r') out[j++] = '\r';
+                else if (*p == 't') out[j++] = '\t';
+                else out[j++] = *p;
+            }
+            p++;
+            continue;
+        }
+        if (j + 1 < osz) out[j++] = *p;
+        p++;
+    }
+    if (osz) out[j] = '\0';
+    return (p < end && *p == '"') ? p + 1 : p;
+}
+
+static const char *json_skip_val_range(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    if (p >= end) return end;
+    if (*p == '"') {
+        bool esc = false;
+        for (p++; p < end; p++) {
+            if (esc) esc = false;
+            else if (*p == '\\') esc = true;
+            else if (*p == '"') return p + 1;
+        }
+        return end;
+    }
+    if (*p == '{') {
+        const char *ce = webd_find_matching_delim(p, end, '{', '}');
+        return ce ? ce + 1 : end;
+    }
+    if (*p == '[') {
+        const char *ce = webd_find_matching_delim(p, end, '[', ']');
+        return ce ? ce + 1 : end;
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+    return p;
+}
+
+static const char *json_find_top_val_range(const char *obj, const char *end, const char *key) {
+    if (!obj || !end || obj >= end) return NULL;
+    while (obj < end && (*obj == ' ' || *obj == '\t' || *obj == '\r' || *obj == '\n')) obj++;
+    if (obj >= end || *obj != '{') return NULL;
+    size_t klen = strlen(key);
+    const char *p = obj + 1;
+    while (p < end) {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',')) p++;
+        if (p >= end || *p == '}') return NULL;
+        if (*p != '"') return NULL;
+        char kbuf[96];
+        const char *after_k = json_decode_str_range(p, end, kbuf, sizeof(kbuf));
+        if (!after_k) return NULL;
+        p = after_k;
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+        if (p >= end || *p != ':') return NULL;
+        p++;
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+        if (p >= end) return NULL;
+        if (strlen(kbuf) == klen && strcmp(kbuf, key) == 0) return p;
+        p = json_skip_val_range(p, end);
+    }
+    return NULL;
+}
+
+static const char *json_find_top_val(const char *json, const char *key) {
+    if (!json) return NULL;
+    return json_find_top_val_range(json, json + strlen(json), key);
+}
+
+static bool json_get_str_range(const char *obj, const char *end, const char *key, char *out, size_t osz) {
+    if (osz) out[0] = '\0';
+    const char *v = json_find_top_val_range(obj, end, key);
+    if (!v || *v != '"') return false;
+    return json_decode_str_range(v, end, out, osz) != NULL;
+}
+
+static bool json_get_int_range(const char *obj, const char *end, const char *key, long *out) {
+    const char *v = json_find_top_val_range(obj, end, key);
+    if (!v || v >= end || (*v != '-' && !isdigit((unsigned char)*v))) return false;
+    *out = strtol(v, NULL, 10);
+    return true;
+}
+
+static bool json_get_top_str(const char *json, const char *key, char *out, size_t osz) {
+    if (!json) { if (osz) out[0] = '\0'; return false; }
+    return json_get_str_range(json, json + strlen(json), key, out, osz);
+}
+
+static bool json_get_top_int(const char *json, const char *key, long *out) {
+    if (!json) return false;
+    return json_get_int_range(json, json + strlen(json), key, out);
+}
+
 #define VAULT_STORE ".korra-vaults"
 #define TRASH_STORE ".korra-trash"
 
@@ -5749,10 +5893,29 @@ static void handle_debrid_add(int fd, const char *body) {
     web_debrid_cfg_t c;
     web_debrid_cfg_load(&c);
 
-    char prov[32] = "", kind[16] = "", dest[512] = "", source[4096] = "";
+    char prov[32] = "", kind[16] = "", dest[512] = "", source[4096] = "", name[256] = "";
     (void)json_get_str(body, "provider", prov, sizeof(prov));
     (void)json_get_str(body, "kind", kind, sizeof(kind));
     (void)json_get_str(body, "dest_dir", dest, sizeof(dest));
+    (void)json_get_str(body, "name", name, sizeof(name));
+    if (name[0]) {
+        size_t nw = 0;
+        for (const char *p = name; *p && nw + 1 < sizeof(name); p++) {
+            unsigned char ch = (unsigned char)*p;
+            if (ch < 0x20 || ch == 0x7F || ch == '\t' || ch == '\r' || ch == '\n' ||
+                ch == '/' || ch == '\\' || ch == '"') {
+                name[nw++] = ' ';
+            } else {
+                name[nw++] = *p;
+            }
+        }
+        name[nw] = '\0';
+        size_t lead = 0;
+        while (name[lead] == ' ') lead++;
+        if (lead > 0) memmove(name, name + lead, strlen(name + lead) + 1);
+        size_t nlen = strlen(name);
+        while (nlen > 0 && name[nlen - 1] == ' ') name[--nlen] = '\0';
+    }
     if (!json_get_str(body, "source", source, sizeof(source)) || !source[0]) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"empty_source\"}");
         return;
@@ -5806,11 +5969,11 @@ static void handle_debrid_add(int fd, const char *body) {
                  (strstr(body, "\"force\":true") != NULL) ||
                  (strstr(body, "\"force\": true") != NULL);
 
-    char cmd[4800];
+    char cmd[5200];
     if (force)
-        snprintf(cmd, sizeof(cmd), "add %s\t%s\t%s\t%s\t\t1\n", prov, kind, dest, source);
+        snprintf(cmd, sizeof(cmd), "add %s\t%s\t%s\t%s\t%s\t1\n", prov, kind, dest, source, name);
     else
-        snprintf(cmd, sizeof(cmd), "add %s\t%s\t%s\t%s\t\n", prov, kind, dest, source);
+        snprintf(cmd, sizeof(cmd), "add %s\t%s\t%s\t%s\t%s\n", prov, kind, dest, source, name);
     handle_debrid_proxy_simple(fd, cmd, 5, "{\"ok\":false,\"error\":\"daemon_not_running\"}");
 }
 
@@ -9139,9 +9302,9 @@ static void handle_music_stream(int fd, const char *qs, const char *hdrs) {
 
 static void handle_music_tags(int fd, const char *body) {
     char id[32] = "", fid[32] = "", cov_url[512] = "";
-    (void)json_get_str(body, "id", id, sizeof(id));
-    (void)json_get_str(body, "folder_id", fid, sizeof(fid));
-    (void)json_get_str(body, "cover_url", cov_url, sizeof(cov_url));
+    (void)json_get_top_str(body, "id", id, sizeof(id));
+    (void)json_get_top_str(body, "folder_id", fid, sizeof(fid));
+    (void)json_get_top_str(body, "cover_url", cov_url, sizeof(cov_url));
     if (strlen(id) != 16 && strlen(fid) != 16) {
         send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_id_or_folder\"}");
         return;
@@ -9150,15 +9313,15 @@ static void handle_music_tags(int fd, const char *body) {
     korra_tag_edit_t ed;
     memset(&ed, 0, sizeof(ed));
     ed.track_no = -1; ed.disc_no = -1;
-    if (json_get_str(body, "title", ed.title, sizeof(ed.title)))               ed.set_title = true;
-    if (json_get_str(body, "artist", ed.artist, sizeof(ed.artist)))            ed.set_artist = true;
-    if (json_get_str(body, "album_artist", ed.album_artist, sizeof(ed.album_artist))) ed.set_album_artist = true;
-    if (json_get_str(body, "album", ed.album, sizeof(ed.album)))               ed.set_album = true;
-    if (json_get_str(body, "genre", ed.genre, sizeof(ed.genre)))               ed.set_genre = true;
-    if (json_get_str(body, "year", ed.year, sizeof(ed.year)))                  ed.set_year = true;
+    if (json_get_top_str(body, "title", ed.title, sizeof(ed.title)))               ed.set_title = true;
+    if (json_get_top_str(body, "artist", ed.artist, sizeof(ed.artist)))            ed.set_artist = true;
+    if (json_get_top_str(body, "album_artist", ed.album_artist, sizeof(ed.album_artist))) ed.set_album_artist = true;
+    if (json_get_top_str(body, "album", ed.album, sizeof(ed.album)))               ed.set_album = true;
+    if (json_get_top_str(body, "genre", ed.genre, sizeof(ed.genre)))               ed.set_genre = true;
+    if (json_get_top_str(body, "year", ed.year, sizeof(ed.year)))                  ed.set_year = true;
     long lv = 0;
-    if (json_get_int(body, "track_no", &lv) && lv >= 0 && lv < 65535) ed.track_no = (int)lv;
-    if (json_get_int(body, "disc_no", &lv) && lv >= 0 && lv < 65535)  ed.disc_no = (int)lv;
+    if (json_get_top_int(body, "track_no", &lv) && lv >= 0 && lv < 65535) ed.track_no = (int)lv;
+    if (json_get_top_int(body, "disc_no", &lv) && lv >= 0 && lv < 65535)  ed.disc_no = (int)lv;
 
     uint8_t *cov = NULL;
     size_t cov_len = 0;
@@ -9200,33 +9363,110 @@ static void handle_music_tags(int fd, const char *body) {
         return;
     }
 
-    /* Batch album folder update (never overwrite individual track titles or track numbers) */
+    /* Batch album folder update (top-level title/track_no are never applied; optional per-track overrides live in "tracks") */
     ed.set_title = false;
     ed.track_no = -1;
+
+    typedef struct {
+        char id[17];
+        bool set_title;
+        char title[192];
+        bool set_artist;
+        char artist[128];
+        int  track_no;
+        int  disc_no;
+    } track_ov_t;
+
+    track_ov_t *ovs = NULL;
+    size_t ov_cnt = 0;
+    const char *ta = json_find_top_val(body, "tracks");
+    if (ta && *ta == '[') {
+        const char *bend = body + strlen(body);
+        const char *tae = webd_find_matching_delim(ta, bend, '[', ']');
+        ovs = calloc(200, sizeof(*ovs));
+        if (ovs && tae) {
+            const char *p = ta + 1;
+            while (p < tae && ov_cnt < 200) {
+                while (p < tae && *p != '{' && *p != ']') p++;
+                if (p >= tae || *p != '{') break;
+                const char *oe = webd_find_matching_delim(p, tae, '{', '}');
+                if (!oe) break;
+                track_ov_t ov;
+                memset(&ov, 0, sizeof(ov));
+                ov.track_no = -1;
+                ov.disc_no = -1;
+                char tid[32] = "";
+                if (json_get_str_range(p, oe + 1, "id", tid, sizeof(tid)) && strlen(tid) == 16) {
+                    memcpy(ov.id, tid, 16);
+                    ov.id[16] = '\0';
+                    if (json_get_str_range(p, oe + 1, "title", ov.title, sizeof(ov.title)) && ov.title[0])
+                        ov.set_title = true;
+                    if (json_get_str_range(p, oe + 1, "artist", ov.artist, sizeof(ov.artist)) && ov.artist[0])
+                        ov.set_artist = true;
+                    long tv = 0;
+                    if (json_get_int_range(p, oe + 1, "track_no", &tv) && tv >= 0 && tv < 65535)
+                        ov.track_no = (int)tv;
+                    if (json_get_int_range(p, oe + 1, "disc_no", &tv) && tv >= 0 && tv < 65535)
+                        ov.disc_no = (int)tv;
+                    ovs[ov_cnt++] = ov;
+                }
+                p = oe + 1;
+            }
+        }
+    }
+
     korra_track_t *tracks = calloc(200, sizeof(korra_track_t));
     size_t total = 0, got = tracks ? korra_music_query(cache_dir, -1, fid, NULL, 0, 200, tracks, &total) : 0;
-    int updated = 0, failed = 0;
+    int updated = 0, failed = 0, tracks_updated = 0;
     for (size_t i = 0; i < got; i++) {
-        if (korra_music_write_tags(c.music_dir, c.slsk_dir, cache_dir, tracks[i].id, &ed, cov, cov_len, cov_mime, err, sizeof(err)))
+        korra_tag_edit_t ted = ed;
+        bool had_ov = false;
+        for (size_t k = 0; k < ov_cnt; k++) {
+            if (strcmp(ovs[k].id, tracks[i].id) == 0) {
+                if (ovs[k].set_title) {
+                    ted.set_title = true;
+                    snprintf(ted.title, sizeof(ted.title), "%s", ovs[k].title);
+                    had_ov = true;
+                }
+                if (ovs[k].set_artist) {
+                    ted.set_artist = true;
+                    snprintf(ted.artist, sizeof(ted.artist), "%s", ovs[k].artist);
+                    had_ov = true;
+                }
+                if (ovs[k].track_no >= 0) { ted.track_no = ovs[k].track_no; had_ov = true; }
+                if (ovs[k].disc_no >= 0)  { ted.disc_no  = ovs[k].disc_no;  had_ov = true; }
+                break;
+            }
+        }
+        if (korra_music_write_tags(c.music_dir, c.slsk_dir, cache_dir, tracks[i].id, &ted, cov, cov_len, cov_mime, err, sizeof(err))) {
             updated++;
-        else
+            if (had_ov) tracks_updated++;
+        } else {
             failed++;
+        }
     }
+    free(ovs);
     free(tracks);
     free(cov);
-    char out[128];
-    snprintf(out, sizeof(out), "{\"ok\":true,\"updated\":%d,\"failed\":%d}", updated, failed);
+    char out[160];
+    snprintf(out, sizeof(out), "{\"ok\":true,\"updated\":%d,\"failed\":%d,\"tracks_updated\":%d}",
+             updated, failed, tracks_updated);
     send_json(fd, 200, "OK", out);
 }
 
 static void handle_music_lookup(int fd, const char *body) {
     char source[32] = "itunes", mode[16] = "", query[256] = "", artist[128] = "", album[160] = "", title[192] = "";
+    long exp_tracks = 0;
     (void)json_get_str(body, "source", source, sizeof(source));
     (void)json_get_str(body, "mode", mode, sizeof(mode));
     (void)json_get_str(body, "query", query, sizeof(query));
     (void)json_get_str(body, "artist", artist, sizeof(artist));
     (void)json_get_str(body, "album", album, sizeof(album));
     (void)json_get_str(body, "title", title, sizeof(title));
+    if (json_get_int(body, "track_count", &exp_tracks)) {
+        if (exp_tracks < 0) exp_tracks = 0;
+        if (exp_tracks > 500) exp_tracks = 500;
+    }
 
     bool in_worker = false;
     if (fd == g_client_conn.fd) {
@@ -9256,7 +9496,7 @@ static void handle_music_lookup(int fd, const char *body) {
     char err[160] = "";
     size_t cnt = korra_music_lookup(source, mode, query, artist, album, title,
                                     c.discogs_token, g_music_api_base[0] ? g_music_api_base : NULL,
-                                    matches, 8, err, sizeof(err));
+                                    (int)exp_tracks, matches, 8, err, sizeof(err));
     if (cnt == 0 && err[0]) {
         char ee[240], out[320];
         json_escape(err, ee, sizeof(ee));
@@ -9270,7 +9510,8 @@ static void handle_music_lookup(int fd, const char *body) {
     if (!buf) { send_json(fd, 500, "Error", "{\"ok\":false}"); goto lookup_done; }
     len = (size_t)snprintf(buf, cap, "{\"ok\":true,\"matches\":[");
     for (size_t i = 0; i < cnt; i++) {
-        char et[380], ea[270], eaa[270], eal[340], eg[140], ec[1040], row[2600];
+        char er[200], et[380], ea[270], eaa[270], eal[340], eg[140], ec[1040], row[2900];
+        json_escape(matches[i].ref_id, er, sizeof(er));
         json_escape(matches[i].title, et, sizeof(et));
         json_escape(matches[i].artist, ea, sizeof(ea));
         json_escape(matches[i].album_artist, eaa, sizeof(eaa));
@@ -9278,9 +9519,10 @@ static void handle_music_lookup(int fd, const char *body) {
         json_escape(matches[i].genre, eg, sizeof(eg));
         json_escape(matches[i].cover_url, ec, sizeof(ec));
         int n = snprintf(row, sizeof(row),
-            "%s{\"source\":\"%s\",\"title\":\"%s\",\"artist\":\"%s\",\"album_artist\":\"%s\","
+            "%s{\"source\":\"%s\",\"ref_id\":\"%s\",\"track_count\":%d,\"title\":\"%s\",\"artist\":\"%s\",\"album_artist\":\"%s\","
             "\"album\":\"%s\",\"genre\":\"%s\",\"year\":\"%s\",\"track_no\":%d,\"cover_url\":\"%s\"}",
-            i ? "," : "", matches[i].source, et, ea, eaa, eal, eg, matches[i].year, matches[i].track_no, ec);
+            i ? "," : "", matches[i].source, er, matches[i].track_count, et, ea, eaa, eal, eg,
+            matches[i].year, matches[i].track_no, ec);
         if (n > 0) {
             if (len + (size_t)n + 16 >= cap) { cap *= 2; char *nb = realloc(buf, cap); if (!nb) break; buf = nb; }
             memcpy(buf + len, row, (size_t)n); len += (size_t)n; buf[len] = '\0';
@@ -9291,6 +9533,107 @@ static void handle_music_lookup(int fd, const char *body) {
     free(buf);
 
 lookup_done:
+    if (in_worker) {
+#ifdef KORRA_TLS
+        if (g_client_conn.is_tls && g_client_conn.tls) {
+            (void)gnutls_bye(g_client_conn.tls, GNUTLS_SHUT_WR);
+            gnutls_deinit(g_client_conn.tls);
+        }
+#endif
+        graceful_close_fd(fd);
+        _exit(0);
+    }
+}
+
+static void handle_music_lookup_tracks(int fd, const char *body) {
+    char source[32] = "", ref_id[128] = "";
+    (void)json_get_top_str(body, "source", source, sizeof(source));
+    (void)json_get_top_str(body, "ref_id", ref_id, sizeof(ref_id));
+    if (!source[0] || !ref_id[0]) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_ref_id\",\"tracks\":[]}");
+        return;
+    }
+
+    bool in_worker = false;
+    if (fd == g_client_conn.fd) {
+        reap_workers();
+        if (g_active_workers >= MAX_STREAM_WORKERS) {
+            send_json(fd, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"server_busy\",\"tracks\":[]}");
+            return;
+        }
+        pid_t pid = fork();
+        if (pid > 0) {
+            register_worker_pid(pid);
+            g_client_conn.handed_off = true;
+            return;
+        } else if (pid < 0) {
+            send_json(fd, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"server_busy\",\"tracks\":[]}");
+            return;
+        }
+        close_worker_inherited_fds();
+        g_client_conn.allow_keep_alive = false;
+        g_client_conn.keep_alive = false;
+        in_worker = true;
+    }
+
+    web_music_cfg_t c;
+    web_music_cfg_load(&c);
+    korra_meta_track_t *tracks = calloc(200, sizeof(*tracks));
+    if (!tracks) {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"oom\",\"tracks\":[]}");
+        goto lt_done;
+    }
+    char err[160] = "";
+    size_t cnt = korra_music_lookup_tracks(source, ref_id, c.discogs_token,
+                                           g_music_api_base[0] ? g_music_api_base : NULL,
+                                           tracks, 200, err, sizeof(err));
+    if (cnt == 0 && err[0]) {
+        char ee[240], out[320];
+        json_escape(err, ee, sizeof(ee));
+        snprintf(out, sizeof(out), "{\"ok\":false,\"error\":\"%s\",\"tracks\":[]}", ee);
+        send_json(fd, 200, "OK", out);
+        free(tracks);
+        goto lt_done;
+    }
+
+    size_t cap = 8192, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) {
+        free(tracks);
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"oom\",\"tracks\":[]}");
+        goto lt_done;
+    }
+    char es[80], er[260];
+    json_escape(source, es, sizeof(es));
+    json_escape(ref_id, er, sizeof(er));
+    len = (size_t)snprintf(buf, cap, "{\"ok\":true,\"source\":\"%s\",\"ref_id\":\"%s\",\"track_count\":%zu,\"tracks\":[",
+                           es, er, cnt);
+    for (size_t i = 0; i < cnt; i++) {
+        char et[400], ea[270], row[900];
+        json_escape(tracks[i].title, et, sizeof(et));
+        json_escape(tracks[i].artist, ea, sizeof(ea));
+        int n = snprintf(row, sizeof(row),
+            "%s{\"track_no\":%d,\"disc_no\":%d,\"title\":\"%s\",\"artist\":\"%s\",\"duration\":%d}",
+            i ? "," : "", tracks[i].track_no, tracks[i].disc_no, et, ea, tracks[i].duration_s);
+        if (n > 0) {
+            if (len + (size_t)n + 16 >= cap) {
+                cap *= 2;
+                char *nb = realloc(buf, cap);
+                if (!nb) break;
+                buf = nb;
+            }
+            memcpy(buf + len, row, (size_t)n);
+            len += (size_t)n;
+            buf[len] = '\0';
+        }
+    }
+    memcpy(buf + len, "]}", 3);
+    len += 2;
+    send_http(fd, 200, "OK", "application/json; charset=utf-8", NULL, buf, len);
+    free(buf);
+    free(tracks);
+
+lt_done:
     if (in_worker) {
 #ifdef KORRA_TLS
         if (g_client_conn.is_tls && g_client_conn.tls) {
@@ -14982,6 +15325,36 @@ static void handle_client(int cfd, uint32_t peer_ip) {
     char body[32768] = {0};
     bool body_ok = true;
     if (content_len >= (int64_t)sizeof(body)) {
+        if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/tags") == 0) {
+            if (content_len > 256 * 1024) {
+                send_json(cfd, 413, "Payload Too Large", "{\"ok\":false,\"error\":\"payload_too_large\"}");
+                return;
+            }
+            if (!check_browser_json_csrf(hdrs, content_len)) {
+                send_json(cfd, 403, "Forbidden", "{\"ok\":false,\"error\":\"csrf_form_blocked\"}");
+                return;
+            }
+            if (!is_authenticated(hdrs)) {
+                send_json(cfd, 401, "Unauthorized", "{\"ok\":false,\"error\":\"auth_required\"}");
+                return;
+            }
+            touch_web_activity();
+            size_t need = (size_t)content_len;
+            char *big = malloc(need + 1);
+            if (!big) { send_json(cfd, 500, "Error", "{\"ok\":false,\"error\":\"oom\"}"); return; }
+            size_t copied = body_init_len > need ? need : body_init_len;
+            memcpy(big, body_init, copied);
+            while (copied < need) {
+                ssize_t n = net_read(cfd, big + copied, need - copied);
+                if (n <= 0) break;
+                copied += (size_t)n;
+            }
+            big[copied] = '\0';
+            if (copied < need) send_json(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"incomplete_body\"}");
+            else handle_music_tags(cfd, big);
+            free(big);
+            return;
+        }
         send_json(cfd, 413, "Payload Too Large", "{\"ok\":false,\"error\":\"payload_too_large\"}");
         return;
     }
@@ -15375,6 +15748,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_music_tags(cfd, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/lookup") == 0) {
         handle_music_lookup(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/lookup/tracks") == 0) {
+        handle_music_lookup_tracks(cfd, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/rename") == 0) {
         handle_music_rename(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/audiobooks/list") == 0) {

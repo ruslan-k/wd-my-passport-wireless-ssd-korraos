@@ -48,6 +48,8 @@ class MockDebridState:
         self.range_requests = 0
         self.torrent_uploads = 0
         self.nzb_uploads = 0
+        self.nzb_filenames = []
+        self.nzb_names = []
         self.magnet_submits = 0
         self.webdl_submits = 0
         self.get_qs = []
@@ -59,6 +61,8 @@ class MockDebridState:
                     "fname": "01-Track.flac", "data": PAYLOAD_TORRENT},
             "201": {"kind": "usenet", "name": "Sample.Usenet.Book", "file_id": "3",
                     "fname": "Guide.epub", "data": PAYLOAD_NZB},
+            "202": {"kind": "usenet", "name": "download", "file_id": "7",
+                    "fname": "Victorian.Psycho.2026.mkv", "data": PAYLOAD_NZB},
             "301": {"kind": "webdl", "name": "Hoster.Archive", "file_id": "4",
                     "fname": "Archive.zip", "data": PAYLOAD_WEBDL},
             "302": {"kind": "webdl", "name": "Second.Hoster.File", "file_id": "5",
@@ -178,9 +182,20 @@ def make_mock_handler(state: MockDebridState, port: int):
                     state.get_qs.append((u.path, qs))
                 if u.path.endswith('/bad.nzb'):
                     return self._send_json(200, {"error": "quota"})
-                nzb_doc = b'<?xml version="1.0" encoding="UTF-8"?><nzb><file subject="Ubuntu.iso"/></nzb>'
+                cd_hdr = None
+                if '/cd.nzb' in u.path:
+                    nzb_doc = b'<?xml version="1.0" encoding="UTF-8"?><nzb><file subject="generic"></file></nzb>'
+                    cd_hdr = 'attachment; filename="Movie.From.CD.nzb"'
+                elif '/meta.nzb' in u.path:
+                    nzb_doc = b'<?xml version="1.0" encoding="UTF-8"?><nzb><head><meta type="title">Movie.From.Meta.2026</meta></head><file subject="ignored"/></nzb>'
+                elif '/generic.nzb' in u.path:
+                    nzb_doc = b'<?xml version="1.0" encoding="UTF-8"?><nzb><file subject="download"/></nzb>'
+                else:
+                    nzb_doc = b'<?xml version="1.0" encoding="UTF-8"?><nzb><file subject="Ubuntu.iso"/></nzb>'
                 self.send_response(200)
                 self.send_header("Content-Type", "application/x-nzb")
+                if cd_hdr:
+                    self.send_header("Content-Disposition", cd_hdr)
                 self.send_header("Content-Length", str(len(nzb_doc)))
                 self.end_headers()
                 self.wfile.write(nzb_doc)
@@ -241,9 +256,15 @@ def make_mock_handler(state: MockDebridState, port: int):
                 filename = body.partition(b'name="file"; filename="')[2].partition(b'"')[0]
                 if not filename.endswith(b'.nzb') or b'&' in filename or b'?' in filename:
                     return self._send_json(400, {"success": False, "detail": "Invalid file type. Please provide a valid nzb file."})
+                tb_name = b""
+                if b'name="name"\r\n\r\n' in body:
+                    tb_name = body.partition(b'name="name"\r\n\r\n')[2].partition(b'\r\n')[0]
+                state.nzb_filenames.append(filename.decode("utf-8", "replace"))
+                state.nzb_names.append(tb_name.decode("utf-8", "replace"))
                 if b"<nzb>" in body:
                     state.nzb_uploads += 1
-                    return self._send_json(200, {"success": True, "data": {"usenetdownload_id": 201}})
+                    cid = 202 if (b'subject="download"' in body or b'RoboDoc.2023.1080p' in body) else 201
+                    return self._send_json(200, {"success": True, "data": {"usenetdownload_id": cid}})
                 return self._send_json(400, {"success": False, "detail": "bad_nzb"})
             if u.path == "/webdl/createwebdownload":
                 if b"https://gofile.io/d/Third" in body:
@@ -563,6 +584,49 @@ def main():
         assert bad["state"] == "failed" and bad["error"] == "nzb_invalid_response", bad
         assert b'testtoken' not in http_req(web_port, "GET", "/api/debrid/logs")[1]
         print("[PASS] T7d: indexer error is not sent to TorBox; signed URL absent from logs")
+
+        # T7e: NZB naming priority — explicit title, Content-Disposition, XML meta, and TorBox generic fallback to file basename
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": nzb_url_dest, "force": 1,
+            "name": "RoboDoc.2023.1080p",
+            "source": f"http://127.0.0.1:{mock_port}/getnzb/title.nzb&i=123&r=testtoken",
+        }).encode())
+        assert st == 200 and json.loads(raw).get("ok") is True, raw
+        t7e1 = wait_task_done(web_port, json.loads(raw)["id"])
+        assert t7e1["state"] == "completed" and t7e1["name"] == "RoboDoc.2023.1080p", t7e1
+        assert state.nzb_filenames[-1] == "RoboDoc.2023.1080p.nzb", state.nzb_filenames
+        assert state.nzb_names[-1] == "RoboDoc.2023.1080p", state.nzb_names
+        assert all("testtoken" not in fn and "&" not in fn and "?" not in fn for fn in state.nzb_filenames), state.nzb_filenames
+
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": nzb_url_dest, "force": 1,
+            "source": f"http://127.0.0.1:{mock_port}/getnzb/cd.nzb&i=123&r=testtoken",
+        }).encode())
+        assert st == 200, raw
+        t7e2 = wait_task_done(web_port, json.loads(raw)["id"])
+        assert t7e2["state"] == "completed", t7e2
+        assert state.nzb_filenames[-1] == "Movie.From.CD.nzb", state.nzb_filenames
+        assert state.nzb_names[-1] == "Movie.From.CD", state.nzb_names
+
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": nzb_url_dest, "force": 1,
+            "source": f"http://127.0.0.1:{mock_port}/getnzb/meta.nzb&i=123&r=testtoken",
+        }).encode())
+        assert st == 200, raw
+        t7e3 = wait_task_done(web_port, json.loads(raw)["id"])
+        assert t7e3["state"] == "completed", t7e3
+        assert state.nzb_filenames[-1] == "Movie.From.Meta.2026.nzb", state.nzb_filenames
+        assert state.nzb_names[-1] == "Movie.From.Meta.2026", state.nzb_names
+
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": nzb_url_dest, "force": 1,
+            "source": f"http://127.0.0.1:{mock_port}/getnzb/generic.nzb",
+        }).encode())
+        assert st == 200, raw
+        t7e4 = wait_task_done(web_port, json.loads(raw)["id"])
+        assert t7e4["state"] == "completed" and t7e4["name"] == "Victorian.Psycho.2026.mkv", t7e4
+        assert state.nzb_filenames[-1] == "download.nzb", state.nzb_filenames
+        print("[PASS] T7e: NZB naming priority (API name, Content-Disposition, XML meta, largest file basename)")
 
         # T8: Parallel cloud submit/poll while SSD download is in progress (2-thread worker)
         out_web.unlink()
@@ -913,6 +977,70 @@ def main():
                        b'urn:btih:' + b'f'*40):
             assert needle in data, (needle, data[:600])
         print('[PASS] T17: Knaben, Torrents-CSV, and TheRARBG end-to-end')
+
+        # T18: Persistent active queue across SIGTERM restart (HTTP Range resume + queue.tsv 0600 cleanup)
+        t18_dir = data_dir / "PersistT18"
+        t18_dir.mkdir(parents=True, exist_ok=True)
+        for fn in ("Archive.zip", "Second.zip"):
+            p_old = t18_dir / fn
+            if p_old.exists():
+                p_old.unlink()
+        state.slow_cid = "301"
+        prev_ranges_18 = state.range_requests
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": str(t18_dir), "force": 1,
+            "source": "https://gofile.io/d/DemoSlow",
+        }).encode())
+        assert st == 200, raw
+        p1_id = json.loads(raw)["id"]
+        st, raw = http_req(web_port, "POST", "/api/debrid/add", json.dumps({
+            "provider": "torbox", "dest_dir": str(t18_dir), "force": 1,
+            "source": "https://gofile.io/d/Second",
+        }).encode())
+        assert st == 200, raw
+        p2_id = json.loads(raw)["id"]
+        saw_dl = False
+        for _ in range(50):
+            _, rt = http_req(web_port, "GET", "/api/debrid/tasks")
+            tmap = {x["id"]: x for x in json.loads(rt)["tasks"]}
+            if p1_id in tmap and p2_id in tmap and tmap[p1_id]["state"] == "downloading" and tmap[p2_id]["state"] in ("cloud", "ready"):
+                saw_dl = True
+                break
+            time.sleep(0.05)
+        assert saw_dl, "T18 tasks did not reach downloading+cloud/ready before restart"
+        debrid_proc.terminate()
+        debrid_proc.wait(timeout=5)
+        qfile = cfg_dir / "debrid" / "queue.tsv"
+        assert qfile.exists(), "queue.tsv missing after graceful SIGTERM!"
+        assert stat.S_IMODE(qfile.stat().st_mode) == 0o600, oct(qfile.stat().st_mode)
+        qtxt = qfile.read_text()
+        assert "DemoSlow" in qtxt and "Second" in qtxt, qtxt
+        assert "301" in qtxt and "302" in qtxt, qtxt
+        state.slow_cid = None
+        if sock_path.exists():
+            sock_path.unlink()
+        debrid_proc = subprocess.Popen(
+            [str(DEBRID_BIN), "--config", str(cfg_dir / "debrid" / "debrid.conf"),
+             "--sock", str(sock_path), "--api-base", f"http://127.0.0.1:{mock_port}"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        for _ in range(40):
+            if sock_path.exists():
+                break
+            time.sleep(0.05)
+        assert sock_path.exists(), "restarted korra-debridd socket did not appear"
+        r1 = wait_task_done(web_port, p1_id)
+        r2 = wait_task_done(web_port, p2_id)
+        assert r1["state"] == "completed" and r2["state"] == "completed", (r1, r2)
+        assert (t18_dir / "Archive.zip").exists() and hashlib.sha256((t18_dir / "Archive.zip").read_bytes()).hexdigest() == hashlib.sha256(PAYLOAD_WEBDL).hexdigest()
+        assert (t18_dir / "Second.zip").exists() and hashlib.sha256((t18_dir / "Second.zip").read_bytes()).hexdigest() == hashlib.sha256(PAYLOAD_WEBDL).hexdigest()
+        assert state.range_requests > prev_ranges_18, "Expected HTTP Range resume for DemoSlow after restart!"
+        for _ in range(20):
+            if not qfile.exists():
+                break
+            time.sleep(0.05)
+        assert not qfile.exists(), "queue.tsv should be removed once queue is empty"
+        print("[PASS] T18: Persistent active queue across SIGTERM restart (0600, HTTP Range resume, cleanup)")
         print("ALL DEBRID TESTS PASSED")
     finally:
         for p in (webd_proc, debrid_proc):

@@ -514,6 +514,9 @@ static void wishlist_save(void) {
     else chmod(wpath, 0600);
 }
 
+static void dl_queue_save(void);
+static void dl_queue_load(void);
+
 static void pm_push(uint32_t id, time_t ts, const char *peer, bool from_me, const char *text) {
     size_t idx = (g_pm_head + g_pm_cnt) % MAX_PM_MSGS;
     if (g_pm_cnt == MAX_PM_MSGS) g_pm_head = (g_pm_head + 1) % MAX_PM_MSGS;
@@ -939,6 +942,7 @@ static void schedule_download_retry(transfer_t *x, const char *reason) {
         x->updated_at = time(NULL);
         slsk_log("Download failed (%s, %d/%d retries) from %s: %s",
                  x->error, x->retries, SLSK_MAX_RETRIES, x->username, x->vpath);
+        dl_queue_save();
     }
 }
 
@@ -967,9 +971,10 @@ static void peer_close(peer_conn_t *p) {
                     slsk_log("Download move failed: %s -> %s (errno=%d)", x->part_path, x->local_path, errno);
                 }
                 x->updated_at = time(NULL);
+                dl_queue_save();
             } else {
                 if (p->stream_fd >= 0) { (void)fsync(p->stream_fd); close(p->stream_fd); p->stream_fd = -1; }
-                schedule_download_retry(x, "connection_closed");
+                if (!g_stop) schedule_download_retry(x, "connection_closed");
             }
         }
     } else if (p->role == ROLE_F_UL && p->transfer_id > 0) {
@@ -1248,6 +1253,136 @@ static bool download_already_exists(const char *local_path, uint64_t expected_si
     return true;
 }
 
+static void dl_queue_path_buf(char *out, size_t sz) {
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s", g_cfg.cfg_path);
+    char *slash = strrchr(dir, '/');
+    if (slash && slash > dir) *slash = '\0';
+    else snprintf(dir, sizeof(dir), "/config/korraos/slsk");
+    snprintf(out, sz, "%.480s/downloads.tsv", dir);
+}
+
+static void dl_queue_clean_field(const char *in, char *out, size_t osz) {
+    size_t w = 0;
+    for (const char *p = in ? in : ""; *p && w + 1 < osz; p++) {
+        out[w++] = (*p == '\t' || *p == '\r' || *p == '\n') ? ' ' : *p;
+    }
+    out[w] = '\0';
+}
+
+static bool slsk_write_all_fd(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t w = write(fd, p + sent, len - sent);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        sent += (size_t)w;
+    }
+    return true;
+}
+
+static void dl_queue_save(void) {
+    char qpath[540], tmp[560];
+    dl_queue_path_buf(qpath, sizeof(qpath));
+    int cnt = 0;
+    for (int i = 0; i < MAX_TRANSFERS; i++) {
+        const transfer_t *x = &g_xfers[i];
+        if (x->used && x->direction == 0 &&
+            (x->state == XFER_QUEUED || x->state == XFER_CONNECTING || x->state == XFER_ACTIVE)) {
+            cnt++;
+        }
+    }
+    if (cnt == 0) {
+        (void)unlink(qpath);
+        return;
+    }
+    char qdir[540];
+    snprintf(qdir, sizeof(qdir), "%s", qpath);
+    char *slash = strrchr(qdir, '/');
+    if (slash && slash > qdir) { *slash = '\0'; mkdir_p(qdir, 0700); }
+    snprintf(tmp, sizeof(tmp), "%.540s.tmp", qpath);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+    const char *hdr = "# korra-slskd downloads v1\n";
+    bool ok = slsk_write_all_fd(fd, hdr, strlen(hdr));
+    for (int i = 0; ok && i < MAX_TRANSFERS; i++) {
+        const transfer_t *x = &g_xfers[i];
+        if (!x->used || x->direction != 0) continue;
+        if (x->state != XFER_QUEUED && x->state != XFER_CONNECTING && x->state != XFER_ACTIVE) continue;
+        char user[64], vp[512], line[700];
+        dl_queue_clean_field(x->username, user, sizeof(user));
+        dl_queue_clean_field(x->vpath, vp, sizeof(vp));
+        int ln = snprintf(line, sizeof(line), "%llu\t%s\t%s\n", (unsigned long long)x->size, user, vp);
+        if (ln > 0 && (size_t)ln < sizeof(line)) ok = slsk_write_all_fd(fd, line, (size_t)ln);
+        else ok = false;
+    }
+    if (ok && fsync(fd) != 0) ok = false;
+    if (close(fd) != 0) ok = false;
+    if (ok) {
+        if (rename(tmp, qpath) != 0) (void)unlink(tmp);
+        else (void)chmod(qpath, 0600);
+    } else {
+        (void)unlink(tmp);
+    }
+}
+
+static void dl_queue_load(void) {
+    char qpath[540];
+    dl_queue_path_buf(qpath, sizeof(qpath));
+    FILE *f = fopen(qpath, "r");
+    if (!f) return;
+    char line[1024];
+    int restored = 0;
+    time_t now = time(NULL);
+    while (fgets(line, sizeof(line), f)) {
+        trim_crlf(line);
+        if (!line[0] || line[0] == '#') continue;
+        char *t1 = strchr(line, '\t');
+        char *t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+        if (!t1 || !t2) continue;
+        *t1 = '\0';
+        *t2 = '\0';
+        uint64_t fsz = strtoull(line, NULL, 10);
+        const char *user = t1 + 1;
+        const char *vpath = t2 + 1;
+        if (!user[0] || !vpath[0]) continue;
+        if (xfer_find_match(user, vpath, 0)) continue;
+        char chk_local[768], chk_part[780];
+        build_download_paths(vpath, chk_local, sizeof(chk_local), chk_part, sizeof(chk_part), false);
+        if (download_already_exists(chk_local, fsz)) continue;
+        transfer_t *x = NULL;
+        for (int i = 0; i < MAX_TRANSFERS; i++) {
+            if (!g_xfers[i].used) { x = &g_xfers[i]; break; }
+        }
+        if (!x) break;
+        memset(x, 0, sizeof(*x));
+        x->used = true;
+        x->id = g_next_xfer_id++;
+        x->direction = 0;
+        snprintf(x->username, sizeof(x->username), "%.63s", user);
+        snprintf(x->vpath, sizeof(x->vpath), "%.511s", vpath);
+        x->size = fsz;
+        x->state = XFER_QUEUED;
+        x->queue_sent = false;
+        x->retries = 0;
+        x->next_retry_at = 1;
+        x->started_at = now;
+        x->updated_at = now;
+        build_download_paths(vpath, x->local_path, sizeof(x->local_path), x->part_path, sizeof(x->part_path), true);
+        struct stat st;
+        if (stat(x->part_path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+            x->done = (uint64_t)st.st_size;
+        }
+        restored++;
+    }
+    fclose(f);
+    if (restored > 0) slsk_log("Restored %d pending download(s) from queue", restored);
+}
+
 /* ---- Upload Scheduler ---- */
 
 static int count_active_uploads(void) {
@@ -1280,14 +1415,26 @@ static void pump_download_queue(time_t now) {
             if (now >= x->next_retry_at) {
                 x->next_retry_at = 0;
                 x->updated_at = now;
-                slsk_log("Retrying download (%d/%d) from %s: %s",
-                         x->retries, SLSK_MAX_RETRIES, x->username, x->vpath);
+                if (x->retries == 0) {
+                    slsk_log("Resuming queued download from %s: %s", x->username, x->vpath);
+                } else {
+                    slsk_log("Retrying download (%d/%d) from %s: %s",
+                             x->retries, SLSK_MAX_RETRIES, x->username, x->vpath);
+                }
                 peer_conn_t *p = peer_find_p(x->username);
                 if (p) {
                     peer_send_queue_upload(p, x->vpath);
                     x->queue_sent = true;
                 } else {
-                    pending_request(x->username, 'P', x->id, NULL, 0);
+                    bool have_pend = false;
+                    for (int j = 0; j < MAX_PENDING; j++) {
+                        if (g_pending[j].used && g_pending[j].conn_type == 'P' &&
+                            strcmp(g_pending[j].username, x->username) == 0) {
+                            have_pend = true;
+                            break;
+                        }
+                    }
+                    if (!have_pend) pending_request(x->username, 'P', x->id, NULL, 0);
                 }
             }
             continue;
@@ -1755,6 +1902,7 @@ static void handle_peer_p_msg(peer_conn_t *p, uint32_t code, const uint8_t *payl
                 x->state = XFER_FAILED;
                 x->next_retry_at = 0;
                 strcpy(x->error, "size_changed");
+                dl_queue_save();
                 return;
             }
             if (fsz > 0) x->size = fsz;
@@ -1802,6 +1950,7 @@ static void handle_peer_p_msg(peer_conn_t *p, uint32_t code, const uint8_t *payl
                     snprintf(x->error, sizeof(x->error), "%s", reason[0] ? reason : "denied");
                     x->updated_at = time(NULL);
                     slsk_log("Download denied by %s (%s): %s", p->username, x->error, x->vpath);
+                    dl_queue_save();
                 }
             } else {
                 slsk_log("Peer %s reported %s for unmatched file: %s",
@@ -1927,6 +2076,7 @@ static bool peer_process_read(peer_conn_t *p) {
                 x->state = XFER_FAILED;
                 snprintf(x->error, sizeof(x->error), "open_part_failed");
                 slsk_log("Download open_part_failed: %s (errno=%d)", x->part_path, errno);
+                dl_queue_save();
                 return false;
             }
             if (x->size > 65536 && x->size > off) {
@@ -1961,11 +2111,13 @@ static bool peer_process_read(peer_conn_t *p) {
                         if (errno == EINTR) continue;
                         x->state = XFER_FAILED;
                         snprintf(x->error, sizeof(x->error), "disk_write_failed");
+                        dl_queue_save();
                         return false;
                     }
                     if (wn == 0) {
                         x->state = XFER_FAILED;
                         snprintf(x->error, sizeof(x->error), "disk_write_failed");
+                        dl_queue_save();
                         return false;
                     }
                     written += (size_t)wn;
@@ -2966,6 +3118,7 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
                     char buf[96];
                     snprintf(buf, sizeof(buf), "{\"ok\":true,\"id\":%d}\n", x->id);
                     json_append_fmt(&out, buf);
+                    dl_queue_save();
                 }
             }
         }
@@ -3014,6 +3167,7 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
                         peer_close(&g_peers[i]);
                     }
                 }
+                if (x->direction == 0) dl_queue_save();
             }
             json_append_fmt(&out, "{\"ok\":true}\n");
         } else {
@@ -3255,6 +3409,7 @@ static void handle_ctrl_cmd(int cfd, char *cmd) {
             char buf[128];
             snprintf(buf, sizeof(buf), "{\"ok\":true,\"queued\":%d,\"skipped\":%d}\n", queued, skipped);
             json_append_fmt(&out, buf);
+            if (queued > 0) dl_queue_save();
             if (queued > 0 || skipped > 0) slsk_log("Queued folder from %s (%d queued, %d skipped): %s", user, queued, skipped, target_dir);
         }
     } else if (strcmp(cmd, "logs") == 0) {
@@ -3480,6 +3635,7 @@ int main(int argc, char **argv) {
 
     cfg_load();
     wishlist_load();
+    dl_queue_load();
 
     if (pipe(g_sig_pipe) == 0) {
         set_nonblock(g_sig_pipe[0]);
@@ -3856,6 +4012,7 @@ int main(int argc, char **argv) {
 
     /* Clean shutdown */
     for (int i = 0; i < MAX_PEERS; i++) peer_close(&g_peers[i]);
+    dl_queue_save();
     for (int i = 0; i < MAX_PENDING; i++) pending_clear(&g_pending[i]);
     for (int i = 0; i < MAX_SEARCHES; i++) free(g_searches[i].results);
     for (int i = 0; i < MAX_WISHLIST; i++) free(g_wishlist[i].results);

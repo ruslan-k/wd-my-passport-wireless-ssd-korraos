@@ -825,7 +825,93 @@ def run_tests():
                 proc5.terminate()
                 proc5.wait(timeout=5)
 
-            print("ALL 9 KORRA-SLSKD PROTOCOL, SECURITY, HARDENING & 20K-FILE SCALE TESTS PASSED!")
+            # 10. Persistent download queue across SIGTERM restart (0600, .part offset resume, cleanup)
+            qp_dir = os.path.join(tmpd, "qpersist")
+            qp_dl = os.path.join(qp_dir, "dl")
+            qp_data = os.path.join(qp_dir, "data")
+            os.makedirs(qp_dl, exist_ok=True)
+            os.makedirs(qp_data, exist_ok=True)
+            qp_cfg = os.path.join(qp_dir, "slsk.conf")
+            qp_sock = os.path.join(qp_dir, "slsk.sock")
+            qp_qfile = os.path.join(qp_dir, "downloads.tsv")
+            with open(qp_cfg, "w") as f:
+                f.write(
+                    f"SLSK_ENABLED=1\n"
+                    f"SLSK_USERNAME=korra_user\n"
+                    f"SLSK_PASSWORD=secret_pass\n"
+                    f"SLSK_SERVER=127.0.0.1\n"
+                    f"SLSK_PORT={srv.port}\n"
+                    f"SLSK_LISTEN_PORT=0\n"
+                    f"SLSK_SHARE_DIR={share_dir}\n"
+                    f"SLSK_DOWNLOAD_DIR={qp_dl}\n"
+                    f"SLSK_DATA_DIR={qp_data}\n"
+                )
+            qp_vpath = "@@remote\\Boards of Canada\\Music Has the Right\\02 Roygbiv.flac"
+            qp_part_dir = os.path.join(qp_dl, ".incomplete", "Music Has the Right")
+            os.makedirs(qp_part_dir, exist_ok=True)
+            qp_part = os.path.join(qp_part_dir, "02 Roygbiv.flac.part")
+            half_len = len(peer.file_data) // 2
+            with open(qp_part, "wb") as f:
+                f.write(peer.file_data[:half_len])
+            with open(qp_qfile, "w") as f:
+                f.write(f"# korra-slskd downloads v1\n{len(peer.file_data)}\t{peer.username}\t{qp_vpath}\n")
+            os.chmod(qp_qfile, 0o600)
+            # First run offline (closed port) -> daemon must preserve downloads.tsv across SIGTERM!
+            qp_cfg_off = os.path.join(qp_dir, "slsk_off.conf")
+            with open(qp_cfg_off, "w") as f:
+                f.write(
+                    f"SLSK_ENABLED=1\n"
+                    f"SLSK_USERNAME=korra_user\n"
+                    f"SLSK_PASSWORD=secret_pass\n"
+                    f"SLSK_SERVER=127.0.0.1\n"
+                    f"SLSK_PORT={closed_port}\n"
+                    f"SLSK_LISTEN_PORT=0\n"
+                    f"SLSK_SHARE_DIR={share_dir}\n"
+                    f"SLSK_DOWNLOAD_DIR={qp_dl}\n"
+                    f"SLSK_DATA_DIR={qp_data}\n"
+                )
+            proc6a = subprocess.Popen([BIN, "--config", qp_cfg_off, "--sock", qp_sock, "--hwd-state", hwd_state])
+            try:
+                for _ in range(30):
+                    if os.path.exists(qp_sock):
+                        break
+                    time.sleep(0.05)
+                xf = ipc_cmd(qp_sock, "transfers")["downloads"]
+                assert len(xf) == 1 and xf[0]["state"] == "queued" and xf[0]["done"] == half_len, xf
+            finally:
+                proc6a.terminate()
+                proc6a.wait(timeout=5)
+            assert os.path.exists(qp_qfile) and (os.stat(qp_qfile).st_mode & 0o777) == 0o600
+            assert "02 Roygbiv.flac" in open(qp_qfile).read()
+
+            # Second run online -> daemon auto-resumes from half_len, completes with valid SHA-256, and cleans downloads.tsv!
+            proc6b = subprocess.Popen([BIN, "--config", qp_cfg, "--sock", qp_sock, "--hwd-state", hwd_state])
+            try:
+                for _ in range(40):
+                    if os.path.exists(qp_sock):
+                        st6 = ipc_cmd(qp_sock, "status")
+                        if st6.get("logged_in"):
+                            peer.daemon_listen_port = st6["listen_port"]
+                            break
+                    time.sleep(0.1)
+                done_ok = False
+                for _ in range(60):
+                    xf = ipc_cmd(qp_sock, "transfers")["downloads"]
+                    if xf and xf[0]["state"] == "completed":
+                        done_ok = True
+                        break
+                    time.sleep(0.1)
+                assert done_ok, ipc_cmd(qp_sock, "transfers")
+                out_qp = os.path.join(qp_dl, "Music Has the Right", "02 Roygbiv.flac")
+                assert os.path.isfile(out_qp)
+                assert hashlib.sha256(open(out_qp, "rb").read()).hexdigest() == hashlib.sha256(peer.file_data).hexdigest()
+                assert not os.path.exists(qp_qfile), "downloads.tsv should be removed once queue is empty"
+                print("10. Persistent Soulseek download queue (0600, SIGTERM preserve, .part resume, cleanup): PASS")
+            finally:
+                proc6b.terminate()
+                proc6b.wait(timeout=5)
+
+            print("ALL 10 KORRA-SLSKD PROTOCOL, SECURITY, HARDENING & 20K-FILE SCALE TESTS PASSED!")
         finally:
             if proc.poll() is None:
                 proc.terminate()

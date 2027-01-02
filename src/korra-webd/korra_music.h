@@ -79,7 +79,9 @@ typedef struct {
 } korra_tag_edit_t;
 
 typedef struct {
-    char source[16];          /* musicbrainz, discogs, itunes */
+    char source[16];          /* musicbrainz, discogs, itunes, deezer, bandcamp, freedb */
+    char ref_id[96];          /* provider album/release ID for tracklist preview */
+    int  track_count;         /* 0 if unknown until preview */
     char title[192];
     char artist[128];
     char album_artist[128];
@@ -89,6 +91,14 @@ typedef struct {
     int  track_no;
     char cover_url[512];
 } korra_meta_match_t;
+
+typedef struct {
+    int  track_no;
+    int  disc_no;
+    int  duration_s;
+    char title[192];
+    char artist[128];
+} korra_meta_track_t;
 
 /* Scan root0 (Music) and root1 (Downloads/Soulseek), skip all hidden files/folders,
    and atomically write cache_dir/music.idx + extracted album covers. */
@@ -143,12 +153,20 @@ bool korra_music_rename_track(const char *root0, const char *root1, const char *
 
 /* HTTPS/HTTP metadata lookup against Bandcamp, Deezer, iTunes, MusicBrainz, FreeDB (GnuDB), or Discogs.
    mode is "album", "track", or NULL (auto).
+   expected_tracks (>0) boosts exact-track-count editions in album_mode without hiding others.
    api_base_override is optional (NULL for real production APIs, mock URL in host tests). */
 size_t korra_music_lookup(const char *source, const char *mode, const char *query,
                           const char *artist, const char *album, const char *title,
                           const char *discogs_token, const char *api_base_override,
+                          int expected_tracks,
                           korra_meta_match_t *out, size_t max_out,
                           char *err_out, size_t esz);
+
+/* Fetch full album/release tracklist from provider by validated ref_id. */
+size_t korra_music_lookup_tracks(const char *source, const char *ref_id,
+                                 const char *discogs_token, const char *api_base_override,
+                                 korra_meta_track_t *out, size_t max_out,
+                                 char *err_out, size_t esz);
 
 /* Configure optional loopback test origin (ONLY for host unit tests via --music-api-base) */
 void korra_music_set_test_api_base(const char *base);

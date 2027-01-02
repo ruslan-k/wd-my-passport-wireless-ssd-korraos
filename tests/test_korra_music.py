@@ -177,6 +177,8 @@ class MockMetaHandler(http.server.BaseHTTPRequestHandler):
             body = json.dumps({
                 "resultCount": 1,
                 "results": [{
+                    "collectionId": 99112233,
+                    "trackCount": 12,
                     "trackName": "Paranoid Android",
                     "artistName": "Radiohead",
                     "collectionName": "OK Computer",
@@ -185,6 +187,20 @@ class MockMetaHandler(http.server.BaseHTTPRequestHandler):
                     "trackNumber": 2,
                     "artworkUrl100": f"http://{host}/cover.png",
                 }],
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif parsed.path == "/lookup":
+            body = json.dumps({
+                "resultCount": 3,
+                "results": [
+                    {"wrapperType": "collection", "collectionId": 99112233, "collectionName": "OK Computer", "trackCount": 2},
+                    {"wrapperType": "track", "discNumber": 1, "trackNumber": 1, "trackName": "Airbag", "artistName": "Radiohead", "trackTimeMillis": 284000},
+                    {"wrapperType": "track", "discNumber": 1, "trackNumber": 2, "trackName": "Paranoid Android", "artistName": "Radiohead", "trackTimeMillis": 383000},
+                ],
             }).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -200,6 +216,7 @@ class MockMetaHandler(http.server.BaseHTTPRequestHandler):
                         "id": "11111111-2222-3333-4444-555555555555",
                         "title": "Selected Ambient Works 85-92",
                         "date": "1992-11-09",
+                        "track-count": 13,
                     }],
                     "tags": [{"name": "ambient"}],
                 }],
@@ -217,12 +234,57 @@ class MockMetaHandler(http.server.BaseHTTPRequestHandler):
                         "title": "Who Loves The Sun",
                         "artist-credit": [{"name": "The Velvet Underground"}],
                         "date": "1971-04-30",
+                        "track-count": 10,
+                    },
+                    {
+                        "id": "b1111111-aa7e-48bb-9798-8bdf85015487",
+                        "title": "Who Loves the Sun",
+                        "artist-credit": [{"name": "Chat Pile"}],
+                        "date": "2026-09-04",
+                        "track-count": 9,
                     },
                     {
                         "id": "a022f9af-aa7e-48bb-9798-8bdf85015487",
                         "title": "Who Loves the Sun",
                         "artist-credit": [{"name": "Chat Pile"}],
                         "date": "2026-09-04",
+                        "track-count": 12,
+                    },
+                ],
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif parsed.path == "/ws/2/release/a022f9af-aa7e-48bb-9798-8bdf85015487":
+            body = json.dumps({
+                "id": "a022f9af-aa7e-48bb-9798-8bdf85015487",
+                "title": "Who Loves the Sun",
+                "media": [
+                    {
+                        "position": 1,
+                        "track-count": 1,
+                        "tracks": [
+                            {
+                                "position": 1, "number": "1", "title": "Opening Hymn", "length": 185400,
+                                "artist-credit": [{"name": "Chat Pile", "joinphrase": " feat. "}, {"name": "Guest"}],
+                                "recording": {"title": "Wrong Rec Title", "length": 999000},
+                            },
+                        ],
+                    },
+                    {
+                        "position": 2,
+                        "track-count": 1,
+                        "tracks": [
+                            {
+                                "position": 1, "number": "1", "title": "", "length": 0,
+                                "recording": {
+                                    "title": "Final Sun", "length": 240200,
+                                    "artist-credit": [{"name": "Chat Pile"}],
+                                },
+                            },
+                        ],
                     },
                 ],
             }).encode("utf-8")
@@ -236,6 +298,7 @@ class MockMetaHandler(http.server.BaseHTTPRequestHandler):
                 "data": [{
                     "id": 777123,
                     "title": "Who Loves The Sun",
+                    "nb_tracks": 2,
                     "cover_big": f"http://{host}/cover.jpg",
                     "artist": {"name": "Chat Pile"},
                 }],
@@ -248,8 +311,21 @@ class MockMetaHandler(http.server.BaseHTTPRequestHandler):
         elif parsed.path == "/album/777123":
             body = json.dumps({
                 "id": 777123,
+                "nb_tracks": 2,
                 "release_date": "2026-09-04",
                 "genres": {"data": [{"name": "Rock"}]},
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif parsed.path == "/album/777123/tracks":
+            body = json.dumps({
+                "data": [
+                    {"track_position": 1, "disk_number": 1, "title": "Sun One", "duration": 201, "artist": {"name": "Chat Pile"}},
+                    {"track_position": 2, "disk_number": 1, "title": "Sun Two", "duration": 310, "artist": {"name": "Chat Pile"}},
+                ],
             }).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -274,9 +350,13 @@ class MockMetaHandler(http.server.BaseHTTPRequestHandler):
         elif parsed.path == "/api/mobile/24/tralbum_details":
             body = json.dumps({
                 "id": 3543734916,
+                "tralbum_artist": "Chat Pile",
                 "release_date": 1788480000,
                 "tags": [{"name": "Oklahoma City", "isloc": True}, {"name": "Noise Rock", "isloc": False}],
-                "tracks": [{"track_num": 1, "title": "Creature"}],
+                "tracks": [
+                    {"track_num": 1, "title": "Creature", "duration": 182.6},
+                    {"track_num": 2, "title": "Wretch", "duration": 244.2, "band_name": "Chat Pile"},
+                ],
             }).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -289,7 +369,20 @@ class MockMetaHandler(http.server.BaseHTTPRequestHandler):
             if cmd.startswith("search"):
                 txt = "200 Found 1 matches, list follows\r\nrock 920b8189 Radiohead / OK Computer\r\n.\r\n"
             else:
-                txt = "210 rock 920b8189 CD database entry follows\r\nDTITLE=Radiohead / OK Computer\r\nDYEAR=1997\r\nDGENRE=Alternative Rock\r\nTTITLE0=Airbag\r\nTTITLE1=Paranoid Android\r\n.\r\n"
+                txt = (
+                    "210 rock 920b8189 CD database entry follows\r\n"
+                    "# Track frame offsets:\r\n"
+                    "#       150\r\n"
+                    "#       21450\r\n"
+                    "# Disc length: 669 seconds\r\n"
+                    "DTITLE=Radiohead / OK Computer\r\n"
+                    "DYEAR=1997\r\n"
+                    "DGENRE=Alternative Rock\r\n"
+                    "TTITLE0=Airbag \r\n"
+                    "TTITLE0=(Extended)\r\n"
+                    "TTITLE1=Paranoid Android\r\n"
+                    ".\r\n"
+                )
             body = txt.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -300,11 +393,27 @@ class MockMetaHandler(http.server.BaseHTTPRequestHandler):
             MockMetaHandler.seen_discogs_auth = self.headers.get("Authorization")
             body = json.dumps({
                 "results": [{
+                    "id": 555444,
                     "title": "Boards of Canada - Music Has the Right to Children",
                     "year": "1998",
                     "genre": ["Electronic"],
                     "cover_image": f"http://{host}/cover.jpg",
                 }],
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif parsed.path == "/releases/555444":
+            MockMetaHandler.seen_discogs_auth = self.headers.get("Authorization")
+            body = json.dumps({
+                "id": 555444,
+                "tracklist": [
+                    {"type_": "heading", "position": "", "title": "Disc One", "duration": ""},
+                    {"type_": "track", "position": "1-1", "title": "Wildlife Analysis", "duration": "1:17", "artists": [{"name": "Boards of Canada"}]},
+                    {"type_": "track", "position": "2-1", "title": "An Eagle in Your Mind", "duration": "4:23", "artists": [{"name": "BoC"}, {"name": "Guest"}]},
+                ],
             }).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -810,7 +919,145 @@ def main():
         assert t_ru["album"] == "Ночь и тишина", f"CP1251 album misdecoded: {t_ru}"
         print("  [PASS] T9: 8-bit ID3v2 Latin-1/Windows-1252 diacritics vs legacy CP1251 Russian")
 
-        print("ALL MUSIC PLAYER TESTS PASSED (9/9)!")
+        # T10: Online release ref_id, track_count, multi-edition dedup, /api/music/lookup/tracks (all 6 providers) & batch per-track tag fill
+        # 1) MusicBrainz preserves two editions of same album+year with different track counts & ranks expected track_count first
+        st, _, raw = req(web_port, "POST", "/api/music/lookup", {
+            "source": "musicbrainz", "mode": "album", "query": "Chat Pile - Who Loves The Sun", "track_count": 12,
+        })
+        assert st == 200
+        mb_ms = json.loads(raw)["matches"]
+        cp_editions = [x for x in mb_ms if x["artist"] == "Chat Pile"]
+        assert len(cp_editions) == 2, f"Expected 2 Chat Pile editions, got: {mb_ms}"
+        assert {x["track_count"] for x in cp_editions} == {9, 12}, cp_editions
+        assert cp_editions[0]["track_count"] == 12 and cp_editions[0]["ref_id"] == "a022f9af-aa7e-48bb-9798-8bdf85015487", cp_editions
+
+        # Verify ref_id + track_count on other 5 sources
+        st, _, raw = req(web_port, "POST", "/api/music/lookup", {"source": "itunes", "mode": "album", "query": "Radiohead OK Computer"})
+        it_m = json.loads(raw)["matches"][0]
+        assert it_m["ref_id"] == "99112233" and it_m["track_count"] == 12, it_m
+
+        st, _, raw = req(web_port, "POST", "/api/music/lookup", {"source": "deezer", "mode": "album", "query": "Chat Pile Who Loves The Sun"})
+        dz_m = json.loads(raw)["matches"][0]
+        assert dz_m["ref_id"] == "777123" and dz_m["track_count"] == 2, dz_m
+
+        st, _, raw = req(web_port, "POST", "/api/music/lookup", {"source": "bandcamp", "mode": "album", "query": "Chat Pile Who Loves The Sun"})
+        bc_m = json.loads(raw)["matches"][0]
+        assert bc_m["ref_id"] == "1349082205:3543734916" and bc_m["track_count"] == 2, bc_m
+
+        st, _, raw = req(web_port, "POST", "/api/music/lookup", {"source": "freedb", "mode": "album", "query": "Radiohead - OK Computer"})
+        fb_m = json.loads(raw)["matches"][0]
+        assert fb_m["ref_id"] == "rock/920b8189" and fb_m["track_count"] == 2, fb_m
+
+        st, _, raw = req(web_port, "POST", "/api/music/lookup", {"source": "discogs", "query": "Boards of Canada"})
+        dc_m = json.loads(raw)["matches"][0]
+        assert dc_m["ref_id"] == "555444", dc_m
+
+        # 2) Tracklist endpoint for ALL 6 providers
+        st, _, raw = req(web_port, "POST", "/api/music/lookup/tracks", {"source": "musicbrainz", "ref_id": "a022f9af-aa7e-48bb-9798-8bdf85015487"})
+        j = json.loads(raw)
+        assert st == 200 and j["ok"] and j["track_count"] == 2, j
+        assert j["tracks"][0] == {"track_no": 1, "disc_no": 1, "title": "Opening Hymn", "artist": "Chat Pile feat. Guest", "duration": 185}, j
+        assert j["tracks"][1] == {"track_no": 1, "disc_no": 2, "title": "Final Sun", "artist": "Chat Pile", "duration": 240}, j
+
+        st, _, raw = req(web_port, "POST", "/api/music/lookup/tracks", {"source": "deezer", "ref_id": "777123"})
+        j = json.loads(raw)
+        assert st == 200 and j["ok"] and len(j["tracks"]) == 2 and j["tracks"][0]["title"] == "Sun One" and j["tracks"][1]["duration"] == 310, j
+
+        st, _, raw = req(web_port, "POST", "/api/music/lookup/tracks", {"source": "itunes", "ref_id": "99112233"})
+        j = json.loads(raw)
+        assert st == 200 and j["ok"] and len(j["tracks"]) == 2 and j["tracks"][0]["title"] == "Airbag" and j["tracks"][1]["duration"] == 383, j
+
+        st, _, raw = req(web_port, "POST", "/api/music/lookup/tracks", {"source": "bandcamp", "ref_id": "1349082205:3543734916"})
+        j = json.loads(raw)
+        assert st == 200 and j["ok"] and len(j["tracks"]) == 2 and j["tracks"][0]["duration"] == 183 and j["tracks"][1]["title"] == "Wretch", j
+
+        st, _, raw = req(web_port, "POST", "/api/music/lookup/tracks", {"source": "freedb", "ref_id": "rock/920b8189"})
+        j = json.loads(raw)
+        assert st == 200 and j["ok"] and len(j["tracks"]) == 2, j
+        assert j["tracks"][0]["title"] == "Airbag (Extended)" and j["tracks"][0]["duration"] == 284, j
+        assert j["tracks"][1]["title"] == "Paranoid Android" and j["tracks"][1]["duration"] == 383, j
+
+        MockMetaHandler.seen_discogs_auth = None
+        st, _, raw = req(web_port, "POST", "/api/music/lookup/tracks", {"source": "discogs", "ref_id": "555444"})
+        j = json.loads(raw)
+        assert st == 200 and j["ok"] and len(j["tracks"]) == 2, j
+        assert j["tracks"][0]["disc_no"] == 1 and j["tracks"][0]["track_no"] == 1 and j["tracks"][0]["duration"] == 77, j
+        assert j["tracks"][1]["disc_no"] == 2 and j["tracks"][1]["track_no"] == 1 and j["tracks"][1]["duration"] == 263, j
+        assert MockMetaHandler.seen_discogs_auth == "Discogs token=test_discogs_secret_tok_12345"
+
+        # 3) Strict ref_id validation rejects traversal/injection/SSRF
+        for src, bad_ref in [
+            ("musicbrainz", "../ws/2/artist/1"),
+            ("deezer", "123/../../etc"),
+            ("itunes", "abc"),
+            ("bandcamp", "12:34:56"),
+            ("freedb", "rock/../../bad"),
+            ("discogs", "555?foo=bar"),
+        ]:
+            st, _, raw = req(web_port, "POST", "/api/music/lookup/tracks", {"source": src, "ref_id": bad_ref})
+            j = json.loads(raw)
+            assert st == 200 and j["ok"] is False and j["error"] == "invalid_ref_id", (src, bad_ref, j)
+
+        # 4) Batch POST /api/music/tags with per-track overrides (MP3 + FLAC, folder jail, top-level isolation, rescan + ordering)
+        bt_dir = os.path.join(music_dir, "BatchTrackTest")
+        bt_mp3_audio = make_mp3(os.path.join(bt_dir, "a.mp3"), "Old A", "KeepArtist", "Old Album", "1999", 1, seed_byte=0x61)
+        bt_flac_audio = make_flac(os.path.join(bt_dir, "b.flac"), "Old B", "OrigB", "Old Album", "1999", 2)
+        assert req(web_port, "POST", "/api/music/rescan")[0] == 200
+        wait_scan_done(web_port)
+        st, _, raw = req(web_port, "GET", "/api/music/tracks?q=Old%20Album")
+        bt_tracks = json.loads(raw)["tracks"]
+        assert len(bt_tracks) == 2
+        bt_fid = bt_tracks[0]["folder_id"]
+        bt_mp3 = [t for t in bt_tracks if t["fmt"] == "mp3"][0]
+        bt_flac = [t for t in bt_tracks if t["fmt"] == "flac"][0]
+        other_track = [t for t in tracks2 if t["folder_id"] != bt_fid][0]
+
+        # Omit top-level artist & disc_no; pass artist only inside bt_flac override (verifies top-level JSON isolation)
+        # Swap disc/track order so bt_flac comes before bt_mp3, and inject other_track from another folder (must be ignored!)
+        st, _, raw = req(web_port, "POST", "/api/music/tags", {
+            "folder_id": bt_fid,
+            "album": "New Album Name",
+            "year": "2024",
+            "title": "TOP_LEVEL_IGNORED",
+            "track_no": 99,
+            "tracks": [
+                {"id": bt_flac["id"], "title": "First Song FLAC", "artist": "New Guest", "track_no": 1, "disc_no": 1},
+                {"id": bt_mp3["id"], "title": "Second Song MP3", "track_no": 2, "disc_no": 2},
+                {"id": other_track["id"], "title": "HIJACKED_OTHER_FOLDER", "track_no": 77, "disc_no": 9},
+            ],
+        })
+        res = json.loads(raw)
+        assert st == 200 and res["ok"] and res["updated"] == 2 and res["tracks_updated"] == 2 and res["failed"] == 0, res
+
+        # Immediate query by folder returns updated order (disc 1 track 1 before disc 2 track 2)
+        st, _, raw = req(web_port, "GET", f"/api/music/tracks?folder={bt_fid}&limit=50")
+        ord_bt = json.loads(raw)["tracks"]
+        assert [t["title"] for t in ord_bt] == ["First Song FLAC", "Second Song MP3"], ord_bt
+        assert ord_bt[0]["artist"] == "New Guest" and ord_bt[1]["artist"] == "KeepArtist", ord_bt
+
+        # Audio payloads remain byte-for-byte intact
+        with open(os.path.join(bt_dir, "a.mp3"), "rb") as f:
+            assert f.read().endswith(bt_mp3_audio), "Batch MP3 audio corrupted"
+        with open(os.path.join(bt_dir, "b.flac"), "rb") as f:
+            assert f.read().endswith(bt_flac_audio), "Batch FLAC audio corrupted"
+
+        # Other folder's track must remain completely untouched
+        st, _, raw = req(web_port, "GET", "/api/music/tracks?limit=100")
+        other_after = [t for t in json.loads(raw)["tracks"] if t["id"] == other_track["id"]][0]
+        assert other_after["title"] == other_track["title"] and other_after["title"] != "HIJACKED_OTHER_FOLDER"
+
+        # Full rescan confirms persistence on disk
+        assert req(web_port, "POST", "/api/music/rescan")[0] == 200
+        wait_scan_done(web_port)
+        st, _, raw = req(web_port, "GET", f"/api/music/tracks?folder={bt_fid}&limit=50")
+        disk_bt = json.loads(raw)["tracks"]
+        assert [(t["disc_no"], t["track_no"], t["title"], t["artist"], t["album"]) for t in disk_bt] == [
+            (1, 1, "First Song FLAC", "New Guest", "New Album Name"),
+            (2, 2, "Second Song MP3", "KeepArtist", "New Album Name"),
+        ], disk_bt
+        print("  [PASS] T10: Online tracklist lookup (6 sources), ref_id validation & batch per-track tag fill")
+
+        print("ALL MUSIC PLAYER TESTS PASSED (10/10)!")
     finally:
         if proc:
             proc.terminate()

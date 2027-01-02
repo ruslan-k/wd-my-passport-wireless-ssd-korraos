@@ -256,6 +256,11 @@ static bool video_is_acopy_container(const char *path) {
     return video_ext_in(path, exts);
 }
 
+static bool video_is_ts_ext(const char *path) {
+    static const char *const exts[] = { ".m2ts", ".mts", ".ts", NULL };
+    return video_ext_in(path, exts);
+}
+
 static bool video_audio_copyable(const char *codec, long long ch, bool cont_ok) {
     if (!cont_ok || !codec || ch <= 0 || ch > 2) return false;
     return (strcmp(codec, "aac") == 0 || strcmp(codec, "flac") == 0 || strcmp(codec, "mp3") == 0);
@@ -2116,7 +2121,8 @@ static void handle_video_stream(int fd, const char *qs) {
         (void)fcntl(pfd[1], F_SETPIPE_SZ, 1048576);
 #endif
 
-        double actual_start = (seek_t > 0.05) ? video_find_keyframe_time(full, seek_t) : 0.0;
+        bool is_ts = video_is_ts_ext(full);
+        double actual_start = (seek_t > 0.05) ? (is_ts ? seek_t : video_find_keyframe_time(full, seek_t)) : 0.0;
         char vid_arg[PATH_MAX + 8], aud_arg[PATH_MAX + 8], ss_str[32], ext_ss_str[32], amap[24];
         snprintf(vid_arg, sizeof(vid_arg), "file:%s", full);
         if (has_ext_a) snprintf(aud_arg, sizeof(aud_arg), "file:%s", ext_a_full);
@@ -2131,10 +2137,10 @@ static void handle_video_stream(int fd, const char *qs) {
         argv[k++] = "-loglevel"; argv[k++] = "error";
         argv[k++] = "-nostdin";
         argv[k++] = "-threads"; argv[k++] = "2";
-        argv[k++] = "-probesize"; argv[k++] = "2M";
-        argv[k++] = "-analyzeduration"; argv[k++] = "2000000";
+        argv[k++] = "-probesize"; argv[k++] = is_ts ? "512k" : "2M";
+        argv[k++] = "-analyzeduration"; argv[k++] = is_ts ? "500000" : "2000000";
         if (seek_t > 0.05) {
-            argv[k++] = "-noaccurate_seek";
+            if (!is_ts) argv[k++] = "-noaccurate_seek";
             argv[k++] = "-ss"; argv[k++] = ss_str;
         }
         argv[k++] = "-i"; argv[k++] = vid_arg;
@@ -2157,7 +2163,7 @@ static void handle_video_stream(int fd, const char *qs) {
                 argv[k++] = "-c:a"; argv[k++] = "aac";
                 argv[k++] = "-aac_coder"; argv[k++] = "fast";
                 argv[k++] = "-ac"; argv[k++] = "2";
-                argv[k++] = "-b:a"; argv[k++] = "160k";
+                argv[k++] = "-b:a"; argv[k++] = is_ts ? "128k" : "160k";
             }
         } else {
             argv[k++] = "-an";
@@ -2172,7 +2178,7 @@ static void handle_video_stream(int fd, const char *qs) {
         argv[k++] = want_delay_moov
             ? "frag_keyframe+delay_moov+default_base_moof+skip_sidx+skip_trailer"
             : "frag_keyframe+empty_moov+default_base_moof+skip_sidx+skip_trailer";
-        argv[k++] = "-frag_duration"; argv[k++] = "2000000";
+        argv[k++] = "-frag_duration"; argv[k++] = (is_ts || want_delay_moov) ? "1000000" : "2000000";
         argv[k++] = "-f"; argv[k++] = "mp4";
         argv[k++] = "pipe:1";
         argv[k] = NULL;

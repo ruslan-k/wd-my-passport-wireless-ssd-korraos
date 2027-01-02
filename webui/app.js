@@ -1859,7 +1859,7 @@
     });
     $('fm-dual-root')?.classList.toggle('hidden', !fmDualOn);
     if (fmDualOn) {
-      fmLoadDual().then((m) => m && m.activate()).catch(() => {
+      fmLoadDual().then((m) => m && m.activate(syncBack)).catch(() => {
         fmDualOn = false;
         setFmDualMode(false, false);
         vToast(tr('Dual panel load failed', 'Ошибка загрузки двух панелей'), 'err');
@@ -6963,6 +6963,7 @@ const img = document.createElement('img');
     msg.textContent = tr('Submitting...', 'Отправка...');
     const payload = { provider: prov, dest_dir: dest, source: src };
     if (result?.usenet) payload.kind = 'nzb';
+    if (result?.title) payload.name = result.title;
     if (force) payload.force = 1;
     const r = await api('/api/debrid/add', {
       method: 'POST',
@@ -7069,7 +7070,7 @@ const img = document.createElement('img');
     btn.disabled = !link;
     btn.onclick = async () => {
       btn.disabled = true;
-      try { await submitDebridAdd(false, {link, usenet}); }
+      try { await submitDebridAdd(false, {link, usenet, title}); }
       finally { btn.disabled = false; }
     };
     row.appendChild(btn);
@@ -7669,7 +7670,7 @@ const img = document.createElement('img');
       musicQueue = tracks.slice();
       playMusicAt(0);
     };
-    $('btn-music-fld-tag').onclick = () => openMusicTagEditor({ type: 'folder', folder: f, sample: tracks[0] });
+    $('btn-music-fld-tag').onclick = () => openMusicTagEditor({ type: 'folder', folder: f, sample: tracks[0], tracks });
     if ($('btn-music-fld-radio')) {
       const ar = f.artist || (tracks[0] && (tracks[0].album_artist || tracks[0].artist)) || '';
       const isMusicRoot = (f.root === undefined || f.root === 0);
@@ -8280,9 +8281,49 @@ const img = document.createElement('img');
     mtCoverPrevTimer = setTimeout(updateMusicCoverPreview, 350);
   };
 
+  let musicTagPrevP = null;
+  function musicLoadTagPreview() {
+    if (musicTagPrevP) return musicTagPrevP;
+    window.__korraMusicTagPreviewCtx = {
+      $, api, tr, fmtDur,
+      getTarget: () => musicEditTarget,
+      refreshTargetTracks: async (fid) => {
+        const r = await api(`/api/music/tracks?folder=${encodeURIComponent(fid)}&limit=200`);
+        return (r && r.tracks) || [];
+      },
+      applyAlbumFields: (m) => {
+        if (!$('mt-title').disabled && m.title) $('mt-title').value = m.title;
+        if (m.artist) $('mt-artist').value = m.artist;
+        if (m.album_artist || m.artist) $('mt-aa').value = m.album_artist || m.artist;
+        if (m.album) $('mt-album').value = m.album;
+        if (m.genre) $('mt-genre').value = m.genre;
+        if (m.year) $('mt-year').value = m.year;
+        if (!$('mt-track').disabled && m.track_no > 0) $('mt-track').value = String(m.track_no);
+        if (m.cover_url) { $('mt-cover').value = m.cover_url; updateMusicCoverPreview(); }
+      },
+      applySingleTrack: (o) => {
+        if (!$('mt-title').disabled && o.title) $('mt-title').value = o.title;
+        if (o.artist) $('mt-artist').value = o.artist;
+        if (!$('mt-track').disabled && o.track_no > 0) $('mt-track').value = String(o.track_no);
+        if (o.disc_no > 0) $('mt-disc').value = String(o.disc_no);
+      },
+      setTagMsg: (s) => { $('music-tag-msg').textContent = s; },
+    };
+    const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = '/music/tag-preview.css'; document.head.appendChild(l);
+    musicTagPrevP = new Promise((ok, bad) => {
+      const s = document.createElement('script'); s.src = '/music/tag-preview.js';
+      s.onload = () => ok(window.__korraMusicTagPreview);
+      s.onerror = () => { musicTagPrevP = null; bad(new Error('tp_load')); };
+      document.head.appendChild(s);
+    });
+    return musicTagPrevP;
+  }
+
   function openMusicTagEditor(target) {
     musicEditTarget = target;
     switchMusicTab('tags');
+    if (window.__korraMusicTagPreview) window.__korraMusicTagPreview.clearPending();
+    musicLoadTagPreview().catch(() => {});
     $('music-lookup-res').textContent = '';
     $('music-lookup-msg').textContent = '';
     $('music-tag-msg').textContent = '';
@@ -8335,6 +8376,8 @@ const img = document.createElement('img');
     if (curAr && q.toLowerCase().includes(curAr.toLowerCase())) body.artist = curAr;
     if (mode === 'album' && curAl && q.toLowerCase().includes(curAl.toLowerCase())) body.album = curAl;
     if (mode === 'track' && curTi && q.toLowerCase().includes(curTi.toLowerCase())) body.title = curTi;
+    if (musicEditTarget && musicEditTarget.type === 'folder' && musicEditTarget.folder.track_count > 0)
+      body.track_count = musicEditTarget.folder.track_count;
     const r = await api('/api/music/lookup', { method: 'POST', body: JSON.stringify(body) });
     if (!r || !r.ok) {
       const err = (r && r.error) || 'lookup_failed';
@@ -8357,51 +8400,10 @@ const img = document.createElement('img');
     $('music-lookup-msg').textContent = ms.length
       ? `${ms.length} ${tr('matches found — click Fill to apply', 'совпадений найдено — нажмите Подставить')}`
       : tr('No matches found. Try another source or simpler query.', 'Ничего не найдено. Попробуйте другой источник или упростите запрос.');
-    ms.forEach((m) => {
-      const row = document.createElement('div');
-      row.className = 'music-lookup-item';
-      const covBox = document.createElement('div');
-      covBox.className = 'music-lookup-cov';
-      if (m.cover_url) {
-        const img = document.createElement('img');
-        img.loading = 'lazy';
-        img.decoding = 'async';
-        img.alt = '';
-        img.src = `/api/music/cover-proxy?url=${encodeURIComponent(m.cover_url)}`;
-        img.onerror = () => { img.remove(); covBox.textContent = '💿'; };
-        covBox.appendChild(img);
-      } else {
-        covBox.textContent = '💿';
-      }
-      row.appendChild(covBox);
-      const txt = document.createElement('div');
-      txt.style.flex = '1'; txt.style.minWidth = '180px';
-      const l1 = document.createElement('div'); l1.style.fontWeight = '600';
-      l1.textContent = [m.artist, m.title || m.album].filter(Boolean).join(' — ');
-      const l2 = document.createElement('div'); l2.className = 't-sub';
-      l2.textContent = [m.album, m.year, m.genre, m.track_no > 0 ? `#${m.track_no}` : '', m.source.toUpperCase()].filter(Boolean).join(' · ');
-      txt.append(l1, l2);
-
-      const btn = document.createElement('button');
-      btn.type = 'button'; btn.className = 'btn sm primary';
-      btn.textContent = tr('Fill', 'Подставить');
-      btn.onclick = () => {
-        if (!$('mt-title').disabled && m.title) $('mt-title').value = m.title;
-        if (m.artist) $('mt-artist').value = m.artist;
-        if (m.album_artist || m.artist) $('mt-aa').value = m.album_artist || m.artist;
-        if (m.album) $('mt-album').value = m.album;
-        if (m.genre) $('mt-genre').value = m.genre;
-        if (m.year) $('mt-year').value = m.year;
-        if (!$('mt-track').disabled && m.track_no > 0) $('mt-track').value = String(m.track_no);
-        if (m.cover_url) {
-          $('mt-cover').value = m.cover_url;
-          updateMusicCoverPreview();
-        }
-        $('music-tag-msg').textContent = tr('Fields filled — click Save Tags to write into file.', 'Поля заполнены — нажмите Сохранить теги для записи в файл.');
-      };
-      row.append(txt, btn);
-      $('music-lookup-res').appendChild(row);
-    });
+    if (ms.length) {
+      const tp = await musicLoadTagPreview();
+      tp.renderMatches(ms, $('music-lookup-res'));
+    }
   };
 
   $('music-tag-form').onsubmit = async (ev) => {
@@ -8425,12 +8427,24 @@ const img = document.createElement('img');
       if ($('mt-track').value !== '') payload.track_no = parseInt($('mt-track').value, 10) || 0;
     } else {
       payload.folder_id = musicEditTarget.folder.folder_id;
+      const te = window.__korraMusicTagPreview ? window.__korraMusicTagPreview.getPendingTrackEdits() : null;
+      if (te && te.length) {
+        payload.tracks = te;
+        if ($('mt-disc').value === '') delete payload.disc_no;
+      }
     }
     $('music-tag-msg').textContent = tr('Writing tags...', 'Запись тегов...');
     const r = await api('/api/music/tags', { method: 'POST', body: JSON.stringify(payload) });
     if (r && r.ok) {
-      $('music-tag-msg').textContent = `${tr('Saved tags to', 'Теги записаны в')} ${r.updated || 1} ${tr('file(s)', 'файл(ов)')}.`;
+      const ex = r.tracks_updated ? ` (${r.tracks_updated} ${tr('titled', 'с треклистом')})` : '';
+      const fl = r.failed ? ` · ${r.failed} ${tr('failed', 'ошибок')}` : '';
+      $('music-tag-msg').textContent = `${tr('Saved tags to', 'Теги записаны в')} ${r.updated || 1} ${tr('file(s)', 'файл(ов)')}${ex}${fl}.`;
       refreshMusicStatus();
+      if (musicEditTarget.type === 'folder') {
+        const fr = await api(`/api/music/tracks?folder=${encodeURIComponent(musicEditTarget.folder.folder_id)}&limit=200`);
+        if (fr && fr.tracks) musicEditTarget.tracks = fr.tracks;
+        if (window.__korraMusicTagPreview) window.__korraMusicTagPreview.onSaved();
+      }
       if (musicOpenFolder) openMusicFolder(musicOpenFolder);
     } else {
       $('music-tag-msg').textContent = `${tr('Error', 'Ошибка')}: ${(r && r.error) || 'write_failed'}`;

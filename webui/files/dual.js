@@ -1008,16 +1008,17 @@
     loadPane(dst, src.path, 0);
   }
 
-  function initDom() {
+  function initDom(syncFromSingle) {
     rootEl = ctx().$('fm-dual-root');
     if (!rootEl) return;
     rootEl.textContent = '';
     const bar = buildBar();
     const split = mk('div', 'fmd-split');
-    const curR = ctx().getRoot();
-    const curP = ctx().getCurPath() || '/';
+    const p0Init = syncFromSingle
+      ? { ...saved.panes[0], path: ctx().getCurPath() || '/', root: ctx().getRoot() }
+      : { ...saved.panes[0], root: 'ssd' };
     panes = [
-      makePane(0, { ...saved.panes[0], path: curP, root: curR }),
+      makePane(0, p0Init),
       makePane(1, { ...saved.panes[1], root: 'ssd' }),
     ];
     activeIdx = saved.active === 1 ? 1 : 0;
@@ -1029,12 +1030,14 @@
     setActive(activeIdx);
   }
 
-  function activate() {
-    if (!inited) initDom();
+  function activate(syncFromSingle) {
+    if (!inited) initDom(!!syncFromSingle);
     else {
-      const ap = panes[activeIdx] || panes[0];
-      ap.path = ctx().getCurPath() || ap.path;
-      ap.root = ctx().getRoot();
+      if (syncFromSingle) {
+        const ap = panes[activeIdx] || panes[0];
+        ap.path = ctx().getCurPath() || ap.path;
+        ap.root = ctx().getRoot();
+      }
       relabel();
       updateSdUi();
       setActive(activeIdx);

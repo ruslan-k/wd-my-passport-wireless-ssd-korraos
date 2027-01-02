@@ -1458,6 +1458,8 @@ size_t korra_music_query(const char *cache_dir, int root_filter, const char *fol
         matched++;
     }
     if (total_matched) *total_matched = matched;
+    if (folder_id && folder_id[0] && offset == 0 && written > 1 && written == matched)
+        qsort(out, written, sizeof(korra_track_t), cmp_tracks);
     return written;
 }
 
@@ -2717,17 +2719,145 @@ static bool j_int_in(const char *start, const char *end, const char *key, int *o
     return false;
 }
 
-static const char *find_matching_brace(const char *open) {
+static const char *find_matching_delim(const char *open, const char *limit, char open_ch, char close_ch) {
+    if (!open || *open != open_ch) return NULL;
     int depth = 0;
-    bool in_str = false;
-    for (const char *p = open; *p; p++) {
-        if (*p == '"' && (p == open || p[-1] != '\\')) in_str = !in_str;
-        else if (!in_str) {
-            if (*p == '{') depth++;
-            else if (*p == '}') { depth--; if (depth == 0) return p; }
+    bool in_str = false, esc = false;
+    for (const char *p = open; *p && (!limit || p < limit); p++) {
+        if (in_str) {
+            if (esc) esc = false;
+            else if (*p == '\\') esc = true;
+            else if (*p == '"') in_str = false;
+        } else {
+            if (*p == '"') in_str = true;
+            else if (*p == open_ch) depth++;
+            else if (*p == close_ch) {
+                depth--;
+                if (depth == 0) return p;
+            }
         }
     }
     return NULL;
+}
+
+static const char *find_matching_brace(const char *open) {
+    return find_matching_delim(open, NULL, '{', '}');
+}
+
+static const char *j_decode_str_at(const char *p, const char *end, char *out, size_t osz) {
+    if (osz) out[0] = '\0';
+    if (!p || p >= end || *p != '"') return NULL;
+    p++;
+    size_t w = 0;
+    while (p < end && *p && *p != '"') {
+        if (*p == '\\' && p + 1 < end) {
+            p++;
+            if (*p == 'u' && p + 4 < end &&
+                isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2]) &&
+                isxdigit((unsigned char)p[3]) && isxdigit((unsigned char)p[4])) {
+                char hx[5] = { p[1], p[2], p[3], p[4], 0 };
+                uint32_t cp = (uint32_t)strtoul(hx, NULL, 16);
+                if (w + 4 < osz) w = utf8_append_cp(cp, out, w, osz);
+                p += 5;
+                continue;
+            }
+            if (w + 1 < osz) {
+                if (*p == 'n') out[w++] = ' ';
+                else if (*p == 't') out[w++] = ' ';
+                else if (*p == 'r') { /* skip */ }
+                else out[w++] = *p;
+            }
+            p++;
+        } else {
+            if (w + 1 < osz) out[w++] = *p;
+            p++;
+        }
+    }
+    if (osz) out[w] = '\0';
+    return (p < end && *p == '"') ? p + 1 : p;
+}
+
+static const char *j_skip_val(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    if (p >= end) return end;
+    if (*p == '"') {
+        bool esc = false;
+        for (p++; p < end; p++) {
+            if (esc) esc = false;
+            else if (*p == '\\') esc = true;
+            else if (*p == '"') return p + 1;
+        }
+        return end;
+    }
+    if (*p == '{') {
+        const char *ce = find_matching_delim(p, end, '{', '}');
+        return ce ? ce + 1 : end;
+    }
+    if (*p == '[') {
+        const char *ce = find_matching_delim(p, end, '[', ']');
+        return ce ? ce + 1 : end;
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+    return p;
+}
+
+/* Locate a top-level (depth-1) key inside a JSON object [obj_start .. obj_end]. */
+static const char *j_find_top_val(const char *obj_start, const char *obj_end, const char *key) {
+    if (!obj_start || !obj_end || obj_start >= obj_end || *obj_start != '{') return NULL;
+    size_t klen = strlen(key);
+    const char *p = obj_start + 1;
+    while (p < obj_end) {
+        while (p < obj_end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',')) p++;
+        if (p >= obj_end || *p == '}') return NULL;
+        if (*p != '"') return NULL;
+        char kbuf[96];
+        const char *after_k = j_decode_str_at(p, obj_end, kbuf, sizeof(kbuf));
+        if (!after_k) return NULL;
+        p = after_k;
+        while (p < obj_end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+        if (p >= obj_end || *p != ':') return NULL;
+        p++;
+        while (p < obj_end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+        if (p >= obj_end) return NULL;
+        if (strlen(kbuf) == klen && strcmp(kbuf, key) == 0) return p;
+        p = j_skip_val(p, obj_end);
+    }
+    return NULL;
+}
+
+static bool j_str_top_in(const char *obj_start, const char *obj_end, const char *key, char *out, size_t osz) {
+    if (osz) out[0] = '\0';
+    const char *v = j_find_top_val(obj_start, obj_end, key);
+    if (!v || *v != '"') return false;
+    return j_decode_str_at(v, obj_end, out, osz) != NULL;
+}
+
+static bool j_int_top_in(const char *obj_start, const char *obj_end, const char *key, int *out) {
+    const char *v = j_find_top_val(obj_start, obj_end, key);
+    if (!v) return false;
+    if (*v == '"') v++;
+    if (v >= obj_end || (!isdigit((unsigned char)*v) && *v != '-')) return false;
+    *out = atoi(v);
+    return true;
+}
+
+static bool j_i64_top_in(const char *obj_start, const char *obj_end, const char *key, long long *out) {
+    const char *v = j_find_top_val(obj_start, obj_end, key);
+    if (!v) return false;
+    if (*v == '"') v++;
+    if (v >= obj_end || (!isdigit((unsigned char)*v) && *v != '-')) return false;
+    *out = strtoll(v, NULL, 10);
+    return true;
+}
+
+static bool j_double_top_in(const char *obj_start, const char *obj_end, const char *key, double *out) {
+    const char *v = j_find_top_val(obj_start, obj_end, key);
+    if (!v) return false;
+    if (*v == '"') v++;
+    if (v >= obj_end || (!isdigit((unsigned char)*v) && *v != '-')) return false;
+    *out = strtod(v, NULL);
+    return true;
 }
 
 static void clean_lookup_text(const char *in, char *out, size_t osz) {
@@ -2786,7 +2916,7 @@ typedef struct {
 } scored_match_t;
 
 static int score_candidate(const char *q_clean, const char *ar_q, const char *al_q, const char *ti_q,
-                           bool album_mode, const korra_meta_match_t *m) {
+                           bool album_mode, int expected_tracks, const korra_meta_match_t *m) {
     int score = 0;
     char combined[640];
     snprintf(combined, sizeof(combined), "%.127s %.159s %.191s", m->artist, m->album, m->title);
@@ -2830,6 +2960,7 @@ static int score_candidate(const char *q_clean, const char *ar_q, const char *al
         if (strcasecmp(m->title, ti_q) == 0) score += 60;
         else if (ci_contains_tok(m->title, ti_q)) score += 30;
     }
+    if (album_mode && expected_tracks > 0 && m->track_count == expected_tracks) score += 10;
     if (m->cover_url[0]) score += 5;
     if (m->year[0]) score += 3;
     if (m->genre[0]) score += 2;
@@ -2847,16 +2978,26 @@ static bool match_is_dup(const scored_match_t *arr, size_t cnt, const korra_meta
     for (size_t i = 0; i < cnt; i++) {
         if (strcasecmp(arr[i].m.artist, m->artist) == 0 &&
             strcasecmp(arr[i].m.album, m->album) == 0) {
-            if (album_mode || strcasecmp(arr[i].m.title, m->title) == 0) return true;
+            if (!album_mode) {
+                if (strcasecmp(arr[i].m.title, m->title) == 0) return true;
+                continue;
+            }
+            if (arr[i].m.track_count > 0 && m->track_count > 0 &&
+                arr[i].m.track_count != m->track_count)
+                continue;
+            if (arr[i].m.year[0] && m->year[0] &&
+                strcmp(arr[i].m.year, m->year) != 0)
+                continue;
+            return true;
         }
     }
     return false;
 }
 
-static uint8_t *http_get_mb_retry(const char *url, size_t *out_len, char *err, size_t esz) {
+static uint8_t *http_get_mb_retry_cap(const char *url, size_t max_bytes, size_t *out_len, char *err, size_t esz) {
     for (int attempt = 0; attempt < 3; attempt++) {
         if (err && esz) err[0] = '\0';
-        uint8_t *raw = http_get_raw(url, NULL, 512 * 1024, out_len, NULL, 0, err, esz);
+        uint8_t *raw = http_get_raw(url, NULL, max_bytes, out_len, NULL, 0, err, esz);
         if (raw) return raw;
         if (strcmp(err, "http_503") != 0 || attempt == 2) break;
         struct timespec ts = { 1, 150000000L }; /* 1.15s MusicBrainz rate-limit backoff */
@@ -2865,9 +3006,14 @@ static uint8_t *http_get_mb_retry(const char *url, size_t *out_len, char *err, s
     return NULL;
 }
 
+static uint8_t *http_get_mb_retry(const char *url, size_t *out_len, char *err, size_t esz) {
+    return http_get_mb_retry_cap(url, 512 * 1024, out_len, err, esz);
+}
+
 size_t korra_music_lookup(const char *source, const char *mode, const char *query,
                           const char *artist, const char *album, const char *title,
                           const char *discogs_token, const char *api_base_override,
+                          int expected_tracks,
                           korra_meta_match_t *out, size_t max_out,
                           char *err_out, size_t esz) {
     if (err_out && esz) err_out[0] = '\0';
@@ -2946,6 +3092,10 @@ size_t korra_music_lookup(const char *source, const char *mode, const char *quer
                     snprintf(m.album_artist, sizeof(m.album_artist), "%s", m.artist);
                     j_str_in(p, end, "collectionName", m.album, sizeof(m.album));
                     j_str_in(p, end, "primaryGenreName", m.genre, sizeof(m.genre));
+                    long long cid = 0;
+                    if (j_i64_top_in(p, end, "collectionId", &cid) && cid > 0)
+                        snprintf(m.ref_id, sizeof(m.ref_id), "%lld", cid);
+                    j_int_top_in(p, end, "trackCount", &m.track_count);
                     char rd[32] = "";
                     if (j_str_in(p, end, "releaseDate", rd, sizeof(rd))) extract_year(rd, m.year);
                     if (!album_mode) j_int_in(p, end, "trackNumber", &m.track_no);
@@ -2957,7 +3107,7 @@ size_t korra_music_lookup(const char *source, const char *mode, const char *quer
                     }
                     if ((m.title[0] || m.album[0]) && !match_is_dup(pool, pcnt, &m, album_mode)) {
                         pool[pcnt].m = m;
-                        pool[pcnt].score = score_candidate(qbuf, ar_clean, al_clean, ti_clean, album_mode, &m);
+                        pool[pcnt].score = score_candidate(qbuf, ar_clean, al_clean, ti_clean, album_mode, expected_tracks, &m);
                         pcnt++;
                     }
                     p = end + 1;
@@ -2974,7 +3124,7 @@ size_t korra_music_lookup(const char *source, const char *mode, const char *quer
         size_t rlen = 0;
         uint8_t *raw = http_get_raw(url, NULL, 512 * 1024, &rlen, NULL, 0, err_out, esz);
         if (!raw) return 0;
-        int album_ids[32];
+        long long album_ids[32];
         memset(album_ids, 0, sizeof(album_ids));
         const char *ap = strstr((const char *)raw, "\"data\"");
         if (ap) ap = strchr(ap, '[');
@@ -2988,36 +3138,37 @@ size_t korra_music_lookup(const char *source, const char *mode, const char *quer
                 korra_meta_match_t m;
                 memset(&m, 0, sizeof(m));
                 snprintf(m.source, sizeof(m.source), "deezer");
-                int aid = 0;
-                const char *artp = strstr(p, "\"artist\"");
-                if (artp && artp < end) {
-                    const char *ao = strchr(artp, '{');
-                    const char *ae = ao ? find_matching_brace(ao) : NULL;
-                    if (ao && ae && ae < end) j_str_in(ao, ae, "name", m.artist, sizeof(m.artist));
+                long long aid = 0;
+                const char *artp = j_find_top_val(p, end, "artist");
+                if (artp && *artp == '{') {
+                    const char *ae = find_matching_delim(artp, end, '{', '}');
+                    if (ae) j_str_top_in(artp, ae, "name", m.artist, sizeof(m.artist));
                 }
                 snprintf(m.album_artist, sizeof(m.album_artist), "%s", m.artist);
                 if (album_mode) {
-                    j_int_in(p, end, "id", &aid);
-                    j_str_in(p, end, "title", m.album, sizeof(m.album));
-                    if (!j_str_in(p, end, "cover_big", m.cover_url, sizeof(m.cover_url)))
-                        j_str_in(p, end, "cover_medium", m.cover_url, sizeof(m.cover_url));
+                    j_i64_top_in(p, end, "id", &aid);
+                    j_int_top_in(p, end, "nb_tracks", &m.track_count);
+                    j_str_top_in(p, end, "title", m.album, sizeof(m.album));
+                    if (!j_str_top_in(p, end, "cover_big", m.cover_url, sizeof(m.cover_url)))
+                        j_str_top_in(p, end, "cover_medium", m.cover_url, sizeof(m.cover_url));
                 } else {
-                    j_str_in(p, end, "title", m.title, sizeof(m.title));
-                    const char *albp = strstr(p, "\"album\"");
-                    if (albp && albp < end) {
-                        const char *lo = strchr(albp, '{');
-                        const char *le = lo ? find_matching_brace(lo) : NULL;
-                        if (lo && le && le < end) {
-                            j_int_in(lo, le, "id", &aid);
-                            j_str_in(lo, le, "title", m.album, sizeof(m.album));
-                            if (!j_str_in(lo, le, "cover_big", m.cover_url, sizeof(m.cover_url)))
-                                j_str_in(lo, le, "cover_medium", m.cover_url, sizeof(m.cover_url));
+                    j_str_top_in(p, end, "title", m.title, sizeof(m.title));
+                    const char *albp = j_find_top_val(p, end, "album");
+                    if (albp && *albp == '{') {
+                        const char *le = find_matching_delim(albp, end, '{', '}');
+                        if (le) {
+                            j_i64_top_in(albp, le, "id", &aid);
+                            j_int_top_in(albp, le, "nb_tracks", &m.track_count);
+                            j_str_top_in(albp, le, "title", m.album, sizeof(m.album));
+                            if (!j_str_top_in(albp, le, "cover_big", m.cover_url, sizeof(m.cover_url)))
+                                j_str_top_in(albp, le, "cover_medium", m.cover_url, sizeof(m.cover_url));
                         }
                     }
                 }
+                if (aid > 0) snprintf(m.ref_id, sizeof(m.ref_id), "%lld", aid);
                 if ((m.title[0] || m.album[0]) && !match_is_dup(pool, pcnt, &m, album_mode)) {
                     pool[pcnt].m = m;
-                    pool[pcnt].score = score_candidate(qbuf, ar_clean, al_clean, ti_clean, album_mode, &m);
+                    pool[pcnt].score = score_candidate(qbuf, ar_clean, al_clean, ti_clean, album_mode, expected_tracks, &m);
                     album_ids[pcnt] = aid;
                     pcnt++;
                 }
@@ -3026,11 +3177,11 @@ size_t korra_music_lookup(const char *source, const char *mode, const char *quer
         }
         free(raw);
 
-        /* Sort before enriching top 3 matches with exact release_date (year) & genre from /album/{id} */
+        /* Sort before enriching top 3 matches with exact release_date (year), genre & nb_tracks from /album/{id} */
         /* Keep parallel album_ids aligned by simple insertion sort on small array (<=32) */
         for (size_t i = 1; i < pcnt; i++) {
             scored_match_t km = pool[i];
-            int ka = album_ids[i];
+            long long ka = album_ids[i];
             size_t j = i;
             while (j > 0 && pool[j - 1].score < km.score) {
                 pool[j] = pool[j - 1];
@@ -3043,14 +3194,21 @@ size_t korra_music_lookup(const char *source, const char *mode, const char *quer
         for (size_t i = 0; i < pcnt && i < 3 && i < max_out; i++) {
             if (album_ids[i] <= 0) continue;
             char aurl[320], aerr[64] = "";
-            snprintf(aurl, sizeof(aurl), "%s/album/%d", base, album_ids[i]);
+            snprintf(aurl, sizeof(aurl), "%s/album/%lld", base, album_ids[i]);
             size_t alen = 0;
             uint8_t *araw = http_get_raw(aurl, NULL, 128 * 1024, &alen, NULL, 0, aerr, sizeof(aerr));
             if (!araw) continue;
             const char *aj = (const char *)araw;
             const char *aend = aj + alen;
+            const char *aobj = strchr(aj, '{');
+            const char *aobj_end = aobj ? find_matching_delim(aobj, aend, '{', '}') : NULL;
             char rd[32] = "";
             if (j_str_in(aj, aend, "release_date", rd, sizeof(rd))) extract_year(rd, pool[i].m.year);
+            if (aobj && aobj_end) {
+                int nbt = 0;
+                if (j_int_top_in(aobj, aobj_end, "nb_tracks", &nbt) && nbt > 0)
+                    pool[i].m.track_count = nbt;
+            }
             const char *gp = strstr(aj, "\"genres\"");
             if (gp && gp < aend) j_str_in(gp, aend, "name", pool[i].m.genre, sizeof(pool[i].m.genre));
             free(araw);
@@ -3107,42 +3265,78 @@ size_t korra_music_lookup(const char *source, const char *mode, const char *quer
                     snprintf(m.source, sizeof(m.source), "musicbrainz");
 
                     if (album_mode) {
-                        j_str_in(p, end, "title", m.album, sizeof(m.album));
-                        const char *ac = strstr(p, "\"artist-credit\"");
-                        if (ac && ac < end) j_str_in(ac, end, "name", m.artist, sizeof(m.artist));
+                        j_str_top_in(p, end, "title", m.album, sizeof(m.album));
+                        const char *ac = j_find_top_val(p, end, "artist-credit");
+                        if (ac && *ac == '[') {
+                            const char *ace = find_matching_delim(ac, end, '[', ']');
+                            if (ace) j_str_in(ac, ace, "name", m.artist, sizeof(m.artist));
+                        }
                         snprintf(m.album_artist, sizeof(m.album_artist), "%s", m.artist);
                         char rd[32] = "";
-                        if (j_str_in(p, end, "date", rd, sizeof(rd))) extract_year(rd, m.year);
+                        if (j_str_top_in(p, end, "date", rd, sizeof(rd))) extract_year(rd, m.year);
                         char rid[64] = "";
-                        if (j_str_in(p, end, "id", rid, sizeof(rid)) && rid[0])
+                        if (j_str_top_in(p, end, "id", rid, sizeof(rid)) && rid[0]) {
+                            snprintf(m.ref_id, sizeof(m.ref_id), "%.95s", rid);
                             snprintf(m.cover_url, sizeof(m.cover_url), "https://coverartarchive.org/release/%s/front-500", rid);
-                        const char *tgp = strstr(p, "\"tags\"");
-                        if (tgp && tgp < end) j_str_in(tgp, end, "name", m.genre, sizeof(m.genre));
+                        }
+                        j_int_top_in(p, end, "track-count", &m.track_count);
+                        if (m.track_count <= 0) {
+                            const char *ma = j_find_top_val(p, end, "media");
+                            if (ma && *ma == '[') {
+                                const char *mae = find_matching_delim(ma, end, '[', ']');
+                                int sum = 0;
+                                for (const char *mp = ma + 1; mae && mp < mae; ) {
+                                    while (mp < mae && *mp != '{' && *mp != ']') mp++;
+                                    if (mp >= mae || *mp != '{') break;
+                                    const char *me = find_matching_delim(mp, mae, '{', '}');
+                                    if (!me) break;
+                                    int mt = 0;
+                                    if (j_int_top_in(mp, me, "track-count", &mt) && mt > 0) sum += mt;
+                                    mp = me + 1;
+                                }
+                                if (sum > 0) m.track_count = sum;
+                            }
+                        }
+                        const char *tgp = j_find_top_val(p, end, "tags");
+                        if (tgp && *tgp == '[') {
+                            const char *tge = find_matching_delim(tgp, end, '[', ']');
+                            if (tge) j_str_in(tgp, tge, "name", m.genre, sizeof(m.genre));
+                        }
                     } else {
-                        j_str_in(p, end, "title", m.title, sizeof(m.title));
-                        const char *ac = strstr(p, "\"artist-credit\"");
-                        if (ac && ac < end) j_str_in(ac, end, "name", m.artist, sizeof(m.artist));
+                        j_str_top_in(p, end, "title", m.title, sizeof(m.title));
+                        const char *ac = j_find_top_val(p, end, "artist-credit");
+                        if (ac && *ac == '[') {
+                            const char *ace = find_matching_delim(ac, end, '[', ']');
+                            if (ace) j_str_in(ac, ace, "name", m.artist, sizeof(m.artist));
+                        }
                         snprintf(m.album_artist, sizeof(m.album_artist), "%s", m.artist);
-                        const char *rel = strstr(p, "\"releases\"");
-                        if (rel && rel < end) {
-                            const char *ro = strchr(rel, '{');
-                            const char *re = ro ? find_matching_brace(ro) : NULL;
-                            if (ro && re && re < end) {
-                                j_str_in(ro, re, "title", m.album, sizeof(m.album));
+                        const char *rel = j_find_top_val(p, end, "releases");
+                        if (rel && *rel == '[') {
+                            const char *rele = find_matching_delim(rel, end, '[', ']');
+                            const char *ro = rele ? strchr(rel, '{') : NULL;
+                            const char *re = (ro && ro < rele) ? find_matching_delim(ro, rele, '{', '}') : NULL;
+                            if (ro && re) {
+                                j_str_top_in(ro, re, "title", m.album, sizeof(m.album));
                                 char rd[32] = "";
-                                if (j_str_in(ro, re, "date", rd, sizeof(rd))) extract_year(rd, m.year);
+                                if (j_str_top_in(ro, re, "date", rd, sizeof(rd))) extract_year(rd, m.year);
                                 char rid[64] = "";
-                                if (j_str_in(ro, re, "id", rid, sizeof(rid)) && rid[0])
+                                if (j_str_top_in(ro, re, "id", rid, sizeof(rid)) && rid[0]) {
+                                    snprintf(m.ref_id, sizeof(m.ref_id), "%.95s", rid);
                                     snprintf(m.cover_url, sizeof(m.cover_url), "https://coverartarchive.org/release/%s/front-500", rid);
+                                }
+                                j_int_top_in(ro, re, "track-count", &m.track_count);
                                 j_int_in(ro, re, "number", &m.track_no);
                             }
                         }
-                        const char *tgp = strstr(p, "\"tags\"");
-                        if (tgp && tgp < end) j_str_in(tgp, end, "name", m.genre, sizeof(m.genre));
+                        const char *tgp = j_find_top_val(p, end, "tags");
+                        if (tgp && *tgp == '[') {
+                            const char *tge = find_matching_delim(tgp, end, '[', ']');
+                            if (tge) j_str_in(tgp, tge, "name", m.genre, sizeof(m.genre));
+                        }
                     }
                     if ((m.title[0] || m.album[0]) && !match_is_dup(pool, pcnt, &m, album_mode)) {
                         pool[pcnt].m = m;
-                        pool[pcnt].score = score_candidate(qbuf, ar_clean, al_clean, ti_clean, album_mode, &m);
+                        pool[pcnt].score = score_candidate(qbuf, ar_clean, al_clean, ti_clean, album_mode, expected_tracks, &m);
                         pcnt++;
                     }
                     p = end + 1;
@@ -3224,10 +3418,12 @@ size_t korra_music_lookup(const char *source, const char *mode, const char *quer
                         snprintf(m.album, sizeof(m.album), "%.159s", aname[0] ? aname : name);
                         if (!album_mode) snprintf(m.title, sizeof(m.title), "%.191s", name);
                     }
+                    if (bid > 0 && aid > 0)
+                        snprintf(m.ref_id, sizeof(m.ref_id), "%lld:%lld", bid, aid);
 
                     if ((m.title[0] || m.album[0]) && !match_is_dup(pool, pcnt, &m, album_mode)) {
                         pool[pcnt].m = m;
-                        pool[pcnt].score = score_candidate(qbuf, ar_clean, al_clean, ti_clean, album_mode, &m);
+                        pool[pcnt].score = score_candidate(qbuf, ar_clean, al_clean, ti_clean, album_mode, expected_tracks, &m);
                         if (album_mode && rtype[0] == 'a') pool[pcnt].score += 10;
                         if (!album_mode && rtype[0] == 't') pool[pcnt].score += 10;
                         band_ids[pcnt] = bid;
@@ -3305,25 +3501,27 @@ size_t korra_music_lookup(const char *source, const char *mode, const char *quer
                     }
                 }
             }
-            if (!album_mode && pool[i].m.title[0]) {
-                const char *trp = strstr(dj, "\"tracks\"");
-                if (trp && trp < dend) {
-                    const char *ta = strchr(trp, '[');
-                    if (ta && ta < dend) {
-                        const char *tp = ta + 1;
-                        while (tp < dend && *tp && *tp != ']') {
-                            while (tp < dend && *tp && *tp != '{' && *tp != ']') tp++;
-                            if (tp >= dend || *tp != '{') break;
-                            const char *te = find_matching_brace(tp);
-                            if (!te || te > dend) break;
+            const char *trp = strstr(dj, "\"tracks\"");
+            if (trp && trp < dend) {
+                const char *ta = strchr(trp, '[');
+                const char *tae = (ta && ta < dend) ? find_matching_delim(ta, dend, '[', ']') : NULL;
+                if (ta && tae) {
+                    int tcnt = 0;
+                    const char *tp = ta + 1;
+                    while (tp < tae && *tp && *tp != ']') {
+                        while (tp < tae && *tp && *tp != '{' && *tp != ']') tp++;
+                        if (tp >= tae || *tp != '{') break;
+                        const char *te = find_matching_delim(tp, tae, '{', '}');
+                        if (!te) break;
+                        tcnt++;
+                        if (!album_mode && pool[i].m.title[0] && pool[i].m.track_no == 0) {
                             char tname[192] = "";
-                            if (j_str_in(tp, te, "title", tname, sizeof(tname)) && strcasecmp(tname, pool[i].m.title) == 0) {
-                                j_int_in(tp, te, "track_num", &pool[i].m.track_no);
-                                break;
-                            }
-                            tp = te + 1;
+                            if (j_str_top_in(tp, te, "title", tname, sizeof(tname)) && strcasecmp(tname, pool[i].m.title) == 0)
+                                j_int_top_in(tp, te, "track_num", &pool[i].m.track_no);
                         }
+                        tp = te + 1;
                     }
+                    if (tcnt > 0) pool[i].m.track_count = tcnt;
                 }
             }
             free(draw);
@@ -3384,9 +3582,10 @@ size_t korra_music_lookup(const char *source, const char *mode, const char *quer
                     snprintf(m.album, sizeof(m.album), "%.159s", rest);
                 }
                 snprintf(m.genre, sizeof(m.genre), "%.63s", cat);
+                snprintf(m.ref_id, sizeof(m.ref_id), "%.23s/%.23s", cat, did);
                 if ((m.artist[0] || m.album[0]) && !match_is_dup(pool, pcnt, &m, true)) {
                     pool[pcnt].m = m;
-                    pool[pcnt].score = score_candidate(qbuf, ar_clean, al_clean, ti_clean, true, &m);
+                    pool[pcnt].score = score_candidate(qbuf, ar_clean, al_clean, ti_clean, true, expected_tracks, &m);
                     snprintf(cats[pcnt], sizeof(cats[pcnt]), "%s", cat);
                     snprintf(discids[pcnt], sizeof(discids[pcnt]), "%s", did);
                     pcnt++;
@@ -3424,21 +3623,23 @@ size_t korra_music_lookup(const char *source, const char *mode, const char *quer
             uint8_t *draw = http_get_raw(rurl, NULL, 128 * 1024, &dlen, NULL, 0, rerr, sizeof(rerr));
             if (!draw) continue;
             char *lsave = NULL;
+            int max_tt = -1;
             for (char *ln = strtok_r((char *)draw, "\r\n", &lsave); ln; ln = strtok_r(NULL, "\r\n", &lsave)) {
                 if (strncmp(ln, "DYEAR=", 6) == 0) extract_year(ln + 6, pool[i].m.year);
                 else if (strncmp(ln, "DGENRE=", 7) == 0 && ln[7]) snprintf(pool[i].m.genre, sizeof(pool[i].m.genre), "%.63s", ln + 7);
-                else if (!album_mode && strncmp(ln, "TTITLE", 6) == 0) {
-                    char *eqp = strchr(ln + 6, '=');
-                    if (eqp && eqp[1]) {
-                        int tnum = atoi(ln + 6) + 1;
-                        const char *tn = eqp + 1;
-                        if (ti_clean[0] && strcasestr(tn, ti_clean)) {
-                            snprintf(pool[i].m.title, sizeof(pool[i].m.title), "%.191s", tn);
-                            pool[i].m.track_no = tnum;
+                else if (strncmp(ln, "TTITLE", 6) == 0 && isdigit((unsigned char)ln[6])) {
+                    char *eqp = NULL;
+                    long idx = strtol(ln + 6, &eqp, 10);
+                    if (eqp && *eqp == '=' && idx >= 0 && idx < 500) {
+                        if ((int)idx > max_tt) max_tt = (int)idx;
+                        if (!album_mode && eqp[1] && ti_clean[0] && strcasestr(eqp + 1, ti_clean)) {
+                            snprintf(pool[i].m.title, sizeof(pool[i].m.title), "%.191s", eqp + 1);
+                            pool[i].m.track_no = (int)idx + 1;
                         }
                     }
                 }
             }
+            if (max_tt >= 0) pool[i].m.track_count = max_tt + 1;
             free(draw);
         }
         size_t ret = pcnt < max_out ? pcnt : max_out;
@@ -3505,9 +3706,12 @@ size_t korra_music_lookup(const char *source, const char *mode, const char *quer
                     }
                 }
                 j_str_in(p, end, "cover_image", m.cover_url, sizeof(m.cover_url));
+                long long drid = 0;
+                if (j_i64_top_in(p, end, "id", &drid) && drid > 0)
+                    snprintf(m.ref_id, sizeof(m.ref_id), "%lld", drid);
                 if ((m.title[0] || m.album[0]) && !match_is_dup(pool, pcnt, &m, true)) {
                     pool[pcnt].m = m;
-                    pool[pcnt].score = score_candidate(qbuf, ar_clean, al_clean, ti_clean, true, &m);
+                    pool[pcnt].score = score_candidate(qbuf, ar_clean, al_clean, ti_clean, true, expected_tracks, &m);
                     pcnt++;
                 }
                 p = end + 1;
@@ -3523,6 +3727,538 @@ size_t korra_music_lookup(const char *source, const char *mode, const char *quer
     size_t ret = pcnt < max_out ? pcnt : max_out;
     for (size_t i = 0; i < ret; i++) out[i] = pool[i].m;
     return ret;
+}
+
+static bool valid_digits_id(const char *s, size_t max_len) {
+    if (!s || !s[0]) return false;
+    size_t n = strlen(s);
+    if (n > max_len) return false;
+    for (size_t i = 0; i < n; i++) {
+        if (!isdigit((unsigned char)s[i])) return false;
+    }
+    return strtoll(s, NULL, 10) > 0;
+}
+
+static bool valid_mbid(const char *s) {
+    if (!s || !s[0]) return false;
+    size_t n = strlen(s);
+    if (n > 64) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!isxdigit(c) && c != '-') return false;
+    }
+    return true;
+}
+
+static bool parse_bc_ref(const char *s, long long *bid_out, long long *aid_out) {
+    if (!s || !s[0]) return false;
+    const char *col = strchr(s, ':');
+    if (!col || col == s || strchr(col + 1, ':') != NULL) return false;
+    char a[24], b[24];
+    size_t al = (size_t)(col - s), bl = strlen(col + 1);
+    if (al == 0 || al >= sizeof(a) || bl == 0 || bl >= sizeof(b)) return false;
+    memcpy(a, s, al); a[al] = '\0';
+    memcpy(b, col + 1, bl + 1);
+    if (!valid_digits_id(a, 20) || !valid_digits_id(b, 20)) return false;
+    *bid_out = strtoll(a, NULL, 10);
+    *aid_out = strtoll(b, NULL, 10);
+    return *bid_out > 0 && *aid_out > 0;
+}
+
+static bool parse_freedb_ref(const char *s, char cat[24], char did[24]) {
+    if (!s || !s[0]) return false;
+    const char *sl = strchr(s, '/');
+    if (!sl || sl == s || strchr(sl + 1, '/') != NULL) return false;
+    size_t cl = (size_t)(sl - s), dl = strlen(sl + 1);
+    if (cl == 0 || cl > 23 || dl == 0 || dl > 23) return false;
+    for (size_t i = 0; i < cl; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!isalnum(c) && c != '_' && c != '-') return false;
+    }
+    for (size_t i = 0; i < dl; i++) {
+        if (!isxdigit((unsigned char)sl[1 + i])) return false;
+    }
+    memcpy(cat, s, cl); cat[cl] = '\0';
+    memcpy(did, sl + 1, dl + 1);
+    return true;
+}
+
+static void parse_mb_artist_credit(const char *arr, const char *arr_end, char *out, size_t osz) {
+    out[0] = '\0';
+    if (!arr || !arr_end || *arr != '[') return;
+    size_t w = 0;
+    const char *p = arr + 1;
+    while (p < arr_end && *p != ']') {
+        while (p < arr_end && *p != '{' && *p != ']') p++;
+        if (p >= arr_end || *p != '{') break;
+        const char *oe = find_matching_delim(p, arr_end, '{', '}');
+        if (!oe) break;
+        char nm[128] = "", jp[32] = "";
+        if (!j_str_top_in(p, oe, "name", nm, sizeof(nm)) || !nm[0]) {
+            const char *ao = j_find_top_val(p, oe, "artist");
+            if (ao && *ao == '{') {
+                const char *ae = find_matching_delim(ao, oe, '{', '}');
+                if (ae) j_str_top_in(ao, ae, "name", nm, sizeof(nm));
+            }
+        }
+        (void)j_str_top_in(p, oe, "joinphrase", jp, sizeof(jp));
+        if (nm[0] && w + 1 < osz) {
+            int n = snprintf(out + w, osz - w, "%s%s", nm, jp);
+            if (n > 0) w = (w + (size_t)n < osz) ? w + (size_t)n : osz - 1;
+        }
+        p = oe + 1;
+    }
+}
+
+static int parse_dur_mmss(const char *s) {
+    if (!s || !s[0]) return 0;
+    int a = 0, b = 0, c = 0;
+    int n = sscanf(s, "%d:%d:%d", &a, &b, &c);
+    if (n == 3 && a >= 0 && b >= 0 && c >= 0) return a * 3600 + b * 60 + c;
+    if (n == 2 && a >= 0 && b >= 0) return a * 60 + b;
+    return 0;
+}
+
+static void parse_discogs_pos(const char *pos, int *disc_out, int *track_out, int *seq_io) {
+    int d = 1, t = 0;
+    if (pos && pos[0]) {
+        const char *p = pos;
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncasecmp(p, "CD", 2) == 0 && isdigit((unsigned char)p[2])) p += 2;
+        if (isdigit((unsigned char)*p)) {
+            char *ep = NULL;
+            long v1 = strtol(p, &ep, 10);
+            if (ep && (*ep == '-' || *ep == '.') && isdigit((unsigned char)ep[1])) {
+                long v2 = strtol(ep + 1, NULL, 10);
+                if (v1 > 0 && v1 < 100 && v2 > 0 && v2 < 1000) {
+                    *disc_out = (int)v1;
+                    *track_out = (int)v2;
+                    (*seq_io)++;
+                    return;
+                }
+            } else if (ep && *ep == '\0' && v1 > 0 && v1 < 1000) {
+                *disc_out = 1;
+                *track_out = (int)v1;
+                (*seq_io)++;
+                return;
+            }
+        }
+    }
+    (*seq_io)++;
+    t = *seq_io;
+    *disc_out = d;
+    *track_out = t;
+}
+
+static int cmp_meta_tracks(const void *va, const void *vb) {
+    const korra_meta_track_t *a = (const korra_meta_track_t *)va;
+    const korra_meta_track_t *b = (const korra_meta_track_t *)vb;
+    int da = a->disc_no > 0 ? a->disc_no : 1;
+    int db = b->disc_no > 0 ? b->disc_no : 1;
+    if (da != db) return da - db;
+    return a->track_no - b->track_no;
+}
+
+static void parse_discogs_track_obj(const char *obj, const char *end, korra_meta_track_t *t, int *seq_io) {
+    memset(t, 0, sizeof(*t));
+    char pos[24] = "", dur[24] = "";
+    j_str_top_in(obj, end, "position", pos, sizeof(pos));
+    parse_discogs_pos(pos, &t->disc_no, &t->track_no, seq_io);
+    j_str_top_in(obj, end, "title", t->title, sizeof(t->title));
+    if (j_str_top_in(obj, end, "duration", dur, sizeof(dur)))
+        t->duration_s = parse_dur_mmss(dur);
+    const char *ap = j_find_top_val(obj, end, "artists");
+    if (ap && *ap == '[') {
+        const char *ae = find_matching_delim(ap, end, '[', ']');
+        if (ae) {
+            size_t w = 0;
+            for (const char *q = ap + 1; q < ae && *q != ']'; ) {
+                while (q < ae && *q != '{' && *q != ']') q++;
+                if (q >= ae || *q != '{') break;
+                const char *qe = find_matching_delim(q, ae, '{', '}');
+                if (!qe) break;
+                char nm[128] = "", jn[24] = "";
+                j_str_top_in(q, qe, "name", nm, sizeof(nm));
+                j_str_top_in(q, qe, "join", jn, sizeof(jn));
+                if (nm[0] && w + 1 < sizeof(t->artist)) {
+                    int n = snprintf(t->artist + w, sizeof(t->artist) - w, "%s%s%s",
+                                     nm, jn[0] ? " " : "", jn[0] ? jn : "");
+                    if (n > 0) w = (w + (size_t)n < sizeof(t->artist)) ? w + (size_t)n : sizeof(t->artist) - 1;
+                    if (jn[0] && w + 1 < sizeof(t->artist)) { t->artist[w++] = ' '; t->artist[w] = '\0'; }
+                }
+                q = qe + 1;
+            }
+            trim_inplace(t->artist);
+        }
+    }
+}
+
+size_t korra_music_lookup_tracks(const char *source, const char *ref_id,
+                                 const char *discogs_token, const char *api_base_override,
+                                 korra_meta_track_t *out, size_t max_out,
+                                 char *err_out, size_t esz) {
+    if (err_out && esz) err_out[0] = '\0';
+    if (!source || !ref_id || !ref_id[0] || !out || max_out == 0) {
+        if (err_out && esz) snprintf(err_out, esz, "invalid_ref_id");
+        return 0;
+    }
+
+    size_t cnt = 0;
+
+    if (strcasecmp(source, "musicbrainz") == 0) {
+        if (!valid_mbid(ref_id)) { snprintf(err_out, esz, "invalid_ref_id"); return 0; }
+        const char *base = (api_base_override && api_base_override[0]) ? api_base_override : "https://musicbrainz.org";
+        char url[512];
+        snprintf(url, sizeof(url), "%s/ws/2/release/%s?inc=recordings+artist-credits&fmt=json", base, ref_id);
+        size_t rlen = 0;
+        uint8_t *raw = http_get_mb_retry_cap(url, 1024 * 1024, &rlen, err_out, esz);
+        if (!raw) return 0;
+        const char *js = (const char *)raw, *jend = js + rlen;
+        const char *root = strchr(js, '{');
+        const char *rend = root ? find_matching_delim(root, jend, '{', '}') : NULL;
+        if (root && rend) {
+            const char *ma = j_find_top_val(root, rend, "media");
+            if (ma && *ma == '[') {
+                const char *mae = find_matching_delim(ma, rend, '[', ']');
+                int disc_idx = 0;
+                for (const char *mp = ma + 1; mae && mp < mae && cnt < max_out; ) {
+                    while (mp < mae && *mp != '{' && *mp != ']') mp++;
+                    if (mp >= mae || *mp != '{') break;
+                    const char *me = find_matching_delim(mp, mae, '{', '}');
+                    if (!me) break;
+                    disc_idx++;
+                    int dno = disc_idx;
+                    (void)j_int_top_in(mp, me, "position", &dno);
+                    if (dno <= 0) dno = disc_idx;
+                    const char *ta = j_find_top_val(mp, me, "tracks");
+                    if (ta && *ta == '[') {
+                        const char *tae = find_matching_delim(ta, me, '[', ']');
+                        int seq = 0;
+                        for (const char *tp = ta + 1; tae && tp < tae && cnt < max_out; ) {
+                            while (tp < tae && *tp != '{' && *tp != ']') tp++;
+                            if (tp >= tae || *tp != '{') break;
+                            const char *te = find_matching_delim(tp, tae, '{', '}');
+                            if (!te) break;
+                            seq++;
+                            korra_meta_track_t t;
+                            memset(&t, 0, sizeof(t));
+                            t.disc_no = dno;
+                            if (!j_int_top_in(tp, te, "position", &t.track_no) || t.track_no <= 0) {
+                                char nb[16] = "";
+                                if (j_str_top_in(tp, te, "number", nb, sizeof(nb)) && atoi(nb) > 0)
+                                    t.track_no = atoi(nb);
+                                else
+                                    t.track_no = seq;
+                            }
+                            const char *rec = j_find_top_val(tp, te, "recording");
+                            const char *rece = (rec && *rec == '{') ? find_matching_delim(rec, te, '{', '}') : NULL;
+                            if (!j_str_top_in(tp, te, "title", t.title, sizeof(t.title)) || !t.title[0]) {
+                                if (rec && rece) j_str_top_in(rec, rece, "title", t.title, sizeof(t.title));
+                            }
+                            long long ms = 0;
+                            if ((!j_i64_top_in(tp, te, "length", &ms) || ms <= 0) && rec && rece)
+                                (void)j_i64_top_in(rec, rece, "length", &ms);
+                            if (ms > 0) t.duration_s = (int)((ms + 500) / 1000);
+                            const char *ac = j_find_top_val(tp, te, "artist-credit");
+                            if (ac && *ac == '[') {
+                                const char *ace = find_matching_delim(ac, te, '[', ']');
+                                parse_mb_artist_credit(ac, ace, t.artist, sizeof(t.artist));
+                            }
+                            if (!t.artist[0] && rec && rece) {
+                                const char *rac = j_find_top_val(rec, rece, "artist-credit");
+                                if (rac && *rac == '[') {
+                                    const char *race = find_matching_delim(rac, rece, '[', ']');
+                                    parse_mb_artist_credit(rac, race, t.artist, sizeof(t.artist));
+                                }
+                            }
+                            if (t.title[0]) out[cnt++] = t;
+                            tp = te + 1;
+                        }
+                    }
+                    mp = me + 1;
+                }
+            }
+        }
+        free(raw);
+    } else if (strcasecmp(source, "deezer") == 0) {
+        if (!valid_digits_id(ref_id, 20)) { snprintf(err_out, esz, "invalid_ref_id"); return 0; }
+        const char *base = (api_base_override && api_base_override[0]) ? api_base_override : "https://api.deezer.com";
+        char url[512];
+        snprintf(url, sizeof(url), "%s/album/%s/tracks?limit=200", base, ref_id);
+        size_t rlen = 0;
+        uint8_t *raw = http_get_raw(url, NULL, 512 * 1024, &rlen, NULL, 0, err_out, esz);
+        if (!raw && strcmp(err_out, "http_404") == 0) {
+            err_out[0] = '\0';
+            snprintf(url, sizeof(url), "%s/album/%s", base, ref_id);
+            raw = http_get_raw(url, NULL, 512 * 1024, &rlen, NULL, 0, err_out, esz);
+        }
+        if (!raw) return 0;
+        const char *js = (const char *)raw, *jend = js + rlen;
+        const char *root = strchr(js, '{');
+        const char *rend = root ? find_matching_delim(root, jend, '{', '}') : NULL;
+        const char *da = NULL, *dae = NULL;
+        if (root && rend) {
+            da = j_find_top_val(root, rend, "data");
+            if (!da || *da != '[') {
+                const char *tr = j_find_top_val(root, rend, "tracks");
+                if (tr && *tr == '{') {
+                    const char *tre = find_matching_delim(tr, rend, '{', '}');
+                    if (tre) da = j_find_top_val(tr, tre, "data");
+                    if (da && *da == '[' && tre) dae = find_matching_delim(da, tre, '[', ']');
+                }
+            } else {
+                dae = find_matching_delim(da, rend, '[', ']');
+            }
+        }
+        int seq = 0;
+        for (const char *p = da ? da + 1 : NULL; p && dae && p < dae && cnt < max_out; ) {
+            while (p < dae && *p != '{' && *p != ']') p++;
+            if (p >= dae || *p != '{') break;
+            const char *oe = find_matching_delim(p, dae, '{', '}');
+            if (!oe) break;
+            seq++;
+            korra_meta_track_t t;
+            memset(&t, 0, sizeof(t));
+            t.disc_no = 1;
+            if (!j_int_top_in(p, oe, "track_position", &t.track_no) || t.track_no <= 0) t.track_no = seq;
+            (void)j_int_top_in(p, oe, "disk_number", &t.disc_no);
+            if (t.disc_no <= 0) t.disc_no = 1;
+            j_str_top_in(p, oe, "title", t.title, sizeof(t.title));
+            j_int_top_in(p, oe, "duration", &t.duration_s);
+            if (t.duration_s < 0) t.duration_s = 0;
+            const char *ao = j_find_top_val(p, oe, "artist");
+            if (ao && *ao == '{') {
+                const char *ae = find_matching_delim(ao, oe, '{', '}');
+                if (ae) j_str_top_in(ao, ae, "name", t.artist, sizeof(t.artist));
+            }
+            if (t.title[0]) out[cnt++] = t;
+            p = oe + 1;
+        }
+        free(raw);
+    } else if (strcasecmp(source, "itunes") == 0) {
+        if (!valid_digits_id(ref_id, 20)) { snprintf(err_out, esz, "invalid_ref_id"); return 0; }
+        const char *base = (api_base_override && api_base_override[0]) ? api_base_override : "https://itunes.apple.com";
+        char url[512];
+        snprintf(url, sizeof(url), "%s/lookup?id=%s&entity=song&limit=200", base, ref_id);
+        size_t rlen = 0;
+        uint8_t *raw = http_get_raw(url, NULL, 512 * 1024, &rlen, NULL, 0, err_out, esz);
+        if (!raw) return 0;
+        const char *js = (const char *)raw, *jend = js + rlen;
+        const char *ap = strstr(js, "\"results\"");
+        if (ap) ap = strchr(ap, '[');
+        const char *ae = (ap && ap < jend) ? find_matching_delim(ap, jend, '[', ']') : NULL;
+        int seq = 0;
+        for (const char *p = ap ? ap + 1 : NULL; p && ae && p < ae && cnt < max_out; ) {
+            while (p < ae && *p != '{' && *p != ']') p++;
+            if (p >= ae || *p != '{') break;
+            const char *oe = find_matching_delim(p, ae, '{', '}');
+            if (!oe) break;
+            char wt[24] = "";
+            j_str_top_in(p, oe, "wrapperType", wt, sizeof(wt));
+            if (strcmp(wt, "track") == 0) {
+                seq++;
+                korra_meta_track_t t;
+                memset(&t, 0, sizeof(t));
+                t.disc_no = 1;
+                if (!j_int_top_in(p, oe, "trackNumber", &t.track_no) || t.track_no <= 0) t.track_no = seq;
+                (void)j_int_top_in(p, oe, "discNumber", &t.disc_no);
+                if (t.disc_no <= 0) t.disc_no = 1;
+                j_str_top_in(p, oe, "trackName", t.title, sizeof(t.title));
+                j_str_top_in(p, oe, "artistName", t.artist, sizeof(t.artist));
+                long long ms = 0;
+                if (j_i64_top_in(p, oe, "trackTimeMillis", &ms) && ms > 0)
+                    t.duration_s = (int)((ms + 500) / 1000);
+                if (t.title[0]) out[cnt++] = t;
+            }
+            p = oe + 1;
+        }
+        free(raw);
+    } else if (strcasecmp(source, "bandcamp") == 0) {
+        long long bid = 0, aid = 0;
+        if (!parse_bc_ref(ref_id, &bid, &aid)) { snprintf(err_out, esz, "invalid_ref_id"); return 0; }
+        const char *base = (api_base_override && api_base_override[0]) ? api_base_override : "https://bandcamp.com";
+        char url[512];
+        snprintf(url, sizeof(url), "%s/api/mobile/24/tralbum_details?band_id=%lld&tralbum_type=a&tralbum_id=%lld",
+                 base, bid, aid);
+        size_t rlen = 0;
+        uint8_t *raw = http_get_raw(url, NULL, 512 * 1024, &rlen, NULL, 0, err_out, esz);
+        if (!raw) return 0;
+        const char *js = (const char *)raw, *jend = js + rlen;
+        const char *root = strchr(js, '{');
+        const char *rend = root ? find_matching_delim(root, jend, '{', '}') : NULL;
+        char alb_artist[128] = "";
+        if (root && rend) {
+            if (!j_str_top_in(root, rend, "tralbum_artist", alb_artist, sizeof(alb_artist)) || !alb_artist[0]) {
+                const char *bo = j_find_top_val(root, rend, "band");
+                if (bo && *bo == '{') {
+                    const char *be = find_matching_delim(bo, rend, '{', '}');
+                    if (be) j_str_top_in(bo, be, "name", alb_artist, sizeof(alb_artist));
+                }
+            }
+            const char *ta = j_find_top_val(root, rend, "tracks");
+            if (ta && *ta == '[') {
+                const char *tae = find_matching_delim(ta, rend, '[', ']');
+                int seq = 0;
+                for (const char *p = ta + 1; tae && p < tae && cnt < max_out; ) {
+                    while (p < tae && *p != '{' && *p != ']') p++;
+                    if (p >= tae || *p != '{') break;
+                    const char *oe = find_matching_delim(p, tae, '{', '}');
+                    if (!oe) break;
+                    seq++;
+                    korra_meta_track_t t;
+                    memset(&t, 0, sizeof(t));
+                    t.disc_no = 1;
+                    if (!j_int_top_in(p, oe, "track_num", &t.track_no) || t.track_no <= 0) t.track_no = seq;
+                    j_str_top_in(p, oe, "title", t.title, sizeof(t.title));
+                    if (!j_str_top_in(p, oe, "band_name", t.artist, sizeof(t.artist)) || !t.artist[0])
+                        snprintf(t.artist, sizeof(t.artist), "%s", alb_artist);
+                    double dur = 0.0;
+                    if (j_double_top_in(p, oe, "duration", &dur) && dur > 0.0)
+                        t.duration_s = (int)(dur + 0.5);
+                    if (t.title[0]) out[cnt++] = t;
+                    p = oe + 1;
+                }
+            }
+        }
+        free(raw);
+    } else if (strcasecmp(source, "freedb") == 0 || strcasecmp(source, "gnudb") == 0) {
+        char cat[24], did[24];
+        if (!parse_freedb_ref(ref_id, cat, did)) { snprintf(err_out, esz, "invalid_ref_id"); return 0; }
+        const char *base = (api_base_override && api_base_override[0]) ? api_base_override : "http://gnudb.gnudb.org";
+        char url[512];
+        snprintf(url, sizeof(url),
+                 "%.240s/~cddb/cddb.cgi?cmd=cddb+read+%s+%s&hello=korra+korraos.local+KorraOS+1.0&proto=6",
+                 base, cat, did);
+        size_t rlen = 0;
+        uint8_t *raw = http_get_raw(url, NULL, 256 * 1024, &rlen, NULL, 0, err_out, esz);
+        if (!raw) return 0;
+        long offsets[200];
+        size_t off_cnt = 0;
+        bool in_offsets = false;
+        int disc_len_s = 0;
+        int max_idx = -1;
+        memset(out, 0, max_out * sizeof(*out));
+        char *lsave = NULL;
+        for (char *ln = strtok_r((char *)raw, "\r\n", &lsave); ln; ln = strtok_r(NULL, "\r\n", &lsave)) {
+            if (strcmp(ln, ".") == 0) break;
+            if (ln[0] == '#') {
+                if (strstr(ln, "Track frame offsets")) { in_offsets = true; continue; }
+                const char *dlp = strstr(ln, "Disc length:");
+                if (dlp) {
+                    in_offsets = false;
+                    disc_len_s = atoi(dlp + 12);
+                    continue;
+                }
+                if (in_offsets) {
+                    const char *q = ln + 1;
+                    while (*q == ' ' || *q == '\t') q++;
+                    if (isdigit((unsigned char)*q) && off_cnt < 200) offsets[off_cnt++] = strtol(q, NULL, 10);
+                    else if (*q != '\0') in_offsets = false;
+                }
+                continue;
+            }
+            if (strncmp(ln, "TTITLE", 6) == 0 && isdigit((unsigned char)ln[6])) {
+                char *eqp = NULL;
+                long idx = strtol(ln + 6, &eqp, 10);
+                if (eqp && *eqp == '=' && idx >= 0 && (size_t)idx < max_out) {
+                    size_t cur_l = strlen(out[idx].title);
+                    snprintf(out[idx].title + cur_l, sizeof(out[idx].title) - cur_l, "%s", eqp + 1);
+                    out[idx].track_no = (int)idx + 1;
+                    out[idx].disc_no = 1;
+                    if ((int)idx > max_idx) max_idx = (int)idx;
+                }
+            }
+        }
+        free(raw);
+        if (max_idx >= 0) {
+            size_t total_t = (size_t)max_idx + 1;
+            for (size_t i = 0; i < total_t; i++) {
+                int ds = 0;
+                if (i < off_cnt) {
+                    if (i + 1 < off_cnt && offsets[i + 1] > offsets[i])
+                        ds = (int)((offsets[i + 1] - offsets[i] + 37) / 75);
+                    else if (i + 1 == off_cnt && disc_len_s > 0)
+                        ds = disc_len_s - (int)((offsets[i] + 37) / 75);
+                    if (ds < 0 || ds > 36000) ds = 0;
+                }
+                out[i].duration_s = ds;
+                if (out[i].track_no == 0) { out[i].track_no = (int)i + 1; out[i].disc_no = 1; }
+                if (out[i].title[0]) {
+                    if (cnt != i) out[cnt] = out[i];
+                    cnt++;
+                }
+            }
+        }
+    } else if (strcasecmp(source, "discogs") == 0) {
+        if (!valid_digits_id(ref_id, 20)) { snprintf(err_out, esz, "invalid_ref_id"); return 0; }
+        if ((!discogs_token || !discogs_token[0]) && (!api_base_override || !api_base_override[0])) {
+            snprintf(err_out, esz, "discogs_token_required");
+            return 0;
+        }
+        const char *base = (api_base_override && api_base_override[0]) ? api_base_override : "https://api.discogs.com";
+        char url[512], hdr[320] = "";
+        snprintf(url, sizeof(url), "%s/releases/%s", base, ref_id);
+        if (discogs_token && discogs_token[0])
+            snprintf(hdr, sizeof(hdr), "Authorization: Discogs token=%s\r\n", discogs_token);
+        size_t rlen = 0;
+        uint8_t *raw = http_get_raw(url, hdr[0] ? hdr : NULL, 512 * 1024, &rlen, NULL, 0, err_out, esz);
+        if (!raw) {
+            if (strcmp(err_out, "http_401") == 0)
+                snprintf(err_out, esz, "%s", (discogs_token && discogs_token[0]) ? "discogs_invalid_token" : "discogs_token_required");
+            return 0;
+        }
+        const char *js = (const char *)raw, *jend = js + rlen;
+        const char *root = strchr(js, '{');
+        const char *rend = root ? find_matching_delim(root, jend, '{', '}') : NULL;
+        int seq = 0;
+        if (root && rend) {
+            const char *tl = j_find_top_val(root, rend, "tracklist");
+            if (tl && *tl == '[') {
+                const char *tle = find_matching_delim(tl, rend, '[', ']');
+                for (const char *p = tl + 1; tle && p < tle && cnt < max_out; ) {
+                    while (p < tle && *p != '{' && *p != ']') p++;
+                    if (p >= tle || *p != '{') break;
+                    const char *oe = find_matching_delim(p, tle, '{', '}');
+                    if (!oe) break;
+                    char tp[24] = "";
+                    j_str_top_in(p, oe, "type_", tp, sizeof(tp));
+                    if (strcmp(tp, "heading") == 0) {
+                        p = oe + 1;
+                        continue;
+                    }
+                    if (strcmp(tp, "index") == 0) {
+                        const char *st = j_find_top_val(p, oe, "sub_tracks");
+                        if (st && *st == '[') {
+                            const char *ste = find_matching_delim(st, oe, '[', ']');
+                            for (const char *sp = st + 1; ste && sp < ste && cnt < max_out; ) {
+                                while (sp < ste && *sp != '{' && *sp != ']') sp++;
+                                if (sp >= ste || *sp != '{') break;
+                                const char *soe = find_matching_delim(sp, ste, '{', '}');
+                                if (!soe) break;
+                                korra_meta_track_t t;
+                                parse_discogs_track_obj(sp, soe, &t, &seq);
+                                if (t.title[0]) out[cnt++] = t;
+                                sp = soe + 1;
+                            }
+                            p = oe + 1;
+                            continue;
+                        }
+                    }
+                    korra_meta_track_t t;
+                    parse_discogs_track_obj(p, oe, &t, &seq);
+                    if (t.title[0]) out[cnt++] = t;
+                    p = oe + 1;
+                }
+            }
+        }
+        free(raw);
+    } else {
+        snprintf(err_out, esz, "unknown_source");
+        return 0;
+    }
+
+    if (cnt > 1) qsort(out, cnt, sizeof(korra_meta_track_t), cmp_meta_tracks);
+    return cnt;
 }
 
 /* ---- ListenBrainz API v1 Native Scrobbling Client ---- */

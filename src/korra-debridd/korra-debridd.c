@@ -173,6 +173,7 @@ static pthread_mutex_t       g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t        g_cloud_cv = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t        g_dl_cv = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t       g_hist_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t       g_queue_mu = PTHREAD_MUTEX_INITIALIZER;
 static debrid_cfg_t          g_cfg;
 static debrid_task_t         g_tasks[MAX_TASKS];
 static int                   g_next_task_id = 1;
@@ -960,6 +961,204 @@ static bool history_find(const char *dedup_key, const char *extra_key, const cha
     return found;
 }
 
+/* ---- Persistent Active Queue (0600 alongside debrid.conf) ---- */
+
+static void queue_get_path(char *out, size_t osz) {
+    char dir[512];
+    pthread_mutex_lock(&g_mu);
+    snprintf(dir, sizeof(dir), "%s", g_cfg.cfg_path);
+    pthread_mutex_unlock(&g_mu);
+    char *slash = strrchr(dir, '/');
+    if (slash && slash > dir) *slash = '\0';
+    else snprintf(dir, sizeof(dir), "/config/korraos/debrid");
+    snprintf(out, osz, "%.480s/queue.tsv", dir);
+}
+
+static bool write_all_fd(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t w = write(fd, p + sent, len - sent);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        sent += (size_t)w;
+    }
+    return true;
+}
+
+static void queue_save(void) {
+    debrid_task_t *snaps = calloc(MAX_TASKS, sizeof(debrid_task_t));
+    if (!snaps) return;
+    int cnt = 0;
+    pthread_mutex_lock(&g_mu);
+    for (int i = 0; i < MAX_TASKS; i++) {
+        if (g_tasks[i].used && task_is_active(g_tasks[i].state) && !g_tasks[i].cancel_req) {
+            snaps[cnt] = g_tasks[i];
+            snaps[cnt].ready_files = NULL;
+            snaps[cnt].ready_nfiles = 0;
+            cnt++;
+        }
+    }
+    pthread_mutex_unlock(&g_mu);
+
+    char qpath[520], tmp[540];
+    queue_get_path(qpath, sizeof(qpath));
+    snprintf(tmp, sizeof(tmp), "%.510s.tmp", qpath);
+
+    pthread_mutex_lock(&g_queue_mu);
+    if (cnt == 0) {
+        (void)unlink(qpath);
+        pthread_mutex_unlock(&g_queue_mu);
+        free(snaps);
+        return;
+    }
+    char qdir[520];
+    snprintf(qdir, sizeof(qdir), "%s", qpath);
+    char *slash = strrchr(qdir, '/');
+    if (slash && slash > qdir) { *slash = '\0'; mkdir_p(qdir, 0700); }
+
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    bool ok = false;
+    if (fd >= 0) {
+        const char *hdr = "# korra-debridd queue v1\n";
+        ok = write_all_fd(fd, hdr, strlen(hdr));
+        char *line = malloc(6144);
+        if (!line) ok = false;
+        for (int i = 0; ok && i < cnt; i++) {
+            const debrid_task_t *t = &snaps[i];
+            char dest[512], name[256], orig[256], cid[128], dkey[80], ebtih[48], src[4096];
+            history_clean_field(t->dest_dir, dest, sizeof(dest));
+            history_clean_field(t->name, name, sizeof(name));
+            history_clean_field(t->orig_file, orig, sizeof(orig));
+            history_clean_field(t->cloud_id, cid, sizeof(cid));
+            history_clean_field(t->dedup_key, dkey, sizeof(dkey));
+            history_clean_field(t->extra_btih, ebtih, sizeof(ebtih));
+            history_clean_field(t->source, src, sizeof(src));
+            int ln = snprintf(line, 6144,
+                "%d\t%d\t%s\t%s\t%d\t%llu\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+                t->id, t->priority, g_provs[t->prov].id, t->kind, t->force ? 1 : 0,
+                (unsigned long long)t->total_bytes,
+                dest, name, orig, cid, dkey, ebtih, src);
+            if (ln > 0 && ln < 6144) ok = write_all_fd(fd, line, (size_t)ln);
+            else ok = false;
+        }
+        free(line);
+        if (ok && fsync(fd) != 0) ok = false;
+        if (close(fd) != 0) ok = false;
+        if (ok) {
+            if (rename(tmp, qpath) != 0) (void)unlink(tmp);
+            else (void)chmod(qpath, 0600);
+        } else {
+            (void)unlink(tmp);
+        }
+    }
+    pthread_mutex_unlock(&g_queue_mu);
+    free(snaps);
+}
+
+static void queue_load(void) {
+    char qpath[520];
+    queue_get_path(qpath, sizeof(qpath));
+    FILE *f = fopen(qpath, "r");
+    if (!f) return;
+    char *line = malloc(6144);
+    if (!line) { fclose(f); return; }
+    int restored = 0;
+    time_t now = time(NULL);
+    while (fgets(line, 6144, f)) {
+        size_t ln = strlen(line);
+        while (ln > 0 && (line[ln - 1] == '\n' || line[ln - 1] == '\r')) line[--ln] = '\0';
+        if (!ln || line[0] == '#') continue;
+        char *flds[13];
+        flds[0] = line;
+        bool ok_cols = true;
+        for (int c = 1; c < 13; c++) {
+            char *tab = strchr(flds[c - 1], '\t');
+            if (!tab) { ok_cols = false; break; }
+            *tab = '\0';
+            flds[c] = tab + 1;
+        }
+        if (!ok_cols) continue;
+        int id = atoi(flds[0]);
+        int prio = atoi(flds[1]);
+        int pi = find_prov(flds[2]);
+        const char *kind = flds[3];
+        bool force = (atoi(flds[4]) != 0);
+        uint64_t total_b = strtoull(flds[5], NULL, 10);
+        const char *dest = flds[6];
+        const char *name = flds[7];
+        const char *orig = flds[8];
+        const char *cid = flds[9];
+        const char *dkey = flds[10];
+        const char *ebtih = flds[11];
+        const char *src = flds[12];
+        if (pi < 0) continue;
+        if (strcmp(kind, "magnet") != 0 && strcmp(kind, "torrent") != 0 &&
+            strcmp(kind, "nzb") != 0 && strcmp(kind, "url") != 0) continue;
+        if (!src[0] && !cid[0]) continue;
+        if (src[0] == '/' && !cid[0]) {
+            struct stat st;
+            if (stat(src, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        }
+        pthread_mutex_lock(&g_mu);
+        bool dup = false;
+        if (dkey[0]) {
+            for (int i = 0; i < MAX_TASKS; i++) {
+                if (g_tasks[i].used && task_is_active(g_tasks[i].state) &&
+                    g_tasks[i].dedup_key[0] && strcmp(g_tasks[i].dedup_key, dkey) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+        }
+        debrid_task_t *slot = NULL;
+        if (!dup) {
+            for (int i = 0; i < MAX_TASKS; i++) {
+                if (!g_tasks[i].used) { slot = &g_tasks[i]; break; }
+            }
+        }
+        if (slot) {
+            memset(slot, 0, sizeof(*slot));
+            slot->used = true;
+            slot->id = (id > 0) ? id : g_next_task_id++;
+            slot->priority = (prio > 0) ? prio : g_next_prio++;
+            if (slot->id >= g_next_task_id) g_next_task_id = slot->id + 1;
+            if (slot->priority >= g_next_prio) g_next_prio = slot->priority + 1;
+            slot->prov = (prov_id_t)pi;
+            slot->force = force;
+            slot->total_bytes = total_b;
+            snprintf(slot->kind, sizeof(slot->kind), "%.15s", kind);
+            snprintf(slot->dest_dir, sizeof(slot->dest_dir), "%.511s",
+                     (dest[0] && debrid_path_jailed(dest)) ? dest : g_cfg.download_dir);
+            snprintf(slot->name, sizeof(slot->name), "%.255s", name[0] ? name : (cid[0] ? cid : "download"));
+            snprintf(slot->orig_file, sizeof(slot->orig_file), "%.255s", orig);
+            snprintf(slot->cloud_id, sizeof(slot->cloud_id), "%.127s", cid);
+            snprintf(slot->dedup_key, sizeof(slot->dedup_key), "%.79s", dkey);
+            snprintf(slot->extra_btih, sizeof(slot->extra_btih), "%.47s", ebtih);
+            snprintf(slot->source, sizeof(slot->source), "%.4095s", src);
+            if (slot->cloud_id[0]) {
+                /* Already accepted in cloud: clear force so restart resumes .part instead of unlinking it */
+                slot->force = false;
+                slot->state = DT_CLOUD;
+                snprintf(slot->cloud_state, sizeof(slot->cloud_state), "resuming");
+            } else {
+                slot->state = DT_QUEUED;
+            }
+            slot->next_poll_at = 0;
+            slot->created_at = now;
+            slot->updated_at = now;
+            restored++;
+        }
+        pthread_mutex_unlock(&g_mu);
+    }
+    free(line);
+    fclose(f);
+    if (restored > 0) dlog("Restored %d pending task(s) from queue", restored);
+}
+
 /* ---- Provider Account Verification ---- */
 
 static bool verify_provider_account(prov_id_t prov, char *info_out, size_t isz, char *err_out, size_t esz) {
@@ -1081,6 +1280,267 @@ static int submit_backoff(const debrid_task_t *t, const dhttp_resp_t *r) {
     return 2 << (2 * t->retries);
 }
 
+static bool is_generic_dl_name(const char *s) {
+    if (!s) return true;
+    while (*s == ' ' || *s == '\t') s++;
+    if (!*s) return true;
+    if (strncasecmp(s, "NZB #", 5) == 0) return true;
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '.')) len--;
+    if (!len) return true;
+    static const char *const bad[] = {
+        "download", "download.nzb", "upload", "upload.nzb",
+        "getnzb", "getnzb.nzb", "api", "api.php",
+        "nzb", "file", "unnamed", NULL
+    };
+    for (int i = 0; bad[i]; i++) {
+        if (strlen(bad[i]) == len && strncasecmp(s, bad[i], len) == 0) return true;
+    }
+    return false;
+}
+
+static void decode_xml_entities(const char *in, char *out, size_t osz) {
+    if (!osz) return;
+    size_t w = 0;
+    for (const char *p = in ? in : ""; *p && w + 1 < osz; ) {
+        if (*p == '&') {
+            if (strncmp(p, "&amp;", 5) == 0) { out[w++] = '&'; p += 5; continue; }
+            if (strncmp(p, "&quot;", 6) == 0) { out[w++] = '"'; p += 6; continue; }
+            if (strncmp(p, "&apos;", 6) == 0) { out[w++] = '\''; p += 6; continue; }
+            if (strncmp(p, "&lt;", 4) == 0) { out[w++] = '<'; p += 4; continue; }
+            if (strncmp(p, "&gt;", 4) == 0) { out[w++] = '>'; p += 4; continue; }
+            if (p[1] == '#') {
+                char *semi = NULL;
+                long code = (p[2] == 'x' || p[2] == 'X') ? strtol(p + 3, &semi, 16) : strtol(p + 2, &semi, 10);
+                if (semi && *semi == ';' && (size_t)(semi - p) <= 10) {
+                    if (code >= 0x20 && code <= 0x7E) out[w++] = (char)code;
+                    else out[w++] = ' ';
+                    p = semi + 1;
+                    continue;
+                }
+            }
+        }
+        out[w++] = *p++;
+    }
+    out[w] = '\0';
+}
+
+static bool sanitize_nzb_title(const char *in, char *out, size_t osz) {
+    if (!osz) return false;
+    out[0] = '\0';
+    if (!in || !in[0]) return false;
+    const char *base = in;
+    const char *s1 = strrchr(in, '/');
+    const char *s2 = strrchr(in, '\\');
+    if (s1 && (!s2 || s1 > s2)) base = s1 + 1;
+    else if (s2) base = s2 + 1;
+    char tmp[320];
+    size_t w = 0;
+    bool prev_sp = false;
+    for (const unsigned char *p = (const unsigned char *)base; *p && w + 1 < sizeof(tmp); p++) {
+        unsigned char c = *p;
+        if (c < 0x20 || c == 0x7F || c == '/' || c == '\\' || c == '"' || c == '\'' ||
+            c == '&' || c == '?' || c == ';' || c == '*' || c == ':' || c == '<' ||
+            c == '>' || c == '|') {
+            if (!prev_sp && w > 0) { tmp[w++] = ' '; prev_sp = true; }
+        } else if (c == ' ') {
+            if (!prev_sp && w > 0) { tmp[w++] = ' '; prev_sp = true; }
+        } else {
+            tmp[w++] = (char)c;
+            prev_sp = false;
+        }
+    }
+    tmp[w] = '\0';
+    size_t len = strlen(tmp);
+    while (len > 0 && (tmp[len - 1] == ' ' || tmp[len - 1] == '.' || tmp[len - 1] == '-' || tmp[len - 1] == '_')) {
+        tmp[--len] = '\0';
+    }
+    if (len > 4 && strcasecmp(tmp + len - 4, ".nzb") == 0) {
+        tmp[len - 4] = '\0';
+        len -= 4;
+    }
+    size_t lead = 0;
+    while (tmp[lead] == ' ' || tmp[lead] == '.' || tmp[lead] == '-' || tmp[lead] == '_') lead++;
+    const char *res = tmp + lead;
+    len = strlen(res);
+    while (len > 0 && (res[len - 1] == ' ' || res[len - 1] == '.' || res[len - 1] == '-' || res[len - 1] == '_')) {
+        ((char *)res)[--len] = '\0';
+    }
+    if (!res[0] || is_generic_dl_name(res)) return false;
+    snprintf(out, osz, "%s", res);
+    return true;
+}
+
+static bool extract_cd_nzb_name(const char *cd, char *out, size_t osz) {
+    if (!osz) return false;
+    out[0] = '\0';
+    if (!cd || !cd[0]) return false;
+    const char *p = strcasestr(cd, "filename*=");
+    char raw[320] = "";
+    if (p) {
+        p += 10;
+        while (*p == ' ' || *p == '"') p++;
+        const char *q1 = strchr(p, '\'');
+        const char *q2 = q1 ? strchr(q1 + 1, '\'') : NULL;
+        const char *semi = strchr(p, ';');
+        if (q2 && (!semi || q2 < semi)) p = q2 + 1;
+        size_t w = 0;
+        while (*p && *p != ';' && *p != '"' && w + 1 < sizeof(raw)) {
+            if (*p == '%' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2])) {
+                char hx[3] = { p[1], p[2], 0 };
+                long v = strtol(hx, NULL, 16);
+                raw[w++] = (v >= 0x20 && v != 0x7F) ? (char)v : ' ';
+                p += 3;
+            } else {
+                raw[w++] = *p++;
+            }
+        }
+        raw[w] = '\0';
+        if (sanitize_nzb_title(raw, out, osz)) return true;
+    }
+    p = cd;
+    while ((p = strcasestr(p, "filename=")) != NULL) {
+        if (p > cd && (isalnum((unsigned char)p[-1]) || p[-1] == '*' || p[-1] == '-' || p[-1] == '_')) {
+            p += 9;
+            continue;
+        }
+        p += 9;
+        while (*p == ' ') p++;
+        bool quoted = (*p == '"');
+        if (quoted) p++;
+        size_t w = 0;
+        while (*p && (quoted ? (*p != '"') : (*p != ';' && *p != ' ')) && w + 1 < sizeof(raw)) {
+            if (*p == '%' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2])) {
+                char hx[3] = { p[1], p[2], 0 };
+                long v = strtol(hx, NULL, 16);
+                raw[w++] = (v >= 0x20 && v != 0x7F) ? (char)v : ' ';
+                p += 3;
+            } else {
+                raw[w++] = *p++;
+            }
+        }
+        raw[w] = '\0';
+        if (sanitize_nzb_title(raw, out, osz)) return true;
+    }
+    return false;
+}
+
+static void strip_usenet_part_suffix(char *s) {
+    size_t len = strlen(s);
+    if (len > 5 && strcasecmp(s + len - 5, ".par2") == 0) {
+        s[len - 5] = '\0';
+        len -= 5;
+        char *vol = strcasestr(s, ".vol");
+        if (vol && vol > s + 2) {
+            const char *vp = vol + 4;
+            if (isdigit((unsigned char)*vp)) {
+                while (isdigit((unsigned char)*vp)) vp++;
+                if (*vp == '+' && isdigit((unsigned char)vp[1])) {
+                    while (isdigit((unsigned char)vp[1])) vp++;
+                    if (vp[1] == '\0') { *vol = '\0'; len = (size_t)(vol - s); }
+                }
+            }
+        }
+    }
+    if (len > 4 && strcasecmp(s + len - 4, ".rar") == 0) {
+        char *pt = strcasestr(s, ".part");
+        if (pt && pt > s + 2) {
+            const char *pp = pt + 5;
+            size_t dg = 0;
+            while (isdigit((unsigned char)pp[dg])) dg++;
+            if (dg > 0 && strcasecmp(pp + dg, ".rar") == 0) *pt = '\0';
+        }
+    }
+}
+
+static bool extract_nzb_xml_name(const char *xml, size_t len, char *out, size_t osz) {
+    if (!osz) return false;
+    out[0] = '\0';
+    if (!xml || len == 0) return false;
+    size_t slen = len < 65536 ? len : 65536;
+    char *buf = malloc(slen + 1);
+    if (!buf) return false;
+    memcpy(buf, xml, slen);
+    buf[slen] = '\0';
+
+    /* Priority 1: <meta type="title">...</meta> */
+    const char *p = buf;
+    while ((p = strcasestr(p, "<meta")) != NULL) {
+        const char *gt = strchr(p, '>');
+        if (!gt) break;
+        const char *tp = strcasestr(p, "type=\"title\"");
+        if (!tp || tp > gt) tp = strcasestr(p, "type='title'");
+        if (tp && tp < gt) {
+            const char *end = strcasestr(gt + 1, "</meta>");
+            if (end && end > gt + 1) {
+                size_t tl = (size_t)(end - (gt + 1));
+                if (tl >= 320) tl = 319;
+                char raw[320], dec[320];
+                memcpy(raw, gt + 1, tl);
+                raw[tl] = '\0';
+                decode_xml_entities(raw, dec, sizeof(dec));
+                if (sanitize_nzb_title(dec, out, osz)) { free(buf); return true; }
+            }
+        }
+        p = gt + 1;
+    }
+
+    /* Priority 2: First <file ... subject="..."> */
+    p = strcasestr(buf, "<file");
+    if (p) {
+        const char *gt = strchr(p, '>');
+        if (gt) {
+            const char *sp = strcasestr(p, "subject=");
+            if (sp && sp < gt) {
+                sp += 8;
+                char qch = (*sp == '"' || *sp == '\'') ? *sp++ : '\0';
+                const char *se = sp;
+                while (se < gt && (qch ? (*se != qch) : !isspace((unsigned char)*se))) se++;
+                size_t tl = (size_t)(se - sp);
+                if (tl > 0) {
+                    if (tl >= 384) tl = 383;
+                    char raw[384], dec[384];
+                    memcpy(raw, sp, tl);
+                    raw[tl] = '\0';
+                    decode_xml_entities(raw, dec, sizeof(dec));
+                    char *yenc = strcasestr(dec, " yenc");
+                    if (yenc) *yenc = '\0';
+                    size_t dl = strlen(dec);
+                    while (dl > 0 && dec[dl - 1] == ' ') dec[--dl] = '\0';
+                    if (dl > 4 && (dec[dl - 1] == ')' || dec[dl - 1] == ']')) {
+                        char op = dec[dl - 1] == ')' ? '(' : '[';
+                        char *lp = strrchr(dec, op);
+                        if (lp && lp > dec) {
+                            const char *c = lp + 1;
+                            bool has_l = false, has_r = false;
+                            while (isdigit((unsigned char)*c)) { has_l = true; c++; }
+                            if (has_l && *c == '/') {
+                                c++;
+                                while (isdigit((unsigned char)*c)) { has_r = true; c++; }
+                                if (has_r && c == dec + dl - 1) *lp = '\0';
+                            }
+                        }
+                    }
+                    char *q1 = strchr(dec, '"');
+                    char *q2 = q1 ? strchr(q1 + 1, '"') : NULL;
+                    if (q1 && q2 && (size_t)(q2 - q1 - 1) >= 4) {
+                        char qsub[320];
+                        size_t ql = (size_t)(q2 - q1 - 1);
+                        if (ql >= sizeof(qsub)) ql = sizeof(qsub) - 1;
+                        memcpy(qsub, q1 + 1, ql);
+                        qsub[ql] = '\0';
+                        strip_usenet_part_suffix(qsub);
+                        if (sanitize_nzb_title(qsub, out, osz)) { free(buf); return true; }
+                    }
+                    if (sanitize_nzb_title(dec, out, osz)) { free(buf); return true; }
+                }
+            }
+        }
+    }
+    free(buf);
+    return false;
+}
+
 static bool submit_task_to_cloud(debrid_task_t *t, const char *key, char *err, size_t esz, int *delay) {
     const char *base = prov_base_url(t->prov);
     char url[640], hdr[384] = "";
@@ -1148,7 +1608,17 @@ static bool submit_task_to_cloud(debrid_task_t *t, const char *key, char *err, s
         fdata = (uint8_t *)fr.body;
         flen = fr.body_len;
         /* Never use a URL tail as a multipart filename: .nzb&i=...&r=... leaks tokens and fails extension checks. */
-        strcpy(t->orig_file, "download.nzb");
+        char clean_nzb[250] = "";
+        if (!sanitize_nzb_title(t->orig_file, clean_nzb, sizeof(clean_nzb)))
+            if (!extract_cd_nzb_name(fr.content_disp, clean_nzb, sizeof(clean_nzb)))
+                (void)extract_nzb_xml_name(fr.body, fr.body_len, clean_nzb, sizeof(clean_nzb));
+        if (clean_nzb[0]) {
+            snprintf(t->orig_file, sizeof(t->orig_file), "%.250s.nzb", clean_nzb);
+            if (is_generic_dl_name(t->name))
+                snprintf(t->name, sizeof(t->name), "%.255s", clean_nzb);
+        } else {
+            strcpy(t->orig_file, "download.nzb");
+        }
         is_file = true;
     }
 
@@ -1163,11 +1633,19 @@ static bool submit_task_to_cloud(debrid_task_t *t, const char *key, char *err, s
         snprintf(hdr, sizeof(hdr), "Authorization: Bearer %s\r\n", key);
         if (is_nzb) {
             snprintf(url, sizeof(url), "%s/usenet/createusenetdownload", base);
-            dhttp_form_field_t flds[2] = { { "post_processing", "-1" }, { "link", t->source } };
+            char tb_name[256] = "";
+            if (!sanitize_nzb_title(t->name, tb_name, sizeof(tb_name)))
+                (void)sanitize_nzb_title(t->orig_file, tb_name, sizeof(tb_name));
             size_t mlen = 0;
-            uint8_t *mp = is_file
-                ? dhttp_build_multipart(bnd, flds, 1, "file", t->orig_file[0] ? t->orig_file : "upload.nzb", fdata, flen, &mlen)
-                : dhttp_build_multipart(bnd, flds, 2, NULL, NULL, NULL, 0, &mlen);
+            uint8_t *mp;
+            if (is_file) {
+                dhttp_form_field_t flds[2] = { { "post_processing", "-1" }, { "name", tb_name } };
+                mp = dhttp_build_multipart(bnd, flds, tb_name[0] ? 2 : 1, "file",
+                                           t->orig_file[0] ? t->orig_file : "upload.nzb", fdata, flen, &mlen);
+            } else {
+                dhttp_form_field_t flds[2] = { { "post_processing", "-1" }, { "link", t->source } };
+                mp = dhttp_build_multipart(bnd, flds, 2, NULL, NULL, NULL, 0, &mlen);
+            }
             if (mp) { req_ok = dhttp_request("POST", url, hdr, mp_ct, mp, mlen, 65536, &r); free(mp); }
         } else if (is_web) {
             snprintf(url, sizeof(url), "%s/webdl/createwebdownload", base);
@@ -1428,7 +1906,10 @@ static int poll_cloud_task(debrid_task_t *t, const char *key, cloud_file_t *file
         char nm[256] = "", dst[64] = "", thash[64] = "";
         double prog = 0, sz = 0;
         bool dl_present = false, dl_fin = false;
-        if (json_get_str(r.body, "name", nm, sizeof(nm)) && nm[0]) snprintf(t->name, sizeof(t->name), "%s", nm);
+        if (json_get_str(r.body, "name", nm, sizeof(nm)) && nm[0] &&
+            (!is_generic_dl_name(nm) || is_generic_dl_name(t->name))) {
+            snprintf(t->name, sizeof(t->name), "%s", nm);
+        }
         if (!is_nzb && !is_web && json_get_str(r.body, "hash", thash, sizeof(thash)) &&
             strlen(thash) == 40 && is_hex_str(thash, 40)) {
             memcpy(t->extra_btih, "btih:", 5);
@@ -1459,6 +1940,27 @@ static int poll_cloud_task(debrid_task_t *t, const char *key, cloud_file_t *file
                 return 0;
             }
             /* Resolve TorBox CDN URLs lazily per file inside download_cloud_files() */
+            if (is_generic_dl_name(t->name)) {
+                int best = -1;
+                uint64_t best_sz = 0;
+                bool best_ng = false;
+                for (size_t fi = 0; fi < cnt; fi++) {
+                    const char *leaf = strrchr(files[fi].name, '/');
+                    leaf = leaf ? (leaf + 1) : files[fi].name;
+                    if (!leaf[0]) continue;
+                    bool ng = !is_generic_dl_name(leaf);
+                    if (best < 0 || (ng && !best_ng) || (ng == best_ng && files[fi].size > best_sz)) {
+                        best = (int)fi;
+                        best_sz = files[fi].size;
+                        best_ng = ng;
+                    }
+                }
+                if (best >= 0) {
+                    const char *leaf = strrchr(files[best].name, '/');
+                    leaf = leaf ? (leaf + 1) : files[best].name;
+                    if (leaf[0]) snprintf(t->name, sizeof(t->name), "%.255s", leaf);
+                }
+            }
             *nfiles = cnt;
             return 1;
         }
@@ -1724,7 +2226,10 @@ static int poll_cloud_task(debrid_task_t *t, const char *key, cloud_file_t *file
         double pct = 0;
         if (json_get_num(r.body, "downloadPercent", &pct)) t->cloud_pct = (int)(pct + 0.5);
         char nm[256] = "";
-        if (json_get_str(r.body, "name", nm, sizeof(nm)) && nm[0]) snprintf(t->name, sizeof(t->name), "%s", nm);
+        if (json_get_str(r.body, "name", nm, sizeof(nm)) && nm[0] &&
+            (!is_generic_dl_name(nm) || is_generic_dl_name(t->name))) {
+            snprintf(t->name, sizeof(t->name), "%s", nm);
+        }
         if (t->cloud_pct >= 100) {
             const char *fp = json_find_key(r.body, "files");
             size_t ready_cnt = 0;
@@ -1822,7 +2327,10 @@ static int poll_cloud_task(debrid_task_t *t, const char *key, cloud_file_t *file
         char st[64] = "", fid[64] = "", nm[256] = "";
         double pct = 0;
         if (r.body) {
-            if (json_get_str(r.body, "name", nm, sizeof(nm)) && nm[0]) snprintf(t->name, sizeof(t->name), "%s", nm);
+            if (json_get_str(r.body, "name", nm, sizeof(nm)) && nm[0] &&
+            (!is_generic_dl_name(nm) || is_generic_dl_name(t->name))) {
+            snprintf(t->name, sizeof(t->name), "%s", nm);
+        }
             if (json_get_str(r.body, "status", st, sizeof(st))) snprintf(t->cloud_state, sizeof(t->cloud_state), "%s", st);
             if (json_get_num(r.body, "percent_done", &pct)) t->cloud_pct = (int)(pct + 0.5);
             (void)json_get_id_str(r.body, "file_id", fid, sizeof(fid));
@@ -2168,13 +2676,16 @@ static void download_cloud_files(int task_idx, const char *key, cloud_file_t *fi
     }
 
     bool all_skipped = (all_ok && nfiles > 0 && skipped_cnt == nfiles);
+    bool stop_keep = false;
     pthread_mutex_lock(&g_mu);
     if (g_tasks[task_idx].used) {
         g_tasks[task_idx].speed_bps = 0;
         g_tasks[task_idx].updated_at = time(NULL);
-        if (g_tasks[task_idx].cancel_req || strcmp(last_err, "cancelled") == 0) {
+        if (g_tasks[task_idx].cancel_req || (!g_stop && strcmp(last_err, "cancelled") == 0)) {
             g_tasks[task_idx].state = DT_CANCELLED;
             snprintf(g_tasks[task_idx].error, sizeof(g_tasks[task_idx].error), "cancelled");
+        } else if (g_stop) {
+            stop_keep = true;
         } else if (all_ok) {
             g_tasks[task_idx].state = DT_COMPLETED;
             g_tasks[task_idx].cloud_pct = 100;
@@ -2188,6 +2699,7 @@ static void download_cloud_files(int task_idx, const char *key, cloud_file_t *fi
         }
     }
     pthread_mutex_unlock(&g_mu);
+    if (!stop_keep && !g_stop) queue_save();
 
     if (all_ok && saved_path[0]) {
         char csig[160];
@@ -2308,6 +2820,7 @@ static void *cloud_worker(void *arg) {
                         g_tasks[work_idx].updated_at = time(NULL);
                     }
                     pthread_mutex_unlock(&g_mu);
+                    queue_save();
                     dlog("Task #%d cancelled: duplicate of active task #%d (cloud_id=%s)", snap.id, dup_active_id, snap.cloud_id);
                     continue;
                 }
@@ -2323,6 +2836,7 @@ static void *cloud_worker(void *arg) {
                         g_tasks[work_idx].updated_at = time(NULL);
                     }
                     pthread_mutex_unlock(&g_mu);
+                    queue_save();
                     dlog("Task #%d skipped: already downloaded (%s -> %s)", snap.id, hnm[0] ? hnm : snap.name, hpath);
                     continue;
                 }
@@ -2333,30 +2847,44 @@ static void *cloud_worker(void *arg) {
                     strcpy(g_tasks[work_idx].error, "cancelled");
                 } else if (g_tasks[work_idx].used) {
                     snprintf(g_tasks[work_idx].cloud_id, sizeof(g_tasks[work_idx].cloud_id), "%s", snap.cloud_id);
+                    if (snap.name[0]) snprintf(g_tasks[work_idx].name, sizeof(g_tasks[work_idx].name), "%s", snap.name);
+                    if (snap.orig_file[0]) snprintf(g_tasks[work_idx].orig_file, sizeof(g_tasks[work_idx].orig_file), "%s", snap.orig_file);
                     g_tasks[work_idx].state = DT_CLOUD;
                     snprintf(g_tasks[work_idx].cloud_state, sizeof(g_tasks[work_idx].cloud_state), "queued");
                     g_tasks[work_idx].next_poll_at = time(NULL);
                     g_tasks[work_idx].updated_at = time(NULL);
                 }
                 pthread_mutex_unlock(&g_mu);
+                queue_save();
                 dlog("Task #%d submitted to %s (cloud_id=%s)", snap.id, g_provs[snap.prov].name, snap.cloud_id);
             } else {
+                bool saved_fail = false;
                 pthread_mutex_lock(&g_mu);
                 debrid_task_t *t = &g_tasks[work_idx];
                 t->updated_at = time(NULL);
-                snprintf(t->error, sizeof(t->error), "%s", t->cancel_req ? "cancelled" : err);
                 if (t->cancel_req) {
+                    snprintf(t->error, sizeof(t->error), "cancelled");
                     t->state = DT_CANCELLED;
                     if (delay) discard_upload(t);
                     delay = 0;
+                    saved_fail = true;
+                } else if (g_stop) {
+                    t->state = DT_QUEUED;
+                    delay = 0;
                 } else if (delay) {
+                    snprintf(t->error, sizeof(t->error), "%s", err);
                     t->state = DT_QUEUED;
                     t->next_poll_at = t->updated_at + delay;
                     t->retries++;
-                } else t->state = DT_FAILED;
+                } else {
+                    snprintf(t->error, sizeof(t->error), "%s", err);
+                    t->state = DT_FAILED;
+                    saved_fail = true;
+                }
                 pthread_mutex_unlock(&g_mu);
+                if (saved_fail && !g_stop) queue_save();
                 if (delay) dlog("Task #%d: %s, retry %u/3 in %ds", snap.id, err, snap.retries+1, delay);
-                else dlog("Task #%d submit failed (%s): %s", snap.id, g_provs[snap.prov].name, err);
+                else if (!g_stop) dlog("Task #%d submit failed (%s): %s", snap.id, g_provs[snap.prov].name, err);
             }
         } else if (snap.state == DT_CLOUD) {
             if (!poll_buf) poll_buf = calloc(MAX_CLOUD_FILES, sizeof(cloud_file_t));
@@ -2393,14 +2921,17 @@ static void *cloud_worker(void *arg) {
                     free(files);
                 }
             } else if (prc < 0) {
+                bool failed_perm = false;
                 pthread_mutex_lock(&g_mu);
-                if (g_tasks[work_idx].used) {
-                    g_tasks[work_idx].state = DT_FAILED;
+                if (g_tasks[work_idx].used && (!g_stop || g_tasks[work_idx].cancel_req)) {
+                    g_tasks[work_idx].state = g_tasks[work_idx].cancel_req ? DT_CANCELLED : DT_FAILED;
                     snprintf(g_tasks[work_idx].error, sizeof(g_tasks[work_idx].error), "%s", err[0] ? err : "cloud_failed");
                     g_tasks[work_idx].updated_at = time(NULL);
+                    failed_perm = true;
                 }
                 pthread_mutex_unlock(&g_mu);
-                dlog("Task #%d failed on %s: %s", snap.id, g_provs[snap.prov].name, err);
+                if (failed_perm && !g_stop) queue_save();
+                if (failed_perm) dlog("Task #%d failed on %s: %s", snap.id, g_provs[snap.prov].name, err);
             } else {
                 pthread_mutex_lock(&g_mu);
                 if (g_tasks[work_idx].used) {
@@ -2738,6 +3269,7 @@ static void handle_cmd(int cfd, char *cmd) {
                         int tid = slot->id;
                         pthread_cond_signal(&g_cloud_cv);
                         pthread_mutex_unlock(&g_mu);
+                        queue_save();
                         char buf[96];
                         snprintf(buf, sizeof(buf), "{\"ok\":true,\"id\":%d}\n", tid);
                         sb_add(&out, &olen, &ocap, buf);
@@ -2768,6 +3300,7 @@ static void handle_cmd(int cfd, char *cmd) {
             }
         }
         pthread_mutex_unlock(&g_mu);
+        if (found) queue_save();
         sb_add(&out, &olen, &ocap, found ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"not_found\"}\n");
     } else if (strncmp(cmd, "move ", 5) == 0) {
         int id = 0;
@@ -2823,6 +3356,7 @@ static void handle_cmd(int cfd, char *cmd) {
                 }
             }
             pthread_mutex_unlock(&g_mu);
+            if (ok) queue_save();
             sb_add(&out, &olen, &ocap, ok ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"not_movable\"}\n");
         }
     } else if (strncmp(cmd, "dest ", 5) == 0) {
@@ -2882,6 +3416,7 @@ static void handle_cmd(int cfd, char *cmd) {
                 snprintf(buf, sizeof(buf), "{\"ok\":true,\"moved\":false,\"dest_dir\":\"%s\"}\n", ed);
                 sb_add(&out, &olen, &ocap, buf);
             } else if (!need_move) {
+                queue_save();
                 dlog("Changed destination for task #%d -> %s", id, new_dest);
                 char ed[600], buf[720];
                 json_esc(new_dest, ed, sizeof(ed));
@@ -2976,7 +3511,10 @@ static void handle_cmd(int cfd, char *cmd) {
         }
         pthread_mutex_unlock(&g_mu);
         if (dup_active) sb_add(&out, &olen, &ocap, "{\"ok\":false,\"error\":\"duplicate_in_queue\"}\n");
-        else sb_add(&out, &olen, &ocap, found ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"not_found\"}\n");
+        else {
+            if (found) queue_save();
+            sb_add(&out, &olen, &ocap, found ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"not_found\"}\n");
+        }
     } else if (strcmp(cmd, "clear") == 0 || strncmp(cmd, "clear ", 6) == 0) {
         bool failed_only = (cmd[5] == ' ' && strcmp(cmd + 6, "failed") == 0);
         pthread_mutex_lock(&g_mu);
@@ -3144,6 +3682,7 @@ int main(int argc, char **argv) {
 
     /* Lazy GnuTLS CA bundle init inside conn_open() saves ~2-3 MiB RSS when Debrid is unused */
     cfg_load();
+    queue_load();
     g_search = search_create(g_cfg.cfg_path);
 
     pthread_attr_t attr;
@@ -3206,6 +3745,7 @@ int main(int argc, char **argv) {
     caches_tick(g_search,true);
     pthread_join(ctid, NULL);
     pthread_join(dtid, NULL);
+    queue_save();
     for (int i = 0; i < MAX_TASKS; i++) task_free_files(&g_tasks[i]);
     close(g_ctrl_fd);
     unlink(g_cfg.sock_path);
