@@ -15,7 +15,12 @@ All notable changes to KorraOS are documented here.
   - Live Stremio-style Subtitle Settings & Sync popover (`Aa`): size, bottom position, text color, outline, background/padding, bold toggle, reset, `G`/`H`/`[`/`]` (`Shift` = ±0.5s) sync hotkeys, and top-center OSD pill.
   - Per-video audio track, subtitle track, and sync offset persisted in `.korraos/video/state.conf`; global subtitle appearance persisted across all videos and devices in `.korraos/video/sub-style.json` (`POST /api/video/sub-style` + `GET /api/video/probe`).
   - **7 Self-Hosted Offline Variable WOFF2 Subtitle Fonts (Cyrillic + Latin, weights `400–700`, SIL OFL 1.1, `425.8 KB` total):** `Rubik`, `Golos Text`, `Open Sans`, `Nunito`, `Roboto Condensed`, `Literata`, and `JetBrains Mono` (plus System Default `sans`), lazy-loaded via `/fonts/sub.css` with zero external CDN requests.
-- **CI Coverage:** added `tests/test_korra_video.py` (with `ffmpeg` installed) to both normal and ASan/UBSan GitHub Actions jobs.
+- **Soulseek → Last.fm Album Recommendations (`korra_slsk_recs.inc`):**
+  - Hidden `Recommendations` subtab shown **only when Last.fm is authorized**; official Last.fm API 2.0 background worker (`user.getTopAlbums`, `user.getTopArtists`, `artist.getTopAlbums`, `artist.getSimilar`) with RAM status (`/run/korra-slsk-recs.status`), zero-I/O `?status=1` progress polling, and `0600` SSD cache/dismissed files (excluded from backup, zero secrets persisted).
+  - 4-tier local owned deduplication (`Downloads/Soulseek`, `.incomplete`, `music.idx`, scrobbled albums) with Unicode NFD/diacritic/homoglyph/mixed-script/Cyrillic→Latin normalization, edition/year/bilingual-alt stripping, collaboration splitting, self-titled & artistless-folder guards, and pre-normalized 32-bit character-mask / bounded Levenshtein matching (`~11k` owned entries × 60 items in `<100 ms`).
+- **Soulseek UI Polish (`webui/app.js`, `webui/app.css`):**
+  - Persistent folder/file queue state (`slskQueuedDirs`, `slskQueuedFiles`, `slskTransferMap`) surviving 3-second search poll updates across Search, Wishlist, and Browse Shares, live `Queuing… i/N` progress, distinct green `✓ Queued (N)` / `✓ In queue` / `✓ Already exists` and retryable error states, transfer cancel/clear sync, and instant optimistic loading state on Recommendations refresh/period switches.
+- **CI Coverage:** added `tests/test_korra_video.py` (with `ffmpeg` installed) and `tests/test_korra_slsk_recs.py` to both normal and ASan/UBSan GitHub Actions jobs.
 
 ## [1.8.0] — 2026-12-29 (Remote Access: Tailscale + Funnel, Cloudflare/Pinggy Quick Tunnels, Telegram Alerts/ChatOps & Telegram 2FA)
 

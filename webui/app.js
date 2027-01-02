@@ -166,7 +166,8 @@
       slsk_search_title: 'Поиск в сети Soulseek', btn_slsk_search: 'Искать',
       slsk_col_user: 'Пир', slsk_col_qual: 'Качество',
       btn_slsk_clear: 'Очистить скачанные', btn_slsk_clear_fail: 'Очистить ошибки', slsk_col_prog: 'Прогресс',
-      slsk_tab_search: 'Поиск', slsk_tab_dl: 'Загрузки', slsk_tab_ul: 'Раздачи',
+      slsk_tab_search: 'Поиск', slsk_tab_recs: 'Рекомендации', slsk_tab_dl: 'Загрузки', slsk_tab_ul: 'Раздачи',
+      slsk_rec_title: 'Рекомендации Last.fm', slsk_rec_all: 'Все', slsk_rec_fam: 'Мои артисты', slsk_rec_sim: 'Похожие', slsk_rec_ref: 'Обновить', slsk_rec_clr: 'Вернуть скрытые',
       slsk_tab_browse: 'Шары', slsk_tab_wish: 'Wishlist', slsk_tab_pm: 'Сообщения', slsk_tab_logs: 'Логи', slsk_tab_cfg: 'Настройки',
       slsk_logs_title: 'Логи демона (korra-slskd)', btn_slsk_logs_clr: 'Очистить',
       slsk_dl_title: 'Загрузки', slsk_ul_title: 'Раздачи',
@@ -2996,1533 +2997,1696 @@
       ];
       fillKv($('services-detail'), names.map(([label, ok]) => [label, ok ? tr('Running', 'Работает') : tr('Stopped', 'Остановлен'), ok ? 'ok-txt' : 'err-txt']));
     } catch (_) {}
-  }
-  function renderSsh(d) {
-    if (!d) return;
-    $('ssh-en').checked = !!d.enabled;
-    $('ssh-pw').checked = !!d.password_auth;
-    const box = $('ssh-keys-list');
-    box.textContent = '';
-    const keys = d.keys || [];
-    if (!keys.length) { box.textContent = 'No authorized keys configured.'; return; }
-    keys.forEach((k) => {
-      const row = document.createElement('div');
-      row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;padding:3px 0';
-      const lbl = document.createElement('span');
-      lbl.textContent = `#${k.index} ${k.type} ${k.preview} ${k.comment || ''}`;
-      const rm = document.createElement('button');
-      rm.type = 'button'; rm.className = 'btn sm danger'; rm.textContent = '×';
-      rm.onclick = async () => {
-        if (!confirm(`Remove SSH key #${k.index}?`)) return;
-        renderSsh(await api('/api/system/ssh/keys/delete', { method: 'POST', body: JSON.stringify({ index: k.index }) }));
-      };
-      row.append(lbl, rm);
-      box.appendChild(row);
-    });
-  }
-  async function refreshSsh() {
-    try { renderSsh(await api('/api/system/ssh')); } catch (_) {}
-  }
-  function renderTls(d) {
-    if (!d) return;
-    $('tls-force').checked = !!d.force_https;
-    const fp = d.cert_fingerprint ? `${d.cert_fingerprint.slice(0, 29)}...` : 'n/a';
-    fillKv($('tls-detail'), [
-      [tr('HTTPS Status', 'Статус HTTPS'), d.tls_enabled ? `${tr('Active', 'Активен')} (:${d.tls_port})` : tr('Unavailable', 'Недоступен'), d.tls_enabled ? 'ok-txt' : 'err-txt'],
-      [tr('Current Connection', 'Текущее соединение'), d.is_https ? 'HTTPS (TLS)' : 'HTTP', d.is_https ? 'ok-txt' : ''],
-      [tr('Cert SHA-256', 'Отпечаток SHA-256'), fp, ''],
-    ]);
-  }
-  async function refreshTls() {
-    try { renderTls(await api('/api/system/tls')); } catch (_) {}
-  }
-  function renderFirewall(d) {
-    if (!d || !$('fw-detail')) return;
-    $('fw-en').checked = !!d.enabled;
-    $('fw-sta-http').checked = d.sta_allow_http !== false;
-    $('fw-sta-https').checked = d.sta_allow_https !== false;
-    $('fw-sta-ssh').checked = d.sta_allow_ssh !== false;
-    $('fw-sta-smb').checked = d.sta_allow_smb !== false;
-    fillKv($('fw-detail'), [
-      [tr('Firewall Status', 'Статус фаервола'), d.active ? `${tr('Active', 'Активен')} (${d.policy})` : (d.available ? tr('Disabled', 'Отключён') : tr('Unavailable', 'Недоступен')), d.active ? 'ok-txt' : ''],
-      [tr('INPUT Rules', 'Правил INPUT'), String(d.rules || 0), ''],
-    ]);
-  }
-  async function refreshFirewall() {
-    try { renderFirewall(await api('/api/system/firewall')); } catch (_) {}
-  }
-  async function refreshAppPasswords() {
-    const box = $('apw-list');
-    if (!box) return;
-    try {
-      const d = await api('/api/system/app-passwords');
-      const toks = (d && d.tokens) || [];
-      box.innerHTML = '';
-      if (!toks.length) {
-        box.textContent = tr('No app passwords created yet.', 'Пароли приложений пока не созданы.');
-        return;
-      }
-      toks.forEach((t) => {
-        const row = document.createElement('div');
-        row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px solid var(--border)';
-        const info = document.createElement('span');
-        info.textContent = `${t.label} (${t.username}) · ${t.scope}`;
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'btn danger sm';
-        btn.textContent = tr('Revoke', 'Отозвать');
-        btn.onclick = async () => {
-          await api('/api/system/app-passwords/revoke', { method: 'POST', body: JSON.stringify({ id: t.id }) });
-          if ($('apw-created').textContent.includes(t.username)) $('apw-created').textContent = '';
-          refreshAppPasswords();
-        };
-        row.appendChild(info);
-        row.appendChild(btn);
-        box.appendChild(row);
-      });
-    } catch (_) {}
-  }
-  function renderSmb(d) {
-    if (!d) return;
-    $('smb-en').checked = !!d.enabled;
-    if ($('smb-enc')) $('smb-enc').checked = (d.encrypt !== false);
-    fillKv($('smb-detail'), [
-      [tr('SMB3 Service', 'Служба SMB3'), d.running ? `${tr('Running', 'Работает')} (:${d.port || 445})` : tr('Stopped', 'Остановлена'), d.running ? 'ok-txt' : ''],
-      [tr('Start at Boot', 'Автозапуск'), d.enabled ? tr('Enabled', 'Включён') : tr('Disabled', 'Отключён'), d.enabled ? 'ok-txt' : ''],
-      [tr('Transport Encryption', 'Шифрование SMB3'), d.encrypt !== false ? tr('Enabled (AES)', 'Включено (AES)') : tr('Off (Fast LAN)', 'Выкл (быстрый LAN)'), d.encrypt !== false ? 'ok-txt' : ''],
-    ]);
-  }
-  async function refreshSmb() {
-    try { renderSmb(await api('/api/system/smb')); } catch (_) {}
-  }
-  function renderWebdav(d) {
-    if (!d) return;
-    if ($('dav-en')) $('dav-en').checked = !!d.enabled;
-    if ($('dav-detail')) {
-      const url = `${location.origin}/dav/`;
-      fillKv($('dav-detail'), [
-        [tr('Status', 'Статус'), d.enabled ? tr('Enabled', 'Включён') : tr('Disabled', 'Отключён'), d.enabled ? 'ok-txt' : ''],
-        [tr('Endpoint', 'Адрес'), url],
-        [tr('Auth', 'Авторизация'), 'HTTP Basic (admin + KorraOS password)'],
-      ]);
-    }
-  }
-  async function refreshWebdav() {
-    try { renderWebdav(await api('/api/system/webdav')); } catch (_) {}
-  }
+}
+function renderSsh(d) {
+if (!d) return;
+$('ssh-en').checked = !!d.enabled;
+$('ssh-pw').checked = !!d.password_auth;
+const box = $('ssh-keys-list');
+box.textContent = '';
+const keys = d.keys || [];
+if (!keys.length) { box.textContent = 'No authorized keys configured.'; return; }
+keys.forEach((k) => {
+const row = document.createElement('div');
+row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;padding:3px 0';
+const lbl = document.createElement('span');
+lbl.textContent = `#${k.index} ${k.type} ${k.preview} ${k.comment || ''}`;
+const rm = document.createElement('button');
+rm.type = 'button'; rm.className = 'btn sm danger'; rm.textContent = '×';
+rm.onclick = async () => {
+if (!confirm(`Remove SSH key #${k.index}?`)) return;
+renderSsh(await api('/api/system/ssh/keys/delete', { method: 'POST', body: JSON.stringify({ index: k.index }) }));
+};
+row.append(lbl, rm);
+box.appendChild(row);
+});
+}
+async function refreshSsh() {
+try { renderSsh(await api('/api/system/ssh')); } catch (_) {}
+}
+function renderTls(d) {
+if (!d) return;
+$('tls-force').checked = !!d.force_https;
+const fp = d.cert_fingerprint ? `${d.cert_fingerprint.slice(0, 29)}...` : 'n/a';
+fillKv($('tls-detail'), [
+[tr('HTTPS Status', 'Статус HTTPS'), d.tls_enabled ? `${tr('Active', 'Активен')} (:${d.tls_port})` : tr('Unavailable', 'Недоступен'), d.tls_enabled ? 'ok-txt' : 'err-txt'],
+[tr('Current Connection', 'Текущее соединение'), d.is_https ? 'HTTPS (TLS)' : 'HTTP', d.is_https ? 'ok-txt' : ''],
+[tr('Cert SHA-256', 'Отпечаток SHA-256'), fp, ''],
+]);
+}
+async function refreshTls() {
+try { renderTls(await api('/api/system/tls')); } catch (_) {}
+}
+function renderFirewall(d) {
+if (!d || !$('fw-detail')) return;
+$('fw-en').checked = !!d.enabled;
+$('fw-sta-http').checked = d.sta_allow_http !== false;
+$('fw-sta-https').checked = d.sta_allow_https !== false;
+$('fw-sta-ssh').checked = d.sta_allow_ssh !== false;
+$('fw-sta-smb').checked = d.sta_allow_smb !== false;
+fillKv($('fw-detail'), [
+[tr('Firewall Status', 'Статус фаервола'), d.active ? `${tr('Active', 'Активен')} (${d.policy})` : (d.available ? tr('Disabled', 'Отключён') : tr('Unavailable', 'Недоступен')), d.active ? 'ok-txt' : ''],
+[tr('INPUT Rules', 'Правил INPUT'), String(d.rules || 0), ''],
+]);
+}
+async function refreshFirewall() {
+try { renderFirewall(await api('/api/system/firewall')); } catch (_) {}
+}
+async function refreshAppPasswords() {
+const box = $('apw-list');
+if (!box) return;
+try {
+const d = await api('/api/system/app-passwords');
+const toks = (d && d.tokens) || [];
+box.innerHTML = '';
+if (!toks.length) {
+box.textContent = tr('No app passwords created yet.', 'Пароли приложений пока не созданы.');
+return;
+}
+toks.forEach((t) => {
+const row = document.createElement('div');
+row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px solid var(--border)';
+const info = document.createElement('span');
+info.textContent = `${t.label} (${t.username}) · ${t.scope}`;
+const btn = document.createElement('button');
+btn.type = 'button';
+btn.className = 'btn danger sm';
+btn.textContent = tr('Revoke', 'Отозвать');
+btn.onclick = async () => {
+await api('/api/system/app-passwords/revoke', { method: 'POST', body: JSON.stringify({ id: t.id }) });
+if ($('apw-created').textContent.includes(t.username)) $('apw-created').textContent = '';
+refreshAppPasswords();
+};
+row.appendChild(info);
+row.appendChild(btn);
+box.appendChild(row);
+});
+} catch (_) {}
+}
+function renderSmb(d) {
+if (!d) return;
+$('smb-en').checked = !!d.enabled;
+if ($('smb-enc')) $('smb-enc').checked = (d.encrypt !== false);
+fillKv($('smb-detail'), [
+[tr('SMB3 Service', 'Служба SMB3'), d.running ? `${tr('Running', 'Работает')} (:${d.port || 445})` : tr('Stopped', 'Остановлена'), d.running ? 'ok-txt' : ''],
+[tr('Start at Boot', 'Автозапуск'), d.enabled ? tr('Enabled', 'Включён') : tr('Disabled', 'Отключён'), d.enabled ? 'ok-txt' : ''],
+[tr('Transport Encryption', 'Шифрование SMB3'), d.encrypt !== false ? tr('Enabled (AES)', 'Включено (AES)') : tr('Off (Fast LAN)', 'Выкл (быстрый LAN)'), d.encrypt !== false ? 'ok-txt' : ''],
+]);
+}
+async function refreshSmb() {
+try { renderSmb(await api('/api/system/smb')); } catch (_) {}
+}
+function renderWebdav(d) {
+if (!d) return;
+if ($('dav-en')) $('dav-en').checked = !!d.enabled;
+if ($('dav-detail')) {
+const url = `${location.origin}/dav/`;
+fillKv($('dav-detail'), [
+[tr('Status', 'Статус'), d.enabled ? tr('Enabled', 'Включён') : tr('Disabled', 'Отключён'), d.enabled ? 'ok-txt' : ''],
+[tr('Endpoint', 'Адрес'), url],
+[tr('Auth', 'Авторизация'), 'HTTP Basic (admin + KorraOS password)'],
+]);
+}
+}
+async function refreshWebdav() {
+try { renderWebdav(await api('/api/system/webdav')); } catch (_) {}
+}
 
-  let slskSearchToken = 0;
-  let slskPollTimer = null;
-  let slskSubtabPicked = false;
-  function selectSlskTab(name) {
-    slskSubtabPicked = true;
-    document.querySelectorAll('#slsk-subtabs .subtab').forEach((b) => b.classList.toggle('active', b.dataset.slskTab === name));
-    document.querySelectorAll('#tab-slsk .subpanel').forEach((p) => p.classList.toggle('active', p.id === `slsk-pane-${name}`));
-    if (name === 'downloads' || name === 'uploads') refreshSlskTransfers();
-    if (name === 'wishlist') refreshSlskWishlist();
-    if (name === 'messages') refreshSlskChat();
-    if (name === 'logs') refreshSlskLogs();
-    if (name === 'settings') refreshSlsk();
-  }
-  document.querySelectorAll('#slsk-subtabs .subtab').forEach((btn) => {
-    btn.onclick = () => selectSlskTab(btn.dataset.slskTab);
-  });
-  function renderSlskStatus(d) {
-    if (!d) return;
-    $('slsk-en').checked = !!d.enabled;
-    if (d.username && !$('slsk-user').value) $('slsk-user').value = d.username;
-    $('slsk-pass').placeholder = d.has_password ? tr('(saved — leave blank to keep)', '(сохранён — оставьте пустым)') : tr('Soulseek password', 'Пароль Soulseek');
-    if (d.server) $('slsk-srv').value = d.server;
-    if (d.port) $('slsk-srv-port').value = d.port;
-    if (d.share_dir) $('slsk-share').value = d.share_dir;
-    if (d.download_dir) $('slsk-dl').value = d.download_dir;
-    if (d.incomplete_dir) $('slsk-inc').value = d.incomplete_dir;
-    if (d.listen_port) $('slsk-port').value = d.listen_port;
-    if ($('slsk-upnp')) $('slsk-upnp').checked = d.upnp !== false;
-    if (d.upload_slots !== undefined) $('slsk-slots').value = d.upload_slots;
-    $('slsk-bat').checked = d.pause_on_battery !== false;
-    const connTxt = d.logged_in
-      ? `${tr('Logged in', 'В сети')} (${d.username}${d.own_ip ? ' · ' + d.own_ip : ''})`
-      : (d.enabled ? (d.last_error ? `${tr('Error', 'Ошибка')}: ${d.last_error}` : tr('Connecting...', 'Подключение...')) : tr('Disabled', 'Отключён'));
-    const idxTxt = d.scanning
-      ? tr('Scanning library...', 'Сканирование библиотеки...')
-      : `${d.shared_files || 0} ${tr('files', 'файлов')} / ${d.shared_dirs || 0} ${tr('dirs', 'папок')} (${fmtBytes(d.shared_bytes || 0)})`;
-    $('slsk-pill-conn').textContent = d.logged_in ? `● ${d.username}` : (d.enabled ? `◌ ${d.last_error || tr('Connecting', 'Подключение')}` : `○ ${tr('Disabled', 'Выкл')}`);
-    $('slsk-pill-conn').className = 'pill ' + (d.logged_in ? 'ok-txt' : (d.last_error ? 'err-txt' : ''));
-    const lp = d.listen_port || 0;
-    const pOpen = !!d.listen_open;
-    const pst = d.port_status || 'unchecked';
-    const inb = d.inbound_peers || 0;
-    const fwdOk = pOpen && (pst === 'open' || inb > 0);
-    const portPill = $('slsk-pill-port');
-    if (portPill) {
-      if (!pOpen) {
-        portPill.textContent = tr('Port off', 'Порт выкл');
-        portPill.className = 'pill err-txt';
-      } else if (fwdOk) {
-        portPill.textContent = `:${lp} ✓ ${tr('Open', 'Открыт')}`;
-        portPill.className = 'pill ok-txt';
-      } else if (pst === 'checking') {
-        portPill.textContent = `:${lp} …`;
-        portPill.className = 'pill';
-      } else if (pst === 'closed') {
-        portPill.textContent = `:${lp} ✕ ${tr('Closed', 'Закрыт')}`;
-        portPill.className = 'pill err-txt';
-      } else {
-        portPill.textContent = `:${lp} (${tr('Check', 'Проверить')})`;
-        portPill.className = 'pill';
-      }
-    }
-    const listenTxt = pOpen
-      ? `${tr('Listening on TCP', 'Слушает TCP')} :${lp}`
-      : tr('Not listening', 'Не слушает');
-    const fwdTxt = !pOpen
-      ? tr('Port not listening', 'Порт не открыт локально')
-      : fwdOk
-        ? `${tr('Open (port forwarding works)', 'Открыт (проброс работает)')}${inb ? ' · ' + inb + ' ' + tr('inbound', 'вход.') : ''}`
-        : pst === 'checking'
-          ? tr('Checking external reachability...', 'Проверка доступности извне...')
-          : pst === 'closed'
-            ? `${tr('Closed (forward TCP', 'Закрыт (пробросьте TCP')} ${lp} ${tr('on router)', 'на роутере)')}`
-            : tr('Not checked yet (click Check Port)', 'Не проверен (нажмите «Проверить порт»)');
-    $('slsk-pill-shares').textContent = `${d.shared_files || 0} ${tr('files', 'файлов')}`;
-    $('slsk-pill-ram').textContent = d.rss_kb ? `${(d.rss_kb / 1024).toFixed(1)} MiB` : '0 MiB';
-    $('slsk-badge-wish').textContent = d.wishlist_count ? String(d.wishlist_count) : '';
-    $('slsk-badge-pm').textContent = d.pm_count ? String(d.pm_count) : '';
-    if (!slskSubtabPicked && !d.enabled) selectSlskTab('settings');
-    const ust = d.upnp_status || (d.upnp === false ? 'disabled' : 'unavailable');
-    const upnpTxt = ust === 'mapped'
-      ? `${tr('Mapped TCP', 'Проброшен TCP')} :${lp}${d.upnp_gw ? ' (' + d.upnp_gw + ')' : ''}`
-      : ust === 'mapping'
-        ? tr('Discovering router...', 'Поиск роутера...')
-        : ust === 'disabled'
-          ? tr('Disabled', 'Выключен')
-          : ust === 'failed'
-            ? `${tr('Failed', 'Ошибка')}${d.upnp_gw ? ' (' + d.upnp_gw + ')' : ''}`
-            : tr('Router UPnP not found', 'UPnP-роутер не найден');
-    fillKv($('slsk-status-detail'), [
-      [tr('Connection', 'Подключение'), connTxt, d.logged_in ? 'ok-txt' : (d.last_error ? 'err-txt' : '')],
-      [tr('Listen Port', 'Порт прослушивания'), listenTxt, pOpen ? 'ok-txt' : 'err-txt'],
-      [tr('UPnP Router Mapping', 'Проброс через UPnP'), upnpTxt, ust === 'mapped' ? 'ok-txt' : (ust === 'failed' ? 'err-txt' : '')],
-      [tr('Port Forwarding', 'Доступность снаружи'), fwdTxt, fwdOk ? 'ok-txt' : (pst === 'closed' || !pOpen ? 'err-txt' : '')],
-      [tr('Peers / slots · connecting · timeouts', 'Пиры / слоты · подключаются · таймауты'), `${d.peers ?? '—'}/${d.peer_limit ?? '—'} · ${d.connecting_peers ?? '—'} · ${d.connect_timeouts ?? '—'}`],
-      [tr('Shared Index', 'Индекс шары'), idxTxt, ''],
-      [tr('Pre-compressed Shares', 'Сжатый список шар'), fmtBytes(d.shares_zlib_bytes || 0), ''],
-      [tr('Daemon RAM', 'Память демона'), d.rss_kb ? `${(d.rss_kb / 1024).toFixed(1)} MiB` : '0 MiB', ''],
-      [tr('Uploads on Battery', 'Раздача от батареи'), d.battery_paused ? tr('Paused (battery)', 'На паузе (батарея)') : tr('Active', 'Активна'), d.battery_paused ? '' : 'ok-txt'],
-    ]);
-  }
-  async function refreshSlsk() {
-    try { renderSlskStatus(await api('/api/slsk/status')); } catch (_) {}
-  }
-  let slskLastResults = [];
-  const slskOpenGroups = new Set();
-  async function pollSlskResults() {
-    if (!slskSearchToken) return;
-    if (document.hidden || !$('tab-slsk').classList.contains('active')) return;
-    if (++slskPollCount > 20 && slskPollTimer) { clearInterval(slskPollTimer); slskPollTimer = null; return; }
-    try {
-      const d = await api(`/api/slsk/results?token=${slskSearchToken}`);
-      slskLastResults = d.results || [];
-      renderSlskResultRows($('slsk-res-body'), slskLastResults, $('slsk-search-filter').value);
-    } catch (_) {}
-  }
-  function formatTransferStatus(x, isDownload) {
-    const pct = x.size ? Math.min(100, Math.round((x.done / x.size) * 100)) : 0;
-    if (x.state === 'active') {
-      const verb = isDownload ? tr('Downloading', 'Качается') : tr('Uploading', 'Раздаётся');
-      const spd = x.speed ? ` · ${fmtBytes(x.speed)}/s` : '';
-      return { text: `${verb} · ${pct}% (${fmtBytes(x.done)} / ${fmtBytes(x.size)})${spd}`, cls: '', barPct: pct };
-    }
-    if (x.state === 'connecting') {
-      return { text: `${tr('Connecting...', 'Подключение...')} (${fmtBytes(x.size)})`, cls: 'muted', barPct: pct };
-    }
-    if (x.state === 'queued') {
-      let qtxt;
-      if (x.retry_in > 0) {
-        const why = x.error ? ` (${x.error})` : '';
-        qtxt = `${tr('Retry', 'Повтор')} ${x.retries || 1}/${x.max_retries || 3} ${tr('in', 'через')} ${x.retry_in}s${why}`;
-      } else if (x.place > 0) {
-        qtxt = `${tr('Queued', 'В очереди')} · #${x.place}`;
-      } else if (isDownload && x.queue_sent === false) {
-        qtxt = x.retries > 0
-          ? `${tr('Retrying', 'Повтор')} ${x.retries}/${x.max_retries || 3}...`
-          : tr('Connecting to peer...', 'Подключение к пиру...');
-      } else {
-        qtxt = tr('Queued (waiting slot)', 'В очереди (ожидание слота)');
-      }
-      return { text: `${qtxt} · ${fmtBytes(x.size)}`, cls: x.retry_in > 0 ? 'err-txt' : 'muted', barPct: pct };
-    }
-    if (x.state === 'completed') {
-      return { text: `${isDownload ? tr('Completed', 'Скачано') : tr('Uploaded', 'Раздано')} · ${fmtBytes(x.size)}`, cls: 'ok-txt', barPct: 100 };
-    }
-    const label = x.state === 'denied' ? tr('Denied', 'Отклонено')
-                : x.state === 'cancelled' ? tr('Cancelled', 'Отменено')
-                : tr('Failed', 'Ошибка');
-    const rinfo = (isDownload && x.retries > 0 && x.state === 'failed') ? ` · ${x.retries}/${x.max_retries || 3}` : '';
-    return { text: `${label}${x.error ? ' (' + x.error + rinfo + ')' : ''} · ${pct}%`, cls: 'err-txt', barPct: 0 };
-  }
-  function updateTransferSummary(el, rows, isDownload) {
-    if (!el) return;
-    if (!rows.length) { el.textContent = ''; return; }
-    let active = 0, queued = 0, done = 0, failed = 0, spd = 0;
-    rows.forEach((x) => {
-      if (x.state === 'active' || x.state === 'connecting') { active++; spd += (x.speed || 0); }
-      else if (x.state === 'queued') queued++;
-      else if (x.state === 'completed') done++;
-      else failed++;
-    });
-    const parts = [];
-    if (active) parts.push(`${isDownload ? tr('Active', 'Качается') : tr('Active', 'Раздаётся')}: ${active}${spd ? ' (' + fmtBytes(spd) + '/s)' : ''}`);
-    if (queued) parts.push(`${tr('Queued', 'В очереди')}: ${queued}`);
-    if (done) parts.push(`${isDownload ? tr('Done', 'Скачано') : tr('Done', 'Готово')}: ${done}`);
-    if (failed) parts.push(`${tr('Failed', 'Ошибок')}: ${failed}`);
-    el.textContent = parts.join(' · ');
-  }
-  function renderTransferTable(tb, rows, emptyMsg, isDownload = false) {
-    tb.textContent = '';
-    if (!rows.length) {
-      const trEl = document.createElement('tr');
-      const td = document.createElement('td'); td.colSpan = 4; td.className = 'muted';
-      td.textContent = emptyMsg;
-      trEl.appendChild(td); tb.appendChild(trEl); return;
-    }
-    rows.forEach((x) => {
-      const trEl = document.createElement('tr');
-      const parts = (x.path || '').split('\\');
-      const fname = parts.pop() || x.path;
-      const folder = parts.slice(-1)[0] || '';
-      const tdF = document.createElement('td');
-      const fnDiv = document.createElement('div'); fnDiv.textContent = fname;
-      tdF.appendChild(fnDiv);
-      if (folder) {
-        const sub = document.createElement('div'); sub.className = 't-sub'; sub.textContent = `📁 ${folder}`;
-        tdF.appendChild(sub);
-      }
-      const tdU = document.createElement('td'); tdU.textContent = x.user;
-      const tdP = document.createElement('td');
-      const st = formatTransferStatus(x, isDownload);
-      const stDiv = document.createElement('div');
-      if (st.cls) stDiv.className = st.cls;
-      stDiv.textContent = st.text;
-      tdP.appendChild(stDiv);
-      if (x.state === 'active' || x.state === 'completed' || (x.state === 'connecting' && st.barPct > 0)) {
-        const bar = document.createElement('div'); bar.className = 't-bar';
-        const fill = document.createElement('div');
-        fill.className = 't-bar-fill' + (x.state === 'completed' ? ' done' : '');
-        fill.style.width = `${st.barPct}%`;
-        bar.appendChild(fill);
-        tdP.appendChild(bar);
-      }
-      trEl.append(tdF, tdU, tdP);
-      const tdA = document.createElement('td');
-      const act = document.createElement('div');
-      act.className = 'actions';
-      if (isDownload && (x.state === 'failed' || x.state === 'denied' || x.state === 'cancelled')) {
-        const retryBtn = document.createElement('button');
-        retryBtn.className = 'btn ghost sm'; retryBtn.textContent = '↻';
-        retryBtn.title = tr('Retry download', 'Повторить загрузку');
-        retryBtn.onclick = async () => {
-          retryBtn.disabled = true;
-          await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ id: x.id }) });
-          await api('/api/slsk/download', { method: 'POST', body: JSON.stringify({ user: x.user, size: x.size, path: x.path }) });
-          refreshSlskTransfers();
-        };
-        act.appendChild(retryBtn);
-      }
-      const btn = document.createElement('button');
-      btn.className = 'btn ghost sm'; btn.textContent = '×';
-      btn.title = (x.state === 'queued' || x.state === 'connecting' || x.state === 'active')
-        ? tr('Cancel', 'Отменить') : tr('Remove', 'Убрать');
-      btn.onclick = async () => {
-        await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ id: x.id }) });
-        refreshSlskTransfers();
-      };
-      act.appendChild(btn);
-      tdA.appendChild(act);
-      trEl.appendChild(tdA); tb.appendChild(trEl);
-    });
-  }
-  async function refreshSlskTransfers() {
-    try {
-      const d = await api('/api/slsk/transfers');
-      const dls = d.downloads || [];
-      const uls = d.uploads || [];
-      slskHasActiveTransfers = dls.some((x) => x.state === 'active' || x.state === 'connecting' || x.state === 'queued')
-        || uls.some((x) => x.state === 'active' || x.state === 'connecting' || x.state === 'queued');
-      $('slsk-badge-dl').textContent = dls.length ? String(dls.length) : '';
-      $('slsk-badge-ul').textContent = uls.length ? String(uls.length) : '';
-      updateTransferSummary($('slsk-dl-meta'), dls, true);
-      updateTransferSummary($('slsk-ul-meta'), uls, false);
-      renderTransferTable($('slsk-dl-body'), dls, tr('No downloads.', 'Нет загрузок.'), true);
-      renderTransferTable($('slsk-ul-body'), uls, tr('No uploads.', 'Нет раздач.'), false);
-    } catch (_) {}
-  }
+let slskSearchToken = 0;
+let slskPollTimer = null;
+let slskSubtabPicked = false;
+function selectSlskTab(name) {
+slskSubtabPicked = true;
+document.querySelectorAll('#slsk-subtabs .subtab').forEach((b) => b.classList.toggle('active', b.dataset.slskTab === name));
+document.querySelectorAll('#tab-slsk .subpanel').forEach((p) => p.classList.toggle('active', p.id === `slsk-pane-${name}`));
+if (name === 'recs') refreshSlskRecs(0);
+if (name === 'downloads' || name === 'uploads') refreshSlskTransfers();
+if (name === 'wishlist') refreshSlskWishlist();
+if (name === 'messages') refreshSlskChat();
+if (name === 'logs') refreshSlskLogs();
+if (name === 'settings') refreshSlsk();
+}
+document.querySelectorAll('#slsk-subtabs .subtab').forEach((btn) => {
+btn.onclick = () => selectSlskTab(btn.dataset.slskTab);
+});
+function renderSlskStatus(d) {
+if (!d) return;
+$('slsk-en').checked = !!d.enabled;
+if (d.username && !$('slsk-user').value) $('slsk-user').value = d.username;
+$('slsk-pass').placeholder = d.has_password ? tr('(saved — leave blank to keep)', '(сохранён — оставьте пустым)') : tr('Soulseek password', 'Пароль Soulseek');
+if (d.server) $('slsk-srv').value = d.server;
+if (d.port) $('slsk-srv-port').value = d.port;
+if (d.share_dir) $('slsk-share').value = d.share_dir;
+if (d.download_dir) $('slsk-dl').value = d.download_dir;
+if (d.incomplete_dir) $('slsk-inc').value = d.incomplete_dir;
+if (d.listen_port) $('slsk-port').value = d.listen_port;
+if ($('slsk-upnp')) $('slsk-upnp').checked = d.upnp !== false;
+if (d.upload_slots !== undefined) $('slsk-slots').value = d.upload_slots;
+$('slsk-bat').checked = d.pause_on_battery !== false;
+const connTxt = d.logged_in
+? `${tr('Logged in', 'В сети')} (${d.username}${d.own_ip ? ' · ' + d.own_ip : ''})`
+: (d.enabled ? (d.last_error ? `${tr('Error', 'Ошибка')}: ${d.last_error}` : tr('Connecting...', 'Подключение...')) : tr('Disabled', 'Отключён'));
+const idxTxt = d.scanning
+? tr('Scanning library...', 'Сканирование библиотеки...')
+: `${d.shared_files || 0} ${tr('files', 'файлов')} / ${d.shared_dirs || 0} ${tr('dirs', 'папок')} (${fmtBytes(d.shared_bytes || 0)})`;
+$('slsk-pill-conn').textContent = d.logged_in ? `● ${d.username}` : (d.enabled ? `◌ ${d.last_error || tr('Connecting', 'Подключение')}` : `○ ${tr('Disabled', 'Выкл')}`);
+$('slsk-pill-conn').className = 'pill ' + (d.logged_in ? 'ok-txt' : (d.last_error ? 'err-txt' : ''));
+const lp = d.listen_port || 0;
+const pOpen = !!d.listen_open;
+const pst = d.port_status || 'unchecked';
+const inb = d.inbound_peers || 0;
+const fwdOk = pOpen && (pst === 'open' || inb > 0);
+const portPill = $('slsk-pill-port');
+if (portPill) {
+if (!pOpen) {
+portPill.textContent = tr('Port off', 'Порт выкл');
+portPill.className = 'pill err-txt';
+} else if (fwdOk) {
+portPill.textContent = `:${lp} ✓ ${tr('Open', 'Открыт')}`;
+portPill.className = 'pill ok-txt';
+} else if (pst === 'checking') {
+portPill.textContent = `:${lp} …`;
+portPill.className = 'pill';
+} else if (pst === 'closed') {
+portPill.textContent = `:${lp} ✕ ${tr('Closed', 'Закрыт')}`;
+portPill.className = 'pill err-txt';
+} else {
+portPill.textContent = `:${lp} (${tr('Check', 'Проверить')})`;
+portPill.className = 'pill';
+}
+}
+const listenTxt = pOpen
+? `${tr('Listening on TCP', 'Слушает TCP')} :${lp}`
+: tr('Not listening', 'Не слушает');
+const fwdTxt = !pOpen
+? tr('Port not listening', 'Порт не открыт локально')
+: fwdOk
+? `${tr('Open (port forwarding works)', 'Открыт (проброс работает)')}${inb ? ' · ' + inb + ' ' + tr('inbound', 'вход.') : ''}`
+: pst === 'checking'
+? tr('Checking external reachability...', 'Проверка доступности извне...')
+: pst === 'closed'
+? `${tr('Closed (forward TCP', 'Закрыт (пробросьте TCP')} ${lp} ${tr('on router)', 'на роутере)')}`
+: tr('Not checked yet (click Check Port)', 'Не проверен (нажмите «Проверить порт»)');
+$('slsk-pill-shares').textContent = `${d.shared_files || 0} ${tr('files', 'файлов')}`;
+$('slsk-pill-ram').textContent = d.rss_kb ? `${(d.rss_kb / 1024).toFixed(1)} MiB` : '0 MiB';
+$('slsk-badge-wish').textContent = d.wishlist_count ? String(d.wishlist_count) : '';
+$('slsk-badge-pm').textContent = d.pm_count ? String(d.pm_count) : '';
+if (!slskSubtabPicked && !d.enabled) selectSlskTab('settings');
+const ust = d.upnp_status || (d.upnp === false ? 'disabled' : 'unavailable');
+const upnpTxt = ust === 'mapped'
+? `${tr('Mapped TCP', 'Проброшен TCP')} :${lp}${d.upnp_gw ? ' (' + d.upnp_gw + ')' : ''}`
+: ust === 'mapping'
+? tr('Discovering router...', 'Поиск роутера...')
+: ust === 'disabled'
+? tr('Disabled', 'Выключен')
+: ust === 'failed'
+? `${tr('Failed', 'Ошибка')}${d.upnp_gw ? ' (' + d.upnp_gw + ')' : ''}`
+: tr('Router UPnP not found', 'UPnP-роутер не найден');
+fillKv($('slsk-status-detail'), [
+[tr('Connection', 'Подключение'), connTxt, d.logged_in ? 'ok-txt' : (d.last_error ? 'err-txt' : '')],
+[tr('Listen Port', 'Порт прослушивания'), listenTxt, pOpen ? 'ok-txt' : 'err-txt'],
+[tr('UPnP Router Mapping', 'Проброс через UPnP'), upnpTxt, ust === 'mapped' ? 'ok-txt' : (ust === 'failed' ? 'err-txt' : '')],
+[tr('Port Forwarding', 'Доступность снаружи'), fwdTxt, fwdOk ? 'ok-txt' : (pst === 'closed' || !pOpen ? 'err-txt' : '')],
+[tr('Peers / slots · connecting · timeouts', 'Пиры / слоты · подключаются · таймауты'), `${d.peers ?? '—'}/${d.peer_limit ?? '—'} · ${d.connecting_peers ?? '—'} · ${d.connect_timeouts ?? '—'}`],
+[tr('Shared Index', 'Индекс шары'), idxTxt, ''],
+[tr('Pre-compressed Shares', 'Сжатый список шар'), fmtBytes(d.shares_zlib_bytes || 0), ''],
+[tr('Daemon RAM', 'Память демона'), d.rss_kb ? `${(d.rss_kb / 1024).toFixed(1)} MiB` : '0 MiB', ''],
+[tr('Uploads on Battery', 'Раздача от батареи'), d.battery_paused ? tr('Paused (battery)', 'На паузе (батарея)') : tr('Active', 'Активна'), d.battery_paused ? '' : 'ok-txt'],
+]);
+}
+async function refreshSlsk() {
+try { renderSlskStatus(await api('/api/slsk/status')); } catch (_) {}
+probeSlskRecsAuth();
+}
+let slskRecData = null, slskRecT = null, slskRecSeq = 0;
+function slskRecShowTab(auth) {
+const t = $('slsk-tab-recs');
+if (!t) return;
+t.classList.toggle('hidden', !auth);
+if (!auth && $('slsk-pane-recs').classList.contains('active')) selectSlskTab('search');
+}
+async function probeSlskRecsAuth() {
+try {
+const d = await api('/api/slsk/recs?probe=1');
+slskRecShowTab(!!(d && d.authorized));
+} catch (_) { slskRecShowTab(false); }
+}
+function renderSlskRecs(d) {
+if (!d) return;
+slskRecData = d;
+slskRecShowTab(!!d.authorized);
+if (!d.authorized) return;
+const mode = $('slsk-rec-mode').value, flt = ($('slsk-rec-flt').value || '').trim().toLowerCase();
+const sfx = ($('slsk-rec-sfx').value || '').trim();
+const all = d.items || [];
+const list = all.filter((it) => (mode === 'all' || it.kind === mode) && (!flt || `${it.artist} ${it.album} ${it.reason}`.toLowerCase().includes(flt)));
+$('slsk-badge-recs').textContent = all.length ? String(all.length) : '';
+$('btn-slsk-rec-clr').classList.toggle('hidden', !(d.dismissed_count > 0));
+$('btn-slsk-rec-ref').disabled = !!d.running;
+const mp = [];
+if (d.user) mp.push(`Last.fm: ${d.user}`);
+if (d.running) mp.push(`${tr('Fetching', 'Загрузка')} ${d.done || 0}/${d.total || 0}…`);
+else mp.push(`${list.length}/${all.length}`);
+if (d.filtered_owned) mp.push(`${tr('owned skipped', 'уже есть')}: ${d.filtered_owned}`);
+if (d.error) mp.push(`${tr('Error', 'Ошибка')}: ${d.error}`);
+$('slsk-rec-meta').textContent = mp.join(' · ');
+const box = $('slsk-rec-list');
+box.textContent = '';
+if (!list.length) { box.textContent = d.running ? tr('Loading recommendations from Last.fm…', 'Загрузка рекомендаций с Last.fm…') : tr('No recommendations to show.', 'Нет подходящих рекомендаций.'); return; }
+list.forEach((it) => {
+const rw = document.createElement('div'); rw.className = 'slsk-rec-row';
+const mn = document.createElement('div'); mn.className = 'slsk-rec-m';
+const ti = document.createElement('div'); ti.className = 'slsk-rec-t'; ti.textContent = `${it.artist} — ${it.album}`;
+const rs = document.createElement('div'); rs.className = 'muted'; rs.style.fontSize = '12px';
+rs.textContent = it.kind === 'similar' ? `${tr('Similar to', 'Похоже на')}: ${it.reason}` : `${tr('Artist you listen to', 'Вы слушали')}: ${it.reason}`;
+mn.append(ti, rs);
+const ac = document.createElement('div'); ac.className = 'slsk-rec-a';
+const q = `${it.artist} ${it.album}${sfx ? ' ' + sfx : ''}`.trim();
+const bs = document.createElement('button'); bs.type = 'button'; bs.className = 'btn sm primary'; bs.textContent = tr('Search', 'Искать');
+bs.onclick = () => { $('slsk-query').value = q; selectSlskTab('search'); $('slsk-search-form').requestSubmit ? $('slsk-search-form').requestSubmit() : $('slsk-search-form').dispatchEvent(new Event('submit', { cancelable: true })); };
+const bw = document.createElement('button'); bw.type = 'button'; bw.className = 'btn sm'; bw.textContent = '+ Wish';
+bw.onclick = async () => { await api('/api/slsk/wishlist', { method: 'POST', body: JSON.stringify({ query: q }) }); bw.disabled = true; bw.textContent = '✓'; refreshSlskWishlist(); };
+const bx = document.createElement('button'); bx.type = 'button'; bx.className = 'btn sm ghost'; bx.textContent = '×';
+bx.onclick = async () => { const r = await api('/api/slsk/recs/dismiss', { method: 'POST', body: JSON.stringify({ artist: it.artist, album: it.album }) }); if (r && r.ok) { d.items = (d.items || []).filter((x) => !(x.artist === it.artist && x.album === it.album)); d.dismissed_count = r.dismissed_count; renderSlskRecs(d); } };
+ac.append(bs, bw, bx); rw.append(mn, ac); box.appendChild(rw);
+});
+}
+async function refreshSlskRecs(force, poll) {
+clearTimeout(slskRecT);
+const seq = ++slskRecSeq, per = $('slsk-rec-per') ? $('slsk-rec-per').value : '6month';
+const refB = $('btn-slsk-rec-ref'), meta = $('slsk-rec-meta'), box = $('slsk-rec-list');
+if (force || (!poll && (!slskRecData || slskRecData.period !== per))) {
+if (refB) refB.disabled = true;
+if (meta) meta.textContent = force ? tr('Refreshing from Last.fm…', 'Обновление с Last.fm…') : tr('Loading…', 'Загрузка…');
+if (box) box.textContent = tr('Loading recommendations from Last.fm…', 'Загрузка рекомендаций с Last.fm…');
+}
+try {
+if (force) {
+const r = await api('/api/slsk/recs/refresh', { method: 'POST', body: JSON.stringify({ period: per }) });
+if (seq !== slskRecSeq) return;
+if (r && r.ok && r.running) { slskRecT = setTimeout(() => refreshSlskRecs(0, 1), 800); return; }
+}
+if (poll) {
+const st = await api(`/api/slsk/recs?period=${encodeURIComponent(per)}&status=1`);
+if (seq !== slskRecSeq) return;
+if (st && st.running) {
+if (refB) refB.disabled = true;
+if (meta) meta.textContent = [st.user ? `Last.fm: ${st.user}` : '', `${tr('Fetching', 'Загрузка')} ${st.done || 0}/${st.total || 0}…`].filter(Boolean).join(' · ');
+if (box && !box.querySelector('.slsk-rec-row')) box.textContent = tr('Loading recommendations from Last.fm…', 'Загрузка рекомендаций с Last.fm…');
+if (!document.hidden && $('slsk-pane-recs').classList.contains('active')) slskRecT = setTimeout(() => refreshSlskRecs(0, 1), 1500);
+return;
+}
+}
+const d = await api(`/api/slsk/recs?period=${encodeURIComponent(per)}`);
+if (seq !== slskRecSeq) return;
+renderSlskRecs(d);
+if (d && d.running && !document.hidden && $('slsk-pane-recs').classList.contains('active')) slskRecT = setTimeout(() => refreshSlskRecs(0, 1), 1500);
+} catch (_) { if (seq === slskRecSeq && refB) refB.disabled = false; }
+}
+if ($('slsk-rec-sfx')) {
+try { $('slsk-rec-sfx').value = localStorage.getItem('korra_slsk_rec_sfx') || ''; } catch (_) {}
+$('slsk-rec-sfx').oninput = () => { try { localStorage.setItem('korra_slsk_rec_sfx', $('slsk-rec-sfx').value); } catch (_) {} if (slskRecData) renderSlskRecs(slskRecData); };
+$('slsk-rec-per').onchange = () => refreshSlskRecs(0);
+$('slsk-rec-mode').onchange = () => slskRecData && renderSlskRecs(slskRecData);
+$('slsk-rec-flt').oninput = () => slskRecData && renderSlskRecs(slskRecData);
+$('btn-slsk-rec-ref').onclick = () => refreshSlskRecs(1);
+$('btn-slsk-rec-clr').onclick = async () => { await api('/api/slsk/recs/dismiss', { method: 'POST', body: JSON.stringify({ clear: true }) }); refreshSlskRecs(0); };
+}
+let slskLastResults = [], slskLastResSig = '';
+const slskOpenGroups = new Set(), slskQueuedDirs = new Map(), slskQueuedFiles = new Map(), slskTransferMap = new Map();
+function slskFileSt(fk) {
+const q = slskQueuedFiles.get(fk);
+if (q) return q;
+const ts = slskTransferMap.get(fk);
+if (ts === 'queued' || ts === 'connecting') return { s: 'd', t: '✓ ' + tr('In queue', 'В очереди') };
+if (ts === 'active') return { s: 'd', t: '↓ ' + tr('Downloading', 'Качается') };
+if (ts === 'completed') return { s: 'd', t: '✓ ' + tr('Downloaded', 'Скачано') };
+return null;
+}
+function slskDirSt(g) {
+const q = slskQueuedDirs.get(g.key);
+if (q) return q;
+if (g.files && g.files.length) {
+let iq = 0, dc = 0;
+g.files.forEach((f) => { const ts = slskTransferMap.get(`${f.user}\t${f.path}`); if (ts === 'completed') dc++; else if (ts === 'queued' || ts === 'connecting' || ts === 'active') iq++; });
+if (iq + dc === g.files.length) return { s: 'd', t: dc === g.files.length ? `✓ ${tr('Downloaded', 'Скачано')} (${dc})` : `✓ ${tr('In queue', 'В очереди')} (${iq + dc})` };
+}
+return null;
+}
+function slskApplyBtn(b, st, dt, dc) {
+b.disabled = !!(st && (st.s === 'p' || st.s === 'd'));
+b.className = !st ? dc : st.s === 'p' ? 'btn sm slsk-busy' : st.s === 'd' ? 'btn sm slsk-done' : 'btn sm danger';
+b.textContent = st ? st.t : dt;
+}
+function syncSlskBtns() {
+document.querySelectorAll('#tab-slsk button[data-slsk-dir]').forEach((b) => slskApplyBtn(b, b._g ? slskDirSt(b._g) : slskQueuedDirs.get(b.dataset.slskDir), b._dt, b._dc));
+document.querySelectorAll('#tab-slsk button[data-slsk-file]').forEach((b) => slskApplyBtn(b, slskFileSt(b.dataset.slskFile), b._dt, b._dc));
+}
+function slskClrQueued() {
+for (const [k, v] of slskQueuedDirs) if (v.s !== 'p' && !v.ex) slskQueuedDirs.delete(k);
+for (const [k, v] of slskQueuedFiles) if (v.s !== 'p' && !v.ex) slskQueuedFiles.delete(k);
+}
+async function slskPostDl(user, size, path) {
+try { return await api('/api/slsk/download', { method: 'POST', body: JSON.stringify({ user, size, path }) }); }
+catch (_) { return { ok: false, error: 'network' }; }
+}
+function slskMarkFile(fk, r) {
+if (!r || !r.ok) { slskQueuedFiles.set(fk, { s: 'e', t: tr('Error — Retry', 'Ошибка — Повтор') }); return 'err'; }
+if (r.skipped) {
+const aq = r.reason === 'already_queued';
+slskQueuedFiles.set(fk, { s: 'd', ex: !aq, t: aq ? '✓ ' + tr('In queue', 'В очереди') : '✓ ' + tr('Exists', 'Уже есть') });
+return aq ? 'q' : 'ex';
+}
+slskQueuedFiles.set(fk, { s: 'd', t: '✓ ' + tr('Queued', 'В очереди') });
+return 'ok';
+}
+function bindSlskFileBtn(b, u, sz, p, dc) {
+const fk = `${u}\t${p}`;
+b.dataset.slskFile = fk; b._dt = tr('Download', 'Скачать'); b._dc = dc;
+slskApplyBtn(b, slskFileSt(fk), b._dt, b._dc);
+b.onclick = async () => {
+if (slskQueuedFiles.get(fk)?.s === 'p') return;
+slskQueuedFiles.set(fk, { s: 'p', t: tr('Queuing…', 'В очередь…') });
+syncSlskBtns();
+slskMarkFile(fk, await slskPostDl(u, sz, p));
+syncSlskBtns(); refreshSlskTransfers();
+};
+}
+async function pollSlskResults() {
+if (!slskSearchToken) return;
+if (document.hidden || !$('tab-slsk').classList.contains('active')) return;
+if (++slskPollCount > 20 && slskPollTimer) { clearInterval(slskPollTimer); slskPollTimer = null; return; }
+try {
+const d = await api(`/api/slsk/results?token=${slskSearchToken}`);
+const res = d.results || [];
+const sig = res.map((r) => `${r.user}\t${r.path}\t${r.slot_free ? 1 : 0}\t${r.queue || 0}`).join('\n');
+if (sig === slskLastResSig && slskLastResults.length === res.length) return;
+slskLastResSig = sig;
+slskLastResults = res;
+renderSlskResultRows($('slsk-res-body'), slskLastResults, $('slsk-search-filter').value);
+} catch (_) {}
+}
+function formatTransferStatus(x, isDownload) {
+const pct = x.size ? Math.min(100, Math.round((x.done / x.size) * 100)) : 0;
+if (x.state === 'active') {
+const verb = isDownload ? tr('Downloading', 'Качается') : tr('Uploading', 'Раздаётся');
+const spd = x.speed ? ` · ${fmtBytes(x.speed)}/s` : '';
+return { text: `${verb} · ${pct}% (${fmtBytes(x.done)} / ${fmtBytes(x.size)})${spd}`, cls: '', barPct: pct };
+}
+if (x.state === 'connecting') {
+return { text: `${tr('Connecting...', 'Подключение...')} (${fmtBytes(x.size)})`, cls: 'muted', barPct: pct };
+}
+if (x.state === 'queued') {
+let qtxt;
+if (x.retry_in > 0) {
+const why = x.error ? ` (${x.error})` : '';
+qtxt = `${tr('Retry', 'Повтор')} ${x.retries || 1}/${x.max_retries || 3} ${tr('in', 'через')} ${x.retry_in}s${why}`;
+} else if (x.place > 0) {
+qtxt = `${tr('Queued', 'В очереди')} · #${x.place}`;
+} else if (isDownload && x.queue_sent === false) {
+qtxt = x.retries > 0
+? `${tr('Retrying', 'Повтор')} ${x.retries}/${x.max_retries || 3}...`
+: tr('Connecting to peer...', 'Подключение к пиру...');
+} else {
+qtxt = tr('Queued (waiting slot)', 'В очереди (ожидание слота)');
+}
+return { text: `${qtxt} · ${fmtBytes(x.size)}`, cls: x.retry_in > 0 ? 'err-txt' : 'muted', barPct: pct };
+}
+if (x.state === 'completed') {
+return { text: `${isDownload ? tr('Completed', 'Скачано') : tr('Uploaded', 'Раздано')} · ${fmtBytes(x.size)}`, cls: 'ok-txt', barPct: 100 };
+}
+const label = x.state === 'denied' ? tr('Denied', 'Отклонено')
+: x.state === 'cancelled' ? tr('Cancelled', 'Отменено')
+: tr('Failed', 'Ошибка');
+const rinfo = (isDownload && x.retries > 0 && x.state === 'failed') ? ` · ${x.retries}/${x.max_retries || 3}` : '';
+return { text: `${label}${x.error ? ' (' + x.error + rinfo + ')' : ''} · ${pct}%`, cls: 'err-txt', barPct: 0 };
+}
+function updateTransferSummary(el, rows, isDownload) {
+if (!el) return;
+if (!rows.length) { el.textContent = ''; return; }
+let active = 0, queued = 0, done = 0, failed = 0, spd = 0;
+rows.forEach((x) => {
+if (x.state === 'active' || x.state === 'connecting') { active++; spd += (x.speed || 0); }
+else if (x.state === 'queued') queued++;
+else if (x.state === 'completed') done++;
+else failed++;
+});
+const parts = [];
+if (active) parts.push(`${isDownload ? tr('Active', 'Качается') : tr('Active', 'Раздаётся')}: ${active}${spd ? ' (' + fmtBytes(spd) + '/s)' : ''}`);
+if (queued) parts.push(`${tr('Queued', 'В очереди')}: ${queued}`);
+if (done) parts.push(`${isDownload ? tr('Done', 'Скачано') : tr('Done', 'Готово')}: ${done}`);
+if (failed) parts.push(`${tr('Failed', 'Ошибок')}: ${failed}`);
+el.textContent = parts.join(' · ');
+}
+function renderTransferTable(tb, rows, emptyMsg, isDownload = false) {
+tb.textContent = '';
+if (!rows.length) {
+const trEl = document.createElement('tr');
+const td = document.createElement('td'); td.colSpan = 4; td.className = 'muted';
+td.textContent = emptyMsg;
+trEl.appendChild(td); tb.appendChild(trEl); return;
+}
+rows.forEach((x) => {
+const trEl = document.createElement('tr');
+const parts = (x.path || '').split('\\');
+const fname = parts.pop() || x.path;
+const folder = parts.slice(-1)[0] || '';
+const tdF = document.createElement('td');
+const fnDiv = document.createElement('div'); fnDiv.textContent = fname;
+tdF.appendChild(fnDiv);
+if (folder) {
+const sub = document.createElement('div'); sub.className = 't-sub'; sub.textContent = `📁 ${folder}`;
+tdF.appendChild(sub);
+}
+const tdU = document.createElement('td'); tdU.textContent = x.user;
+const tdP = document.createElement('td');
+const st = formatTransferStatus(x, isDownload);
+const stDiv = document.createElement('div');
+if (st.cls) stDiv.className = st.cls;
+stDiv.textContent = st.text;
+tdP.appendChild(stDiv);
+if (x.state === 'active' || x.state === 'completed' || (x.state === 'connecting' && st.barPct > 0)) {
+const bar = document.createElement('div'); bar.className = 't-bar';
+const fill = document.createElement('div');
+fill.className = 't-bar-fill' + (x.state === 'completed' ? ' done' : '');
+fill.style.width = `${st.barPct}%`;
+bar.appendChild(fill);
+tdP.appendChild(bar);
+}
+trEl.append(tdF, tdU, tdP);
+const tdA = document.createElement('td');
+const act = document.createElement('div');
+act.className = 'actions';
+if (isDownload && (x.state === 'failed' || x.state === 'denied' || x.state === 'cancelled')) {
+const retryBtn = document.createElement('button');
+retryBtn.className = 'btn ghost sm'; retryBtn.textContent = '↻';
+retryBtn.title = tr('Retry download', 'Повторить загрузку');
+retryBtn.onclick = async () => {
+retryBtn.disabled = true;
+await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ id: x.id }) });
+await api('/api/slsk/download', { method: 'POST', body: JSON.stringify({ user: x.user, size: x.size, path: x.path }) });
+refreshSlskTransfers();
+};
+act.appendChild(retryBtn);
+}
+const btn = document.createElement('button');
+btn.className = 'btn ghost sm'; btn.textContent = '×';
+btn.title = (x.state === 'queued' || x.state === 'connecting' || x.state === 'active')
+? tr('Cancel', 'Отменить') : tr('Remove', 'Убрать');
+btn.onclick = async () => {
+await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ id: x.id }) });
+if (isDownload) {
+slskQueuedFiles.delete(`${x.user}\t${x.path}`);
+const pts = (x.path || '').split('\\'); pts.pop();
+const dk = `${x.user}\t${pts.join('\\')}`;
+if (slskQueuedDirs.get(dk)?.s !== 'p') slskQueuedDirs.delete(dk);
+}
+refreshSlskTransfers();
+};
+act.appendChild(btn);
+tdA.appendChild(act);
+trEl.appendChild(tdA); tb.appendChild(trEl);
+});
+}
+async function refreshSlskTransfers() {
+try {
+const d = await api('/api/slsk/transfers');
+const dls = d.downloads || [];
+const uls = d.uploads || [];
+slskTransferMap.clear();
+dls.forEach((x) => slskTransferMap.set(`${x.user}\t${x.path}`, x.state));
+slskHasActiveTransfers = dls.some((x) => x.state === 'active' || x.state === 'connecting' || x.state === 'queued')
+|| uls.some((x) => x.state === 'active' || x.state === 'connecting' || x.state === 'queued');
+$('slsk-badge-dl').textContent = dls.length ? String(dls.length) : '';
+$('slsk-badge-ul').textContent = uls.length ? String(uls.length) : '';
+updateTransferSummary($('slsk-dl-meta'), dls, true);
+updateTransferSummary($('slsk-ul-meta'), uls, false);
+renderTransferTable($('slsk-dl-body'), dls, tr('No downloads.', 'Нет загрузок.'), true);
+renderTransferTable($('slsk-ul-body'), uls, tr('No uploads.', 'Нет раздач.'), false);
+syncSlskBtns();
+} catch (_) {}
+}
 
-  let activeWishId = 0;
-  let browseTimer = null;
-  function startBrowseUser(user) {
-    if (!user) return;
-    $('slsk-browse-user').value = user;
-    $('slsk-browse-meta').textContent = `${tr('Requesting shares from', 'Запрос шары у')} ${user}...`;
-    $('slsk-browse-body').textContent = '';
-    api('/api/slsk/browse', { method: 'POST', body: JSON.stringify({ user }) }).then((res) => {
-      if (!res.ok) { $('slsk-browse-meta').textContent = `${tr('Error', 'Ошибка')}: ${res.error || 'offline'}`; return; }
-      if (browseTimer) clearInterval(browseTimer);
-      browsePollCount = 0;
-      setTimeout(refreshSlskBrowse, 800);
-      browseTimer = setInterval(() => {
-        if (document.hidden || !$('tab-slsk').classList.contains('active')) return;
-        if (++browsePollCount > 15) { clearInterval(browseTimer); browseTimer = null; return; }
-        refreshSlskBrowse();
-      }, 2000);
-    }).catch(() => {});
-  }
-  async function refreshSlskBrowse() {
-    try {
-      const flt = ($('slsk-browse-filter').value || '').trim();
-      const qs = flt ? `?filter=${encodeURIComponent(flt)}` : '';
-      const d = await api(`/api/slsk/browse${qs}`, { signal: abortableSignal('slsk-browse') });
-      if (!d || !d.user) return;
-      if (d.ready && browseTimer) { clearInterval(browseTimer); browseTimer = null; }
-      $('slsk-browse-meta').textContent = d.loading
-        ? `${tr('Loading shares from', 'Загрузка шары')} ${d.user}...`
-        : `${d.user}: ${d.total_files || 0} ${tr('files', 'файлов')} / ${d.total_dirs || 0} ${tr('folders', 'папок')}`;
-      const tb = $('slsk-browse-body');
-      tb.textContent = '';
-      const allFiles = d.files || [];
-      let rendered = 0;
-      let lastDir = null;
-      const BATCH = 600;
-      const appendBatch = () => {
-        const frag = document.createDocumentFragment();
-        const end = Math.min(allFiles.length, rendered + BATCH);
-        for (; rendered < end; rendered++) {
-          const f = allFiles[rendered];
-          if (f.dir !== lastDir) {
-            lastDir = f.dir;
-            const dtr = document.createElement('tr');
-            const dtd = document.createElement('td'); dtd.colSpan = 3;
-            dtd.style.fontWeight = '600';
-            dtd.textContent = `📁 ${f.dir}`;
-            const dact = document.createElement('td');
-            const dlDir = document.createElement('button');
-            dlDir.className = 'btn sm'; dlDir.textContent = tr('Download Folder', 'Скачать папку');
-            dlDir.onclick = async () => {
-              dlDir.disabled = true;
-              const res = await api('/api/slsk/download/dir', { method: 'POST', body: JSON.stringify({ user: d.user, dir: f.dir }) });
-              if (res.ok) {
-                const q = res.queued || 0, sk = res.skipped || 0;
-                dlDir.textContent = (!q && sk)
-                  ? `${tr('Already exists', 'Уже скачано')} (${sk})`
-                  : sk ? `${tr('Queued', 'В очереди')} (${q}), ${tr('skip', 'проп.')} (${sk})`
-                       : `${tr('Queued', 'В очереди')} (${q})`;
-              } else {
-                dlDir.textContent = tr('Err', 'Ош.');
-              }
-              refreshSlskTransfers();
-            };
-            dact.appendChild(dlDir); dtr.append(dtd, dact); frag.appendChild(dtr);
-          }
-          const trEl = document.createElement('tr');
-          const qual = [f.bitrate ? `${f.bitrate}k` : '', f.duration ? `${Math.floor(f.duration / 60)}:${String(f.duration % 60).padStart(2, '0')}` : ''].filter(Boolean).join(' · ');
-          [`  🎵 ${f.name}`, fmtBytes(f.size), qual].forEach((val) => {
-            const td = document.createElement('td'); td.textContent = val; trEl.appendChild(td);
-          });
-          const tdA = document.createElement('td');
-          const btn = document.createElement('button');
-          btn.className = 'btn primary sm'; btn.textContent = tr('Download', 'Скачать');
-          btn.onclick = async () => {
-            btn.disabled = true;
-            const res = await api('/api/slsk/download', { method: 'POST', body: JSON.stringify({ user: d.user, size: f.size, path: f.path }) });
-            btn.textContent = !res.ok ? tr('Err', 'Ош.') : res.skipped ? tr('Exists', 'Уже есть') : tr('Queued', 'В очереди');
-            refreshSlskTransfers();
-          };
-          tdA.appendChild(btn); trEl.appendChild(tdA); frag.appendChild(trEl);
-        }
-        if (rendered < allFiles.length) {
-          const mtr = document.createElement('tr');
-          const mtd = document.createElement('td'); mtd.colSpan = 4; mtd.style.textAlign = 'center';
-          const mbtn = document.createElement('button');
-          mbtn.type = 'button'; mbtn.className = 'btn sm';
-          mbtn.textContent = `${tr('Show more', 'Показать ещё')} (${allFiles.length - rendered})`;
-          mbtn.onclick = () => { mtr.remove(); appendBatch(); };
-          mtd.appendChild(mbtn); mtr.appendChild(mtd); frag.appendChild(mtr);
-        }
-        tb.appendChild(frag);
-      };
-      appendBatch();
-    } catch (_) {}
-  }
-  function renderSlskResultRows(box, list, filterText = '') {
-    box.textContent = '';
-    const flt = (filterText || '').trim().toLowerCase();
-    const groups = new Map();
-    (list || []).forEach((r) => {
-      if (flt && !(r.path || '').toLowerCase().includes(flt) && !(r.user || '').toLowerCase().includes(flt)) return;
-      const parts = (r.path || '').split('\\');
-      const fname = parts.pop() || r.path || '';
-      const fullDir = parts.join('\\');
-      const shortDir = parts.slice(-2).join(' / ') || fullDir || '/';
-      const key = `${r.user}\t${fullDir}`;
-      let g = groups.get(key);
-      if (!g) {
-        g = { key, user: r.user, fullDir, shortDir, files: [], totalBytes: 0, maxBr: 0, sr: 0, bd: 0, slot_free: !!r.slot_free, queue: r.queue || 0, speed: r.speed || 0 };
-        groups.set(key, g);
-      }
-      g.files.push({ ...r, fname });
-      g.totalBytes += (r.size || 0);
-      if ((r.bitrate || 0) > g.maxBr) g.maxBr = r.bitrate;
-      if (r.sample_rate && !g.sr) g.sr = r.sample_rate;
-      if (r.bit_depth && !g.bd) g.bd = r.bit_depth;
-    });
+let activeWishId = 0;
+let browseTimer = null;
+function startBrowseUser(user) {
+if (!user) return;
+$('slsk-browse-user').value = user;
+$('slsk-browse-meta').textContent = `${tr('Requesting shares from', 'Запрос шары у')} ${user}...`;
+$('slsk-browse-body').textContent = '';
+api('/api/slsk/browse', { method: 'POST', body: JSON.stringify({ user }) }).then((res) => {
+if (!res.ok) { $('slsk-browse-meta').textContent = `${tr('Error', 'Ошибка')}: ${res.error || 'offline'}`; return; }
+if (browseTimer) clearInterval(browseTimer);
+browsePollCount = 0;
+setTimeout(refreshSlskBrowse, 800);
+browseTimer = setInterval(() => {
+if (document.hidden || !$('tab-slsk').classList.contains('active')) return;
+if (++browsePollCount > 15) { clearInterval(browseTimer); browseTimer = null; return; }
+refreshSlskBrowse();
+}, 2000);
+}).catch(() => {});
+}
+async function refreshSlskBrowse() {
+try {
+const flt = ($('slsk-browse-filter').value || '').trim();
+const qs = flt ? `?filter=${encodeURIComponent(flt)}` : '';
+const d = await api(`/api/slsk/browse${qs}`, { signal: abortableSignal('slsk-browse') });
+if (!d || !d.user) return;
+if (d.ready && browseTimer) { clearInterval(browseTimer); browseTimer = null; }
+$('slsk-browse-meta').textContent = d.loading
+? `${tr('Loading shares from', 'Загрузка шары')} ${d.user}...`
+: `${d.user}: ${d.total_files || 0} ${tr('files', 'файлов')} / ${d.total_dirs || 0} ${tr('folders', 'папок')}`;
+const tb = $('slsk-browse-body');
+tb.textContent = '';
+const allFiles = d.files || [];
+let rendered = 0;
+let lastDir = null;
+const BATCH = 600;
+const appendBatch = () => {
+const frag = document.createDocumentFragment();
+const end = Math.min(allFiles.length, rendered + BATCH);
+for (; rendered < end; rendered++) {
+const f = allFiles[rendered];
+if (f.dir !== lastDir) {
+lastDir = f.dir;
+const dtr = document.createElement('tr');
+const dtd = document.createElement('td'); dtd.colSpan = 3;
+dtd.style.fontWeight = '600';
+dtd.textContent = `📁 ${f.dir}`;
+const dact = document.createElement('td');
+const dkey = `${d.user}\t${f.dir}`, dlDir = document.createElement('button');
+dlDir.dataset.slskDir = dkey; dlDir._dt = tr('Download Folder', 'Скачать папку'); dlDir._dc = 'btn sm';
+slskApplyBtn(dlDir, slskQueuedDirs.get(dkey), dlDir._dt, dlDir._dc);
+dlDir.onclick = async () => {
+if (slskQueuedDirs.get(dkey)?.s === 'p') return;
+slskQueuedDirs.set(dkey, { s: 'p', t: tr('Queuing…', 'В очередь…') }); syncSlskBtns();
+let res;
+try { res = await api('/api/slsk/download/dir', { method: 'POST', body: JSON.stringify({ user: d.user, dir: f.dir }) }); }
+catch (_) { res = { ok: false }; }
+if (res && res.ok) {
+const q = res.queued || 0, sk = res.skipped || 0;
+slskQueuedDirs.set(dkey, { s: 'd', ex: !q && sk > 0, t: (!q && sk) ? `✓ ${tr('Already exists', 'Уже скачано')} (${sk})` : sk ? `✓ ${tr('Queued', 'В очереди')} (${q}), ${tr('skip', 'проп.')} (${sk})` : `✓ ${tr('Queued', 'В очереди')} (${q})` });
+} else slskQueuedDirs.set(dkey, { s: 'e', t: tr('Error — Retry', 'Ошибка — Повтор') });
+syncSlskBtns(); refreshSlskTransfers();
+};
+dact.appendChild(dlDir); dtr.append(dtd, dact); frag.appendChild(dtr);
+}
+const trEl = document.createElement('tr');
+const qual = [f.bitrate ? `${f.bitrate}k` : '', f.duration ? `${Math.floor(f.duration / 60)}:${String(f.duration % 60).padStart(2, '0')}` : ''].filter(Boolean).join(' · ');
+[`  🎵 ${f.name}`, fmtBytes(f.size), qual].forEach((val) => {
+const td = document.createElement('td'); td.textContent = val; trEl.appendChild(td);
+});
+const tdA = document.createElement('td'), btn = document.createElement('button');
+bindSlskFileBtn(btn, d.user, f.size, f.path, 'btn primary sm');
+tdA.appendChild(btn); trEl.appendChild(tdA); frag.appendChild(trEl);
+}
+if (rendered < allFiles.length) {
+const mtr = document.createElement('tr');
+const mtd = document.createElement('td'); mtd.colSpan = 4; mtd.style.textAlign = 'center';
+const mbtn = document.createElement('button');
+mbtn.type = 'button'; mbtn.className = 'btn sm';
+mbtn.textContent = `${tr('Show more', 'Показать ещё')} (${allFiles.length - rendered})`;
+mbtn.onclick = () => { mtr.remove(); appendBatch(); };
+mtd.appendChild(mbtn); mtr.appendChild(mtd); frag.appendChild(mtr);
+}
+tb.appendChild(frag);
+};
+appendBatch();
+} catch (_) {}
+}
+function renderSlskResultRows(box, list, filterText = '') {
+box.textContent = '';
+const flt = (filterText || '').trim().toLowerCase();
+const groups = new Map();
+(list || []).forEach((r) => {
+if (flt && !(r.path || '').toLowerCase().includes(flt) && !(r.user || '').toLowerCase().includes(flt)) return;
+const parts = (r.path || '').split('\\');
+const fname = parts.pop() || r.path || '';
+const fullDir = parts.join('\\');
+const shortDir = parts.slice(-2).join(' / ') || fullDir || '/';
+const key = `${r.user}\t${fullDir}`;
+let g = groups.get(key);
+if (!g) {
+g = { key, user: r.user, fullDir, shortDir, files: [], totalBytes: 0, maxBr: 0, sr: 0, bd: 0, slot_free: !!r.slot_free, queue: r.queue || 0, speed: r.speed || 0 };
+groups.set(key, g);
+}
+g.files.push({ ...r, fname });
+g.totalBytes += (r.size || 0);
+if ((r.bitrate || 0) > g.maxBr) g.maxBr = r.bitrate;
+if (r.sample_rate && !g.sr) g.sr = r.sample_rate;
+if (r.bit_depth && !g.bd) g.bd = r.bit_depth;
+});
 
-    const sorted = Array.from(groups.values()).sort((a, b) =>
-      (b.slot_free - a.slot_free) || (b.files.length - a.files.length) || (b.maxBr - a.maxBr) || (b.speed - a.speed)
-    );
-    if (box.id === 'slsk-res-body') {
-      const totalFiles = sorted.reduce((acc, g) => acc + g.files.length, 0);
-      $('slsk-search-msg').textContent = `${sorted.length} ${tr('folders', 'папок')} · ${totalFiles} ${tr('files', 'файлов')}`;
-    }
-    if (!sorted.length) {
-      const emp = document.createElement('div');
-      emp.className = 'muted';
-      emp.textContent = tr('No matching folders.', 'Подходящих папок не найдено.');
-      box.appendChild(emp);
-      return;
-    }
+const sorted = Array.from(groups.values()).sort((a, b) =>
+(b.slot_free - a.slot_free) || (b.files.length - a.files.length) || (b.maxBr - a.maxBr) || (b.speed - a.speed)
+);
+if (box.id === 'slsk-res-body') {
+const totalFiles = sorted.reduce((acc, g) => acc + g.files.length, 0);
+$('slsk-search-msg').textContent = `${sorted.length} ${tr('folders', 'папок')} · ${totalFiles} ${tr('files', 'файлов')}`;
+}
+if (!sorted.length) {
+const emp = document.createElement('div');
+emp.className = 'muted';
+emp.textContent = tr('No matching folders.', 'Подходящих папок не найдено.');
+box.appendChild(emp);
+return;
+}
 
-    const frag = document.createDocumentFragment();
-    sorted.forEach((g) => {
-      const card = document.createElement('div');
-      card.className = 'grp-box';
-      const isOpen = slskOpenGroups.has(g.key);
+const frag = document.createDocumentFragment();
+sorted.forEach((g) => {
+const card = document.createElement('div');
+card.className = 'grp-box';
+const isOpen = slskOpenGroups.has(g.key);
 
-      const head = document.createElement('div');
-      head.className = 'grp-head';
-      const left = document.createElement('div');
-      left.style.flex = '1';
-      const title = document.createElement('div');
-      title.className = 'grp-title';
-      title.textContent = `${isOpen ? '▾' : '▸'} 📁 ${g.shortDir}`;
-      const meta = document.createElement('div');
-      meta.className = 'grp-meta';
-      const qual = [g.maxBr ? `${g.maxBr}k` : '', g.sr ? `${(g.sr / 1000).toFixed(1)}kHz` : '', g.bd ? `${g.bd}b` : ''].filter(Boolean).join('/');
-      const slotTxt = g.slot_free ? tr('free slot', 'слот свободен') : `${tr('queue', 'очередь')}:${g.queue}`;
-      const spdTxt = g.speed ? `${fmtBytes(g.speed)}/s` : '';
-      [g.user, `${g.files.length} ${tr('files', 'файлов')}`, fmtBytes(g.totalBytes), qual, slotTxt, spdTxt].filter(Boolean).forEach((t, idx) => {
-        const sp = document.createElement('span');
-        if (idx === 4 && g.slot_free) sp.className = 'ok-txt';
-        sp.textContent = t;
-        meta.appendChild(sp);
-      });
-      left.append(title, meta);
+const head = document.createElement('div');
+head.className = 'grp-head';
+const left = document.createElement('div');
+left.style.flex = '1';
+const title = document.createElement('div');
+title.className = 'grp-title';
+title.textContent = `${isOpen ? '▾' : '▸'} 📁 ${g.shortDir}`;
+const meta = document.createElement('div');
+meta.className = 'grp-meta';
+const qual = [g.maxBr ? `${g.maxBr}k` : '', g.sr ? `${(g.sr / 1000).toFixed(1)}kHz` : '', g.bd ? `${g.bd}b` : ''].filter(Boolean).join('/');
+const slotTxt = g.slot_free ? tr('free slot', 'слот свободен') : `${tr('queue', 'очередь')}:${g.queue}`;
+const spdTxt = g.speed ? `${fmtBytes(g.speed)}/s` : '';
+[g.user, `${g.files.length} ${tr('files', 'файлов')}`, fmtBytes(g.totalBytes), qual, slotTxt, spdTxt].filter(Boolean).forEach((t, idx) => {
+const sp = document.createElement('span');
+if (idx === 4 && g.slot_free) sp.className = 'ok-txt';
+sp.textContent = t;
+meta.appendChild(sp);
+});
+left.append(title, meta);
 
-      const acts = document.createElement('div');
-      acts.className = 'actions';
-      const dlAll = document.createElement('button');
-      dlAll.type = 'button'; dlAll.className = 'btn primary sm';
-      dlAll.textContent = `${tr('Download Folder', 'Скачать папку')} (${g.files.length})`;
-      dlAll.onclick = async (ev) => {
-        ev.stopPropagation();
-        dlAll.disabled = true;
-        let okCnt = 0, skipCnt = 0;
-        for (const f of g.files) {
-          const res = await api('/api/slsk/download', { method: 'POST', body: JSON.stringify({ user: f.user, size: f.size, path: f.path }) });
-          if (res.ok && res.skipped) skipCnt++;
-          else if (res.ok) okCnt++;
-        }
-        dlAll.textContent = (!okCnt && skipCnt)
-          ? `${tr('Already exists', 'Уже скачано')} (${skipCnt})`
-          : skipCnt ? `${tr('Queued', 'В очереди')} (${okCnt}), ${tr('skip', 'проп.')} (${skipCnt})`
-                    : `${tr('Queued', 'В очереди')} (${okCnt})`;
-        refreshSlskTransfers();
-      };
-      const brw = document.createElement('button');
-      brw.type = 'button'; brw.className = 'btn sm'; brw.textContent = tr('Shares', 'Шара');
-      brw.onclick = (ev) => {
-        ev.stopPropagation();
-        selectSlskTab('browse');
-        startBrowseUser(g.user);
-      };
-      const pm = document.createElement('button');
-      pm.type = 'button'; pm.className = 'btn ghost sm'; pm.textContent = tr('PM', 'Чат');
-      pm.onclick = (ev) => {
-        ev.stopPropagation();
-        selectSlskTab('messages');
-        $('slsk-pm-user').value = g.user;
-        $('slsk-pm-msg').focus();
-      };
-      acts.append(dlAll, brw, pm);
-      head.append(left, acts);
+const acts = document.createElement('div');
+acts.className = 'actions';
+const dlAll = document.createElement('button');
+dlAll.type = 'button'; dlAll.dataset.slskDir = g.key; dlAll._g = g;
+dlAll._dt = `${tr('Download Folder', 'Скачать папку')} (${g.files.length})`; dlAll._dc = 'btn primary sm';
+slskApplyBtn(dlAll, slskDirSt(g), dlAll._dt, dlAll._dc);
+dlAll.onclick = async (ev) => {
+ev.stopPropagation();
+if (slskQueuedDirs.get(g.key)?.s === 'p') return;
+slskQueuedDirs.set(g.key, { s: 'p', t: `${tr('Queuing…', 'В очередь…')} 0/${g.files.length}` }); syncSlskBtns();
+const c = { ok: 0, q: 0, ex: 0, err: 0 }; let em = '';
+for (let i = 0; i < g.files.length; i++) {
+const f = g.files[i], r = await slskPostDl(f.user, f.size, f.path);
+const k = slskMarkFile(`${f.user}\t${f.path}`, r);
+c[k]++; if (k === 'err') em = (r && r.error) || 'error';
+slskQueuedDirs.set(g.key, { s: 'p', t: `${tr('Queuing…', 'В очередь…')} ${i + 1}/${g.files.length}` }); syncSlskBtns();
+}
+if (c.err && !c.ok && !c.q && !c.ex) slskQueuedDirs.set(g.key, { s: 'e', t: em === 'queue_full' ? tr('Queue full — Retry', 'Очередь полна — Повтор') : tr('Error — Retry', 'Ошибка — Повтор') });
+else if (!c.ok && !c.q && c.ex) slskQueuedDirs.set(g.key, { s: 'd', ex: true, t: `✓ ${tr('Already exists', 'Уже скачано')} (${c.ex})` });
+else {
+let t = `✓ ${c.ok ? tr('Queued', 'В очереди') : tr('In queue', 'В очереди')} (${c.ok + c.q})`;
+if (c.ex) t += `, ${tr('exists', 'есть')} (${c.ex})`;
+if (c.err) t += `, ${tr('err', 'ош.')} (${c.err})`;
+slskQueuedDirs.set(g.key, { s: 'd', t });
+}
+syncSlskBtns(); refreshSlskTransfers();
+};
+const brw = document.createElement('button');
+brw.type = 'button'; brw.className = 'btn sm'; brw.textContent = tr('Shares', 'Шара');
+brw.onclick = (ev) => {
+ev.stopPropagation();
+selectSlskTab('browse');
+startBrowseUser(g.user);
+};
+const pm = document.createElement('button');
+pm.type = 'button'; pm.className = 'btn ghost sm'; pm.textContent = tr('PM', 'Чат');
+pm.onclick = (ev) => {
+ev.stopPropagation();
+selectSlskTab('messages');
+$('slsk-pm-user').value = g.user;
+$('slsk-pm-msg').focus();
+};
+acts.append(dlAll, brw, pm);
+head.append(left, acts);
 
-      const fwrap = document.createElement('div');
-      fwrap.className = 'grp-files table-wrap' + (isOpen ? '' : ' hidden');
-      let built = false;
-      const populateFiles = () => {
-        if (built) return;
-        built = true;
-        const tbl = document.createElement('table');
-        tbl.className = 'tbl';
-        const tb = document.createElement('tbody');
-        g.files.sort((a, b) => a.fname.localeCompare(b.fname)).forEach((f) => {
-          const trEl = document.createElement('tr');
-          const fq = [f.bitrate ? `${f.bitrate}k` : '', f.duration ? `${Math.floor(f.duration / 60)}:${String(f.duration % 60).padStart(2, '0')}` : ''].filter(Boolean).join(' · ');
-          [`🎵 ${f.fname}`, fmtBytes(f.size), fq].forEach((val) => {
-            const td = document.createElement('td'); td.textContent = val; trEl.appendChild(td);
-          });
-          const tdA = document.createElement('td');
-          tdA.style.textAlign = 'right';
-          const btn = document.createElement('button');
-          btn.type = 'button'; btn.className = 'btn sm'; btn.textContent = tr('Download', 'Скачать');
-          btn.onclick = async () => {
-            btn.disabled = true;
-            const res = await api('/api/slsk/download', { method: 'POST', body: JSON.stringify({ user: f.user, size: f.size, path: f.path }) });
-            btn.textContent = !res.ok ? tr('Err', 'Ош.') : res.skipped ? tr('Exists', 'Уже есть') : tr('Queued', 'В очереди');
-            refreshSlskTransfers();
-          };
-          tdA.appendChild(btn); trEl.appendChild(tdA); tb.appendChild(trEl);
-        });
-        tbl.appendChild(tb);
-        fwrap.appendChild(tbl);
-      };
-      if (isOpen) populateFiles();
+const fwrap = document.createElement('div');
+fwrap.className = 'grp-files table-wrap' + (isOpen ? '' : ' hidden');
+let built = false;
+const populateFiles = () => {
+if (built) return;
+built = true;
+const tbl = document.createElement('table');
+tbl.className = 'tbl';
+const tb = document.createElement('tbody');
+g.files.sort((a, b) => a.fname.localeCompare(b.fname)).forEach((f) => {
+const trEl = document.createElement('tr');
+const fq = [f.bitrate ? `${f.bitrate}k` : '', f.duration ? `${Math.floor(f.duration / 60)}:${String(f.duration % 60).padStart(2, '0')}` : ''].filter(Boolean).join(' · ');
+[`🎵 ${f.fname}`, fmtBytes(f.size), fq].forEach((val) => {
+const td = document.createElement('td'); td.textContent = val; trEl.appendChild(td);
+});
+const tdA = document.createElement('td');
+tdA.style.textAlign = 'right';
+const btn = document.createElement('button');
+btn.type = 'button'; bindSlskFileBtn(btn, f.user, f.size, f.path, 'btn sm');
+tdA.appendChild(btn); trEl.appendChild(tdA); tb.appendChild(trEl);
+});
+tbl.appendChild(tb);
+fwrap.appendChild(tbl);
+};
+if (isOpen) populateFiles();
 
-      head.onclick = () => {
-        const nowOpen = fwrap.classList.toggle('hidden') === false;
-        if (nowOpen) { populateFiles(); slskOpenGroups.add(g.key); }
-        else slskOpenGroups.delete(g.key);
-        title.textContent = `${nowOpen ? '▾' : '▸'} 📁 ${g.shortDir}`;
-      };
+head.onclick = () => {
+const nowOpen = fwrap.classList.toggle('hidden') === false;
+if (nowOpen) { populateFiles(); slskOpenGroups.add(g.key); }
+else slskOpenGroups.delete(g.key);
+title.textContent = `${nowOpen ? '▾' : '▸'} 📁 ${g.shortDir}`;
+};
 
-      card.append(head, fwrap);
-      frag.appendChild(card);
-    });
-    box.appendChild(frag);
-  }
-  async function loadWishHits(id, query) {
-    activeWishId = id;
-    try {
-      const d = await api(`/api/slsk/wishlist/results?id=${id}`);
-      $('slsk-wish-hits-wrap').classList.remove('hidden');
-      $('slsk-wish-hits-hdr').textContent = `${tr('Wishlist hits for', 'Найдено по запросу')} "${query}" (${(d.results || []).length})`;
-      renderSlskResultRows($('slsk-wish-hits-body'), d.results || []);
-    } catch (_) {}
-  }
-  async function refreshSlskWishlist() {
-    try {
-      const d = await api('/api/slsk/wishlist');
-      $('slsk-wish-meta').textContent = `${tr('Interval', 'Интервал')}: ${Math.round((d.interval || 720) / 60)}m${d.next_in ? ` · ${tr('next in', 'след. через')} ${d.next_in}s` : ''}`;
-      const box = $('slsk-wish-list');
-      box.textContent = '';
-      const items = d.items || [];
-      $('slsk-badge-wish').textContent = items.length ? String(items.length) : '';
-      if (!items.length) { box.textContent = tr('No wishlist queries yet.', 'Список желаний пуст.'); return; }
-      items.forEach((it) => {
-        const row = document.createElement('div');
-        row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0';
-        const lbl = document.createElement('span');
-        lbl.textContent = `${it.query} — ${it.hits || 0} ${tr('hits', 'найдено')}`;
-        const acts = document.createElement('span');
-        acts.style.cssText = 'display:flex;gap:6px';
-        const view = document.createElement('button');
-        view.type = 'button'; view.className = 'btn sm'; view.textContent = tr('Results', 'Результаты');
-        view.onclick = () => loadWishHits(it.id, it.query);
-        const del = document.createElement('button');
-        del.type = 'button'; del.className = 'btn sm danger'; del.textContent = '×';
-        del.onclick = async () => {
-          await api('/api/slsk/wishlist', { method: 'POST', body: JSON.stringify({ delete_id: it.id }) });
-          if (activeWishId === it.id) { activeWishId = 0; $('slsk-wish-hits-wrap').classList.add('hidden'); }
-          refreshSlskWishlist();
-        };
-        acts.append(view, del); row.append(lbl, acts); box.appendChild(row);
-      });
-    } catch (_) {}
-  }
-  async function refreshSlskChat() {
-    try {
-      const d = await api('/api/slsk/chat');
-      const pmBox = $('slsk-pm-log');
-      pmBox.textContent = '';
-      const pms = d.pm || [];
-      $('slsk-badge-pm').textContent = pms.length ? String(pms.length) : '';
-      if (!pms.length) {
-        pmBox.textContent = tr('No private messages yet.', 'Личных сообщений пока нет.');
-      } else {
-        pms.forEach((m) => {
-          const row = document.createElement('div');
-          row.style.cssText = 'padding:3px 0;border-bottom:1px solid var(--border)';
-          const who = m.from_me ? `${tr('You', 'Вы')} → ${m.peer}` : m.peer;
-          row.textContent = `[${who}] ${m.text}`;
-          if (!m.from_me) {
-            row.style.cursor = 'pointer';
-            row.onclick = () => { $('slsk-pm-user').value = m.peer; $('slsk-pm-msg').focus(); };
-          }
-          pmBox.appendChild(row);
-        });
-        pmBox.scrollTop = pmBox.scrollHeight;
-      }
-    } catch (_) {}
-  }
+card.append(head, fwrap);
+frag.appendChild(card);
+});
+box.appendChild(frag);
+}
+async function loadWishHits(id, query) {
+activeWishId = id;
+try {
+const d = await api(`/api/slsk/wishlist/results?id=${id}`);
+$('slsk-wish-hits-wrap').classList.remove('hidden');
+$('slsk-wish-hits-hdr').textContent = `${tr('Wishlist hits for', 'Найдено по запросу')} "${query}" (${(d.results || []).length})`;
+renderSlskResultRows($('slsk-wish-hits-body'), d.results || []);
+} catch (_) {}
+}
+async function refreshSlskWishlist() {
+try {
+const d = await api('/api/slsk/wishlist');
+$('slsk-wish-meta').textContent = `${tr('Interval', 'Интервал')}: ${Math.round((d.interval || 720) / 60)}m${d.next_in ? ` · ${tr('next in', 'след. через')} ${d.next_in}s` : ''}`;
+const box = $('slsk-wish-list');
+box.textContent = '';
+const items = d.items || [];
+$('slsk-badge-wish').textContent = items.length ? String(items.length) : '';
+if (!items.length) { box.textContent = tr('No wishlist queries yet.', 'Список желаний пуст.'); return; }
+items.forEach((it) => {
+const row = document.createElement('div');
+row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0';
+const lbl = document.createElement('span');
+lbl.textContent = `${it.query} — ${it.hits || 0} ${tr('hits', 'найдено')}`;
+const acts = document.createElement('span');
+acts.style.cssText = 'display:flex;gap:6px';
+const view = document.createElement('button');
+view.type = 'button'; view.className = 'btn sm'; view.textContent = tr('Results', 'Результаты');
+view.onclick = () => loadWishHits(it.id, it.query);
+const del = document.createElement('button');
+del.type = 'button'; del.className = 'btn sm danger'; del.textContent = '×';
+del.onclick = async () => {
+await api('/api/slsk/wishlist', { method: 'POST', body: JSON.stringify({ delete_id: it.id }) });
+if (activeWishId === it.id) { activeWishId = 0; $('slsk-wish-hits-wrap').classList.add('hidden'); }
+refreshSlskWishlist();
+};
+acts.append(view, del); row.append(lbl, acts); box.appendChild(row);
+});
+} catch (_) {}
+}
+async function refreshSlskChat() {
+try {
+const d = await api('/api/slsk/chat');
+const pmBox = $('slsk-pm-log');
+pmBox.textContent = '';
+const pms = d.pm || [];
+$('slsk-badge-pm').textContent = pms.length ? String(pms.length) : '';
+if (!pms.length) {
+pmBox.textContent = tr('No private messages yet.', 'Личных сообщений пока нет.');
+} else {
+pms.forEach((m) => {
+const row = document.createElement('div');
+row.style.cssText = 'padding:3px 0;border-bottom:1px solid var(--border)';
+const who = m.from_me ? `${tr('You', 'Вы')} → ${m.peer}` : m.peer;
+row.textContent = `[${who}] ${m.text}`;
+if (!m.from_me) {
+row.style.cursor = 'pointer';
+row.onclick = () => { $('slsk-pm-user').value = m.peer; $('slsk-pm-msg').focus(); };
+}
+pmBox.appendChild(row);
+});
+pmBox.scrollTop = pmBox.scrollHeight;
+}
+} catch (_) {}
+}
 
-  $('btn-storage-refresh').onclick = () => { refreshStorage(); refreshFsck(); };
+$('btn-storage-refresh').onclick = () => { refreshStorage(); refreshFsck(); };
 
-  let fsckTimer = null;
-  let lastFsckScheduled = false;
-  function renderFsck(d) {
-    if (!d || !d.ok) return;
-    lastFsckScheduled = !!d.scheduled_on_boot;
-    $('fsck-auto-en').checked = d.auto_enabled !== false;
-    $('btn-fsck-quick').disabled = !!d.running;
-    $('btn-fsck-full').disabled = !!d.running;
-    $('btn-fsck-sched').textContent = lastFsckScheduled
-      ? tr('Cancel Scheduled Boot Check', 'Отменить проверку при перезагрузке')
-      : tr('Schedule Check on Next Reboot', 'Проверить при следующей перезагрузке');
-    const ban = $('fsck-banner');
-    if (d.running) {
-      ban.textContent = tr('⏳ Filesystem check is running on /mnt/data (data services paused)...', '⏳ Идёт проверка /mnt/data (сервисы данных на паузе)...');
-      ban.className = 'warn-txt';
-    } else if (d.unclean_last_boot) {
-      ban.textContent = tr('⚠ Previous shutdown was NOT graceful (auto-check ran on boot).', '⚠ Предыдущее выключение было нештатным (при загрузке выполнена автопроверка).');
-      ban.className = 'warn-txt';
-    } else if (lastFsckScheduled) {
-      ban.textContent = tr('📅 Full EXT4 check is scheduled for the next reboot.', '📅 Запланирована полная проверка EXT4 при следующей перезагрузке.');
-      ban.className = 'ok-txt';
-    } else {
-      ban.textContent = tr('✓ Last shutdown was clean.', '✓ Последнее выключение было штатным.');
-      ban.className = 'ok-txt';
-    }
-    const rows = [];
-    (d.partitions || []).forEach((p) => {
-      if (!p.present) return;
-      const stCls = (p.state === 'clean' && (!p.errors || p.errors === 0)) ? 'ok-txt' : 'err-txt';
-      const detail = `${p.state}${p.errors > 0 ? ` (${p.errors} err)` : ''} · ${tr('mounts', 'монтир.')} ${p.mount_count}${p.last_checked ? ` · ${p.last_checked}` : ''}`;
-      rows.push([`${p.mount} (${p.dev})`, detail, stCls]);
-    });
-    const last = d.last || {};
-    if (last.status && last.status !== 'idle') {
-      const lcls = (last.status === 'clean' || last.status === 'repaired') ? 'ok-txt' : (last.status === 'running' ? 'warn-txt' : 'err-txt');
-      rows.push([tr('Last Check Result', 'Последняя проверка'), `${last.status.toUpperCase()} (${last.mode || 'quick'}, ${last.trigger || 'manual'}) — ${last.msg || ''}`, lcls]);
-    }
-    fillKv($('fsck-detail'), rows);
-    const logEl = $('fsck-log');
-    if (d.log && d.log.trim()) {
-      logEl.style.display = '';
-      logEl.textContent = d.log;
-      logEl.scrollTop = logEl.scrollHeight;
-    } else {
-      logEl.style.display = 'none';
-    }
-    if (d.running && !fsckTimer) {
-      fsckTimer = setInterval(() => { if (!document.hidden) refreshFsck(); }, 2000);
-    } else if (!d.running && fsckTimer) {
-      clearInterval(fsckTimer);
-      fsckTimer = null;
-      refreshStorage();
-    }
-  }
-  async function refreshFsck() {
-    try {
-      const d = await api('/api/storage/fsck');
-      if (d) renderFsck(d);
-    } catch (_) {}
-  }
-  $('fsck-auto-en').onchange = async () => {
-    const res = await api('/api/storage/fsck', {
-      method: 'POST',
-      body: JSON.stringify({ action: 'config', auto_enabled: $('fsck-auto-en').checked ? 1 : 0 })
-    });
-    if (res && res.ok) { renderFsck(res); $('fsck-msg').textContent = tr('Saved.', 'Сохранено.'); }
-  };
-  $('btn-fsck-quick').onclick = async () => {
-    if (!confirm(tr('Temporarily pause Samba/Soulseek/Debrid to unmount and run quick e2fsck on /mnt/data?', 'Временно остановить Samba/Soulseek/Debrid для отмонтирования и быстрой проверки /mnt/data?'))) return;
-    $('fsck-msg').textContent = tr('Starting quick check...', 'Запуск быстрой проверки...');
-    const res = await api('/api/storage/fsck', { method: 'POST', body: JSON.stringify({ action: 'run_quick' }) });
-    $('fsck-msg').textContent = (res && res.ok) ? tr('Check started.', 'Проверка запущена.') : `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
-    setTimeout(refreshFsck, 400);
-  };
-  $('btn-fsck-full').onclick = async () => {
-    if (!confirm(tr('Full deep check of 8 TB /mnt/data can take 1–2 minutes while Samba/Soulseek/Debrid are paused. Continue?', 'Полная проверка 8 ТБ /mnt/data может занять 1–2 минуты (Samba/Soulseek/Debrid будут на паузе). Продолжить?'))) return;
-    $('fsck-msg').textContent = tr('Starting full deep check...', 'Запуск полной проверки...');
-    const res = await api('/api/storage/fsck', { method: 'POST', body: JSON.stringify({ action: 'run_full' }) });
-    $('fsck-msg').textContent = (res && res.ok) ? tr('Full check started.', 'Полная проверка запущена.') : `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
-    setTimeout(refreshFsck, 400);
-  };
-  $('btn-fsck-sched').onclick = async () => {
-    const act = lastFsckScheduled ? 'unschedule' : 'schedule';
-    const res = await api('/api/storage/fsck', { method: 'POST', body: JSON.stringify({ action: act }) });
-    if (res && res.ok) { renderFsck(res); $('fsck-msg').textContent = lastFsckScheduled ? tr('Scheduled for next reboot.', 'Запланировано на перезагрузку.') : tr('Cancelled.', 'Отменено.'); }
-  };
-  $('btn-net-scan').onclick = async () => {
-    const box = $('net-scan-list');
-    box.textContent = 'Scanning 5 GHz & 2.4 GHz...';
-    try {
-      const res = await api('/api/network/scan');
-      box.textContent = '';
-      const nets = res.networks || [];
-      if (!nets.length) { box.textContent = 'No networks found.'; return; }
-      nets.forEach((n) => {
-        const row = document.createElement('div');
-        row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;padding:3px 0';
-        const lbl = document.createElement('span');
-        lbl.textContent = `${n.ssid} (${(n.band || '').toUpperCase()}, ${n.signal || '?'} dBm)`;
-        const sel = document.createElement('button');
-        sel.type = 'button'; sel.className = 'btn sm'; sel.textContent = 'Select';
-        sel.onclick = () => {
-          $('sta-ssid').value = n.ssid;
-          if (n.band === '5g' || n.band === '2g') $('sta-band').value = n.band;
-          $('sta-pass').focus();
-        };
-        row.append(lbl, sel);
-        box.appendChild(row);
-      });
-    } catch (_) { box.textContent = 'Scan failed.'; }
-  };
-  $('wifi-connect-form').onsubmit = async (ev) => {
-    ev.preventDefault();
-    $('wifi-msg').textContent = 'Connecting (up to 15s)...';
-    const res = await api('/api/network/connect', {
-      method: 'POST',
-      body: JSON.stringify({ ssid: $('sta-ssid').value.trim(), password: $('sta-pass').value, band: $('sta-band').value })
-    });
-    if (res.ok && res.sta_connected && res.sta_ip) {
-      $('wifi-msg').textContent = `Connected to ${res.sta_ssid} — http://${res.sta_ip}/`;
-    } else if (res.ok) {
-      $('wifi-msg').textContent = `Saved ${res.sta_ssid}. Waiting for DHCP...`;
-    } else {
-      $('wifi-msg').textContent = `Error: ${res.error || 'connect_failed'}`;
-    }
-    if (res.ok) renderNetwork(res);
-  };
-  $('btn-net-disconnect').onclick = async () => {
-    $('wifi-msg').textContent = 'Disconnecting...';
-    const res = await api('/api/network/disconnect', { method: 'POST' });
-    $('wifi-msg').textContent = res.ok ? 'Disconnected (dual-band AP active).' : 'Failed';
-    refreshNetwork();
-  };
-  if ($('net-ap-auto-off')) {
-    $('net-ap-auto-off').onchange = async () => {
-      const wantOff = $('net-ap-auto-off').checked;
-      const msg = $('net-ap-msg');
-      if (wantOff && lastNetStatus && lastNetStatus.sta_connected && lastNetStatus.sta_ip &&
-          window.location.hostname === (lastNetStatus.ap_ip || '192.168.60.1')) {
-        const ok = confirm(tr(
-          `Local AP (${lastNetStatus.ap_ip || '192.168.60.1'}) will turn off now. Reconnect via https://${lastNetStatus.sta_ip}/ — continue?`,
-          `Локальная точка доступа (${lastNetStatus.ap_ip || '192.168.60.1'}) сейчас отключится. Подключайтесь по адресу https://${lastNetStatus.sta_ip}/ — продолжить?`
-        ));
-        if (!ok) { $('net-ap-auto-off').checked = false; return; }
-      }
-      msg.textContent = tr('Applying...', 'Применение...');
-      try {
-        const res = await api('/api/network/ap', {
-          method: 'POST',
-          body: JSON.stringify({ ap_auto_off: wantOff ? 1 : 0 }),
-        });
-        if (res && res.ok) {
-          renderNetwork(res);
-          if (wantOff && !res.sta_connected) {
-            msg.textContent = tr(
-              'Saved. AP stays active until connected to home Wi-Fi.',
-              'Сохранено. Точка доступа останется активной до подключения к домашней сети.'
-            );
-          } else {
-            msg.textContent = wantOff
-              ? tr('Local AP disabled (auto-fallback active if Wi-Fi drops).', 'Точка доступа отключена (автовосстановление активно при потере связи).')
-              : tr('Local AP enabled.', 'Точка доступа включена.');
-          }
-        } else {
-          $('net-ap-auto-off').checked = !wantOff;
-          msg.textContent = `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
-        }
-      } catch (_) {
-        msg.textContent = tr('Connection switched — reconnect via home IP.', 'Соединение переключено — откройте интерфейс по IP домашней сети.');
-      }
-    };
-  }
-  $('btn-import-start').onclick = async () => {
-    const btn = $('btn-import-start');
-    if (btn) btn.disabled = true;
-    setImportMsg('', 'muted');
-    importKickTicks = 6;
-    await api('/api/import/start', { method: 'POST' });
-    setTimeout(() => refreshImport(true), 400);
-  };
-  if ($('btn-import-stop')) {
-    $('btn-import-stop').onclick = async () => {
-      if (importActionBusy) return;
-      importActionBusy = true;
-      if ($('btn-import-stop')) $('btn-import-stop').disabled = true;
-      if ($('btn-import-eject')) $('btn-import-eject').disabled = true;
-      setImportMsg(tr('Stopping import…', 'Останавливаем импорт…'), 'warn-txt');
-      try {
-        const r = await api('/api/import/stop', { method: 'POST', body: '{}' });
-        if (r && r.ok) {
-          setImportMsg(
-            r.was_running
-              ? tr('Import stopped. Card stays mounted — click Eject Card before removing.', 'Импорт остановлен. Карта остаётся смонтированной — нажмите «Извлечь карту» перед извлечением.')
-              : tr('No active import was running.', 'Активный импорт не запущен.'),
-            'ok-txt'
-          );
-        } else {
-          setImportMsg(`${tr('Failed to stop import: ', 'Не удалось остановить импорт: ')}${(r && r.error) || 'error'}`, 'err-txt');
-        }
-      } catch (_) {
-        setImportMsg(tr('Failed to stop import.', 'Не удалось остановить импорт.'), 'err-txt');
-      } finally {
-        importActionBusy = false;
-        await refreshImport(true);
-      }
-    };
-  }
-  if ($('btn-import-eject')) {
-    $('btn-import-eject').onclick = async () => {
-      if (importActionBusy) return;
-      const isRunning = (lastImportState === 'running' || !!sdState.importing);
-      if (isRunning) {
-        const ok = confirm(tr(
-          'Import is currently running. Stop the import and safely eject the card?',
-          'Сейчас идёт импорт. Остановить импорт и безопасно извлечь карту?'
-        ));
-        if (!ok) return;
-      }
-      importActionBusy = true;
-      if ($('btn-import-eject')) $('btn-import-eject').disabled = true;
-      if ($('btn-import-stop')) $('btn-import-stop').disabled = true;
-      setImportMsg(
-        isRunning
-          ? tr('Stopping import and ejecting card…', 'Останавливаем импорт и извлекаем карту…')
-          : tr('Ejecting card…', 'Извлекаем карту…'),
-        'warn-txt'
-      );
-      try {
-        const r = await api('/api/import/eject', {
-          method: 'POST',
-          body: JSON.stringify(isRunning ? { stop: true } : {}),
-        });
-        if (r && r.ok && !r.mounted && !r.usb_mounted) {
-          setImportMsg(tr('Card ejected — safe to remove.', 'Карта извлечена — можно безопасно вытащить.'), 'ok-txt');
-        } else {
-          const err = (r && r.error) || 'eject_failed';
-          setImportMsg(`${tr('Could not eject card: ', 'Не удалось извлечь карту: ')}${err}`, 'err-txt');
-        }
-      } catch (_) {
-        setImportMsg(tr('Could not eject card.', 'Не удалось извлечь карту.'), 'err-txt');
-      } finally {
-        importActionBusy = false;
-        await refreshImport(true);
-      }
-    };
-  }
-  if ($('btn-import-refresh')) $('btn-import-refresh').onclick = () => { setImportMsg('', 'muted'); refreshImport(true); };
-  $('pw-form').onsubmit = async (ev) => {
-    ev.preventDefault();
-    const curPw = $('pw-cur').value;
-    const newPw = $('pw-new').value;
-    const newPw2 = $('pw-new2') ? $('pw-new2').value : newPw;
-    const msgEl = $('pw-msg');
-    if (newPw !== newPw2) {
-      msgEl.className = 'err-txt';
-      msgEl.textContent = tr('New passwords do not match.', 'Новые пароли не совпадают.');
-      return;
-    }
-    if (newPw.length < 6) {
-      msgEl.className = 'err-txt';
-      msgEl.textContent = tr('Password must be at least 6 characters.', 'Пароль должен быть не короче 6 символов.');
-      return;
-    }
-    msgEl.className = 'muted';
-    const res = await api('/api/auth/password', {
-      method: 'POST',
-      body: JSON.stringify({ current_password: curPw, new_password: newPw, confirm_password: newPw2 })
-    });
-    if (res.ok) {
-      msgEl.className = 'ok-txt';
-      msgEl.textContent = tr('Password updated.', 'Пароль обновлён.');
-      $('pw-cur').value = '';
-      $('pw-new').value = '';
-      if ($('pw-new2')) $('pw-new2').value = '';
-      checkDefaultCredStatus();
-    } else {
-      msgEl.className = 'err-txt';
-      const errMap = {
-        wrong_current_password: tr('Wrong current password.', 'Неверный текущий пароль.'),
-        password_too_short: tr('Password must be at least 6 characters.', 'Пароль должен быть не короче 6 символов.'),
-        password_mismatch: tr('New passwords do not match.', 'Новые пароли не совпадают.'),
-      };
-      msgEl.textContent = errMap[res.error] || `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
-    }
-  };
-  $('ssh-form').onsubmit = async (ev) => {
-    ev.preventDefault();
-    const res = await api('/api/system/ssh', {
-      method: 'POST',
-      body: JSON.stringify({ enabled: $('ssh-en').checked ? 1 : 0, password_auth: $('ssh-pw').checked ? 1 : 0 })
-    });
-    $('ssh-msg').textContent = res.ok ? 'Saved.' : `Error: ${res.error || 'failed'}`;
-    renderSsh(res);
-    refreshServices();
-  };
-  $('ssh-key-form').onsubmit = async (ev) => {
-    ev.preventDefault();
-    const res = await api('/api/system/ssh/keys', {
-      method: 'POST',
-      body: JSON.stringify({ key: $('ssh-key-in').value.trim() })
-    });
-    if (res.ok) { $('ssh-key-in').value = ''; $('ssh-msg').textContent = 'Key added.'; renderSsh(res); }
-    else $('ssh-msg').textContent = `Error: ${res.error || 'invalid_key'}`;
-  };
-  $('tls-form').onsubmit = async (ev) => {
-    ev.preventDefault();
-    const res = await api('/api/system/tls', {
-      method: 'POST',
-      body: JSON.stringify({ force_https: $('tls-force').checked ? 1 : 0 })
-    });
-    $('tls-msg').textContent = res.ok ? tr('Saved.', 'Сохранено.') : `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
-    if (res.ok) renderTls(res);
-  };
-  let batpSyncedOnce = false;
-  let idlePoSyncedOnce = false;
-  function renderIdlePoweroff(hw) {
-    const det = $('idle-po-detail');
-    if (!det) return;
-    const mins = Number(hw.idle_poweroff_min || 0);
-    const idleSec = Number(hw.idle_seconds || 0);
-    const busy = hw.idle_busy_reason || '';
-    const onUsb = !!(hw.charging || hw.ac_present);
-    let stTxt;
-    let stCls = '';
-    if (mins <= 0) {
-      stTxt = tr('Disabled', 'Отключено');
-    } else if (onUsb || busy === 'usb_power') {
-      stTxt = tr(`Armed (${mins} min) — paused on USB power`, `Активно (${mins} мин) — пауза от USB`);
-      stCls = 'ok-txt';
-    } else if (busy) {
-      stTxt = tr(`Armed (${mins} min) — active: ${busy}`, `Активно (${mins} мин) — занято: ${busy}`);
-      stCls = 'ok-txt';
-    } else {
-      const mIdle = Math.floor(idleSec / 60);
-      stTxt = tr(`Battery idle ${mIdle} / ${mins} min`, `Простой от батареи: ${mIdle} / ${mins} мин`);
-    }
-    fillKv(det, [[tr('Auto-Poweroff Status', 'Статус таймера'), stTxt, stCls]]);
-    if (!idlePoSyncedOnce && $('idle-po-min')) {
-      idlePoSyncedOnce = true;
-      $('idle-po-min').value = String(mins);
-    }
-  }
-  function renderBatProtect(hw) {
-    renderIdlePoweroff(hw);
-    const det = $('batp-detail');
-    if (!det) return;
-    const sup = !!hw.bat_protect_supported;
-    const m = Number(hw.bat_protect_mode || 0);
-    const paused = !!hw.bat_protect_paused;
-    const modeTxt = m === 0 ? tr('Off (100%)', 'Выкл (100%)')
-      : m === 1 ? tr('Basic (100% / 95%)', 'Базовый (100% / 95%)')
-      : m === 2 ? tr('Maximum (80% / 75%)', 'Максимальный (80% / 75%)')
-      : `${tr('Custom', 'Свой')} (${m}% / ${m - 5}%)`;
-    const onUsb = !!(hw.charging || hw.ac_present);
-    const stateTxt = !onUsb
-      ? (paused
-        ? tr('On battery (charge limit armed above threshold)', 'От батареи (лимит заряда взведён выше порога)')
-        : tr('On battery (charging allowed when plugged in)', 'От батареи (заряд разрешён при подключении)'))
-      : (paused
-        ? tr('PAUSED — charging stopped (USB NVDC power active)', 'ПАУЗА — заряд остановлен (питание от USB NVDC)')
-        : tr('Normal — charging allowed below threshold', 'Штатный — заряд разрешён ниже порога'));
-    det.textContent = `${tr('MCU Support', 'Поддержка MCU')}: ${sup ? tr('Active (patched STM32F0)', 'Активна (патч STM32F0)') : tr('Not detected (stock MCU)', 'Не обнаружена (сток MCU)')}\n${tr('Active Mode', 'Текущий режим')}: ${modeTxt}\n${tr('Charger State', 'Состояние зарядника')}: ${stateTxt}`;
-    if (!batpSyncedOnce && sup) {
-      batpSyncedOnce = true;
-      if (m >= 50 && m <= 99) {
-        $('batp-mode').value = 'custom';
-        $('batp-custom-val').value = String(m);
-        $('batp-custom-wrap').style.display = '';
-      } else {
-        $('batp-mode').value = String(m);
-        $('batp-custom-wrap').style.display = 'none';
-      }
-    }
-  }
-  $('batp-mode').onchange = () => {
-    $('batp-custom-wrap').style.display = $('batp-mode').value === 'custom' ? '' : 'none';
-  };
-  $('batp-form').onsubmit = async (ev) => {
-    ev.preventDefault();
-    const sel = $('batp-mode').value;
-    const mode = sel === 'custom' ? Math.max(50, Math.min(99, parseInt($('batp-custom-val').value, 10) || 80)) : parseInt(sel, 10);
-    $('batp-msg').textContent = tr('Applying...', 'Применение...');
-    const res = await api('/api/system/battery-protect', {
-      method: 'POST',
-      body: JSON.stringify({ mode })
-    });
-    if (res && res.ok) {
-      $('batp-msg').textContent = tr('Saved & applied to MCU.', 'Сохранено и применено в MCU.');
-      batpSyncedOnce = false;
-      if (res.hardware) renderBatProtect(res.hardware);
-      refreshOverview();
-    } else {
-      $('batp-msg').textContent = `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
-    }
-  };
-  if ($('idle-po-form')) {
-    $('idle-po-form').onsubmit = async (ev) => {
-      ev.preventDefault();
-      const minutes = parseInt($('idle-po-min').value, 10) || 0;
-      $('idle-po-msg').textContent = tr('Saving...', 'Сохранение...');
-      const res = await api('/api/system/idle-poweroff', {
-        method: 'POST',
-        body: JSON.stringify({ minutes }),
-      });
-      if (res && res.ok) {
-        $('idle-po-msg').textContent = minutes > 0
-          ? tr(`Saved (${minutes} min).`, `Сохранено (${minutes} мин).`)
-          : tr('Disabled.', 'Выключено.');
-        idlePoSyncedOnce = false;
-        if (res.hardware) renderIdlePoweroff(res.hardware);
-      } else {
-        $('idle-po-msg').textContent = `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
-      }
-    };
-  }
-  if ($('time-form')) {
-    $('time-form').onsubmit = async (ev) => {
-      ev.preventDefault();
-      const sel = $('time-tz');
-      const opt = sel.options[sel.selectedIndex];
-      const tz_name = sel.value || 'UTC';
-      const tz_posix = (opt && opt.dataset.posix) || 'UTC0';
-      const ntp_server = ($('time-ntp').value || 'pool.ntp.org').trim();
-      const ntp_enabled = $('time-ntp-en').checked ? 1 : 0;
-      $('time-msg').textContent = tr('Saving...', 'Сохранение...');
-      const res = await api('/api/system/time', {
-        method: 'POST',
-        body: JSON.stringify({ action: 'config', tz_name, tz_posix, ntp_server, ntp_enabled }),
-      });
-      if (res && res.ok) {
-        renderTime(res);
-        $('time-msg').textContent = tr('Timezone & NTP settings saved.', 'Настройки времени сохранены.');
-      } else {
-        $('time-msg').textContent = `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
-      }
-    };
-    $('btn-time-sync').onclick = async () => {
-      $('time-msg').textContent = tr('Syncing via NTP...', 'Синхронизация по NTP...');
-      const res = await api('/api/system/time', {
-        method: 'POST',
-        body: JSON.stringify({ action: 'sync' }),
-      });
-      if (res && res.ok) {
-        renderTime(res);
-        $('time-msg').textContent = `${tr('Synced', 'Синхронизировано')} (${res.last_sync_src || 'ok'}).`;
-      } else {
-        $('time-msg').textContent = `${tr('Sync failed', 'Ошибка синхронизации')}: ${(res && res.error) || 'offline'}`;
-      }
-    };
-    $('btn-time-browser').onclick = async () => {
-      const tz = browserTzPair();
-      const epoch = Math.floor(Date.now() / 1000);
-      $('time-msg').textContent = tr('Setting time from browser...', 'Установка времени из браузера...');
-      const res = await api('/api/system/time', {
-        method: 'POST',
-        body: JSON.stringify({ action: 'set_browser', epoch, tz_name: tz.name, tz_posix: tz.posix }),
-      });
-      if (res && res.ok) {
-        renderTime(res);
-        $('time-msg').textContent = `${tr('Set from browser', 'Установлено из браузера')}: ${res.local_time} ${res.tz_abbr}`;
-      } else {
-        $('time-msg').textContent = `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
-      }
-    };
-  }
-  $('smb-form').onsubmit = async (ev) => {
-    ev.preventDefault();
-    const res = await api('/api/system/smb', {
-      method: 'POST',
-      body: JSON.stringify({
-        enabled: $('smb-en').checked ? 1 : 0,
-        encrypt: ($('smb-enc') && !$('smb-enc').checked) ? 0 : 1,
-      })
-    });
-    $('smb-msg').textContent = res.ok ? tr('Saved.', 'Сохранено.') : `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
-    if (res.ok) { renderSmb(res); refreshServices(); }
-  };
-  $('slsk-cfg-form').onsubmit = async (ev) => {
-    ev.preventDefault();
-    $('slsk-cfg-msg').textContent = tr('Saving...', 'Сохранение...');
-    const payload = {
-      enabled: $('slsk-en').checked ? 1 : 0,
-      username: $('slsk-user').value.trim(),
-      server: $('slsk-srv').value.trim(),
-      port: Number($('slsk-srv-port').value),
-      share_dir: $('slsk-share').value.trim(),
-      download_dir: $('slsk-dl').value.trim(),
-      incomplete_dir: $('slsk-inc').value.trim(),
-      listen_port: Number($('slsk-port').value),
-      upnp: $('slsk-upnp').checked ? 1 : 0,
-      upload_slots: Number($('slsk-slots').value),
-      pause_on_battery: $('slsk-bat').checked ? 1 : 0,
-    };
-    if ($('slsk-pass').value) payload.password = $('slsk-pass').value;
-    const res = await api('/api/slsk/config', { method: 'POST', body: JSON.stringify(payload) });
-    $('slsk-cfg-msg').textContent = res.ok ? tr('Saved.', 'Сохранено.') : `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
-    if (res.ok) { $('slsk-pass').value = ''; renderSlskStatus(res); refreshServices(); }
-  };
-  const triggerSlskPortCheck = async () => {
-    await api('/api/slsk/portcheck', { method: 'POST', body: '{}' });
-    refreshSlsk();
-    setTimeout(refreshSlsk, 2500);
-    setTimeout(refreshSlsk, 6000);
-  };
-  $('btn-slsk-portchk').onclick = triggerSlskPortCheck;
-  $('slsk-pill-port').onclick = triggerSlskPortCheck;
-  $('btn-slsk-rescan').onclick = async () => {
-    await api('/api/slsk/rescan', { method: 'POST' });
-    setTimeout(refreshSlsk, 500);
-  };
-  async function refreshSlskLogs() {
-    try {
-      const d = await api('/api/slsk/logs');
-      const box = $('slsk-log-box');
-      const lines = d.lines || [];
-      if (!lines.length) {
-        box.textContent = tr('No logs yet (enable daemon in Settings).', 'Логов пока нет (включите демон в Настройках).');
-        return;
-      }
-      box.textContent = lines.map((l) => {
-        const dt = l.ts ? new Date(l.ts * 1000).toTimeString().slice(0, 8) : '--:--:--';
-        return `[${dt}] ${l.msg}`;
-      }).join('\n');
-      box.scrollTop = box.scrollHeight;
-    } catch (_) {}
-  }
-  $('btn-slsk-logs-ref').onclick = refreshSlskLogs;
-  $('btn-slsk-logs-clr').onclick = async () => {
-    await api('/api/slsk/logs/clear', { method: 'POST' });
-    refreshSlskLogs();
-  };
+let fsckTimer = null;
+let lastFsckScheduled = false;
+function renderFsck(d) {
+if (!d || !d.ok) return;
+lastFsckScheduled = !!d.scheduled_on_boot;
+$('fsck-auto-en').checked = d.auto_enabled !== false;
+$('btn-fsck-quick').disabled = !!d.running;
+$('btn-fsck-full').disabled = !!d.running;
+$('btn-fsck-sched').textContent = lastFsckScheduled
+? tr('Cancel Scheduled Boot Check', 'Отменить проверку при перезагрузке')
+: tr('Schedule Check on Next Reboot', 'Проверить при следующей перезагрузке');
+const ban = $('fsck-banner');
+if (d.running) {
+ban.textContent = tr('⏳ Filesystem check is running on /mnt/data (data services paused)...', '⏳ Идёт проверка /mnt/data (сервисы данных на паузе)...');
+ban.className = 'warn-txt';
+} else if (d.unclean_last_boot) {
+ban.textContent = tr('⚠ Previous shutdown was NOT graceful (auto-check ran on boot).', '⚠ Предыдущее выключение было нештатным (при загрузке выполнена автопроверка).');
+ban.className = 'warn-txt';
+} else if (lastFsckScheduled) {
+ban.textContent = tr('📅 Full EXT4 check is scheduled for the next reboot.', '📅 Запланирована полная проверка EXT4 при следующей перезагрузке.');
+ban.className = 'ok-txt';
+} else {
+ban.textContent = tr('✓ Last shutdown was clean.', '✓ Последнее выключение было штатным.');
+ban.className = 'ok-txt';
+}
+const rows = [];
+(d.partitions || []).forEach((p) => {
+if (!p.present) return;
+const stCls = (p.state === 'clean' && (!p.errors || p.errors === 0)) ? 'ok-txt' : 'err-txt';
+const detail = `${p.state}${p.errors > 0 ? ` (${p.errors} err)` : ''} · ${tr('mounts', 'монтир.')} ${p.mount_count}${p.last_checked ? ` · ${p.last_checked}` : ''}`;
+rows.push([`${p.mount} (${p.dev})`, detail, stCls]);
+});
+const last = d.last || {};
+if (last.status && last.status !== 'idle') {
+const lcls = (last.status === 'clean' || last.status === 'repaired') ? 'ok-txt' : (last.status === 'running' ? 'warn-txt' : 'err-txt');
+rows.push([tr('Last Check Result', 'Последняя проверка'), `${last.status.toUpperCase()} (${last.mode || 'quick'}, ${last.trigger || 'manual'}) — ${last.msg || ''}`, lcls]);
+}
+fillKv($('fsck-detail'), rows);
+const logEl = $('fsck-log');
+if (d.log && d.log.trim()) {
+logEl.style.display = '';
+logEl.textContent = d.log;
+logEl.scrollTop = logEl.scrollHeight;
+} else {
+logEl.style.display = 'none';
+}
+if (d.running && !fsckTimer) {
+fsckTimer = setInterval(() => { if (!document.hidden) refreshFsck(); }, 2000);
+} else if (!d.running && fsckTimer) {
+clearInterval(fsckTimer);
+fsckTimer = null;
+refreshStorage();
+}
+}
+async function refreshFsck() {
+try {
+const d = await api('/api/storage/fsck');
+if (d) renderFsck(d);
+} catch (_) {}
+}
+$('fsck-auto-en').onchange = async () => {
+const res = await api('/api/storage/fsck', {
+method: 'POST',
+body: JSON.stringify({ action: 'config', auto_enabled: $('fsck-auto-en').checked ? 1 : 0 })
+});
+if (res && res.ok) { renderFsck(res); $('fsck-msg').textContent = tr('Saved.', 'Сохранено.'); }
+};
+$('btn-fsck-quick').onclick = async () => {
+if (!confirm(tr('Temporarily pause Samba/Soulseek/Debrid to unmount and run quick e2fsck on /mnt/data?', 'Временно остановить Samba/Soulseek/Debrid для отмонтирования и быстрой проверки /mnt/data?'))) return;
+$('fsck-msg').textContent = tr('Starting quick check...', 'Запуск быстрой проверки...');
+const res = await api('/api/storage/fsck', { method: 'POST', body: JSON.stringify({ action: 'run_quick' }) });
+$('fsck-msg').textContent = (res && res.ok) ? tr('Check started.', 'Проверка запущена.') : `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
+setTimeout(refreshFsck, 400);
+};
+$('btn-fsck-full').onclick = async () => {
+if (!confirm(tr('Full deep check of 8 TB /mnt/data can take 1–2 minutes while Samba/Soulseek/Debrid are paused. Continue?', 'Полная проверка 8 ТБ /mnt/data может занять 1–2 минуты (Samba/Soulseek/Debrid будут на паузе). Продолжить?'))) return;
+$('fsck-msg').textContent = tr('Starting full deep check...', 'Запуск полной проверки...');
+const res = await api('/api/storage/fsck', { method: 'POST', body: JSON.stringify({ action: 'run_full' }) });
+$('fsck-msg').textContent = (res && res.ok) ? tr('Full check started.', 'Полная проверка запущена.') : `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
+setTimeout(refreshFsck, 400);
+};
+$('btn-fsck-sched').onclick = async () => {
+const act = lastFsckScheduled ? 'unschedule' : 'schedule';
+const res = await api('/api/storage/fsck', { method: 'POST', body: JSON.stringify({ action: act }) });
+if (res && res.ok) { renderFsck(res); $('fsck-msg').textContent = lastFsckScheduled ? tr('Scheduled for next reboot.', 'Запланировано на перезагрузку.') : tr('Cancelled.', 'Отменено.'); }
+};
+$('btn-net-scan').onclick = async () => {
+const box = $('net-scan-list');
+box.textContent = 'Scanning 5 GHz & 2.4 GHz...';
+try {
+const res = await api('/api/network/scan');
+box.textContent = '';
+const nets = res.networks || [];
+if (!nets.length) { box.textContent = 'No networks found.'; return; }
+nets.forEach((n) => {
+const row = document.createElement('div');
+row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px;padding:3px 0';
+const lbl = document.createElement('span');
+lbl.textContent = `${n.ssid} (${(n.band || '').toUpperCase()}, ${n.signal || '?'} dBm)`;
+const sel = document.createElement('button');
+sel.type = 'button'; sel.className = 'btn sm'; sel.textContent = 'Select';
+sel.onclick = () => {
+$('sta-ssid').value = n.ssid;
+if (n.band === '5g' || n.band === '2g') $('sta-band').value = n.band;
+$('sta-pass').focus();
+};
+row.append(lbl, sel);
+box.appendChild(row);
+});
+} catch (_) { box.textContent = 'Scan failed.'; }
+};
+$('wifi-connect-form').onsubmit = async (ev) => {
+ev.preventDefault();
+$('wifi-msg').textContent = 'Connecting (up to 15s)...';
+const res = await api('/api/network/connect', {
+method: 'POST',
+body: JSON.stringify({ ssid: $('sta-ssid').value.trim(), password: $('sta-pass').value, band: $('sta-band').value })
+});
+if (res.ok && res.sta_connected && res.sta_ip) {
+$('wifi-msg').textContent = `Connected to ${res.sta_ssid} — http://${res.sta_ip}/`;
+} else if (res.ok) {
+$('wifi-msg').textContent = `Saved ${res.sta_ssid}. Waiting for DHCP...`;
+} else {
+$('wifi-msg').textContent = `Error: ${res.error || 'connect_failed'}`;
+}
+if (res.ok) renderNetwork(res);
+};
+$('btn-net-disconnect').onclick = async () => {
+$('wifi-msg').textContent = 'Disconnecting...';
+const res = await api('/api/network/disconnect', { method: 'POST' });
+$('wifi-msg').textContent = res.ok ? 'Disconnected (dual-band AP active).' : 'Failed';
+refreshNetwork();
+};
+if ($('net-ap-auto-off')) {
+$('net-ap-auto-off').onchange = async () => {
+const wantOff = $('net-ap-auto-off').checked;
+const msg = $('net-ap-msg');
+if (wantOff && lastNetStatus && lastNetStatus.sta_connected && lastNetStatus.sta_ip &&
+window.location.hostname === (lastNetStatus.ap_ip || '192.168.60.1')) {
+const ok = confirm(tr(
+`Local AP (${lastNetStatus.ap_ip || '192.168.60.1'}) will turn off now. Reconnect via https://${lastNetStatus.sta_ip}/ — continue?`,
+`Локальная точка доступа (${lastNetStatus.ap_ip || '192.168.60.1'}) сейчас отключится. Подключайтесь по адресу https://${lastNetStatus.sta_ip}/ — продолжить?`
+));
+if (!ok) { $('net-ap-auto-off').checked = false; return; }
+}
+msg.textContent = tr('Applying...', 'Применение...');
+try {
+const res = await api('/api/network/ap', {
+method: 'POST',
+body: JSON.stringify({ ap_auto_off: wantOff ? 1 : 0 }),
+});
+if (res && res.ok) {
+renderNetwork(res);
+if (wantOff && !res.sta_connected) {
+msg.textContent = tr(
+'Saved. AP stays active until connected to home Wi-Fi.',
+'Сохранено. Точка доступа останется активной до подключения к домашней сети.'
+);
+} else {
+msg.textContent = wantOff
+? tr('Local AP disabled (auto-fallback active if Wi-Fi drops).', 'Точка доступа отключена (автовосстановление активно при потере связи).')
+: tr('Local AP enabled.', 'Точка доступа включена.');
+}
+} else {
+$('net-ap-auto-off').checked = !wantOff;
+msg.textContent = `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
+}
+} catch (_) {
+msg.textContent = tr('Connection switched — reconnect via home IP.', 'Соединение переключено — откройте интерфейс по IP домашней сети.');
+}
+};
+}
+$('btn-import-start').onclick = async () => {
+const btn = $('btn-import-start');
+if (btn) btn.disabled = true;
+setImportMsg('', 'muted');
+importKickTicks = 6;
+await api('/api/import/start', { method: 'POST' });
+setTimeout(() => refreshImport(true), 400);
+};
+if ($('btn-import-stop')) {
+$('btn-import-stop').onclick = async () => {
+if (importActionBusy) return;
+importActionBusy = true;
+if ($('btn-import-stop')) $('btn-import-stop').disabled = true;
+if ($('btn-import-eject')) $('btn-import-eject').disabled = true;
+setImportMsg(tr('Stopping import…', 'Останавливаем импорт…'), 'warn-txt');
+try {
+const r = await api('/api/import/stop', { method: 'POST', body: '{}' });
+if (r && r.ok) {
+setImportMsg(
+r.was_running
+? tr('Import stopped. Card stays mounted — click Eject Card before removing.', 'Импорт остановлен. Карта остаётся смонтированной — нажмите «Извлечь карту» перед извлечением.')
+: tr('No active import was running.', 'Активный импорт не запущен.'),
+'ok-txt'
+);
+} else {
+setImportMsg(`${tr('Failed to stop import: ', 'Не удалось остановить импорт: ')}${(r && r.error) || 'error'}`, 'err-txt');
+}
+} catch (_) {
+setImportMsg(tr('Failed to stop import.', 'Не удалось остановить импорт.'), 'err-txt');
+} finally {
+importActionBusy = false;
+await refreshImport(true);
+}
+};
+}
+if ($('btn-import-eject')) {
+$('btn-import-eject').onclick = async () => {
+if (importActionBusy) return;
+const isRunning = (lastImportState === 'running' || !!sdState.importing);
+if (isRunning) {
+const ok = confirm(tr(
+'Import is currently running. Stop the import and safely eject the card?',
+'Сейчас идёт импорт. Остановить импорт и безопасно извлечь карту?'
+));
+if (!ok) return;
+}
+importActionBusy = true;
+if ($('btn-import-eject')) $('btn-import-eject').disabled = true;
+if ($('btn-import-stop')) $('btn-import-stop').disabled = true;
+setImportMsg(
+isRunning
+? tr('Stopping import and ejecting card…', 'Останавливаем импорт и извлекаем карту…')
+: tr('Ejecting card…', 'Извлекаем карту…'),
+'warn-txt'
+);
+try {
+const r = await api('/api/import/eject', {
+method: 'POST',
+body: JSON.stringify(isRunning ? { stop: true } : {}),
+});
+if (r && r.ok && !r.mounted && !r.usb_mounted) {
+setImportMsg(tr('Card ejected — safe to remove.', 'Карта извлечена — можно безопасно вытащить.'), 'ok-txt');
+} else {
+const err = (r && r.error) || 'eject_failed';
+setImportMsg(`${tr('Could not eject card: ', 'Не удалось извлечь карту: ')}${err}`, 'err-txt');
+}
+} catch (_) {
+setImportMsg(tr('Could not eject card.', 'Не удалось извлечь карту.'), 'err-txt');
+} finally {
+importActionBusy = false;
+await refreshImport(true);
+}
+};
+}
+if ($('btn-import-refresh')) $('btn-import-refresh').onclick = () => { setImportMsg('', 'muted'); refreshImport(true); };
+$('pw-form').onsubmit = async (ev) => {
+ev.preventDefault();
+const curPw = $('pw-cur').value;
+const newPw = $('pw-new').value;
+const newPw2 = $('pw-new2') ? $('pw-new2').value : newPw;
+const msgEl = $('pw-msg');
+if (newPw !== newPw2) {
+msgEl.className = 'err-txt';
+msgEl.textContent = tr('New passwords do not match.', 'Новые пароли не совпадают.');
+return;
+}
+if (newPw.length < 6) {
+msgEl.className = 'err-txt';
+msgEl.textContent = tr('Password must be at least 6 characters.', 'Пароль должен быть не короче 6 символов.');
+return;
+}
+msgEl.className = 'muted';
+const res = await api('/api/auth/password', {
+method: 'POST',
+body: JSON.stringify({ current_password: curPw, new_password: newPw, confirm_password: newPw2 })
+});
+if (res.ok) {
+msgEl.className = 'ok-txt';
+msgEl.textContent = tr('Password updated.', 'Пароль обновлён.');
+$('pw-cur').value = '';
+$('pw-new').value = '';
+if ($('pw-new2')) $('pw-new2').value = '';
+checkDefaultCredStatus();
+} else {
+msgEl.className = 'err-txt';
+const errMap = {
+wrong_current_password: tr('Wrong current password.', 'Неверный текущий пароль.'),
+password_too_short: tr('Password must be at least 6 characters.', 'Пароль должен быть не короче 6 символов.'),
+password_mismatch: tr('New passwords do not match.', 'Новые пароли не совпадают.'),
+};
+msgEl.textContent = errMap[res.error] || `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
+}
+};
+$('ssh-form').onsubmit = async (ev) => {
+ev.preventDefault();
+const res = await api('/api/system/ssh', {
+method: 'POST',
+body: JSON.stringify({ enabled: $('ssh-en').checked ? 1 : 0, password_auth: $('ssh-pw').checked ? 1 : 0 })
+});
+$('ssh-msg').textContent = res.ok ? 'Saved.' : `Error: ${res.error || 'failed'}`;
+renderSsh(res);
+refreshServices();
+};
+$('ssh-key-form').onsubmit = async (ev) => {
+ev.preventDefault();
+const res = await api('/api/system/ssh/keys', {
+method: 'POST',
+body: JSON.stringify({ key: $('ssh-key-in').value.trim() })
+});
+if (res.ok) { $('ssh-key-in').value = ''; $('ssh-msg').textContent = 'Key added.'; renderSsh(res); }
+else $('ssh-msg').textContent = `Error: ${res.error || 'invalid_key'}`;
+};
+$('tls-form').onsubmit = async (ev) => {
+ev.preventDefault();
+const res = await api('/api/system/tls', {
+method: 'POST',
+body: JSON.stringify({ force_https: $('tls-force').checked ? 1 : 0 })
+});
+$('tls-msg').textContent = res.ok ? tr('Saved.', 'Сохранено.') : `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
+if (res.ok) renderTls(res);
+};
+let batpSyncedOnce = false;
+let idlePoSyncedOnce = false;
+function renderIdlePoweroff(hw) {
+const det = $('idle-po-detail');
+if (!det) return;
+const mins = Number(hw.idle_poweroff_min || 0);
+const idleSec = Number(hw.idle_seconds || 0);
+const busy = hw.idle_busy_reason || '';
+const onUsb = !!(hw.charging || hw.ac_present);
+let stTxt;
+let stCls = '';
+if (mins <= 0) {
+stTxt = tr('Disabled', 'Отключено');
+} else if (onUsb || busy === 'usb_power') {
+stTxt = tr(`Armed (${mins} min) — paused on USB power`, `Активно (${mins} мин) — пауза от USB`);
+stCls = 'ok-txt';
+} else if (busy) {
+stTxt = tr(`Armed (${mins} min) — active: ${busy}`, `Активно (${mins} мин) — занято: ${busy}`);
+stCls = 'ok-txt';
+} else {
+const mIdle = Math.floor(idleSec / 60);
+stTxt = tr(`Battery idle ${mIdle} / ${mins} min`, `Простой от батареи: ${mIdle} / ${mins} мин`);
+}
+fillKv(det, [[tr('Auto-Poweroff Status', 'Статус таймера'), stTxt, stCls]]);
+if (!idlePoSyncedOnce && $('idle-po-min')) {
+idlePoSyncedOnce = true;
+$('idle-po-min').value = String(mins);
+}
+}
+function renderBatProtect(hw) {
+renderIdlePoweroff(hw);
+const det = $('batp-detail');
+if (!det) return;
+const sup = !!hw.bat_protect_supported;
+const m = Number(hw.bat_protect_mode || 0);
+const paused = !!hw.bat_protect_paused;
+const modeTxt = m === 0 ? tr('Off (100%)', 'Выкл (100%)')
+: m === 1 ? tr('Basic (100% / 95%)', 'Базовый (100% / 95%)')
+: m === 2 ? tr('Maximum (80% / 75%)', 'Максимальный (80% / 75%)')
+: `${tr('Custom', 'Свой')} (${m}% / ${m - 5}%)`;
+const onUsb = !!(hw.charging || hw.ac_present);
+const stateTxt = !onUsb
+? (paused
+? tr('On battery (charge limit armed above threshold)', 'От батареи (лимит заряда взведён выше порога)')
+: tr('On battery (charging allowed when plugged in)', 'От батареи (заряд разрешён при подключении)'))
+: (paused
+? tr('PAUSED — charging stopped (USB NVDC power active)', 'ПАУЗА — заряд остановлен (питание от USB NVDC)')
+: tr('Normal — charging allowed below threshold', 'Штатный — заряд разрешён ниже порога'));
+det.textContent = `${tr('MCU Support', 'Поддержка MCU')}: ${sup ? tr('Active (patched STM32F0)', 'Активна (патч STM32F0)') : tr('Not detected (stock MCU)', 'Не обнаружена (сток MCU)')}\n${tr('Active Mode', 'Текущий режим')}: ${modeTxt}\n${tr('Charger State', 'Состояние зарядника')}: ${stateTxt}`;
+if (!batpSyncedOnce && sup) {
+batpSyncedOnce = true;
+if (m >= 50 && m <= 99) {
+$('batp-mode').value = 'custom';
+$('batp-custom-val').value = String(m);
+$('batp-custom-wrap').style.display = '';
+} else {
+$('batp-mode').value = String(m);
+$('batp-custom-wrap').style.display = 'none';
+}
+}
+}
+$('batp-mode').onchange = () => {
+$('batp-custom-wrap').style.display = $('batp-mode').value === 'custom' ? '' : 'none';
+};
+$('batp-form').onsubmit = async (ev) => {
+ev.preventDefault();
+const sel = $('batp-mode').value;
+const mode = sel === 'custom' ? Math.max(50, Math.min(99, parseInt($('batp-custom-val').value, 10) || 80)) : parseInt(sel, 10);
+$('batp-msg').textContent = tr('Applying...', 'Применение...');
+const res = await api('/api/system/battery-protect', {
+method: 'POST',
+body: JSON.stringify({ mode })
+});
+if (res && res.ok) {
+$('batp-msg').textContent = tr('Saved & applied to MCU.', 'Сохранено и применено в MCU.');
+batpSyncedOnce = false;
+if (res.hardware) renderBatProtect(res.hardware);
+refreshOverview();
+} else {
+$('batp-msg').textContent = `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
+}
+};
+if ($('idle-po-form')) {
+$('idle-po-form').onsubmit = async (ev) => {
+ev.preventDefault();
+const minutes = parseInt($('idle-po-min').value, 10) || 0;
+$('idle-po-msg').textContent = tr('Saving...', 'Сохранение...');
+const res = await api('/api/system/idle-poweroff', {
+method: 'POST',
+body: JSON.stringify({ minutes }),
+});
+if (res && res.ok) {
+$('idle-po-msg').textContent = minutes > 0
+? tr(`Saved (${minutes} min).`, `Сохранено (${minutes} мин).`)
+: tr('Disabled.', 'Выключено.');
+idlePoSyncedOnce = false;
+if (res.hardware) renderIdlePoweroff(res.hardware);
+} else {
+$('idle-po-msg').textContent = `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
+}
+};
+}
+if ($('time-form')) {
+$('time-form').onsubmit = async (ev) => {
+ev.preventDefault();
+const sel = $('time-tz');
+const opt = sel.options[sel.selectedIndex];
+const tz_name = sel.value || 'UTC';
+const tz_posix = (opt && opt.dataset.posix) || 'UTC0';
+const ntp_server = ($('time-ntp').value || 'pool.ntp.org').trim();
+const ntp_enabled = $('time-ntp-en').checked ? 1 : 0;
+$('time-msg').textContent = tr('Saving...', 'Сохранение...');
+const res = await api('/api/system/time', {
+method: 'POST',
+body: JSON.stringify({ action: 'config', tz_name, tz_posix, ntp_server, ntp_enabled }),
+});
+if (res && res.ok) {
+renderTime(res);
+$('time-msg').textContent = tr('Timezone & NTP settings saved.', 'Настройки времени сохранены.');
+} else {
+$('time-msg').textContent = `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
+}
+};
+$('btn-time-sync').onclick = async () => {
+$('time-msg').textContent = tr('Syncing via NTP...', 'Синхронизация по NTP...');
+const res = await api('/api/system/time', {
+method: 'POST',
+body: JSON.stringify({ action: 'sync' }),
+});
+if (res && res.ok) {
+renderTime(res);
+$('time-msg').textContent = `${tr('Synced', 'Синхронизировано')} (${res.last_sync_src || 'ok'}).`;
+} else {
+$('time-msg').textContent = `${tr('Sync failed', 'Ошибка синхронизации')}: ${(res && res.error) || 'offline'}`;
+}
+};
+$('btn-time-browser').onclick = async () => {
+const tz = browserTzPair();
+const epoch = Math.floor(Date.now() / 1000);
+$('time-msg').textContent = tr('Setting time from browser...', 'Установка времени из браузера...');
+const res = await api('/api/system/time', {
+method: 'POST',
+body: JSON.stringify({ action: 'set_browser', epoch, tz_name: tz.name, tz_posix: tz.posix }),
+});
+if (res && res.ok) {
+renderTime(res);
+$('time-msg').textContent = `${tr('Set from browser', 'Установлено из браузера')}: ${res.local_time} ${res.tz_abbr}`;
+} else {
+$('time-msg').textContent = `${tr('Error', 'Ошибка')}: ${(res && res.error) || 'failed'}`;
+}
+};
+}
+$('smb-form').onsubmit = async (ev) => {
+ev.preventDefault();
+const res = await api('/api/system/smb', {
+method: 'POST',
+body: JSON.stringify({
+enabled: $('smb-en').checked ? 1 : 0,
+encrypt: ($('smb-enc') && !$('smb-enc').checked) ? 0 : 1,
+})
+});
+$('smb-msg').textContent = res.ok ? tr('Saved.', 'Сохранено.') : `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
+if (res.ok) { renderSmb(res); refreshServices(); }
+};
+$('slsk-cfg-form').onsubmit = async (ev) => {
+ev.preventDefault();
+$('slsk-cfg-msg').textContent = tr('Saving...', 'Сохранение...');
+const payload = {
+enabled: $('slsk-en').checked ? 1 : 0,
+username: $('slsk-user').value.trim(),
+server: $('slsk-srv').value.trim(),
+port: Number($('slsk-srv-port').value),
+share_dir: $('slsk-share').value.trim(),
+download_dir: $('slsk-dl').value.trim(),
+incomplete_dir: $('slsk-inc').value.trim(),
+listen_port: Number($('slsk-port').value),
+upnp: $('slsk-upnp').checked ? 1 : 0,
+upload_slots: Number($('slsk-slots').value),
+pause_on_battery: $('slsk-bat').checked ? 1 : 0,
+};
+if ($('slsk-pass').value) payload.password = $('slsk-pass').value;
+const res = await api('/api/slsk/config', { method: 'POST', body: JSON.stringify(payload) });
+$('slsk-cfg-msg').textContent = res.ok ? tr('Saved.', 'Сохранено.') : `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
+if (res.ok) { $('slsk-pass').value = ''; renderSlskStatus(res); refreshServices(); }
+};
+const triggerSlskPortCheck = async () => {
+await api('/api/slsk/portcheck', { method: 'POST', body: '{}' });
+refreshSlsk();
+setTimeout(refreshSlsk, 2500);
+setTimeout(refreshSlsk, 6000);
+};
+$('btn-slsk-portchk').onclick = triggerSlskPortCheck;
+$('slsk-pill-port').onclick = triggerSlskPortCheck;
+$('btn-slsk-rescan').onclick = async () => {
+await api('/api/slsk/rescan', { method: 'POST' });
+setTimeout(refreshSlsk, 500);
+};
+async function refreshSlskLogs() {
+try {
+const d = await api('/api/slsk/logs');
+const box = $('slsk-log-box');
+const lines = d.lines || [];
+if (!lines.length) {
+box.textContent = tr('No logs yet (enable daemon in Settings).', 'Логов пока нет (включите демон в Настройках).');
+return;
+}
+box.textContent = lines.map((l) => {
+const dt = l.ts ? new Date(l.ts * 1000).toTimeString().slice(0, 8) : '--:--:--';
+return `[${dt}] ${l.msg}`;
+}).join('\n');
+box.scrollTop = box.scrollHeight;
+} catch (_) {}
+}
+$('btn-slsk-logs-ref').onclick = refreshSlskLogs;
+$('btn-slsk-logs-clr').onclick = async () => {
+await api('/api/slsk/logs/clear', { method: 'POST' });
+refreshSlskLogs();
+};
 
-  $('btn-slsk-refresh').onclick = () => { refreshSlsk(); refreshSlskTransfers(); refreshSlskWishlist(); refreshSlskChat(); refreshSlskLogs(); if (slskSearchToken) pollSlskResults(); };
-  $('slsk-wish-form').onsubmit = async (ev) => {
-    ev.preventDefault();
-    const q = $('slsk-wish-in').value.trim();
-    if (!q) return;
-    await api('/api/slsk/wishlist', { method: 'POST', body: JSON.stringify({ query: q }) });
-    $('slsk-wish-in').value = '';
-    refreshSlskWishlist();
-  };
-  $('slsk-pm-form').onsubmit = async (ev) => {
-    ev.preventDefault();
-    const res = await api('/api/slsk/chat/pm', {
-      method: 'POST',
-      body: JSON.stringify({ user: $('slsk-pm-user').value.trim(), message: $('slsk-pm-msg').value.trim() })
-    });
-    $('slsk-pm-status').textContent = res.ok ? tr('Sent.', 'Отправлено.') : `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
-    if (res.ok) { $('slsk-pm-msg').value = ''; refreshSlskChat(); }
-  };
-  $('slsk-browse-form').onsubmit = (ev) => {
-    ev.preventDefault();
-    startBrowseUser($('slsk-browse-user').value.trim());
-  };
-  let slskBrowseFilterTimer = null;
-  $('slsk-browse-filter').oninput = () => {
-    clearTimeout(slskBrowseFilterTimer);
-    slskBrowseFilterTimer = setTimeout(refreshSlskBrowse, 200);
-  };
-  $('btn-slsk-clear').onclick = async () => {
-    await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ clear: 1, scope: 'dl' }) });
-    refreshSlskTransfers();
-  };
-  $('btn-slsk-clear-fail').onclick = async () => {
-    await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ clear: 1, scope: 'dl_failed' }) });
-    refreshSlskTransfers();
-  };
-  $('btn-slsk-clear-ul').onclick = async () => {
-    await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ clear: 1, scope: 'ul' }) });
-    refreshSlskTransfers();
-  };
-  $('btn-slsk-clear-ul-fail').onclick = async () => {
-    await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ clear: 1, scope: 'ul_failed' }) });
-    refreshSlskTransfers();
-  };
-  let slskSearchFilterTimer = null;
-  $('slsk-search-filter').oninput = () => {
-    clearTimeout(slskSearchFilterTimer);
-    slskSearchFilterTimer = setTimeout(() => {
-      renderSlskResultRows($('slsk-res-body'), slskLastResults, $('slsk-search-filter').value);
-    }, 180);
-  };
-  $('slsk-search-form').onsubmit = async (ev) => {
-    ev.preventDefault();
-    const q = $('slsk-query').value.trim();
-    if (!q) return;
-    slskOpenGroups.clear();
-    slskLastResults = [];
-    $('slsk-res-body').textContent = '';
-    $('slsk-search-msg').textContent = tr('Searching...', 'Поиск...');
-    const res = await api('/api/slsk/search', { method: 'POST', body: JSON.stringify({ query: q }) });
-    if (res.ok && res.token) {
-      slskSearchToken = res.token;
-      slskPollCount = 0;
-      if (slskPollTimer) clearInterval(slskPollTimer);
-      setTimeout(pollSlskResults, 1200);
-      slskPollTimer = setInterval(pollSlskResults, 3000);
-    } else {
-      $('slsk-search-msg').textContent = `${tr('Error', 'Ошибка')}: ${res.error || 'offline'}`;
-    }
-  };
+$('btn-slsk-refresh').onclick = () => { refreshSlsk(); refreshSlskTransfers(); refreshSlskWishlist(); refreshSlskChat(); refreshSlskLogs(); if (slskSearchToken) pollSlskResults(); };
+$('slsk-wish-form').onsubmit = async (ev) => {
+ev.preventDefault();
+const q = $('slsk-wish-in').value.trim();
+if (!q) return;
+await api('/api/slsk/wishlist', { method: 'POST', body: JSON.stringify({ query: q }) });
+$('slsk-wish-in').value = '';
+refreshSlskWishlist();
+};
+$('slsk-pm-form').onsubmit = async (ev) => {
+ev.preventDefault();
+const res = await api('/api/slsk/chat/pm', {
+method: 'POST',
+body: JSON.stringify({ user: $('slsk-pm-user').value.trim(), message: $('slsk-pm-msg').value.trim() })
+});
+$('slsk-pm-status').textContent = res.ok ? tr('Sent.', 'Отправлено.') : `${tr('Error', 'Ошибка')}: ${res.error || 'failed'}`;
+if (res.ok) { $('slsk-pm-msg').value = ''; refreshSlskChat(); }
+};
+$('slsk-browse-form').onsubmit = (ev) => {
+ev.preventDefault();
+startBrowseUser($('slsk-browse-user').value.trim());
+};
+let slskBrowseFilterTimer = null;
+$('slsk-browse-filter').oninput = () => {
+clearTimeout(slskBrowseFilterTimer);
+slskBrowseFilterTimer = setTimeout(refreshSlskBrowse, 200);
+};
+$('btn-slsk-clear').onclick = async () => {
+await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ clear: 1, scope: 'dl' }) });
+slskClrQueued();
+refreshSlskTransfers();
+};
+$('btn-slsk-clear-fail').onclick = async () => {
+await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ clear: 1, scope: 'dl_failed' }) });
+slskClrQueued();
+refreshSlskTransfers();
+};
+$('btn-slsk-clear-ul').onclick = async () => {
+await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ clear: 1, scope: 'ul' }) });
+refreshSlskTransfers();
+};
+$('btn-slsk-clear-ul-fail').onclick = async () => {
+await api('/api/slsk/transfer/cancel', { method: 'POST', body: JSON.stringify({ clear: 1, scope: 'ul_failed' }) });
+refreshSlskTransfers();
+};
+let slskSearchFilterTimer = null;
+$('slsk-search-filter').oninput = () => {
+clearTimeout(slskSearchFilterTimer);
+slskSearchFilterTimer = setTimeout(() => {
+renderSlskResultRows($('slsk-res-body'), slskLastResults, $('slsk-search-filter').value);
+}, 180);
+};
+$('slsk-search-form').onsubmit = async (ev) => {
+ev.preventDefault();
+const q = $('slsk-query').value.trim();
+if (!q) return;
+slskOpenGroups.clear();
+slskLastResSig = '';
+slskLastResults = [];
+$('slsk-res-body').textContent = '';
+$('slsk-search-msg').textContent = tr('Searching...', 'Поиск...');
+const res = await api('/api/slsk/search', { method: 'POST', body: JSON.stringify({ query: q }) });
+if (res.ok && res.token) {
+slskSearchToken = res.token;
+slskPollCount = 0;
+if (slskPollTimer) clearInterval(slskPollTimer);
+setTimeout(pollSlskResults, 1200);
+slskPollTimer = setInterval(pollSlskResults, 3000);
+} else {
+$('slsk-search-msg').textContent = `${tr('Error', 'Ошибка')}: ${res.error || 'offline'}`;
+}
+};
 
-  /* ---- Books Library, Folder Cards, Progress & Multi-Format Reader ---- */
-  let booksOffset = 0;
-  let booksDir = '';
-  let booksScanPoll = null;
-  const READER_FMTS = new Set(['epub', 'pdf', 'fb2', 'cbz', 'cbr', 'mobi']);
+/* ---- Books Library, Folder Cards, Progress & Multi-Format Reader ---- */
+let booksOffset = 0;
+let booksDir = '';
+let booksScanPoll = null;
+const READER_FMTS = new Set(['epub', 'pdf', 'fb2', 'cbz', 'cbr', 'mobi']);
 
-  function fmtBookCount(n) {
-    if (lang !== 'ru') return `${n} ${n === 1 ? 'book' : 'books'}`;
-    const m10 = n % 10, m100 = n % 100;
-    if (m10 === 1 && m100 !== 11) return `${n} книга`;
-    if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return `${n} книги`;
-    return `${n} книг`;
-  }
+function fmtBookCount(n) {
+if (lang !== 'ru') return `${n} ${n === 1 ? 'book' : 'books'}`;
+const m10 = n % 10, m100 = n % 100;
+if (m10 === 1 && m100 !== 11) return `${n} книга`;
+if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return `${n} книги`;
+return `${n} книг`;
+}
 
-  async function refreshBooksStatus() {
-    try {
-      const d = await api('/api/books/status');
-      if (!d || !d.ok) return;
-      $('books-pill-cnt').textContent = fmtBookCount(d.total_books || 0);
-      $('books-pill-auth').textContent = `${d.total_authors || 0} ${tr('authors', 'авторов')}`;
-      $('books-pill-sz').textContent = fmtBytes(d.total_bytes || 0);
-      $('books-pill-opds').textContent = d.opds_enabled ? 'OPDS ✓' : 'OPDS ✕';
-      $('books-pill-opds').className = 'pill ' + (d.opds_enabled ? 'ok-txt' : '');
-      if (d.books_dir) $('books-dir').value = d.books_dir;
-      $('books-opds-en').checked = !!d.opds_enabled;
-      $('books-ks-en').checked = !!d.kosync_enabled;
-      const base = location.origin;
-      fillKv($('books-endpoints'), [
-        ['OPDS 1.2 + OPDS-PSE', `${base}/opds`, d.opds_enabled ? 'ok-txt' : ''],
-        [tr('Komga server', 'Сервер Komga'), base, d.opds_enabled ? 'ok-txt' : ''],
-        [tr('Shared comic progress', 'Общий прогресс комиксов'), tr('System → Security → App passwords → Komga. API key: username:password.', 'Система → Безопасность → Пароли приложений → Komga. Ключ API — логин:пароль.'), ''],
-        [tr('KOReader Sync Server URL', 'Сервер синхронизации KOReader'), `${base}/koreader`, d.kosync_enabled ? 'ok-txt' : ''],
-      ]);
-      if (d.scanning) {
-        $('books-msg').textContent = tr('Scanning books...', 'Сканирование книг...');
-        if (!booksScanPoll) {
-          booksScanPoll = setInterval(async () => {
-            if (document.hidden) return;
-            const s2 = await api('/api/books/status');
-            if (!s2.scanning) {
-              clearInterval(booksScanPoll); booksScanPoll = null;
-              refreshBooksStatus(); loadBooks(booksOffset);
-            }
-          }, 1500);
-        }
-      }
-    } catch (_) {}
-  }
+async function refreshBooksStatus() {
+try {
+const d = await api('/api/books/status');
+if (!d || !d.ok) return;
+$('books-pill-cnt').textContent = fmtBookCount(d.total_books || 0);
+$('books-pill-auth').textContent = `${d.total_authors || 0} ${tr('authors', 'авторов')}`;
+$('books-pill-sz').textContent = fmtBytes(d.total_bytes || 0);
+$('books-pill-opds').textContent = d.opds_enabled ? 'OPDS ✓' : 'OPDS ✕';
+$('books-pill-opds').className = 'pill ' + (d.opds_enabled ? 'ok-txt' : '');
+if (d.books_dir) $('books-dir').value = d.books_dir;
+$('books-opds-en').checked = !!d.opds_enabled;
+$('books-ks-en').checked = !!d.kosync_enabled;
+const base = location.origin;
+fillKv($('books-endpoints'), [
+['OPDS 1.2 + OPDS-PSE', `${base}/opds`, d.opds_enabled ? 'ok-txt' : ''],
+[tr('Komga server', 'Сервер Komga'), base, d.opds_enabled ? 'ok-txt' : ''],
+[tr('Shared comic progress', 'Общий прогресс комиксов'), tr('System → Security → App passwords → Komga. API key: username:password.', 'Система → Безопасность → Пароли приложений → Komga. Ключ API — логин:пароль.'), ''],
+[tr('KOReader Sync Server URL', 'Сервер синхронизации KOReader'), `${base}/koreader`, d.kosync_enabled ? 'ok-txt' : ''],
+]);
+if (d.scanning) {
+$('books-msg').textContent = tr('Scanning books...', 'Сканирование книг...');
+if (!booksScanPoll) {
+booksScanPoll = setInterval(async () => {
+if (document.hidden) return;
+const s2 = await api('/api/books/status');
+if (!s2.scanning) {
+clearInterval(booksScanPoll); booksScanPoll = null;
+refreshBooksStatus(); loadBooks(booksOffset);
+}
+}, 1500);
+}
+}
+} catch (_) {}
+}
 
-  function renderBooksCrumbs(curDir, isSearch) {
-    const el = $('books-crumbs');
-    el.textContent = '';
-    if (!curDir && !isSearch) {
-      el.classList.add('hidden');
-      return;
-    }
-    el.classList.remove('hidden');
-    if (isSearch) {
-      const sp = document.createElement('span');
-      sp.className = 'muted';
-      sp.textContent = tr('Search results across all folders', 'Результаты поиска по всем папкам');
-      const clr = document.createElement('button');
-      clr.type = 'button'; clr.className = 'books-crumb-btn';
-      clr.textContent = tr('✕ Clear filter', '✕ Сбросить фильтр');
-      clr.onclick = () => { $('books-search').value = ''; $('books-fmt').value = ''; loadBooks(0); };
-      el.append(sp, clr);
-      return;
-    }
-    const parts = curDir.split('/').filter(Boolean);
-    const upBtn = document.createElement('button');
-    upBtn.type = 'button'; upBtn.className = 'btn ghost sm';
-    upBtn.textContent = '← ' + tr('Back', 'Назад');
-    upBtn.onclick = () => {
-      booksDir = parts.slice(0, -1).join('/');
-      loadBooks(0);
-    };
-    el.appendChild(upBtn);
+function renderBooksCrumbs(curDir, isSearch) {
+const el = $('books-crumbs');
+el.textContent = '';
+if (!curDir && !isSearch) {
+el.classList.add('hidden');
+return;
+}
+el.classList.remove('hidden');
+if (isSearch) {
+const sp = document.createElement('span');
+sp.className = 'muted';
+sp.textContent = tr('Search results across all folders', 'Результаты поиска по всем папкам');
+const clr = document.createElement('button');
+clr.type = 'button'; clr.className = 'books-crumb-btn';
+clr.textContent = tr('✕ Clear filter', '✕ Сбросить фильтр');
+clr.onclick = () => { $('books-search').value = ''; $('books-fmt').value = ''; loadBooks(0); };
+el.append(sp, clr);
+return;
+}
+const parts = curDir.split('/').filter(Boolean);
+const upBtn = document.createElement('button');
+upBtn.type = 'button'; upBtn.className = 'btn ghost sm';
+upBtn.textContent = '← ' + tr('Back', 'Назад');
+upBtn.onclick = () => {
+booksDir = parts.slice(0, -1).join('/');
+loadBooks(0);
+};
+el.appendChild(upBtn);
 
-    const rootBtn = document.createElement('button');
-    rootBtn.type = 'button'; rootBtn.className = 'books-crumb-btn';
-    rootBtn.textContent = '📚 ' + tr('Books', 'Книги');
-    rootBtn.onclick = () => { booksDir = ''; loadBooks(0); };
-    el.appendChild(rootBtn);
+const rootBtn = document.createElement('button');
+rootBtn.type = 'button'; rootBtn.className = 'books-crumb-btn';
+rootBtn.textContent = '📚 ' + tr('Books', 'Книги');
+rootBtn.onclick = () => { booksDir = ''; loadBooks(0); };
+el.appendChild(rootBtn);
 
-    let acc = '';
-    parts.forEach((seg, idx) => {
-      acc = acc ? `${acc}/${seg}` : seg;
-      const sep = document.createElement('span');
-      sep.className = 'books-crumb-sep'; sep.textContent = '/';
-      el.appendChild(sep);
-      if (idx === parts.length - 1) {
-        const cur = document.createElement('span');
-        cur.className = 'books-crumb-cur';
-        cur.textContent = seg;
-        el.appendChild(cur);
-      } else {
-        const target = acc;
-        const btn = document.createElement('button');
-        btn.type = 'button'; btn.className = 'books-crumb-btn';
-        btn.textContent = seg;
-        btn.onclick = () => { booksDir = target; loadBooks(0); };
-        el.appendChild(btn);
-      }
-    });
-  }
+let acc = '';
+parts.forEach((seg, idx) => {
+acc = acc ? `${acc}/${seg}` : seg;
+const sep = document.createElement('span');
+sep.className = 'books-crumb-sep'; sep.textContent = '/';
+el.appendChild(sep);
+if (idx === parts.length - 1) {
+const cur = document.createElement('span');
+cur.className = 'books-crumb-cur';
+cur.textContent = seg;
+el.appendChild(cur);
+} else {
+const target = acc;
+const btn = document.createElement('button');
+btn.type = 'button'; btn.className = 'books-crumb-btn';
+btn.textContent = seg;
+btn.onclick = () => { booksDir = target; loadBooks(0); };
+el.appendChild(btn);
+}
+});
+}
 
-  function makeProgressFooter(pct, labelLeft, labelRight, isDone) {
-    const wrap = document.createElement('div');
-    wrap.className = 'book-prog-wrap';
-    const row = document.createElement('div');
-    row.className = 'book-prog-row';
-    const lEl = document.createElement('span'); lEl.textContent = labelLeft;
-    const rEl = document.createElement('span'); rEl.textContent = labelRight;
-    row.append(lEl, rEl);
-    const bar = document.createElement('div');
-    bar.className = 'book-prog-bar';
-    const fill = document.createElement('div');
-    fill.className = 'book-prog-fill' + (isDone ? ' done' : '');
-    const p = Math.max(0, Math.min(100, Math.round(pct || 0)));
-    fill.style.width = `${p}%`;
-    bar.appendChild(fill);
-    wrap.append(row, bar);
-    return wrap;
-  }
+function makeProgressFooter(pct, labelLeft, labelRight, isDone) {
+const wrap = document.createElement('div');
+wrap.className = 'book-prog-wrap';
+const row = document.createElement('div');
+row.className = 'book-prog-row';
+const lEl = document.createElement('span'); lEl.textContent = labelLeft;
+const rEl = document.createElement('span'); rEl.textContent = labelRight;
+row.append(lEl, rEl);
+const bar = document.createElement('div');
+bar.className = 'book-prog-bar';
+const fill = document.createElement('div');
+fill.className = 'book-prog-fill' + (isDone ? ' done' : '');
+const p = Math.max(0, Math.min(100, Math.round(pct || 0)));
+fill.style.width = `${p}%`;
+bar.appendChild(fill);
+wrap.append(row, bar);
+return wrap;
+}
 
-  function buildFolderCard(f) {
-    const card = document.createElement('div');
-    card.className = 'book-card book-folder' + (f.all_finished ? ' is-read' : '');
-    card.onclick = () => { booksDir = f.path; loadBooks(0); };
+function buildFolderCard(f) {
+const card = document.createElement('div');
+card.className = 'book-card book-folder' + (f.all_finished ? ' is-read' : '');
+card.onclick = () => { booksDir = f.path; loadBooks(0); };
 
-    const cov = document.createElement('div');
-    cov.className = 'book-cov';
-    if (f.cover_book_id) {
-      const img = document.createElement('img');
-      img.loading = 'lazy';
-      img.src = `/api/books/cover?id=${f.cover_book_id}`;
-      img.alt = f.name;
-      cov.appendChild(img);
-    } else {
-      const fb = document.createElement('div');
-      fb.className = 'book-cov-fb';
-      const ico = document.createElement('div'); ico.className = 'book-folder-ico'; ico.textContent = '📁';
-      const bt = document.createElement('b'); bt.textContent = f.name;
-      const ba = document.createElement('span'); ba.textContent = fmtBookCount(f.book_count);
-      fb.append(ico, bt, ba);
-      cov.appendChild(fb);
-    }
-    const badge = document.createElement('span');
-    badge.className = 'book-folder-badge';
-    badge.textContent = `📁 ${fmtBookCount(f.book_count)}`;
-    cov.appendChild(badge);
-    if (f.all_finished) {
-      const rb = document.createElement('span');
-      rb.className = 'book-read-badge';
-      rb.textContent = '✓';
-      rb.title = tr('All books read', 'Все книги прочитаны');
-      cov.appendChild(rb);
-    }
+const cov = document.createElement('div');
+cov.className = 'book-cov';
+if (f.cover_book_id) {
+const img = document.createElement('img');
+img.loading = 'lazy';
+img.src = `/api/books/cover?id=${f.cover_book_id}`;
+img.alt = f.name;
+cov.appendChild(img);
+} else {
+const fb = document.createElement('div');
+fb.className = 'book-cov-fb';
+const ico = document.createElement('div'); ico.className = 'book-folder-ico'; ico.textContent = '📁';
+const bt = document.createElement('b'); bt.textContent = f.name;
+const ba = document.createElement('span'); ba.textContent = fmtBookCount(f.book_count);
+fb.append(ico, bt, ba);
+cov.appendChild(fb);
+}
+const badge = document.createElement('span');
+badge.className = 'book-folder-badge';
+badge.textContent = `📁 ${fmtBookCount(f.book_count)}`;
+cov.appendChild(badge);
+if (f.all_finished) {
+const rb = document.createElement('span');
+rb.className = 'book-read-badge';
+rb.textContent = '✓';
+rb.title = tr('All books read', 'Все книги прочитаны');
+cov.appendChild(rb);
+}
 
-    const info = document.createElement('div');
-    info.className = 'book-info';
-    const tEl = document.createElement('div'); tEl.className = 'book-title'; tEl.textContent = f.name; tEl.title = f.name;
-    const sub = document.createElement('div'); sub.className = 'book-author';
-    sub.textContent = fmtBookCount(f.book_count);
+const info = document.createElement('div');
+info.className = 'book-info';
+const tEl = document.createElement('div'); tEl.className = 'book-title'; tEl.textContent = f.name; tEl.title = f.name;
+const sub = document.createElement('div'); sub.className = 'book-author';
+sub.textContent = fmtBookCount(f.book_count);
 
-    const foot = document.createElement('div');
-    foot.className = 'book-foot';
-    const szEl = document.createElement('span'); szEl.className = 'book-sz'; szEl.textContent = fmtBytes(f.total_bytes || 0);
-    const acts = document.createElement('div'); acts.className = 'actions';
+const foot = document.createElement('div');
+foot.className = 'book-foot';
+const szEl = document.createElement('span'); szEl.className = 'book-sz'; szEl.textContent = fmtBytes(f.total_bytes || 0);
+const acts = document.createElement('div'); acts.className = 'actions';
 
-    const markBtn = document.createElement('button');
-    markBtn.type = 'button';
-    markBtn.className = 'btn sm ' + (f.all_finished ? 'primary' : 'ghost');
-    markBtn.textContent = '✓';
-    markBtn.title = f.all_finished
-      ? tr('Mark all as unread', 'Снять отметку со всех книг в папке')
-      : tr('Mark all as read', 'Пометить все книги в папке как прочитанные');
-    markBtn.onclick = async (ev) => {
-      ev.stopPropagation();
-      await api('/api/books/folder/progress', {
-        method: 'POST',
-        body: JSON.stringify({ dir: f.path, finished: !f.all_finished })
-      });
-      loadBooks(booksOffset);
-    };
+const markBtn = document.createElement('button');
+markBtn.type = 'button';
+markBtn.className = 'btn sm ' + (f.all_finished ? 'primary' : 'ghost');
+markBtn.textContent = '✓';
+markBtn.title = f.all_finished
+? tr('Mark all as unread', 'Снять отметку со всех книг в папке')
+: tr('Mark all as read', 'Пометить все книги в папке как прочитанные');
+markBtn.onclick = async (ev) => {
+ev.stopPropagation();
+await api('/api/books/folder/progress', {
+method: 'POST',
+body: JSON.stringify({ dir: f.path, finished: !f.all_finished })
+});
+loadBooks(booksOffset);
+};
 
-    const dl = document.createElement('a');
-    dl.className = 'btn primary sm';
-    dl.href = `/api/books/folder/download?dir=${encodeURIComponent(f.path)}`;
-    dl.textContent = '↓';
-    dl.title = tr('Download folder (ZIP)', 'Скачать папку целиком (ZIP)');
-    dl.onclick = (ev) => ev.stopPropagation();
+const dl = document.createElement('a');
+dl.className = 'btn primary sm';
+dl.href = `/api/books/folder/download?dir=${encodeURIComponent(f.path)}`;
+dl.textContent = '↓';
+dl.title = tr('Download folder (ZIP)', 'Скачать папку целиком (ZIP)');
+dl.onclick = (ev) => ev.stopPropagation();
 
-    const del = document.createElement('button');
-    del.type = 'button';
-    del.className = 'btn ghost sm';
-    del.textContent = '×';
-    del.title = tr('Delete folder', 'Удалить папку');
-    del.onclick = async (ev) => {
-      ev.stopPropagation();
-      const msg = tr(
-        `Are you sure you want to permanently delete folder "${f.name}" (${fmtBookCount(f.book_count)}, ${fmtBytes(f.total_bytes || 0)}) from disk?`,
-        `Вы точно хотите безвозвратно удалить папку "${f.name}" (${fmtBookCount(f.book_count)}, ${fmtBytes(f.total_bytes || 0)}) с диска?`
-      );
-      if (!confirm(msg)) return;
-      const r = await api('/api/books/folder/delete', { method: 'POST', body: JSON.stringify({ dir: f.path }) });
-      if (!r || !r.ok) {
-        alert(tr('Failed to delete folder: ', 'Не удалось удалить папку: ') + ((r && r.error) || 'error'));
-        return;
-      }
-      setTimeout(() => { refreshBooksStatus(); loadBooks(0); }, 500);
-    };
+const del = document.createElement('button');
+del.type = 'button';
+del.className = 'btn ghost sm';
+del.textContent = '×';
+del.title = tr('Delete folder', 'Удалить папку');
+del.onclick = async (ev) => {
+ev.stopPropagation();
+const msg = tr(
+`Are you sure you want to permanently delete folder "${f.name}" (${fmtBookCount(f.book_count)}, ${fmtBytes(f.total_bytes || 0)}) from disk?`,
+`Вы точно хотите безвозвратно удалить папку "${f.name}" (${fmtBookCount(f.book_count)}, ${fmtBytes(f.total_bytes || 0)}) с диска?`
+);
+if (!confirm(msg)) return;
+const r = await api('/api/books/folder/delete', { method: 'POST', body: JSON.stringify({ dir: f.path }) });
+if (!r || !r.ok) {
+alert(tr('Failed to delete folder: ', 'Не удалось удалить папку: ') + ((r && r.error) || 'error'));
+return;
+}
+setTimeout(() => { refreshBooksStatus(); loadBooks(0); }, 500);
+};
 
-    acts.append(markBtn, dl, del);
-    foot.append(szEl, acts);
-    info.append(tEl, sub, foot);
+acts.append(markBtn, dl, del);
+foot.append(szEl, acts);
+info.append(tEl, sub, foot);
 
-    const pLeft = f.all_finished
-      ? tr('Finished ✓', 'Прочитано ✓')
-      : `${f.finished_count || 0}/${f.book_count} ${tr('read', 'прочит.')}`;
-    const pRight = `${f.progress_pct || 0}%`;
-    const prog = makeProgressFooter(f.progress_pct || 0, pLeft, pRight, !!f.all_finished);
+const pLeft = f.all_finished
+? tr('Finished ✓', 'Прочитано ✓')
+: `${f.finished_count || 0}/${f.book_count} ${tr('read', 'прочит.')}`;
+const pRight = `${f.progress_pct || 0}%`;
+const prog = makeProgressFooter(f.progress_pct || 0, pLeft, pRight, !!f.all_finished);
 
-    card.append(cov, info, prog);
-    return card;
-  }
+card.append(cov, info, prog);
+return card;
+}
 
-  function buildBookCard(b, showRelFolder) {
-    const p = b.progress || null;
-    const isRead = !!(p && p.finished);
-    const pct = p ? Math.round((isRead ? 1 : (p.pct || 0)) * 100) : 0;
-    const canRead = READER_FMTS.has((b.fmt || '').toLowerCase());
+function buildBookCard(b, showRelFolder) {
+const p = b.progress || null;
+const isRead = !!(p && p.finished);
+const pct = p ? Math.round((isRead ? 1 : (p.pct || 0)) * 100) : 0;
+const canRead = READER_FMTS.has((b.fmt || '').toLowerCase());
 
-    const card = document.createElement('div');
-    card.className = 'book-card' + (isRead ? ' is-read' : '');
+const card = document.createElement('div');
+card.className = 'book-card' + (isRead ? ' is-read' : '');
 
-    const openAct = () => {
-      if (canRead) openBookReader(b);
-      else {
-        const a = document.createElement('a');
-        a.href = `/api/books/download?id=${b.id}`;
-        a.download = '';
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-      }
-    };
+const openAct = () => {
+if (canRead) openBookReader(b);
+else {
+const a = document.createElement('a');
+a.href = `/api/books/download?id=${b.id}`;
+a.download = '';
+document.body.appendChild(a);
+a.click();
+a.remove();
+}
+};
 
-    const cov = document.createElement('div');
-    cov.className = 'book-cov';
-    cov.title = canRead ? tr('Click to read', 'Нажмите, чтобы читать') : tr('Download', 'Скачать');
-    cov.onclick = openAct;
-    if (b.has_cover) {
-      const img = document.createElement('img');
+const cov = document.createElement('div');
+cov.className = 'book-cov';
+cov.title = canRead ? tr('Click to read', 'Нажмите, чтобы читать') : tr('Download', 'Скачать');
+cov.onclick = openAct;
+if (b.has_cover) {
+const img = document.createElement('img');
       img.loading = 'lazy';
       img.src = `/api/books/cover?id=${b.id}`;
       img.alt = b.title;
@@ -8250,6 +8414,7 @@
     $('btn-mlfm-clear').textContent = lf.has_session
       ? tr('Disconnect', 'Отключить')
       : tr('Clear Keys', 'Удалить ключи');
+    if (typeof slskRecShowTab === 'function') slskRecShowTab(ready && !!lf.user);
   }
 
   if ($('music-lfm-form')) {

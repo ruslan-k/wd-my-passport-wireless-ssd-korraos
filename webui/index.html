@@ -607,6 +607,7 @@
 </div>
 <div id="slsk-subtabs" class="subtabs">
 <button type="button" class="subtab active" data-slsk-tab="search"><span data-i18n="slsk_tab_search">Search</span></button>
+<button type="button" id="slsk-tab-recs" class="subtab hidden" data-slsk-tab="recs"><span data-i18n="slsk_tab_recs">Recommendations</span><span id="slsk-badge-recs" class="badge"></span></button>
 <button type="button" class="subtab" data-slsk-tab="downloads"><span data-i18n="slsk_tab_dl">Downloads</span><span id="slsk-badge-dl" class="badge"></span></button>
 <button type="button" class="subtab" data-slsk-tab="uploads"><span data-i18n="slsk_tab_ul">Uploads</span><span id="slsk-badge-ul" class="badge"></span></button>
 <button type="button" class="subtab" data-slsk-tab="browse"><span data-i18n="slsk_tab_browse">Browse Shares</span></button>
@@ -626,6 +627,22 @@
 <span id="slsk-search-msg" class="muted"></span>
 </form>
 <div id="slsk-res-body" class="grp-list"></div>
+</div>
+</div>
+
+<div id="slsk-pane-recs" class="subpanel">
+<div class="card">
+<div class="card-h" data-i18n="slsk_rec_title">Last.fm Album Recommendations</div>
+<div class="actions" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
+<select id="slsk-rec-per"><option value="1month">1m</option><option value="3month">3m</option><option value="6month" selected>6m</option><option value="12month">12m</option><option value="overall">All</option></select>
+<select id="slsk-rec-mode"><option value="all" data-i18n="slsk_rec_all">All</option><option value="familiar" data-i18n="slsk_rec_fam">My artists</option><option value="similar" data-i18n="slsk_rec_sim">Similar</option></select>
+<input id="slsk-rec-sfx" type="text" placeholder="Suffix (flac)" style="width:110px">
+<input id="slsk-rec-flt" type="text" placeholder="Filter..." style="flex:1;min-width:110px">
+<button id="btn-slsk-rec-ref" type="button" class="btn sm primary" data-i18n="slsk_rec_ref">Refresh</button>
+<button id="btn-slsk-rec-clr" type="button" class="btn sm ghost hidden" data-i18n="slsk_rec_clr">Unhide</button>
+</div>
+<div id="slsk-rec-meta" class="muted" style="margin-bottom:8px;font-size:12.5px"></div>
+<div id="slsk-rec-list"></div>
 </div>
 </div>
 

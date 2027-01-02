@@ -30,7 +30,7 @@
   - **Books, OPDS-PSE и Komga API:** инкрементальный `mmap` + `inotify`-каталог EPUB/FB2/PDF/CBZ/CBR с обложками (до 8 МиБ), полноэкранной веб-читалкой, каталогом **OPDS 1.2 + OPDS-PSE** (`/opds`), подмножеством **Komga REST API** (`/api/v1/*`, `/api/v2/*` для Mihon, Koharia, CDisplayEx, Komelia и Lagrange Reader) и синхронизацией прогресса **KOReader** (`/koreader/*`).
   - **Debrid (`korra-debridd`):** нативный C-клиент (~1.8 МиБ RSS) для TorBox, Real-Debrid, AllDebrid, Premiumize, Debrid-Link, Offcloud, PikPak и Mega-Debrid со **встроенным поиском по индексаторам** (Torznab, Newznab, Apibay, YTS, Nyaa, RuTor, офлайн-база RuTracker SQLite FTS5 и ежедневный снимок JacRed FileDB) через приватный Unix-сокет `0600`.
   - **Knowledge (Офлайн-база знаний):** автономный справочный центр без интернета — нативный ZIM-ридер с ограниченным LRU-кешем для Википедии / MDWiki / iFixit, векторная офлайн-карта мира PMTiles (MapLibre), библиотека Lastbook (ZIP64) и архив PDF Post-Disaster с устойчивой очередью загрузок (`transfer.lock`).
-  - **Soulseek (`korra-slskd`):** нативный C-демон (~1.5 МиБ RSS) для P2P-поиска музыки, скачивания папок, вишлиста, просмотра шар, раздачи 20K+ файлов, UPnP IGD и автопереподключения.
+  - **Soulseek (`korra-slskd`):** нативный C-демон (~1.5 МиБ RSS) для P2P-поиска музыки, скачивания папок с сохранением статуса очереди и живым прогрессом, рекомендаций альбомов из Last.fm с умной дедупликацией по локальной библиотеке, вишлиста, просмотра шар, раздачи 20K+ файлов, UPnP IGD и автопереподключения.
   - **Консоль:** Midnight Commander (`mc 4.8.33`), собранный с родным бэкендом **`S-Lang 2.3.3`** и локалью **`C.UTF-8`** — ровные UTF-8 рамки, мышь и кириллица по SSH.
 
 > [!WARNING]

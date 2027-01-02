@@ -14651,6 +14651,7 @@ static void handle_import_eject(int fd, const char *body) {
 #include "korra_remote.inc"
 #include "korra_cloud.inc"
 #include "korra_video.inc"
+#include "korra_slsk_recs.inc"
 
 static void remote_close_listeners(void) {
     if (g_ts_tunnel_sfd >= 0) { close(g_ts_tunnel_sfd); g_ts_tunnel_sfd = -1; }
@@ -15132,6 +15133,12 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_slsk_proxy_simple(cfd, "logs\n", "{\"ok\":true,\"lines\":[]}");
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/slsk/logs/clear") == 0) {
         handle_slsk_proxy_simple(cfd, "logs_clear\n", "{\"ok\":true}");
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/slsk/recs") == 0) {
+        handle_slsk_recs_get(cfd, qs);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/slsk/recs/refresh") == 0) {
+        handle_slsk_recs_refresh(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/slsk/recs/dismiss") == 0) {
+        handle_slsk_recs_dismiss(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/debrid/search") == 0) {
         handle_debrid_search(cfd, qs, NULL);
     } else if (!strcmp(method, "POST") && !strcmp(target, "/api/debrid/indexer/test")) {
@@ -15846,6 +15853,7 @@ int main(int argc, char **argv) {
         music_lb_poll();
         knowledge_dl_reap();
         photos_scan_reap();
+        slsk_recs_reap();
         (void)abs_indexing();
         reap_workers();
         if (g_music_rescan_at > 0) {
