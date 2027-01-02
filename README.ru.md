@@ -79,7 +79,7 @@
 | Показатель | Сток WD 1.04.17 | KorraOS `v1.10.0` (Slot B `/dev/sdd2`) |
 |---|---|---|
 | Время загрузки до Wi-Fi + SSH | ~75 с | **<35 с** |
-| Размер образа (`rootfs.tar.gz`) | 329 МиБ на диске | **`69.79 МиБ`** сжатый (`Thumb-2` + `zlib-ng` + FFmpeg 6.1.5 LGPL + WASM-декодер + Samba4 + GnuTLS + Syncthing + Tailscale + cloudflared + ZIM/MapLibre + SQLite + MC + офлайн-шрифты) |
+| Размер образа (`rootfs.tar.gz`) | 329 МиБ на диске | **`69.80 МиБ`** сжатый (`Thumb-2` + `zlib-ng` + FFmpeg 6.1.5 LGPL + WASM-декодер + Samba4 + GnuTLS + Syncthing + Tailscale + cloudflared + ZIM/MapLibre + SQLite + MC + офлайн-шрифты) |
 | Память в простое (базовый NAS) | >120 МиБ (systemd, 7x Apache2, Twonky, wdmcserver) | **`~24 МиБ` занято / `~453 МиБ` свободно** (`~51 МиБ` с активным Syncthing и демо-индексом ~20K треков) |
 | Swap и ресурс SSD | 534 МиБ swap-раздел на SSD | **`256 МиБ` ZRAM в RAM**, SSD swap **ВЫКЛ**, `noatime,nodiratime,commit=60`, еженедельный `fstrim` |
 | Файловая система данных | exFAT (`ufsd.ko`) | **EXT4** (`7.2 ТБ`, проверена выше 4 ТБ LBA, история SMART 24ч + TRIM + авто-fsck) |

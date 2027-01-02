@@ -77,7 +77,7 @@ CATALOG = {
     ),
     "tt3000003": make_rich_title(
         "tt3000003", "Mainstream Blockbuster", None, "movie", 2022, 7.2, 650000, 7200, 68, 200000000,
-        interests=[("in0000001", "Action")], keywords=["explosion"], director=("nm3333333", "Big Studio Dir"),
+        interests=[("in0000095", "Dark Fantasy"), ("in0000001", "Action")], keywords=["explosion"], director=("nm3333333", "Big Studio Dir"),
     ),
     "tt3000004": make_rich_title(
         "tt3000004", "Blocked Reality Pick", None, "tvSeries", 2021, 7.5, 10000, 2700, 0, 0,
@@ -91,6 +91,21 @@ CATALOG = {
         "tt3000006", "AI Only Real Film", None, "movie", 2014, 7.1, 14000, 5800, 76, 1500000,
         interests=[("in0000116", "Folk Horror"), ("in0000222", "Sci-Fi")],
         keywords=["psychedelic"], director=("nm2222222", "Ben Wheatley"),
+    ),
+    "tt3000007": make_rich_title(
+        "tt3000007", "Dutch War Drama Leak", None, "movie", 2016, 7.1, 9700, 7860, 0, 2300000,
+        interests=[("in0000243", "Dutch"), ("in0000080", "Biography"), ("in0000007", "Drama"), ("in0000024", "War")],
+        keywords=["historic event"], director=("nm7777777", "Other Dir"),
+    ),
+    "tt3000008": make_rich_title(
+        "tt3000008", "Drama Only Cross-Genre Leak", None, "movie", 2009, 7.0, 9000, 7100, 0, 4000000,
+        interests=[("in0000243", "Dutch"), ("in0000007", "Drama"), ("in0000011", "History")],
+        keywords=["period"], director=("nm8888888", "Other Dir 2"),
+    ),
+    "tt3000009": make_rich_title(
+        "tt3000009", "Same Director Genre Shift", None, "movie", 2017, 7.4, 11000, 6100, 72, 3000000,
+        interests=[("in0000007", "Drama"), ("in0000024", "War")],
+        keywords=["auteur"], director=("nm1111111", "Panos Cosmatos"),
     ),
 }
 
@@ -129,9 +144,9 @@ class MockImdb(BaseHTTPRequestHandler):
                 "total": 7,
                 "pageInfo": {"hasNextPage": False, "endCursor": None},
                 "edges": [
-                    re("tt1000001", "Seed A", 10, [("in0000116", "Folk Horror"), ("in0000095", "Dark Fantasy")], "nm1111111", "Panos Cosmatos"),
-                    re("tt1000002", "Seed B", 10, [("in0000116", "Folk Horror")], "nm1111111", "Panos Cosmatos"),
-                    re("tt1000003", "Seed C", 9, [("in0000116", "Folk Horror")], "nm2222222", "Ben Wheatley"),
+                    re("tt1000001", "Seed A", 10, [("in0000243", "Dutch"), ("in0000116", "Folk Horror"), ("in0000095", "Dark Fantasy")], "nm1111111", "Panos Cosmatos"),
+                    re("tt1000002", "Seed B", 10, [("in0000243", "Dutch"), ("in0000116", "Folk Horror")], "nm1111111", "Panos Cosmatos"),
+                    re("tt1000003", "Seed C", 9, [("in0000243", "Dutch"), ("in0000116", "Folk Horror"), ("in0000007", "Drama")], "nm2222222", "Ben Wheatley"),
                     re("tt1000004", "Seed D", 9, [("in0000116", "Folk Horror")], "nm2222222", "Ben Wheatley"),
                     re("tt1000005", "Bad A", 2, [("in0000999", "Reality TV")], "nm9999991", "Bad Dir"),
                     re("tt1000006", "Bad B", 3, [("in0000999", "Reality TV")], "nm9999992", "Bad Dir 2"),
@@ -149,11 +164,17 @@ class MockImdb(BaseHTTPRequestHandler):
                         {"node": CATALOG["tt3000003"]},
                         {"node": CATALOG["tt3000004"]},
                         {"node": CATALOG["tt3000005"]},
+                        {"node": CATALOG["tt3000007"]},
+                        {"node": CATALOG["tt3000009"]},
                     ]}})
                 elif sid == "tt1000002":
                     titles.append({"id": sid, "moreLikeThisTitles": {"edges": [
                         {"node": CATALOG["tt3000001"]},
                         {"node": CATALOG["tt3000002"]},
+                    ]}})
+                elif sid == "tt1000003":
+                    titles.append({"id": sid, "moreLikeThisTitles": {"edges": [
+                        {"node": CATALOG["tt3000008"]},
                     ]}})
             return self._send(200, {"data": {"titles": titles}})
 
@@ -359,6 +380,11 @@ def main():
             assert any(x["name"] == "Folk Horror" and x["lift"] > 0 for x in prof["liked_interests"]), prof
             assert any(x["name"] == "Reality TV" and x["lift"] < 0 for x in prof["disliked_interests"]), prof
             assert any(x["name"] == "Panos Cosmatos" for x in prof["liked_directors"]), prof
+            assert not any(x["name"] == "Dutch" for x in prof["liked_interests"]), prof
+            # Genre coherence & director continuity in Similar
+            assert "tt3000007" not in ids, "Dutch language-only cross-genre leak must be dropped"
+            assert "tt3000008" not in ids, "Drama-only disjoint-genre leak must be dropped"
+            assert "tt3000009" in by_id, "Same-director genre shift must be preserved"
             # Discovery query constrained movie/tvSeries/tvMiniSeries
             assert STATE["imdb_adv_queries"] and "tvSeries" in STATE["imdb_adv_queries"][0]
             # Hallucinated, rated, and blocked items excluded

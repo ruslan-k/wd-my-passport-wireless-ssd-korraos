@@ -110,6 +110,8 @@ typedef struct {
     int year;
     int val;
     bool is_series;
+    char interests[256];
+    char director[96];
 } DrecSeed;
 
 typedef struct {
@@ -249,6 +251,150 @@ static int drec_count_csv_hits(const char *items_csv, const char *filter_csv) {
         if (tok[0] && drec_csv_has(filter_csv, tok)) hits++;
     }
     return hits;
+}
+
+static bool drec_is_lang_interest(const char *s) {
+    if (!s || !s[0]) return false;
+    static const char *const langs[] = {
+        "Arabic", "Bengali", "Bulgarian", "Cantonese", "Chinese", "Croatian",
+        "Czech", "Danish", "Dutch", "English", "Estonian", "Filipino",
+        "Finnish", "French", "Georgian", "German", "Greek", "Hebrew",
+        "Hindi", "Hungarian", "Icelandic", "Indonesian", "Irish", "Italian",
+        "Japanese", "Kannada", "Korean", "Latvian", "Lithuanian", "Malay",
+        "Malayalam", "Mandarin", "Marathi", "Norwegian", "Persian", "Polish",
+        "Portuguese", "Punjabi", "Romanian", "Russian", "Serbian", "Slovak",
+        "Slovenian", "Spanish", "Swedish", "Tagalog", "Tamil", "Telugu",
+        "Thai", "Turkish", "Ukrainian", "Urdu", "Vietnamese"
+    };
+    for (size_t i = 0; i < sizeof(langs) / sizeof(langs[0]); i++) {
+        if (strcasecmp(s, langs[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool drec_ci_contains(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return false;
+    size_t nlen = strlen(needle);
+    for (const char *h = hay; *h; h++) {
+        size_t i = 0;
+        while (i < nlen && h[i] && tolower((unsigned char)h[i]) == tolower((unsigned char)needle[i])) i++;
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+static uint32_t drec_interest_fam_mask(const char *tok) {
+    if (!tok || !tok[0]) return 0u;
+    uint32_t m = 0u;
+    if (drec_ci_contains(tok, "horror") || drec_ci_contains(tok, "slasher") || drec_ci_contains(tok, "splatter") ||
+        drec_ci_contains(tok, "giallo") || drec_ci_contains(tok, "zombie") || drec_ci_contains(tok, "vampire") ||
+        drec_ci_contains(tok, "monster") || drec_ci_contains(tok, "occult") || drec_ci_contains(tok, "gore"))
+        m |= (1u << 0);
+    if (drec_ci_contains(tok, "sci-fi") || drec_ci_contains(tok, "cyberpunk") || drec_ci_contains(tok, "steampunk") ||
+        drec_ci_contains(tok, "dystopian") || drec_ci_contains(tok, "alien") || drec_ci_contains(tok, "time travel") ||
+        drec_ci_contains(tok, "space") || drec_ci_contains(tok, "mecha") || drec_ci_contains(tok, "post-apocalyptic"))
+        m |= (1u << 1);
+    if (drec_ci_contains(tok, "comedy") || drec_ci_contains(tok, "parody") || drec_ci_contains(tok, "satire") ||
+        drec_ci_contains(tok, "slapstick") || drec_ci_contains(tok, "stand-up") || drec_ci_contains(tok, "sitcom") ||
+        drec_ci_contains(tok, "sketch") || drec_ci_contains(tok, "spoof") || drec_ci_contains(tok, "farce"))
+        m |= (1u << 2);
+    if (drec_ci_contains(tok, "animation") || drec_ci_contains(tok, "anime") || drec_ci_contains(tok, "stop motion") ||
+        drec_ci_contains(tok, "seinen") || drec_ci_contains(tok, "shonen") || drec_ci_contains(tok, "shoujo") ||
+        drec_ci_contains(tok, "isekai") || drec_ci_contains(tok, "cartoon"))
+        m |= (1u << 3);
+    if (drec_ci_contains(tok, "documentary") || drec_ci_contains(tok, "docuseries") ||
+        drec_ci_contains(tok, "docudrama") || drec_ci_contains(tok, "mockumentary"))
+        m |= (1u << 4);
+    if (drec_ci_contains(tok, "thriller") || drec_ci_contains(tok, "suspense") || drec_ci_contains(tok, "noir") ||
+        drec_ci_contains(tok, "mystery") || drec_ci_contains(tok, "whodunnit") || drec_ci_contains(tok, "conspiracy") ||
+        drec_ci_contains(tok, "psychological"))
+        m |= (1u << 5);
+    if (drec_ci_contains(tok, "action") || drec_ci_contains(tok, "martial arts") || drec_ci_contains(tok, "kung fu") ||
+        drec_ci_contains(tok, "superhero") || drec_ci_contains(tok, "gun fu") || drec_ci_contains(tok, "wuxia") ||
+        drec_ci_contains(tok, "spy") || drec_ci_contains(tok, "espionage") || drec_ci_contains(tok, "samurai"))
+        m |= (1u << 6);
+    if (drec_ci_contains(tok, "crime") || drec_ci_contains(tok, "gangster") || drec_ci_contains(tok, "heist") ||
+        drec_ci_contains(tok, "caper") || drec_ci_contains(tok, "mafia") || drec_ci_contains(tok, "yakuza") ||
+        drec_ci_contains(tok, "drug"))
+        m |= (1u << 7);
+    if (drec_ci_contains(tok, "fantasy") || drec_ci_contains(tok, "sword & sorcery") || drec_ci_contains(tok, "fairy tale") ||
+        drec_ci_contains(tok, "supernatural") || drec_ci_contains(tok, "magic") || drec_ci_contains(tok, "myth"))
+        m |= (1u << 8);
+    if (drec_ci_contains(tok, "adventure") || drec_ci_contains(tok, "survival") || drec_ci_contains(tok, "quest") ||
+        drec_ci_contains(tok, "road trip") || drec_ci_contains(tok, "globetrotting"))
+        m |= (1u << 9);
+    if (drec_ci_contains(tok, "musical") || drec_ci_contains(tok, "music") || drec_ci_contains(tok, "concert") ||
+        drec_ci_contains(tok, "rock") || drec_ci_contains(tok, "opera"))
+        m |= (1u << 10);
+    if (drec_ci_contains(tok, "romance") || drec_ci_contains(tok, "romantic"))
+        m |= (1u << 11);
+    if (drec_ci_contains(tok, "war") || drec_ci_contains(tok, "military"))
+        m |= (1u << 12);
+    if (drec_ci_contains(tok, "western"))
+        m |= (1u << 13);
+    if (drec_ci_contains(tok, "biography") || drec_ci_contains(tok, "history") || drec_ci_contains(tok, "historical") ||
+        drec_ci_contains(tok, "period") || drec_ci_contains(tok, "costume"))
+        m |= (1u << 14);
+    if (drec_ci_contains(tok, "sport") || drec_ci_contains(tok, "boxing") || drec_ci_contains(tok, "martial"))
+        m |= (1u << 15);
+    if (drec_ci_contains(tok, "family") || drec_ci_contains(tok, "kids") || drec_ci_contains(tok, "teen") ||
+        drec_ci_contains(tok, "coming-of-age"))
+        m |= (1u << 16);
+    return m;
+}
+
+static double drec_sim_coherence_mult(const DrecSeed *seed, const DrecItem *cand) {
+    if (seed->director[0] && cand->director[0] && strcasecmp(seed->director, cand->director) == 0)
+        return 1.0;
+
+    int seed_nonlang = 0, seed_specific = 0;
+    bool seed_has_drama = false;
+    uint32_t seed_fams = 0u;
+    const char *p = seed->interests;
+    char tok[96];
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (!*p) break;
+        size_t w = 0;
+        while (*p && *p != ',' && w + 1 < sizeof(tok)) tok[w++] = *p++;
+        while (*p && *p != ',') p++;
+        while (w > 0 && (tok[w - 1] == ' ' || tok[w - 1] == '\t')) w--;
+        tok[w] = '\0';
+        if (!tok[0] || drec_is_lang_interest(tok)) continue;
+        seed_nonlang++;
+        if (strcasecmp(tok, "Drama") == 0) seed_has_drama = true;
+        else seed_specific++;
+        seed_fams |= drec_interest_fam_mask(tok);
+    }
+
+    int cand_nonlang = 0, cand_specific = 0, specific_hits = 0;
+    bool cand_has_drama = false;
+    uint32_t cand_fams = 0u;
+    p = cand->interests;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (!*p) break;
+        size_t w = 0;
+        while (*p && *p != ',' && w + 1 < sizeof(tok)) tok[w++] = *p++;
+        while (*p && *p != ',') p++;
+        while (w > 0 && (tok[w - 1] == ' ' || tok[w - 1] == '\t')) w--;
+        tok[w] = '\0';
+        if (!tok[0] || drec_is_lang_interest(tok)) continue;
+        cand_nonlang++;
+        if (strcasecmp(tok, "Drama") == 0) {
+            cand_has_drama = true;
+        } else {
+            cand_specific++;
+            if (drec_csv_has(seed->interests, tok)) specific_hits++;
+        }
+        cand_fams |= drec_interest_fam_mask(tok);
+    }
+
+    if (seed_nonlang == 0 || cand_nonlang == 0) return 1.0;
+    if (specific_hits > 0) return 1.0;
+    if ((seed_fams & cand_fams) != 0u) return 0.85;
+    if (seed_has_drama && cand_has_drama && (seed_specific == 0 || cand_specific == 0)) return 0.65;
+    return 0.0;
 }
 
 /* ---- Paths & Locks ---- */
@@ -1449,7 +1595,7 @@ static void drec_imdb_fetch_ratings_profile(
                             if (strcasecmp(iname, "Documentary") == 0) is_doc = true;
                             if (iname[0]) {
                                 drec_append_csv(ints_csv, sizeof(ints_csv), iname, 8);
-                                if (drec_valid_in_id(iid))
+                                if (drec_valid_in_id(iid) && !drec_is_lang_interest(iname))
                                     drec_stat_add(prof_int, n_pi, DREC_MAX_PROF_INT, ht_int, DREC_PROF_INT_HT, iid, iname, val);
                             }
                         }
@@ -1485,16 +1631,22 @@ static void drec_imdb_fetch_ratings_profile(
                     drec_copy(s->tt, sizeof(s->tt), tt);
                     drec_copy(s->title, sizeof(s->title), title);
                     s->year = yr; s->val = val; s->is_series = false;
+                    drec_copy(s->interests, sizeof(s->interests), ints_csv);
+                    drec_copy(s->director, sizeof(s->director), dname);
                 } else if (is_movie && val == 8 && *n_m8 < DREC_MAX_MOV_SEEDS_8) {
                     DrecSeed *s = &mov_8[(*n_m8)++];
                     drec_copy(s->tt, sizeof(s->tt), tt);
                     drec_copy(s->title, sizeof(s->title), title);
                     s->year = yr; s->val = val; s->is_series = false;
+                    drec_copy(s->interests, sizeof(s->interests), ints_csv);
+                    drec_copy(s->director, sizeof(s->director), dname);
                 } else if (is_series && val >= 8 && *n_shi < DREC_MAX_SER_SEEDS) {
                     DrecSeed *s = &ser_hi[(*n_shi)++];
                     drec_copy(s->tt, sizeof(s->tt), tt);
                     drec_copy(s->title, sizeof(s->title), title);
                     s->year = yr; s->val = val; s->is_series = true;
+                    drec_copy(s->interests, sizeof(s->interests), ints_csv);
+                    drec_copy(s->director, sizeof(s->director), dname);
                 } else if (is_movie && val <= 3 && *n_nmov < DREC_MAX_NEG_MOV) {
                     DrecSeed *s = &neg_mov[(*n_nmov)++];
                     drec_copy(s->tt, sizeof(s->tt), tt);
@@ -1688,6 +1840,8 @@ static void drec_imdb_fetch_similar(
                     if (!drec_fill_rich_title(&tmp, nd, nde)) continue;
                     if (drec_item_blocked(&tmp, cfg)) continue;
                     if (!drec_passes_quality(&tmp, cfg, false)) continue;
+                    double coh = drec_sim_coherence_mult(&pos_seeds[pidx], &tmp);
+                    if (coh <= 0.0) continue;
 
                     bool is_ser = (strcmp(tmp.kind, "series") == 0);
                     DrecItem *bucket = is_ser ? cand_ser : cand_mov;
@@ -1706,7 +1860,7 @@ static void drec_imdb_fetch_similar(
                     double w = (sv >= 10) ? 2.5 : ((sv == 9) ? 1.5 : 1.0);
                     double decay = 1.0 - (double)pos_idx * 0.04;
                     if (decay < 0.2) decay = 0.2;
-                    bucket[slot].sim_score += w * decay;
+                    bucket[slot].sim_score += w * decay * coh;
                     drec_append_csv(bucket[slot].because, sizeof(bucket[slot].because), pos_seeds[pidx].title, 3);
                 }
             }

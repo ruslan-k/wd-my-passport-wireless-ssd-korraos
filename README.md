@@ -80,7 +80,7 @@
 | Metric | Stock WD 1.04.17 | KorraOS `v1.10.0` (Slot B `/dev/sdd2`) |
 |---|---|---|
 | Boot time to Wi-Fi + SSH | ~75 s | **<35 s** |
-| Rootfs tarball (`rootfs.tar.gz`) | 329 MiB on disk | **`69.79 MiB`** compressed (`Thumb-2` + `zlib-ng` + FFmpeg 6.1.5 LGPL + WASM legacy decoder + Samba4 + GnuTLS + Syncthing + Tailscale + cloudflared + ZIM/MapLibre + SQLite + MC + offline fonts) |
+| Rootfs tarball (`rootfs.tar.gz`) | 329 MiB on disk | **`69.80 MiB`** compressed (`Thumb-2` + `zlib-ng` + FFmpeg 6.1.5 LGPL + WASM legacy decoder + Samba4 + GnuTLS + Syncthing + Tailscale + cloudflared + ZIM/MapLibre + SQLite + MC + offline fonts) |
 | Idle RAM (core NAS stack) | ~120+ MiB used (systemd, 7x Apache2, Twonky, wdmcserver) | **`~24 MiB` used / `~453 MiB` free** (`~51 MiB` with Syncthing + ~20K-track demo `music.idx`) |
 | Swap & SSD endurance | 534 MiB swap partition on SSD | **`256 MiB` ZRAM in RAM**, SSD swap **OFF**, `noatime,nodiratime,commit=60`, weekly `fstrim` |
 | Data volume filesystem | exFAT (`ufsd.ko`) | **EXT4** (`7.2 TiB`, verified past 4 TiB physical LBA, 24h SMART history + TRIM + auto-fsck) |
