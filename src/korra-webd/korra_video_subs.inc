@@ -298,41 +298,29 @@ static bool video_calc_moviehash(const char *full, int64_t fsize, char out[17]) 
     if (!full || fsize < 0) return false;
     int fd = open(full, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) return false;
+    FILE *fp = fdopen(fd, "rb");
+    if (!fp) { close(fd); return false; }
     uint64_t hash = (uint64_t)fsize;
     uint8_t buf[65536];
     size_t chunk = (fsize < (int64_t)sizeof(buf)) ? (size_t)fsize : sizeof(buf);
     chunk &= ~(size_t)7;
-    if (chunk > 0 && chunk <= sizeof(buf)) {
-        size_t got = 0;
-        while (got < chunk) {
-            size_t want = chunk - got;
-            ssize_t r = read(fd, buf + got, want);
-            if (r <= 0 || (size_t)r > want) break;
-            got += (size_t)r;
-        }
+    if (chunk > 0) {
+        size_t got = fread(buf, 1, chunk, fp);
         for (size_t i = 0; i + 8 <= got; i += 8) {
             uint64_t v = 0;
             for (int b = 0; b < 8; b++) v |= ((uint64_t)buf[i + b]) << (b * 8);
             hash += v;
         }
     }
-    if (fsize >= 65536) {
-        if (lseek(fd, (off_t)(fsize - 65536), SEEK_SET) >= 0) {
-            size_t got = 0;
-            while (got < sizeof(buf)) {
-                size_t want = sizeof(buf) - got;
-                ssize_t r = read(fd, buf + got, want);
-                if (r <= 0 || (size_t)r > want) break;
-                got += (size_t)r;
-            }
-            for (size_t i = 0; i + 8 <= got; i += 8) {
-                uint64_t v = 0;
-                for (int b = 0; b < 8; b++) v |= ((uint64_t)buf[i + b]) << (b * 8);
-                hash += v;
-            }
+    if (fsize >= 65536 && fseeko(fp, (off_t)(fsize - 65536), SEEK_SET) == 0) {
+        size_t got = fread(buf, 1, sizeof(buf), fp);
+        for (size_t i = 0; i + 8 <= got; i += 8) {
+            uint64_t v = 0;
+            for (int b = 0; b < 8; b++) v |= ((uint64_t)buf[i + b]) << (b * 8);
+            hash += v;
         }
     }
-    close(fd);
+    fclose(fp);
     snprintf(out, 17, "%016llx", (unsigned long long)hash);
     return true;
 }
