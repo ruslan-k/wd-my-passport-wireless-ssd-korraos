@@ -2299,10 +2299,21 @@ static bool music_sockaddr_is_private(const struct sockaddr *sa) {
 }
 
 static bool music_url_matches_test_base(const char *url) {
-    if (!g_music_allowed_test_base[0] || !url) return false;
-    size_t blen = strlen(g_music_allowed_test_base);
-    return strncmp(url, g_music_allowed_test_base, blen) == 0 &&
-           (url[blen] == '/' || url[blen] == '\0');
+    if (!url) return false;
+    if (g_music_allowed_test_base[0]) {
+        size_t blen = strlen(g_music_allowed_test_base);
+        if (strncmp(url, g_music_allowed_test_base, blen) == 0 &&
+            (url[blen] == '/' || url[blen] == '\0'))
+            return true;
+    }
+    const char *sb = getenv("KORRA_SUBS_API_BASE");
+    if (sb && (strncmp(sb, "http://127.0.0.1:", 17) == 0 || strncmp(sb, "http://localhost:", 17) == 0)) {
+        size_t slen = strlen(sb);
+        if (strncmp(url, sb, slen) == 0 &&
+            (url[slen] == '/' || url[slen] == '\0' || url[slen] == '?'))
+            return true;
+    }
+    return false;
 }
 
 static uint8_t *http_req_raw_ex(const char *method, const char *url, const char *extra_hdr,
@@ -2317,8 +2328,8 @@ static uint8_t *http_req_raw_ex(const char *method, const char *url, const char 
     if (music_url_has_bad_chars(url)) { snprintf(err, esz, "bad_url"); return NULL; }
     bool is_get = (!method || strcmp(method, "GET") == 0);
     const char *meth = is_get ? "GET" : method;
-    char cur[1024];
-    snprintf(cur, sizeof(cur), "%s", url);
+    char cur[4096];
+    snprintf(cur, sizeof(cur), "%.3900s", url);
 
 #ifdef KORRA_TLS
     static bool s_tls_inited = false;
@@ -2347,11 +2358,11 @@ static uint8_t *http_req_raw_ex(const char *method, const char *url, const char 
         else if (strncasecmp(p, "http://", 7) == 0) { p += 7; }
         else { snprintf(err, esz, "bad_url"); return NULL; }
 
-        char host[256] = "", path[768] = "/";
+        char host[256] = "", path[3584] = "/";
         uint16_t port = is_https ? 443 : 80;
         const char *sl = strchr(p, '/');
         const char *hp_end = sl ? sl : p + strlen(p);
-        if (sl) snprintf(path, sizeof(path), "%s", sl);
+        if (sl) snprintf(path, sizeof(path), "%.3500s", sl);
         const char *col = memchr(p, ':', (size_t)(hp_end - p));
         if (col) {
             size_t hl = (size_t)(col - p);
@@ -2433,15 +2444,19 @@ static uint8_t *http_req_raw_ex(const char *method, const char *url, const char 
         if (!is_get || req_body_len > 0)
             snprintf(cl_hdr, sizeof(cl_hdr), "Content-Length: %zu\r\n", req_body_len);
 
-        char req[2048];
+        bool has_ua = (extra_hdr && (strncasecmp(extra_hdr, "User-Agent:", 11) == 0 ||
+                                     strcasestr(extra_hdr, "\r\nUser-Agent:") != NULL));
+        char req[4608];
         int rlen = snprintf(req, sizeof(req),
             "%s %s HTTP/1.1\r\n"
             "Host: %s\r\n"
-            "User-Agent: KorraOS-Music/1.0 (https://github.com/ruslan-k/wd-my-passport-wireless-ssd-korraos)\r\n"
+            "%s"
             "Accept: application/json, */*\r\n"
             "Accept-Encoding: identity\r\n"
             "Connection: close\r\n"
-            "%s%s\r\n", meth, path, host_hdr, cl_hdr, extra_hdr ? extra_hdr : "");
+            "%s%s\r\n", meth, path, host_hdr,
+            has_ua ? "" : "User-Agent: KorraOS-Music/1.0 (https://github.com/ruslan-k/wd-my-passport-wireless-ssd-korraos)\r\n",
+            cl_hdr, extra_hdr ? extra_hdr : "");
         bool wok = (rlen > 0 && (size_t)rlen < sizeof(req));
         size_t sent = 0;
 #ifdef KORRA_TLS
@@ -2527,7 +2542,7 @@ static uint8_t *http_req_raw_ex(const char *method, const char *url, const char 
                 const char *eol = strstr(lp, "\r\n");
                 size_t ll = eol ? (size_t)(eol - lp) : strlen(lp);
                 if (ll > 0 && ll < sizeof(cur) - 32) {
-                    char loc[1024];
+                    char loc[4096];
                     memcpy(loc, lp, ll); loc[ll] = '\0';
                     if (music_url_has_bad_chars(loc)) {
                         free(raw);
@@ -2535,14 +2550,14 @@ static uint8_t *http_req_raw_ex(const char *method, const char *url, const char 
                         return NULL;
                     }
                     if (strncmp(loc, "//", 2) == 0) {
-                        snprintf(cur, sizeof(cur), "%s:%.960s", is_https ? "https" : "http", loc);
+                        snprintf(cur, sizeof(cur), "%s:%.3900s", is_https ? "https" : "http", loc);
                     } else if (loc[0] == '/') {
                         if ((is_https && port == 443) || (!is_https && port == 80))
-                            snprintf(cur, sizeof(cur), "%s://%.255s%.700s", is_https ? "https" : "http", host, loc);
+                            snprintf(cur, sizeof(cur), "%s://%.255s%.3500s", is_https ? "https" : "http", host, loc);
                         else
-                            snprintf(cur, sizeof(cur), "%s://%.255s:%u%.700s", is_https ? "https" : "http", host, port, loc);
+                            snprintf(cur, sizeof(cur), "%s://%.255s:%u%.3500s", is_https ? "https" : "http", host, port, loc);
                     } else {
-                        snprintf(cur, sizeof(cur), "%s", loc);
+                        snprintf(cur, sizeof(cur), "%.3900s", loc);
                     }
                     extra_hdr = NULL; /* strip auth across redirects */
                     free(raw);
@@ -2621,6 +2636,17 @@ uint8_t *korra_music_fetch_url_checked(const char *url, bool (*url_validator)(co
 
 uint8_t *korra_music_fetch_url(const char *url, size_t max_bytes, size_t *out_len, char *mime_out, size_t msz) {
     return korra_music_fetch_url_checked(url, NULL, max_bytes, out_len, mime_out, msz);
+}
+
+uint8_t *korra_http_req(const char *method, const char *url, const char *extra_hdr,
+                        const uint8_t *req_body, size_t req_body_len,
+                        size_t max_bytes, size_t *out_len, int *http_code_out,
+                        char *ctype_out, size_t csz, bool allow_err_body,
+                        bool (*url_validator)(const char *url),
+                        char *err, size_t esz) {
+    return http_req_raw_ex(method, url, extra_hdr, req_body, req_body_len,
+                           max_bytes, out_len, http_code_out, ctype_out, csz,
+                           allow_err_body, url_validator, err, esz);
 }
 
 /* ---- Lightweight JSON Extraction for MusicBrainz / Discogs / iTunes ---- */

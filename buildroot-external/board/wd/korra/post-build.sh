@@ -54,11 +54,15 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 if [ -d "${TARGET_DIR}/usr/share/korraos/webui" ]; then
     if command -v python3 >/dev/null 2>&1 && [ -f "${SCRIPT_DIR}/minify-webui.py" ]; then
         python3 "${SCRIPT_DIR}/minify-webui.py" "${TARGET_DIR}/usr/share/korraos/webui"
+        [ -d "${TARGET_DIR}/usr/share/korraos/webui/video" ] && python3 "${SCRIPT_DIR}/minify-webui.py" "${TARGET_DIR}/usr/share/korraos/webui/video"
     fi
     for f in "${TARGET_DIR}/usr/share/korraos/webui"/*.html \
              "${TARGET_DIR}/usr/share/korraos/webui"/*.js \
              "${TARGET_DIR}/usr/share/korraos/webui"/*.css \
-             "${TARGET_DIR}/usr/share/korraos/webui"/*.svg; do
+             "${TARGET_DIR}/usr/share/korraos/webui"/*.svg \
+             "${TARGET_DIR}/usr/share/korraos/webui/video"/*.js \
+             "${TARGET_DIR}/usr/share/korraos/webui/video"/*.css \
+             "${TARGET_DIR}/usr/share/korraos/webui/video"/*.wasm; do
         [ -f "$f" ] || continue
         gzip -9 -c -n "$f" > "${f}.gz"
         touch -r "$f" "${f}.gz"

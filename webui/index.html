@@ -436,8 +436,15 @@
 <p class="muted" style="margin:4px 0 0;font-size:12px" data-i18n="net_ap_auto_off_hint">Automatically turns off KorraOS AP while home Wi-Fi is connected and re-enables fallback AP (192.168.60.1) if connection is lost.</p>
 <div id="net-ap-msg" class="muted" style="margin-top:4px"></div>
 </div>
-<div class="actions" style="margin-top:8px">
-<button id="btn-net-scan" class="btn primary sm" data-i18n="btn_scan">Scan Wi-Fi</button>
+<div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border)">
+<label class="field"><span data-i18n="net_ap_pass_lbl">Local Access Point passphrase (fallback AP)</span><input id="net-ap-pass" type="password" minlength="8" maxlength="63" autocomplete="new-password" placeholder="WPA2 passphrase (8–63 chars)"></label>
+<div class="actions" style="margin-top:6px">
+<button id="btn-net-ap-pass" type="button" class="btn sm" data-i18n="btn_save">Save</button>
+<span id="net-ap-pass-msg" class="muted"></span>
+</div>
+</div>
+<div class="actions" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border)">
+<button id="btn-net-scan" type="button" class="btn primary sm" data-i18n="btn_scan">Scan Wi-Fi</button>
 </div>
 <div id="net-scan-list" class="kv" style="margin-top:8px"></div>
 </div>
@@ -501,7 +508,7 @@
 <a id="ts-funnel-auth-link" href="#" target="_blank" rel="noopener" class="mono" style="word-break:break-all"></a>
 </div>
 <div class="actions" style="flex-wrap:wrap;align-items:center">
-<select id="ts-funnel-ttl" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:6px 10px;border-radius:9px">
+<select id="ts-funnel-ttl">
 <option value="0" selected>No timeout (manual)</option>
 <option value="60">1 hour</option>
 <option value="180">3 hours</option>
@@ -537,7 +544,7 @@
 </div>
 </div>
 <div class="actions" style="margin-top:10px;flex-wrap:wrap;align-items:center">
-<select id="cf-ttl-sel" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:6px 10px;border-radius:9px">
+<select id="cf-ttl-sel">
 <option value="15">15 min</option>
 <option value="30">30 min</option>
 <option value="60" selected>1 hour</option>
@@ -552,7 +559,7 @@
 <form id="cf-cfg-form" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">
 <label class="field">
 <span data-i18n="cf_provider_lbl">Tunnel Provider</span>
-<select id="cf-provider" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+<select id="cf-provider">
 <option value="auto">Auto (Cloudflare → Pinggy fallback)</option>
 <option value="cloudflare">Cloudflare Quick Tunnel only</option>
 <option value="pinggy">Pinggy Free (SSH/443, 60 min cap)</option>
@@ -560,7 +567,7 @@
 </label>
 <label class="field">
 <span data-i18n="cf_proto_lbl">Transport Protocol</span>
-<select id="cf-proto" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+<select id="cf-proto">
 <option value="http2">HTTP/2 (TCP 443 — Recommended)</option>
 <option value="auto">Auto (QUIC + HTTP/2 fallback)</option>
 </select>
@@ -1112,13 +1119,13 @@
 
 <div id="music-fld-card" class="card">
 <div class="actions" style="margin-bottom:10px;align-items:center">
-<select id="music-fld-root" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+<select id="music-fld-root">
 <option value="" data-i18n="music_src_all">All (Music + Soulseek)</option>
 <option value="0">Music</option>
 <option value="1">Downloads/Soulseek</option>
 </select>
 <input id="music-fld-q" type="text" placeholder="Search albums, artists, folders..." style="flex:1;min-width:180px">
-<select id="music-fld-limit" title="Per page" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 8px;border-radius:9px">
+<select id="music-fld-limit" title="Per page">
 <option value="24">24 / page</option>
 <option value="48" selected>48 / page</option>
 <option value="96">96 / page</option>
@@ -1134,13 +1141,13 @@
 <div id="music-pane-tracks" class="subpanel">
 <div id="music-trk-card" class="card">
 <div class="actions" style="margin-bottom:10px;align-items:center">
-<select id="music-trk-root" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+<select id="music-trk-root">
 <option value="" data-i18n="music_src_all">All (Music + Soulseek)</option>
 <option value="0">Music</option>
 <option value="1">Downloads/Soulseek</option>
 </select>
 <input id="music-trk-q" type="text" placeholder="Search title, artist, album, genre..." style="flex:1;min-width:180px">
-<select id="music-trk-limit" title="Per page" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 8px;border-radius:9px">
+<select id="music-trk-limit" title="Per page">
 <option value="50">50 / page</option>
 <option value="100" selected>100 / page</option>
 <option value="200">200 / page</option>
@@ -1208,7 +1215,7 @@
 <div class="card">
 <div class="card-h" data-i18n="music_radio_style_hdr">Style / Genre &amp; Era Radio</div>
 <div class="actions" style="gap:8px;flex-wrap:wrap">
-<select id="music-radio-genre" style="flex:1;min-width:150px;background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px"></select>
+<select id="music-radio-genre" style="flex:1;min-width:150px"></select>
 <input id="music-radio-from" type="number" min="1900" max="2099" placeholder="From" style="width:78px">
 <input id="music-radio-to" type="number" min="1900" max="2099" placeholder="To" style="width:78px">
 <button id="btn-radio-style" type="button" class="btn primary sm" data-i18n="btn_radio_start">▶ Start Radio</button>
@@ -1238,7 +1245,7 @@
 <div class="card-h" data-i18n="music_lookup_title">Online Metadata Lookup (Bandcamp · Deezer · iTunes · MusicBrainz · FreeDB · Discogs)</div>
 <div id="music-tag-target" class="muted" style="margin-bottom:6px" data-i18n="music_tag_pick">Click ✎ on any track or album folder to edit its tags and rename files.</div>
 <form id="music-lookup-form" class="actions" style="align-items:center">
-<select id="music-lookup-src" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+<select id="music-lookup-src">
 <option value="bandcamp">Bandcamp (Indie/Metal + 700px Cover)</option>
 <option value="deezer">Deezer (Fast + Cover)</option>
 <option value="itunes">iTunes (Fast + 600px Cover)</option>
@@ -1246,7 +1253,7 @@
 <option value="freedb">FreeDB / GnuDB (CDDB)</option>
 <option value="discogs">Discogs (Token in Settings)</option>
 </select>
-<select id="music-lookup-mode" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+<select id="music-lookup-mode">
 <option value="album" data-i18n="music_mode_album">Album</option>
 <option value="track" data-i18n="music_mode_track">Track</option>
 </select>
@@ -1501,7 +1508,7 @@
 <div class="card">
 <div class="actions" style="margin-bottom:10px;flex-wrap:wrap">
 <input id="books-search" type="text" placeholder="Search title, author, series..." style="flex:2;min-width:180px">
-<select id="books-fmt" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+<select id="books-fmt">
 <option value="">All formats</option>
 <option value="epub">EPUB</option>
 <option value="fb2">FB2</option>
@@ -1510,7 +1517,7 @@
 <option value="cbr">CBR</option>
 <option value="mobi">MOBI</option>
 </select>
-<select id="books-sort" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+<select id="books-sort">
 <option value="title">A–Z</option>
 <option value="recent">Recent</option>
 </select>
@@ -1804,7 +1811,7 @@
 </div>
 <div id="cl-pkce-row" class="hidden" style="display:flex;flex-direction:column;gap:6px">
 <a id="cl-pkce-url" href="#" target="_blank" rel="noopener" class="btn sm primary" style="align-self:flex-start" data-i18n="cl_open_oauth">Open Consent Page</a>
-<div style="display:flex;gap:6px;flex-wrap:wrap">
+<div class="actions">
 <input id="cl-pkce-in" type="text" placeholder="Paste full http://127.0.0.1:53682/?code=... URL or code" style="flex:1;min-width:220px">
 <button id="cl-pkce-submit" type="button" class="btn sm primary" data-i18n="cl_connect">Connect</button>
 </div>
@@ -2372,14 +2379,14 @@
 </section>
 
 <section id="tab-video" class="tab">
-<div class="card" style="margin-bottom:10px"><div class="debrid-form-row" style="align-items:center;gap:8px">
-<input id="vid-search" type="search" autocomplete="off" spellcheck="false" placeholder="Search ~/Videos..." style="flex:1;min-width:150px">
-<span class="badge">~/Videos</span><span id="vid-remux-badge" class="badge hidden">Remux</span>
+<div class="card" style="margin-bottom:10px"><div class="actions">
+<input id="vid-search" type="search" autocomplete="off" spellcheck="false" placeholder="Search videos..." style="flex:1;min-width:150px">
+<span id="vid-remux-badge" class="badge hidden">Remux</span>
 <button id="btn-vid-refresh" type="button" class="btn sm" data-i18n="btn_refresh">Refresh</button>
 </div></div>
 <div id="vid-cont-wrap" class="hidden" style="margin-bottom:10px"><div class="card-h" style="margin-bottom:6px" data-i18n="vid_cont">Continue Watching</div><div id="vid-cont-row" class="vid-cont-row"></div></div>
-<div id="vid-crumbs" class="books-crumbs" style="margin-bottom:8px"></div>
-<div id="vid-empty" class="card hidden" style="text-align:center;padding:24px 14px"><div style="font-size:15px;font-weight:600;margin-bottom:4px" data-i18n="vid_empty_t">No videos in ~/Videos</div><div class="muted" style="font-size:13px" data-i18n="vid_empty_h">Place MP4, MKV, WebM, MOV, AVI or BDMV folders in /mnt/data/Videos.</div></div>
+<div id="vid-crumbs" class="books-crumbs hidden" style="margin-bottom:8px"></div>
+<div id="vid-empty" class="card hidden" style="text-align:center;padding:24px 14px"><div style="font-size:15px;font-weight:600;margin-bottom:4px" data-i18n="vid_empty_t">No videos yet</div><div class="muted" style="font-size:13px" data-i18n="vid_empty_h">Place MP4, MKV, WebM, MOV, AVI or BDMV folders in /mnt/data/Videos.</div></div>
 <div id="vid-folders" class="vid-folders"></div>
 <div id="vid-list" class="vid-list"></div>
 <div id="vid-modal" class="vid-modal hidden">
@@ -2393,6 +2400,7 @@
 </div></div>
 <div id="vid-stage" class="vid-stage">
 <video id="vid-el" playsinline></video>
+<canvas id="vid-canvas" class="vid-canvas hidden"></canvas>
 <div id="vid-sub-box" class="vid-sub-box"></div>
 <div id="vid-osd" class="vid-osd hidden"></div>
 <div id="vid-sub-pop" class="vid-sub-pop hidden">
@@ -2414,7 +2422,7 @@
 <div id="vid-seek-wrap" class="vid-seek-wrap"><div class="vid-seek-bg"><div id="vid-seek-buf" class="vid-seek-buf"></div><div id="vid-seek-fill" class="vid-seek-fill"></div><div id="vid-seek-chaps" class="vid-seek-chaps"></div></div><div id="vid-seek-tip" class="vid-seek-tip hidden">0:00</div></div>
 <div class="vid-ctrl-row">
 <div class="vid-ctrl-grp"><button id="vid-play" type="button" class="btn sm ghost">▶</button><button id="vid-rw" type="button" class="btn sm ghost">-10</button><button id="vid-ff" type="button" class="btn sm ghost">+10</button><span id="vid-time" class="vid-time">0:00 / 0:00</span><button id="vid-mute" type="button" class="btn sm ghost">🔊</button><input id="vid-vol" type="range" min="0" max="1" step="0.05" value="1" class="vid-vol"></div>
-<div class="vid-ctrl-grp"><select id="vid-spd" class="vid-sel"><option value="0.75">0.75×</option><option value="1" selected>1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select><select id="vid-aud-sel" class="vid-sel"></select><select id="vid-sub-sel" class="vid-sel"></select><button id="vid-sub-cfg" type="button" class="btn sm ghost">Aa</button><select id="vid-chap-sel" class="vid-sel hidden"></select><button id="vid-fs" type="button" class="btn sm ghost">⛶</button></div>
+<div class="vid-ctrl-grp"><select id="vid-spd" class="vid-sel"><option value="0.75">0.75×</option><option value="1" selected>1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select><select id="vid-aud-sel" class="vid-sel"></select><select id="vid-sub-sel" class="vid-sel"></select><button id="vid-sub-ol" type="button" class="btn sm ghost" title="Online Subtitles">🌐</button><button id="vid-sub-cfg" type="button" class="btn sm ghost">Aa</button><select id="vid-chap-sel" class="vid-sel hidden"></select><button id="vid-fs" type="button" class="btn sm ghost">⛶</button></div>
 </div></div></div></div>
 </section>
 
@@ -2439,7 +2447,7 @@
 <form id="batp-form" style="margin-top:8px">
 <label class="field">
 <span data-i18n="batp_mode_lbl">Protection Mode</span>
-<select id="batp-mode" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+<select id="batp-mode">
 <option value="0" data-i18n="batp_off">Off — Charge to 100%</option>
 <option value="1" data-i18n="batp_basic">Basic — Stop at 100%, resume at 95%</option>
 <option value="2" data-i18n="batp_max">Maximum — Stop at 80%, resume at 75% (Recommended 24/7)</option>
@@ -2463,7 +2471,7 @@
 <form id="time-form" style="margin-top:8px">
 <label class="field">
 <span data-i18n="time_tz_lbl">Timezone</span>
-<select id="time-tz" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px"></select>
+<select id="time-tz"></select>
 </label>
 <label class="field">
 <span data-i18n="time_ntp_lbl">NTP Server</span>
@@ -2487,7 +2495,7 @@
 <div id="pause-note" class="muted" role="status"></div>
 <div id="idle-po-detail" class="kv" style="margin-bottom:8px">—</div>
 <form id="idle-po-form" class="actions" style="align-items:center;margin-bottom:10px">
-<select id="idle-po-min" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+<select id="idle-po-min">
 <option value="0" data-i18n="idle_po_off">Disabled</option>
 <option value="15" data-i18n="idle_po_15">15 minutes</option>
 <option value="30" data-i18n="idle_po_30">30 minutes</option>
@@ -2636,7 +2644,7 @@
 <form id="apw-form" style="margin-top:8px">
 <div class="actions" style="gap:8px;flex-wrap:wrap">
 <input id="apw-label" type="text" placeholder="KOReader / KeePassium" style="flex:1;min-width:140px">
-<select id="apw-scope" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+<select id="apw-scope">
 <option value="opds">OPDS (Books RO)</option>
 <option value="komga">Komga + OPDS-PSE + KOReader Sync</option>
 <option value="webdav">WebDAV (/dav/)</option>
@@ -2705,14 +2713,14 @@
 <div id="tfa-setup-box" style="margin-top:10px">
 <label class="field">
 <span data-i18n="tfa_pol_lbl">Require 2FA for</span>
-<select id="tfa-policy" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+<select id="tfa-policy">
 <option value="remote_only" data-i18n="tfa_pol_remote">Internet Tunnels Only (Tailscale &amp; Cloudflare) — Recommended</option>
 <option value="always" data-i18n="tfa_pol_always">Always (Internet + Local LAN / Wi-Fi AP)</option>
 </select>
 </label>
 <label class="field">
 <span data-i18n="tfa_trust_lbl">Remember Trusted Browser</span>
-<select id="tfa-trust-days" style="background:var(--panel-2);border:1px solid var(--border);color:var(--text);padding:7px 10px;border-radius:9px">
+<select id="tfa-trust-days">
 <option value="0" data-i18n="tfa_trust_0">Disabled (ask every login)</option>
 <option value="7" selected data-i18n="tfa_trust_7">7 days</option>
 <option value="30" data-i18n="tfa_trust_30">30 days</option>

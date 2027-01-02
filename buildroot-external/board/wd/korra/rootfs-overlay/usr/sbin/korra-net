@@ -524,17 +524,32 @@ cmd_reset() {
     echo '{"ok":true,"reset":true}'
 }
 
+cmd_set_ap_pass() {
+    IFS= read -r new_pass || true
+    if [ "${#new_pass}" -lt 8 ] || [ "${#new_pass}" -gt 63 ]; then
+        echo '{"ok":false,"error":"passphrase_length_8_to_63"}'; exit 1
+    fi
+    AP_PASS="$new_pass"
+    write_cfg
+    if is_ap_active; then
+        stop_ap_only
+        start_ap_only
+    fi
+    cmd_status
+}
+
 case "${1:-status}" in
-  status)     cmd_status ;;
-  scan)       cmd_scan ;;
-  connect)    cmd_connect ;;
-  disconnect) cmd_disconnect ;;
-  set-ap)     cmd_set_ap "${2:-0}" ;;
-  start-ap)   start_ap_only ;;
-  stop-ap)    stop_ap_only ;;
-  watch)      start_watchdog ;;
-  start-sta)  start_sta_only ;;
-  apply)      start_sta_only; cmd_status ;;
-  reset)      cmd_reset ;;
-  *) echo "Usage: $0 {status|scan|connect|disconnect|set-ap|start-ap|stop-ap|watch|start-sta|apply|reset}" >&2; exit 1 ;;
+  status)      cmd_status ;;
+  scan)        cmd_scan ;;
+  connect)     cmd_connect ;;
+  disconnect)  cmd_disconnect ;;
+  set-ap)      cmd_set_ap "${2:-0}" ;;
+  set-ap-pass) cmd_set_ap_pass ;;
+  start-ap)    start_ap_only ;;
+  stop-ap)     stop_ap_only ;;
+  watch)       start_watchdog ;;
+  start-sta)   start_sta_only ;;
+  apply)       start_sta_only; cmd_status ;;
+  reset)       cmd_reset ;;
+  *) echo "Usage: $0 {status|scan|connect|disconnect|set-ap|set-ap-pass|start-ap|stop-ap|watch|start-sta|apply|reset}" >&2; exit 1 ;;
 esac

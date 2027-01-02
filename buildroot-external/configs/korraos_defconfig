@@ -110,9 +110,9 @@ BR2_PACKAGE_FFMPEG_FFPROBE=y
 # BR2_PACKAGE_FFMPEG_SWSCALE is not set
 # BR2_PACKAGE_FFMPEG_INDEVS is not set
 # BR2_PACKAGE_FFMPEG_OUTDEVS is not set
-BR2_PACKAGE_FFMPEG_ENCODERS="aac webvtt"
+BR2_PACKAGE_FFMPEG_ENCODERS="aac webvtt pcm_s16le"
 BR2_PACKAGE_FFMPEG_DECODERS="h264 hevc vp9 av1 ac3 eac3 dca truehd mlp flac alac mp3 aac aac_latm opus vorbis pcm_s16le pcm_s24le pcm_s32le pcm_f32le pcm_s16be pcm_s24be pcm_bluray pcm_dvd subrip srt ass ssa mov_text webvtt"
-BR2_PACKAGE_FFMPEG_MUXERS="mp4 webm webvtt adts"
+BR2_PACKAGE_FFMPEG_MUXERS="mp4 webm webvtt adts pcm_s16le wav"
 BR2_PACKAGE_FFMPEG_DEMUXERS="matroska mov mpegts avi mpeg flv ogg ac3 eac3 dts aac flac mp3 wav srt ass webvtt"
 BR2_PACKAGE_FFMPEG_PARSERS="h264 hevc av1 vp8 vp9 mpeg4video mpegvideo vc1 aac aac_latm ac3 dca flac mpegaudio opus vorbis"
 BR2_PACKAGE_FFMPEG_BSFS="aac_adtstoasc extract_extradata h264_mp4toannexb hevc_mp4toannexb vp9_superframe dca_core null"

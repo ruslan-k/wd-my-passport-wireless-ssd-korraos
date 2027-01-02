@@ -485,7 +485,7 @@ static void send_http(int fd, int code, const char *status, const char *ctype,
     const char *cc = has_cc ? "" : "Cache-Control: no-store\r\n";
     const char *xfo = has_xfo ? "" : "X-Frame-Options: DENY\r\n";
     const char *csp = has_csp ? ""
-        : "Content-Security-Policy: default-src 'self'; script-src 'self'; worker-src 'self' blob:; child-src 'self' blob:; frame-src 'self'; connect-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'\r\n";
+        : "Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; child-src 'self' blob:; frame-src 'self'; connect-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'\r\n";
     const char *conn_hdr = use_ka
         ? "Connection: keep-alive\r\nKeep-Alive: timeout=20, max=1000\r\n"
         : "Connection: close\r\n";
@@ -889,7 +889,58 @@ static bool is_default_admin_password(void) {
     return (errno == ENOENT && !g_auth_ever_configured);
 }
 
+static bool pidfile_alive(const char *path) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return false;
+    char buf[32] = {0};
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    long pid = strtol(buf, NULL, 10);
+    return pid > 1 && kill((pid_t)pid, 0) == 0;
+}
+
+static bool is_sta_uplink_connected(void) {
+    int fd = open("/run/korra-sta-iface", O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return false;
+    char iface[32] = {0};
+    ssize_t n = read(fd, iface, sizeof(iface) - 1);
+    close(fd);
+    if (n <= 0) return false;
+    iface[strcspn(iface, "\r\n \t")] = '\0';
+    if (!iface[0]) return false;
+    for (size_t i = 0; iface[i]; i++) {
+        unsigned char c = (unsigned char)iface[i];
+        if (!isalnum(c) && c != '_' && c != '-') return false;
+    }
+    char op_path[96], op_buf[16] = {0};
+    snprintf(op_path, sizeof(op_path), "/sys/class/net/%s/operstate", iface);
+    int ofd = open(op_path, O_RDONLY);
+    if (ofd < 0) return false;
+    ssize_t on = read(ofd, op_buf, sizeof(op_buf) - 1);
+    close(ofd);
+    if (on < 2 || strncmp(op_buf, "up", 2) != 0) return false;
+    struct ifaddrs *ifas = NULL;
+    if (getifaddrs(&ifas) != 0 || !ifas) return false;
+    bool has_ip = false;
+    for (struct ifaddrs *ifa = ifas; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_name || !ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        if (strcmp(ifa->ifa_name, iface) != 0) continue;
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)ifa->ifa_addr;
+        uint32_t ip = ntohl(sin->sin_addr.s_addr);
+        if (ip != 0 && (ip >> 24) != 127) { has_ip = true; break; }
+    }
+    freeifaddrs(ifas);
+    return has_ip;
+}
+
 static bool is_default_ap_pass(void) {
+    if (is_sta_uplink_connected()) return false;
+    if (access("/usr/sbin/korra-net", X_OK) == 0 &&
+        !pidfile_alive("/run/hostapd-5g.pid") &&
+        !pidfile_alive("/run/hostapd-2g.pid")) {
+        return false;
+    }
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/network/wifi.conf", g_cfg_dir);
     int fd = open(path, O_RDONLY | O_NOFOLLOW);
@@ -1728,6 +1779,68 @@ static void handle_network_ap(int fd, const char *body) {
     }
     char *argv[] = { "/usr/sbin/korra-net", "set-ap", auto_off ? "1" : "0", NULL };
     handle_exec_json(fd, argv, "{\"ok\":false,\"error\":\"korra_net_missing\"}");
+}
+
+static void handle_network_ap_pass(int fd, const char *body) {
+    char pass[128] = "";
+    if (!json_get_str(body, "password", pass, sizeof(pass))) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"passphrase_length_8_to_63\"}");
+        return;
+    }
+    size_t plen = strlen(pass);
+    if (plen < 8 || plen > 63) {
+        secure_zero(pass, sizeof(pass));
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"passphrase_length_8_to_63\"}");
+        return;
+    }
+    for (size_t i = 0; i < plen; i++) {
+        unsigned char c = (unsigned char)pass[i];
+        if (c < 0x20 || c > 0x7e) {
+            secure_zero(pass, sizeof(pass));
+            send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_pass_chars\"}");
+            return;
+        }
+    }
+    if (access("/usr/sbin/korra-net", X_OK) != 0) {
+        secure_zero(pass, sizeof(pass));
+        send_json(fd, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"korra_net_missing\"}");
+        return;
+    }
+    int in_p[2], out_p[2];
+    if (pipe(in_p) != 0 || pipe(out_p) != 0) {
+        secure_zero(pass, sizeof(pass));
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"pipe_failed\"}");
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(in_p[0], STDIN_FILENO);
+        dup2(out_p[1], STDOUT_FILENO);
+        close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+        close_extra_fds();
+        execl("/usr/sbin/korra-net", "korra-net", "set-ap-pass", (char *)NULL);
+        _exit(127);
+    }
+    close(in_p[0]); close(out_p[1]);
+    dprintf(in_p[1], "%s\n", pass);
+    secure_zero(pass, sizeof(pass));
+    close(in_p[1]);
+    char out[16384];
+    size_t got = 0;
+    while (got + 1 < sizeof(out)) {
+        ssize_t n = read(out_p[0], out + got, sizeof(out) - 1 - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    out[got] = '\0';
+    close(out_p[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0 && out[0] == '{') {
+        send_json(fd, 200, "OK", out);
+    } else {
+        send_json(fd, 400, "Bad Request", out[0] == '{' ? out : "{\"ok\":false,\"error\":\"ap_pass_failed\"}");
+    }
 }
 
 static void handle_ssh_del_key(int fd, const char *body) {
@@ -4269,6 +4382,7 @@ static const char *mime_for(const char *path) {
     if (strcmp(ext, ".png") == 0)  return "image/png";
     if (strcmp(ext, ".pbf") == 0)  return "application/x-protobuf";
     if (strcmp(ext, ".woff2") == 0) return "font/woff2";
+    if (strcmp(ext, ".wasm") == 0)  return "application/wasm";
     if (strcmp(ext, ".pmtiles") == 0) return "application/octet-stream";
     return "application/octet-stream";
 }
@@ -4295,7 +4409,7 @@ static bool is_compressible_static(const char *path) {
     if (!ext) return false;
     return (strcmp(ext, ".html") == 0 || strcmp(ext, ".css") == 0 ||
             strcmp(ext, ".js") == 0 || strcmp(ext, ".svg") == 0 ||
-            strcmp(ext, ".json") == 0);
+            strcmp(ext, ".json") == 0 || strcmp(ext, ".wasm") == 0);
 }
 
 static bool gzip_compress_buf_level(const void *in, size_t in_len, int level, uint8_t **out, size_t *out_len) {
@@ -15350,6 +15464,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_exec_json(cfd, argv, "{\"ok\":true,\"mode\":\"ap\",\"sta_connected\":false}");
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/network/ap") == 0) {
         handle_network_ap(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/network/ap-pass") == 0) {
+        handle_network_ap_pass(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/import/status") == 0) {
         char imp[1024];
         read_file_str("/run/korra-import.json", imp, sizeof(imp), "");

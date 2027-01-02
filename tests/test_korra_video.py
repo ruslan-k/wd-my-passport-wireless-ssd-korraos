@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """End-to-end tests for KorraOS Video Library, Direct Play, Remux & Subtitles API."""
 import http.client
+import http.server
+import io
 import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import urllib.parse
+import wave
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEBD_BIN = os.path.join(REPO_ROOT, "src", "korra-webd", "korra-webd")
@@ -179,12 +184,201 @@ def main():
                 "-c:a", "flac", hevc_mkv
             ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        # Start korra-webd with real auth
+        # Start korra-webd with real auth + loopback mock subs server
+        def calc_moviehash(fpath):
+            fsize = os.path.getsize(fpath)
+            h = fsize
+            with open(fpath, "rb") as f:
+                chunk = min(fsize, 65536) & ~7
+                data = f.read(chunk)
+                for i in range(0, len(data) - (len(data) % 8), 8):
+                    h = (h + struct.unpack_from("<Q", data, i)[0]) & 0xFFFFFFFFFFFFFFFF
+                if fsize >= 65536:
+                    f.seek(fsize - 65536)
+                    data2 = f.read(65536)
+                    for i in range(0, len(data2) - (len(data2) % 8), 8):
+                        h = (h + struct.unpack_from("<Q", data2, i)[0]) & 0xFFFFFFFFFFFFFFFF
+            return f"{h:016x}"
+
+        # Synthetic MPEG4 (XviD) + AC3 AVI for wasm_legacy probe test
+        legacy_avi = os.path.join(videos, "LegacyTest.avi")
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25:duration=4",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+            "-c:v", "mpeg4", "-vtag", "XVID", "-q:v", "6",
+            "-c:a", "ac3", "-ac", "2", legacy_avi
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        legacy_hash = calc_moviehash(legacy_avi)
+
+        # Synthetic irregular speech-like burst clip (600s, tiny 64x48@1fps video + 1kHz bursts)
+        # Enables testing both constant offset (+4.2s) and FPS drift (23.976 -> 25.000) recovery.
+        burst_defs = [
+            (18.0, 2.5), (29.0, 3.0), (41.0, 1.8), (52.0, 3.2), (65.0, 2.2), (79.0, 2.8),
+            (130.0, 2.6), (144.0, 3.1), (158.0, 2.0), (171.0, 2.9), (186.0, 2.4), (201.0, 3.0),
+            (255.0, 2.3), (269.0, 3.4), (284.0, 1.9), (298.0, 2.7), (313.0, 2.5), (328.0, 3.1),
+            (380.0, 2.8), (395.0, 2.2), (410.0, 3.3), (426.0, 2.1), (441.0, 2.9), (456.0, 2.4),
+            (500.0, 2.5), (514.0, 3.2), (529.0, 2.0), (543.0, 2.8), (558.0, 2.6), (573.0, 3.0),
+        ]
+        sync_dur = 600.0
+        sync_wav = os.path.join(tmp, "sync.wav")
+        sr = 16000
+        with wave.open(sync_wav, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            import math
+            # Precompute 1s of 1 kHz tone
+            tone_1s = b"".join(struct.pack("<h", int(18000 * math.sin(2 * math.pi * 1000.0 * i / sr))) for i in range(sr))
+            sil_1s = b"\x00\x00" * sr
+            cur = 0
+            total_s = int(sync_dur * sr)
+            for bs, bd in burst_defs:
+                s0 = int(bs * sr)
+                s1 = min(total_s, int((bs + bd) * sr))
+                while cur < s0:
+                    step = min(sr, s0 - cur)
+                    wf.writeframesraw(sil_1s[:step * 2])
+                    cur += step
+                while cur < s1:
+                    step = min(sr, s1 - cur)
+                    wf.writeframesraw(tone_1s[:step * 2])
+                    cur += step
+            while cur < total_s:
+                step = min(sr, total_s - cur)
+                wf.writeframesraw(sil_1s[:step * 2])
+                cur += step
+
+        sync_mp4 = os.path.join(videos, "SyncTest.mp4")
+        subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", f"color=c=black:s=64x48:r=1:d={int(sync_dur)}",
+            "-i", sync_wav,
+            "-c:v", "libx264", "-preset", "ultrafast", "-g", "10", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ac", "1", "-b:a", "32k", "-shortest", sync_mp4
+        ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def fmt_srt_t(t):
+            ms = max(0, int(round(t * 1000.0)))
+            h, ms = divmod(ms, 3600000)
+            m, ms = divmod(ms, 60000)
+            s, ms = divmod(ms, 1000)
+            return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+        shift_srt = os.path.join(videos, "SyncTest.shift.srt")
+        with open(shift_srt, "w", encoding="utf-8") as f:
+            for idx, (bs, bd) in enumerate(burst_defs, 1):
+                f.write(f"{idx}\n{fmt_srt_t(bs - 4.2)} --> {fmt_srt_t(bs + bd - 4.2)}\nLine {idx}\n\n")
+
+        fps_ratio = 25.0 / 23.976024
+        drift_srt = os.path.join(videos, "SyncTest.drift.srt")
+        with open(drift_srt, "w", encoding="utf-8") as f:
+            for idx, (bs, bd) in enumerate(burst_defs, 1):
+                # Subtitles timed for 25fps while audio plays at 23.976fps speed: true = sub * fps_ratio + 2.0
+                f.write(f"{idx}\n{fmt_srt_t((bs - 2.0) / fps_ratio)} --> {fmt_srt_t((bs + bd - 2.0) / fps_ratio)}\nDrift {idx}\n\n")
+
+        # PAL 25fps -> 23.976fps + large +45.0s constant offset + bogus SDH noise cues (total lag +45..+70s)
+        pal_off_srt = os.path.join(videos, "SyncTest.pal_off.srt")
+        with open(pal_off_srt, "w", encoding="utf-8") as f:
+            cno = 1
+            for bs, bd in burst_defs:
+                if bs >= 48.0:
+                    f.write(f"{cno}\n{fmt_srt_t((bs - 45.0) / fps_ratio)} --> {fmt_srt_t((bs + bd - 45.0) / fps_ratio)}\nSpeech {cno}\n\n")
+                    cno += 1
+                    f.write(f"{cno}\n{fmt_srt_t((bs - 45.0) / fps_ratio + 4.5)} --> {fmt_srt_t((bs - 45.0) / fps_ratio + 6.5)}\n(Footsteps)\n\n")
+                    cno += 1
+                    f.write(f"{cno}\n{fmt_srt_t((bs - 45.0) / fps_ratio + 8.0)} --> {fmt_srt_t((bs - 45.0) / fps_ratio + 9.5)}\n[Heavy Metal] ♪\n\n")
+                    cno += 1
+
+        # Loopback mock server for OpenSubtitles.com REST v1 + Stremio Cinemeta/v3
+        mock_state = {"login_calls": 0, "dl_calls": 0, "os_search_hdrs": {}, "os_dl_hdrs": {}, "base": ""}
+        class MockSubsHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+            def _send_json(self, code, obj):
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(ln).decode("utf-8") or "{}")
+                if self.path == "/api/v1/login":
+                    mock_state["login_calls"] += 1
+                    assert body.get("username") == "testuser" and body.get("password") == "secretpw"
+                    self._send_json(200, {"token": "mock-jwt-token-123"})
+                elif self.path == "/api/v1/download":
+                    mock_state["dl_calls"] += 1
+                    mock_state["os_dl_hdrs"] = dict(self.headers)
+                    assert body.get("file_id") == 998877
+                    self._send_json(200, {"link": mock_state["base"] + "/dl/mock_os.srt", "remaining": 19})
+                else:
+                    self._send_json(404, {"error": "not_found"})
+            def do_GET(self):
+                if self.path.startswith("/api/v1/subtitles"):
+                    mock_state["os_search_hdrs"] = dict(self.headers)
+                    self._send_json(200, {"data": [{
+                        "attributes": {
+                            "language": "en",
+                            "release": "LegacyTest.XviD-TEST",
+                            "fps": 25.0,
+                            "ratings": 9.5,
+                            "download_count": 1234,
+                            "moviehash_match": legacy_hash in self.path,
+                            "hearing_impaired": False,
+                            "files": [{"file_id": 998877, "file_name": "LegacyTest.en.srt"}]
+                        }
+                    }]})
+                elif self.path == "/dl/mock_os.srt":
+                    srt = b"1\n00:00:00,500 --> 00:00:02,500\nMock OpenSubtitles Line\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(srt)))
+                    self.end_headers()
+                    self.wfile.write(srt)
+                elif self.path == "/dl/mock_os_crlf.srt":
+                    srt = b"\xef\xbb\xbf1\r\n00:00:00,500 --> 00:00:02,500\r\nMock OpenSubtitles Line\r\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(srt)))
+                    self.end_headers()
+                    self.wfile.write(srt)
+                elif self.path.startswith("/catalog/movie/top/search="):
+                    self._send_json(200, {"metas": [{"imdb_id": "tt0123456", "name": "LegacyTest"}]})
+                elif self.path.startswith("/subtitles/movie/tt0123456"):
+                    self._send_json(200, {"subtitles": [{
+                        "url": mock_state["base"] + "/dl/mock_stremio.srt",
+                        "lang": "eng",
+                        "movieReleaseName": "LegacyTest.Stremio",
+                        "subtitleFileName": "stremio.srt",
+                        "fpsMilli": 25000
+                    }]})
+                elif self.path == "/dl/mock_stremio.srt":
+                    srt = b"1\n00:00:00,200 --> 00:00:02,000\nMock Stremio Line\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(srt)))
+                    self.end_headers()
+                    self.wfile.write(srt)
+                else:
+                    self._send_json(404, {"error": "not_found"})
+
+        mock_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockSubsHandler)
+        mock_port = mock_srv.server_address[1]
+        mock_state["base"] = f"http://127.0.0.1:{mock_port}"
+        mock_thr = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+        mock_thr.start()
+
+        env = os.environ.copy()
+        env["KORRA_SUBS_API_BASE"] = mock_state["base"]
+
         port = find_free_port()
         proc = subprocess.Popen([
             WEBD_BIN, "--port", str(port), "--tls-port", "0",
             "--web-root", WEBUI_DIR, "--data-root", data_root, "--cfg-dir", cfg_dir
-        ], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
 
         try:
             for _ in range(50):
@@ -506,6 +700,165 @@ def main():
             st, hdrs, m3u = req(port, "GET", f"/api/video/playlist.m3u?path=Show/Ep%202.mkv&tok={tok}")
             m3u_s = m3u.decode("utf-8")
             assert st == 200 and m3u_s.startswith("#EXTM3U") and tok in m3u_s, m3u_s
+            # 11. Legacy codec WASM probe + CSP wasm-unsafe-eval + .wasm MIME
+            st, ihdrs, _ = req(port, "GET", "/")
+            assert st == 200 and "'wasm-unsafe-eval'" in ihdrs.get("content-security-policy", ""), ihdrs
+            st, whdrs, wbin = req(port, "GET", "/video/legacy-dec.wasm")
+            assert st == 200 and "application/wasm" in whdrs.get("content-type", "") and wbin[:4] == b"\x00asm", (st, whdrs, wbin[:4])
+
+            st, _, body = req(port, "GET", "/api/video/probe?path=LegacyTest.avi", headers=auth)
+            assert st == 200, (st, body)
+            lp = json.loads(body)
+            assert lp["video"]["wasm_legacy"] is True, lp
+            assert not lp["video"].get("browser_warn"), lp
+            assert lp["video"]["codec"] == "mpeg4", lp
+
+            # 12. Online subtitles: Stremio auto-fallback, OS REST v1, 0600 masking, backup exclusion, SSRF block
+            st, _, body = req(port, "GET", "/api/video/subs-cfg", headers=auth)
+            assert st == 200 and json.loads(body)["has_api_key"] is False, (st, body)
+
+            # With no API key + provider=auto, searches fall back to Stremio Cinemeta/v3
+            st, _, body = req(port, "POST", "/api/video/subs-search", {
+                "path": "LegacyTest.avi", "query": "LegacyTest", "langs": "en"
+            }, headers=auth)
+            assert st == 200, (st, body)
+            ssj = json.loads(body)
+            assert ssj["ok"] and ssj["provider"] == "stremio" and len(ssj["items"]) == 1, ssj
+            assert ssj["imdb_id"] == "tt0123456" and len(ssj.get("matches", [])) >= 1, ssj
+            assert ssj["hash"] == legacy_hash, (ssj["hash"], legacy_hash)
+
+            # Configure OpenSubtitles.com REST v1 credentials (0600, masked in GET)
+            st, _, body = req(port, "POST", "/api/video/subs-cfg", {
+                "provider": "auto", "api_key": "test-os-key-999",
+                "username": "testuser", "password": "secretpw", "langs": "en,ru"
+            }, headers=auth)
+            assert st == 200, (st, body)
+            assert b"test-os-key-999" not in body and b"secretpw" not in body, body
+            sc = json.loads(body)
+            assert sc["has_api_key"] is True and sc["has_password"] is True and sc["username"] == "testuser", sc
+            sub_conf = os.path.join(cfg_dir, "video", "subtitles.conf")
+            assert (os.stat(sub_conf).st_mode & 0o777) == 0o600, oct(os.stat(sub_conf).st_mode)
+
+            # Ensure subtitles.conf is excluded from /api/system/backup
+            st, _, bk_raw = req(port, "GET", "/api/system/backup", headers=auth)
+            if st == 200 and bk_raw[:2] == b"\x1f\x8b":
+                with tarfile.open(fileobj=io.BytesIO(bk_raw), mode="r:gz") as tf:
+                    names = tf.getnames()
+                    assert not any("subtitles.conf" in n for n in names), names
+
+            # Search OpenSubtitles.com REST v1 (verifies Api-Key + JWT login + moviehash_match)
+            st, _, body = req(port, "POST", "/api/video/subs-search", {
+                "path": "LegacyTest.avi", "query": "LegacyTest", "langs": "en"
+            }, headers=auth)
+            assert st == 200, (st, body)
+            osj = json.loads(body)
+            assert osj["ok"] and osj["provider"] == "opensubtitles" and osj["items"][0]["hash_match"] is True, osj
+            assert mock_state["login_calls"] == 1
+            assert mock_state["os_search_hdrs"].get("Api-Key") == "test-os-key-999"
+            assert mock_state["os_search_hdrs"].get("Authorization") == "Bearer mock-jwt-token-123"
+
+            # Download OpenSubtitles subtitle beside video + invalidates probe cache
+            st, _, body = req(port, "POST", "/api/video/subs-download", {
+                "path": "LegacyTest.avi", "provider": "opensubtitles", "file_id": 998877, "lang": "en"
+            }, headers=auth)
+            assert st == 200, (st, body)
+            dlj = json.loads(body)
+            assert dlj["ok"] and dlj["remaining"] == 19 and dlj["sub_path"].endswith(".en.srt"), dlj
+            st, _, body = req(port, "GET", "/api/video/probe?path=LegacyTest.avi", headers=auth)
+            lp2 = json.loads(body)
+            assert any(s.get("external") == dlj["sub_path"] for s in lp2["subtitles"]), lp2["subtitles"]
+            assert mock_state["dl_calls"] == 1
+
+            # Dedupe Layer A: re-search marks item downloaded=True, re-download skips /api/v1/download
+            st, _, body = req(port, "POST", "/api/video/subs-search", {
+                "path": "LegacyTest.avi", "query": "LegacyTest", "langs": "en"
+            }, headers=auth)
+            assert st == 200
+            osj2 = json.loads(body)
+            assert osj2["items"][0]["downloaded"] is True and osj2["items"][0]["sub_path"] == dlj["sub_path"], osj2["items"][0]
+
+            st, _, body = req(port, "POST", "/api/video/subs-download", {
+                "path": "LegacyTest.avi", "provider": "opensubtitles", "file_id": 998877, "lang": "en"
+            }, headers=auth)
+            assert st == 200, (st, body)
+            dlj2 = json.loads(body)
+            assert dlj2["ok"] and dlj2["duplicate"] is True and dlj2["sub_path"] == dlj["sub_path"], dlj2
+            assert mock_state["dl_calls"] == 1, f"Expected no repeat /api/v1/download, got {mock_state['dl_calls']}"
+            assert not os.path.exists(os.path.join(videos, "LegacyTest.en.2.srt"))
+
+            # Dedupe Layer B: different provider/URL with identical content (BOM + CRLF) returns existing file
+            st, _, body = req(port, "POST", "/api/video/subs-download", {
+                "path": "LegacyTest.avi", "provider": "stremio",
+                "url": mock_state["base"] + "/dl/mock_os_crlf.srt", "lang": "en"
+            }, headers=auth)
+            assert st == 200, (st, body)
+            dlj3 = json.loads(body)
+            assert dlj3["ok"] and dlj3["duplicate"] is True and dlj3["sub_path"] == dlj["sub_path"], dlj3
+            assert not os.path.exists(os.path.join(videos, "LegacyTest.en.2.srt"))
+
+            # Deleting the subtitle clears downloaded=True on next search
+            os.unlink(os.path.join(videos, dlj["sub_path"]))
+            st, _, body = req(port, "POST", "/api/video/subs-search", {
+                "path": "LegacyTest.avi", "query": "LegacyTest", "langs": "en"
+            }, headers=auth)
+            assert st == 200
+            osj3 = json.loads(body)
+            assert osj3["items"][0]["downloaded"] is False, osj3["items"][0]
+
+            # SSRF check: disallowed URL rejected
+            st, _, body = req(port, "POST", "/api/video/subs-download", {
+                "path": "LegacyTest.avi", "provider": "stremio",
+                "url": "http://169.254.169.254/latest/meta-data", "lang": "en"
+            }, headers=auth)
+            assert st == 400 and b"url_not_allowed" in body, (st, body)
+
+            # 13. Multi-point Auto Subtitle Sync (VAD+FFT) + Apply Sync + Audio Clip + TinyASR status
+            st, _, body = req(port, "POST", "/api/video/sub-autosync", {
+                "path": "SyncTest.mp4", "ext_sub": "SyncTest.shift.srt", "audio_idx": 0, "duration": sync_dur
+            }, headers=auth)
+            assert st == 200, (st, body)
+            as1 = json.loads(body)
+            assert as1["ok"] and abs(as1["offset_s"] - 4.2) <= 0.4, as1
+
+            st, _, body = req(port, "POST", "/api/video/sub-autosync", {
+                "path": "SyncTest.mp4", "ext_sub": "SyncTest.drift.srt", "audio_idx": 0, "duration": sync_dur
+            }, headers=auth)
+            assert st == 200, (st, body)
+            as2 = json.loads(body)
+            assert as2["ok"] and abs(as2["scale"] - fps_ratio) <= 0.005, as2
+
+            st, _, body = req(port, "POST", "/api/video/sub-autosync", {
+                "path": "SyncTest.mp4", "ext_sub": "SyncTest.pal_off.srt", "audio_idx": 0, "duration": sync_dur
+            }, headers=auth)
+            assert st == 200, (st, body)
+            as3 = json.loads(body)
+            assert as3["ok"] and abs(as3["scale"] - fps_ratio) < 0.002 and abs(as3["offset_s"] - 45.0) <= 0.5, as3
+
+            st, _, body = req(port, "POST", "/api/video/sub-apply-sync", {
+                "path": "SyncTest.mp4", "ext_sub": "SyncTest.shift.srt", "offset_s": as1["offset_s"], "scale": 1.0
+            }, headers=auth)
+            assert st == 200 and json.loads(body)["ok"], (st, body)
+            with open(shift_srt, "r", encoding="utf-8") as f:
+                rew = f.read()
+            assert "00:00:18," in rew or "00:00:17," in rew, rew[:200]
+
+            # /api/video/subtitle must not be cached across Save .srt overwrites
+            st, shdrs, _ = req(port, "GET", "/api/video/subtitle?ext=SyncTest.shift.srt", headers=auth)
+            assert st == 200 and "no-store" in shdrs.get("cache-control", "").lower(), (st, shdrs)
+
+            # /api/video/audio-clip returns valid 16 kHz mono WAV
+            st, ahdrs, wav_b = req(port, "GET", "/api/video/audio-clip?path=SyncTest.mp4&t=15&dur=5&a=0", headers=auth)
+            assert st == 200 and "audio/wav" in ahdrs.get("content-type", ""), (st, ahdrs)
+            assert wav_b[:4] == b"RIFF" and wav_b[8:12] == b"WAVE" and len(wav_b) >= 150000, (wav_b[:12], len(wav_b))
+
+            # /api/video/asr-status + invalid pack/asset allowlist rejection
+            st, _, body = req(port, "GET", "/api/video/asr-status", headers=auth)
+            assert st == 200 and json.loads(body)["ok"] and len(json.loads(body)["packs"]) >= 5, (st, body)
+            st, _, _ = req(port, "POST", "/api/video/asr-download", {"pack": "../evil"}, headers=auth)
+            assert st == 400, st
+            st, _, _ = req(port, "GET", "/api/video/asr-asset?name=../evil.wasm", headers=auth)
+            assert st == 404, st
+
             # Logout invalidates play token!
             st, _, _ = req(port, "POST", "/api/auth/logout", headers=auth)
             assert st == 200
@@ -515,6 +868,7 @@ def main():
             print("PASS: all korra_video tests passed")
             return 0
         finally:
+            mock_srv.shutdown()
             proc.terminate()
             try:
                 proc.wait(timeout=3)

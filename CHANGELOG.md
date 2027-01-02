@@ -20,6 +20,23 @@ All notable changes to KorraOS are documented here.
   - 4-tier local owned deduplication (`Downloads/Soulseek`, `.incomplete`, `music.idx`, scrobbled albums) with Unicode NFD/diacritic/homoglyph/mixed-script/Cyrillic→Latin normalization, edition/year/bilingual-alt stripping, collaboration splitting, self-titled & artistless-folder guards, and pre-normalized 32-bit character-mask / bounded Levenshtein matching (`~11k` owned entries × 60 items in `<100 ms`).
 - **Soulseek UI Polish (`webui/app.js`, `webui/app.css`):**
   - Persistent folder/file queue state (`slskQueuedDirs`, `slskQueuedFiles`, `slskTransferMap`) surviving 3-second search poll updates across Search, Wishlist, and Browse Shares, live `Queuing… i/N` progress, distinct green `✓ Queued (N)` / `✓ In queue` / `✓ Already exists` and retryable error states, transfer cancel/clear sync, and instant optimistic loading state on Recommendations refresh/period switches.
+- **Browser-Side LGPL WASM Legacy Video Decoder (`src/korra-video-wasm/legacy_dec.c`, `webui/video/wasm-player.js`, `webui/video/legacy-dec.wasm`):**
+  - Offloads legacy video codecs (`mpeg4`/XviD/DivX, `mpeg2video`, `mpeg1video`, `h263`, `mjpeg`) to a `442 KiB` LGPL-2.1 FFmpeg `6.1.5` WASM Web Worker (zero server CPU video transcoding).
+  - PTS-aligned `AudioContext` scheduling with gapless stitching, continuous background-tab playback (`src.onended` + worker pump + `250 ms` timer + `visibilitychange`), freeze/underrun re-anchor, fixed pause/resume/speed changes, and bounded MP4 demux backpressure (`<= 60` in-flight/queued frames).
+- **Online Subtitles (`src/korra-webd/korra_video_subs.inc`, `webui/video/sub-tools.js`):**
+  - Built-in online subtitle search & download via **OpenSubtitles.com REST API v1** with keyless **Stremio OpenSubtitles v3 / Cinemeta** fallback, homonym movie-match switcher pills, 2-layer deduplication, and `0600` credentials excluded from backups.
+- **Multi-Point, Multi-Scale Auto Subtitle Sync (`src/korra-webd/korra_video_sync.inc`, `webui/video/tinyasr-sync.js`):**
+  - **Auto (VAD):** native C 8 kHz dialogue-isolated center-channel extraction (5.1 `FC/(FC+surround)` with silent-FC fallback, stereo mid/side, mono fallback) + 50 Hz linear FFT correlation across 7 standard FPS scales (`±120 s` lag) and SDH cue filtering; enabled Buildroot FFmpeg `pcm_s16le` encoder/muxer + `wav` muxer.
+  - **TinyASR (WASM, optional on-demand):** user-downloaded `EN/RU/UK` TinyASR packs (`TelegramMessenger/TinyASR`, not bundled in firmware) running in a browser Web Worker with IDF + bigram multi-scale alignment.
+  - Live `offset` + `scale` preview, fixed `Apply offset` sign, `Save .srt`, `Cache-Control: no-store` on `/api/video/subtitle`, and widened `sub_off` clamp (`±300 s`).
+- **Videos Remux & UX Polish (`korra_video.inc`, `webui/video/player.js`):**
+  - `-threads 2` remux (`23.1 → 33.4 Mbps`, `+44%`) with `2 s` GOP-aligned fragments, proactive MSE `SourceBuffer` eviction in `updateend`, `4 s` start / `8 s` rebuffer hysteresis / `60 s` buffer-ahead, gap jump, and slow-link/tunnel toast.
+  - Removed redundant `~/Videos` prefix/badge from Videos navigation (`Films`, `TV Shows` start at root with `← Back`) and replaced static subtitle preview sample text with real active subtitles.
+- **Wi-Fi AP Passphrase Control & Smart Warning (`korra-net`, `korra-webd.c`, `webui/index.html`, `webui/app.js`):**
+  - Added `korra-net set-ap-pass`, `POST /api/network/ap-pass`, and a matching `.field`/`.actions` form in `Network → Wi-Fi & AP` to change the fallback AP passphrase (8–63 chars).
+  - `is_default_ap_pass()` suppresses the default-AP warning when STA home Wi-Fi uplink is connected or local `hostapd` is inactive.
+- **Unified WebUI Form Styling (`webui/index.html`, `webui/app.css`, `webui/video/video.css`):**
+  - Fixed unstyled `#vid-search` (`Search videos...`), `#cl-pkce-in` (Cloud Backup OAuth PKCE), and Online Subtitles API key (`cKey`); removed 19 redundant inline `<select>` styles; added a zero-specificity `:where(...)` safeguard (preserving compact `.fm-sel`/`.vid-sel`/`.br-sel`/`.ab-rate-sel` heights) and uniform `:focus` / `:focus-within` accent rings.
 - **CI Coverage:** added `tests/test_korra_video.py` (with `ffmpeg` installed) and `tests/test_korra_slsk_recs.py` to both normal and ASan/UBSan GitHub Actions jobs.
 
 ## [1.8.0] — 2026-12-29 (Remote Access: Tailscale + Funnel, Cloudflare/Pinggy Quick Tunnels, Telegram Alerts/ChatOps & Telegram 2FA)

@@ -158,6 +158,14 @@ uint8_t *korra_music_fetch_url(const char *url, size_t max_bytes, size_t *out_le
 uint8_t *korra_music_fetch_url_checked(const char *url, bool (*url_validator)(const char *url),
                                        size_t max_bytes, size_t *out_len, char *mime_out, size_t msz);
 
+/* Generic HTTP/HTTPS request helper (supports custom headers, POST body, URL allowlist & redirects) */
+uint8_t *korra_http_req(const char *method, const char *url, const char *extra_hdr,
+                        const uint8_t *req_body, size_t req_body_len,
+                        size_t max_bytes, size_t *out_len, int *http_code_out,
+                        char *ctype_out, size_t csz, bool allow_err_body,
+                        bool (*url_validator)(const char *url),
+                        char *err, size_t esz);
+
 /* Album-first disambiguated Radio metadata enricher (Deezer Album + MusicBrainz MBID +
    ListenBrainz Similar Artists & MBID tags + Bandcamp + TheAudioDB + optional Discogs styles).
    Writes cache_dir/radio-meta.tsv incrementally without modifying audio files.

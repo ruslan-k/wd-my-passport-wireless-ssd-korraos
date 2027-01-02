@@ -33,6 +33,7 @@ typedef struct {
 typedef struct {
     char    rel[768];
     time_t  mtime;
+    time_t  dir_mtime;
     int64_t size;
     int64_t last_use;
     char   *json;
@@ -46,6 +47,7 @@ typedef struct {
 
 static pid_t g_video_remux_pid = 0;
 static pid_t g_video_sub_pid   = 0;
+static pid_t g_video_sync_pid  = 0;
 static vid_token_t g_video_tokens[VID_TOKEN_SLOTS];
 static int g_video_tok_next = 0;
 static vid_probe_cache_t *g_video_probe_cache = NULL;
@@ -306,11 +308,13 @@ static void video_kill_pid(pid_t *slot, int wait_ms) {
 static void video_reap_pids(void) {
     video_reap_slot(&g_video_remux_pid);
     video_reap_slot(&g_video_sub_pid);
+    video_reap_slot(&g_video_sync_pid);
 }
 
 static void video_kill_all(void) {
     video_kill_pid(&g_video_remux_pid, 200);
     video_kill_pid(&g_video_sub_pid, 100);
+    video_kill_pid(&g_video_sync_pid, 150);
 }
 
 static void video_child_setup_oom_nice(int nice_inc, bool deathsig) {
@@ -867,8 +871,8 @@ static void handle_video_state_post(int fd, const char *body) {
     if (has_sub) video_clean_id(raw_sub, sub, sizeof(sub));
     if (has_off) {
         if (sub_off != sub_off) sub_off = 0.0;
-        if (sub_off < -60.0) sub_off = -60.0;
-        if (sub_off > 60.0) sub_off = 60.0;
+        if (sub_off < -300.0) sub_off = -300.0;
+        if (sub_off > 300.0) sub_off = 300.0;
     }
 
     vid_prog_t *arr = malloc(VID_MAX_STATE * sizeof(*arr));
@@ -1330,16 +1334,40 @@ static void video_probe_cache_init(void) {
     }
 }
 
-static vid_probe_cache_t *video_probe_cache_find(const char *rel, time_t mtime, int64_t size) {
+static time_t video_parent_mtime(const char *full) {
+    if (!full || !full[0]) return 0;
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s", full);
+    char *sl = strrchr(dir, '/');
+    if (!sl) return 0;
+    if (sl == dir) sl[1] = '\0';
+    else *sl = '\0';
+    struct stat dst;
+    return (stat(dir, &dst) == 0) ? dst.st_mtime : 0;
+}
+
+static vid_probe_cache_t *video_probe_cache_find(const char *rel, time_t mtime, int64_t size, time_t dir_mtime) {
     if (!g_video_probe_cache) return NULL;
     for (int i = 0; i < VID_PROBE_CACHE_MAX; i++) {
         vid_probe_cache_t *c = &g_video_probe_cache[i];
-        if (c->json && strcmp(c->rel, rel) == 0 && c->mtime == mtime && c->size == size) {
+        if (c->json && strcmp(c->rel, rel) == 0 && c->mtime == mtime &&
+            c->size == size && c->dir_mtime == dir_mtime) {
             c->last_use = ++g_video_probe_tick;
             return c;
         }
     }
     return NULL;
+}
+
+static void video_probe_cache_invalidate(const char *rel) {
+    if (!g_video_probe_cache || !rel) return;
+    for (int i = 0; i < VID_PROBE_CACHE_MAX; i++) {
+        vid_probe_cache_t *c = &g_video_probe_cache[i];
+        if (c->json && strcmp(c->rel, rel) == 0) {
+            free(c->json);
+            memset(c, 0, sizeof(*c));
+        }
+    }
 }
 
 static int video_run_capture_bin(const char *bin, char *const argv[], char *out, size_t osz, int timeout_ms, int nice_inc) {
@@ -1525,6 +1553,13 @@ static bool video_codec_browser_native(const char *codec) {
             strcmp(codec, "av1") == 0);
 }
 
+static bool video_codec_wasm_legacy(const char *codec) {
+    if (!codec || !codec[0]) return false;
+    return (strcmp(codec, "mpeg4") == 0 || strcmp(codec, "mpeg2video") == 0 ||
+            strcmp(codec, "mpeg1video") == 0 || strcmp(codec, "h263") == 0 ||
+            strcmp(codec, "mjpeg") == 0);
+}
+
 static bool video_audio_native_for_container(const char *codec, const char *path) {
     if (!codec || !codec[0]) return true;
     if (video_is_webm_ext(path)) {
@@ -1670,7 +1705,7 @@ static bool video_probe_build_json(const char *norm, const char *full, const str
                     if (v_dovi == 5) snprintf(v_warn, sizeof(v_warn), "dovi5");
                     else if (strcmp(v_codec, "h264") == 0 && (v_bits >= 10 || strcasestr(v_profile, "High 10")))
                         snprintf(v_warn, sizeof(v_warn), "hi10p");
-                    else if (!video_codec_browser_native(v_codec))
+                    else if (!video_codec_browser_native(v_codec) && !video_codec_wasm_legacy(v_codec))
                         snprintf(v_warn, sizeof(v_warn), "unsupported_codec");
                 } else if (strcmp(ctype, "audio") == 0 && aud_rel < VID_MAX_TRACKS) {
                     long long ch = 0, sr = 0;
@@ -1767,20 +1802,21 @@ static bool video_probe_build_json(const char *norm, const char *full, const str
     json_escape(v_cstr, ecs, sizeof(ecs));
     json_escape(v_warn, ew, sizeof(ew));
 
+    bool v_wasm_legacy = has_video && video_codec_wasm_legacy(v_codec);
     char hdr[4096];
     snprintf(hdr, sizeof(hdr),
              "{\"ok\":true,\"path\":\"%s\",\"name\":\"%s\",\"size\":%lld,\"duration\":%.2f,\"bit_rate\":%lld,"
              "\"probed\":%s,\"ffmpeg_available\":%s,\"direct_play_possible\":%s,"
              "\"video\":{\"present\":%s,\"stream_idx\":%lld,\"codec\":\"%s\",\"profile\":\"%s\","
              "\"level\":%lld,\"pix_fmt\":\"%s\",\"width\":%lld,\"height\":%lld,\"fps\":%.3f,"
-             "\"bit_depth\":%d,\"dovi_profile\":%lld,\"hdr\":%s,\"codec_string\":\"%s\",\"browser_warn\":\"%s\"},"
+             "\"bit_depth\":%d,\"dovi_profile\":%lld,\"hdr\":%s,\"wasm_legacy\":%s,\"codec_string\":\"%s\",\"browser_warn\":\"%s\"},"
              "\"audio\":[",
              er, en, (long long)st->st_size, duration, bitrate,
              probed ? "true" : "false", video_ffmpeg_bin() ? "true" : "false",
              direct_ok ? "true" : "false",
              has_video ? "true" : "false", v_idx, evc, evp,
              v_level, evx, v_w, v_h, v_fps,
-             v_bits, v_dovi, v_hdr ? "true" : "false", ecs, ew);
+             v_bits, v_dovi, v_hdr ? "true" : "false", v_wasm_legacy ? "true" : "false", ecs, ew);
     sb_puts(&out, &olen, &ocap, hdr);
     if (aud_buf && aud_len > 0) (void)sb_append(&out, &olen, &ocap, aud_buf, aud_len);
     sb_puts(&out, &olen, &ocap, "],\"subtitles\":[");
@@ -1800,6 +1836,7 @@ static bool video_probe_build_json(const char *norm, const char *full, const str
     slot->json_len = olen;
     snprintf(slot->rel, sizeof(slot->rel), "%s", norm);
     slot->mtime = st->st_mtime;
+    slot->dir_mtime = video_parent_mtime(full);
     slot->size = (int64_t)st->st_size;
     slot->last_use = ++g_video_probe_tick;
     return true;
@@ -1814,7 +1851,7 @@ static void handle_video_probe(int fd, const char *qs) {
         return;
     }
     video_probe_cache_init();
-    vid_probe_cache_t *c = video_probe_cache_find(norm, st.st_mtime, (int64_t)st.st_size);
+    vid_probe_cache_t *c = video_probe_cache_find(norm, st.st_mtime, (int64_t)st.st_size, video_parent_mtime(full));
     if (!c && g_video_probe_cache) {
         int evict = 0;
         for (int i = 1; i < VID_PROBE_CACHE_MAX; i++) {
@@ -2039,7 +2076,7 @@ static void handle_video_stream(int fd, const char *qs) {
 
     /* Re-verify acopy & hevc flags safely on server side */
     if (has_ext_a || !video_is_acopy_container(full) || a_idx < 0) want_acopy = false;
-    vid_probe_cache_t *pc = video_probe_cache_find(norm, st.st_mtime, (int64_t)st.st_size);
+    vid_probe_cache_t *pc = video_probe_cache_find(norm, st.st_mtime, (int64_t)st.st_size, video_parent_mtime(full));
     if (pc) {
         if (want_hevc && !pc->has_hevc) want_hevc = false;
         if (want_acopy) {
@@ -2088,7 +2125,7 @@ static void handle_video_stream(int fd, const char *qs) {
         argv[k++] = "-hide_banner";
         argv[k++] = "-loglevel"; argv[k++] = "error";
         argv[k++] = "-nostdin";
-        argv[k++] = "-threads"; argv[k++] = "1";
+        argv[k++] = "-threads"; argv[k++] = "2";
         argv[k++] = "-probesize"; argv[k++] = "2M";
         argv[k++] = "-analyzeduration"; argv[k++] = "2000000";
         if (seek_t > 0.05) {
@@ -2127,7 +2164,7 @@ static void handle_video_stream(int fd, const char *qs) {
         argv[k++] = "-avoid_negative_ts"; argv[k++] = "make_zero";
         argv[k++] = "-max_muxing_queue_size"; argv[k++] = "512";
         argv[k++] = "-movflags"; argv[k++] = "frag_keyframe+empty_moov+default_base_moof+skip_sidx+skip_trailer";
-        argv[k++] = "-frag_duration"; argv[k++] = "1000000";
+        argv[k++] = "-frag_duration"; argv[k++] = "2000000";
         argv[k++] = "-f"; argv[k++] = "mp4";
         argv[k++] = "pipe:1";
         argv[k] = NULL;
@@ -2331,7 +2368,7 @@ static void handle_video_subtitle(int fd, const char *qs) {
             };
             if (video_run_capture_bin(ff, argv, vtt, VID_SUB_MAX_BYTES, 10000, 10) == 0) {
                 send_http(fd, 200, "OK", "text/vtt; charset=utf-8",
-                          "Cache-Control: private, max-age=300\r\n", vtt, strlen(vtt));
+                          "Cache-Control: no-store\r\n", vtt, strlen(vtt));
             } else {
                 send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"sub_convert_failed\"}");
             }
@@ -2355,7 +2392,7 @@ static void handle_video_subtitle(int fd, const char *qs) {
         raw[got] = '\0';
         if (dot && strcasecmp(dot, ".vtt") == 0) {
             send_http(fd, 200, "OK", "text/vtt; charset=utf-8",
-                      "Cache-Control: private, max-age=300\r\n", raw, got);
+                      "Cache-Control: no-store\r\n", raw, got);
             free(raw);
             return;
         }
@@ -2365,7 +2402,7 @@ static void handle_video_subtitle(int fd, const char *qs) {
         free(raw);
         if (!vtt) { send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"oom\"}"); return; }
         send_http(fd, 200, "OK", "text/vtt; charset=utf-8",
-                  "Cache-Control: private, max-age=300\r\n", vtt, vlen);
+                  "Cache-Control: no-store\r\n", vtt, vlen);
         free(vtt);
         return;
     }
@@ -2611,6 +2648,9 @@ static void handle_video_playlist_m3u(int fd, const char *qs, const char *hdrs) 
     send_http(fd, 200, "OK", "audio/x-mpegurl; charset=utf-8", extra, body, (size_t)blen);
 }
 
+#include "korra_video_subs.inc"
+#include "korra_video_sync.inc"
+
 /* ---- Router Dispatch ---- */
 
 static bool video_dispatch(int cfd, const char *method, const char *target,
@@ -2634,6 +2674,26 @@ static bool video_dispatch(int cfd, const char *method, const char *target,
         handle_video_state_post(cfd, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/video/sub-style") == 0) {
         handle_video_sub_style_post(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/video/subs-cfg") == 0) {
+        handle_video_subs_cfg_get(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/video/subs-cfg") == 0) {
+        handle_video_subs_cfg_post(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/video/subs-search") == 0) {
+        handle_video_subs_search(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/video/subs-download") == 0) {
+        handle_video_subs_download(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/video/sub-autosync") == 0) {
+        handle_video_sub_autosync(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/video/sub-apply-sync") == 0) {
+        handle_video_sub_apply_sync(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/video/audio-clip") == 0) {
+        handle_video_audio_clip(cfd, qs);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/video/asr-status") == 0) {
+        handle_video_asr_status(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/video/asr-download") == 0) {
+        handle_video_asr_download(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/video/asr-asset") == 0) {
+        handle_video_asr_asset(cfd, qs);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/video/token") == 0) {
         handle_video_token(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/video/playlist.m3u") == 0) {
