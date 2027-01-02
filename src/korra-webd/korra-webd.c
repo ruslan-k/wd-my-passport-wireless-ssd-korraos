@@ -15382,6 +15382,7 @@ static void handle_import_eject(int fd, const char *body) {
 #include "korra_video.inc"
 #include "korra_slsk_recs.inc"
 #include "korra_debrid_imdb.inc"
+#include "korra_debrid_recs.inc"
 
 static void remote_close_listeners(void) {
     if (g_ts_tunnel_sfd >= 0) { close(g_ts_tunnel_sfd); g_ts_tunnel_sfd = -1; }
@@ -15929,6 +15930,18 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_debrid_watchlist_config(cfd, body);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/debrid/watchlist/refresh") == 0) {
         handle_debrid_watchlist_refresh(cfd, body);
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/debrid/recs") == 0) {
+        handle_debrid_recs_get(cfd, qs);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/debrid/recs/config") == 0) {
+        handle_debrid_recs_config(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/debrid/recs/ai/models") == 0) {
+        handle_debrid_recs_ai_models(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/debrid/recs/ai/test") == 0) {
+        handle_debrid_recs_ai_test(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/debrid/recs/refresh") == 0) {
+        handle_debrid_recs_refresh(cfd);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/debrid/recs/dismiss") == 0) {
+        handle_debrid_recs_dismiss(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/books/status") == 0) {
         handle_books_status(cfd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/books/config") == 0) {

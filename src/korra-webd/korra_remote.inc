@@ -2403,10 +2403,19 @@ static void ctl_spawn_async_reply(int cfd, const char *cmd) {
         char ssd_t_str[32] = "";
         if (ssd_t > 0) snprintf(ssd_t_str, sizeof(ssd_t_str), " · SSD: %d°C", ssd_t);
 
+        char up_str[48];
+        {
+            long t = up_s > 0 ? up_s : 0;
+            long d = t / 86400, h = (t % 86400) / 3600, m = (t % 3600) / 60;
+            size_t uw = 0;
+            if (d > 0) uw += (size_t)snprintf(up_str + uw, sizeof(up_str) - uw, ru ? "%ldд" : "%ldd", d);
+            if (h > 0) uw += (size_t)snprintf(up_str + uw, sizeof(up_str) - uw, "%s%ld%s", uw ? " " : "", h, ru ? "ч" : "h");
+            if (m > 0 || !uw) (void)snprintf(up_str + uw, sizeof(up_str) - uw, "%s%ld%s", uw ? " " : "", m, ru ? "м" : "m");
+        }
         bool on_usb = (chg || ac_p || access("/run/korra-on-battery", F_OK) != 0);
         snprintf(reply, sizeof(reply),
                  ru ? "📊 KorraOS Status\n"
-                      "⏱ Uptime: %ldч %ldм\n"
+                      "⏱ Uptime: %s\n"
                       "🔋 Батарея: %d%% (%s)\n"
                       "🌡 CPU: %d°C%s · Плата: %d°C\n"
                       "🧠 RAM: %.0f / %.0f MiB\n"
@@ -2414,14 +2423,14 @@ static void ctl_spawn_async_reply(int cfd, const char *cmd) {
                       "🔒 %s\n"
                       "🌐 %s"
                     : "📊 KorraOS Status\n"
-                      "⏱ Uptime: %ldh %ldm\n"
+                      "⏱ Uptime: %s\n"
                       "🔋 Battery: %d%% (%s)\n"
                       "🌡 CPU: %d°C%s · Board: %d°C\n"
                       "🧠 RAM: %.0f / %.0f MiB\n"
                       "💾 SSD: %.2f / %.2f TiB free\n"
                       "🔒 %s\n"
                       "🌐 %s",
-                 up_s / 3600, (up_s % 3600) / 60,
+                 up_str,
                  bat, on_usb ? "USB" : (ru ? "Батарея" : "Battery"),
                  cpu_c, ssd_t_str, mcu_t,
                  ram_used, ram_tot,

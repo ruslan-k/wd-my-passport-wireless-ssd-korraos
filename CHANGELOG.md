@@ -2,6 +2,23 @@
 
 All notable changes to KorraOS are documented here.
 
+## [1.10.0] — 2027-01-02 (Debrid IMDb Recommendations, Auto Taste Profile, AI Consensus & Re-Rank, Subgenre Filters & Human-Readable Uptime)
+
+- **Debrid Recommendations (`src/korra-webd/korra_debrid_recs.inc`, `webui/debrid/recommended.{js,css}`):**
+  - Hidden **`Recommended`** subtab shown **only when configured** in `Debrid → Settings` (lazy-loaded outside the `1 MiB` core WebUI budget).
+  - **Direct `api.graphql.imdb.com` 3-Source Pipeline:**
+    - **Auto Taste Profile:** fetches up to 3,000 IMDb `userRatings` (`interests` + `principalCredits` directors), excludes all rated titles across every source, and computes empirical-Bayes lift for interests (`n>=3, k=5`) and directors (`n>=2, k=2`).
+    - **IMDb Similar (`imdb_similar`):** batched `moreLikeThisTitles(first: 10)` with rich metadata (`interests`, `keywords`, `productionBudget`, `metacritic`, `director`), documentary-seed filtering, and negative 1–3★ penalties.
+    - **IMDb Discovery (`imdb_discovery`):** `advancedTitleSearch` on up to 5 pinned or top-lift IMDb interest IDs (`in...`) constrained to `movie`/`tvSeries`/`tvMiniSeries` with niche-adapted vote ranges.
+  - **Optional AI Consensus & Re-Rank:** supports 11 providers (`opencode-go`, `opencode-zen`, `openai`, `anthropic`, `gemini`, `openrouter`, `deepseek`, `groq`, `mistral`, `xai`, and `custom`/Ollama with RFC 1918 LAN allowlist), live model listing (`POST /api/debrid/recs/ai/models`) and connectivity test (`POST /api/debrid/recs/ai/test`), OpenCode Go/Zen reasoning budget tuning, **IMDb GraphQL verification of every AI proposal** (hallucinations dropped), and AI re-ranking of the top 60 candidates (`0..10` + short reason).
+  - **Unified Consensus, Tuning & UI:** consensus tiers (`3/3 → 2/3 → 1/3`), RRF, taste lift, niche/budget adjustment, Watchlist boost & badge (`+0.35`), universal neutral defaults with Presets, Niche slider, Budget preference, Min Rating/Metascore, clickable Auto Taste Profile chips, pinned/blocked interests, and free-text Taste Notes.
+  - **Subgenre Chips, Local Library Awareness & Storage:** 3-state IMDb subgenre filter chips (`include → exclude (−) → clear`, `localStorage`-persisted) + clickable card genre pills, `~/Videos` scanner (`Hide already downloaded`), atomic `0600` SSD cache (`.korraos/debrid/recs-cache.json`) and dismissed list (`recs-dismissed.txt`) excluded from backups, and 1-click `Search` / `Orig` search in Debrid.
+- **HTTP Client Hardening (`src/korra-webd/korra_music.{h,c}`):**
+  - Added `korra_http_req_ex(..., int timeout_sec, bool allow_lan)` with 10s connect timeout, configurable `5..120s` socket/TLS timeout, `EINTR` retry loops on `write()`/`read()` for timed sockets under `SIGCHLD`, and RFC 1918 LAN opt-in for custom local AI servers (keeping loopback, `0/8`, link-local/metadata `169.254/16`, `::1`, and `fe80::/10` blocked).
+- **Human-Readable Uptime (`webui/app.js`, `src/korra-webd/korra_remote.inc`):**
+  - Formatted uptime as `Xd Yh Zm` (`Xд Yч Zм` in RU) in both the Web UI top bar and Telegram `/status`.
+- **CI Coverage:** added `tests/test_korra_debrid_recs.py` to both normal and ASan/UBSan GitHub Actions jobs.
+
 ## [1.9.0] — 2027-01-02 (Lightweight Videos Player, Zero-Reencode CMAF Remux, Stremio-Style Subtitles & Self-Hosted Offline Fonts)
 
 - **Dedicated `Videos` Tab (`korra_video.inc`, strictly jailed to `/mnt/data/Videos` / `~/Videos`):**

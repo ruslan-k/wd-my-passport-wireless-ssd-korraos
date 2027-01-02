@@ -2384,6 +2384,36 @@ static bool music_sockaddr_is_private(const struct sockaddr *sa) {
     return true;
 }
 
+static bool music_ipv4_is_rfc1918(uint32_t h) {
+    return (h >> 24) == 10 ||                /* 10.0.0.0/8 */
+           (h >> 20) == 0xAC1u ||            /* 172.16.0.0/12 */
+           (h >> 16) == 0xC0A8u;             /* 192.168.0.0/16 */
+}
+
+static bool music_sockaddr_is_blocked(const struct sockaddr *sa, bool allow_lan) {
+    if (!allow_lan) return music_sockaddr_is_private(sa);
+    if (!sa) return true;
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+        uint32_t h = ntohl(sin->sin_addr.s_addr);
+        if (music_ipv4_is_rfc1918(h)) return false;
+        return music_ipv4_is_private(h);
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)sa;
+        const uint8_t *b = s6->sin6_addr.s6_addr;
+        bool v4map = true;
+        for (int i = 0; i < 10; i++) if (b[i]) { v4map = false; break; }
+        if (v4map && b[10] == 0xFF && b[11] == 0xFF) {
+            uint32_t v4 = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) |
+                          ((uint32_t)b[14] << 8)  | (uint32_t)b[15];
+            if (music_ipv4_is_rfc1918(v4)) return false;
+        }
+        return music_sockaddr_is_private(sa);
+    }
+    return true;
+}
+
 static bool music_url_matches_test_base(const char *url) {
     if (!url) return false;
     if (g_music_allowed_test_base[0]) {
@@ -2406,15 +2436,27 @@ static bool music_url_matches_test_base(const char *url) {
             (url[ilen] == '/' || url[ilen] == '\0' || url[ilen] == '?'))
             return true;
     }
+    const char *ab = getenv("KORRA_AI_API_URL");
+    if (ab && (strncmp(ab, "http://127.0.0.1:", 17) == 0 || strncmp(ab, "http://localhost:", 17) == 0)) {
+        size_t alen = strlen(ab);
+        while (alen > 0 && ab[alen - 1] == '/') alen--;
+        if (strncmp(url, ab, alen) == 0 &&
+            (url[alen] == '/' || url[alen] == '\0' || url[alen] == '?'))
+            return true;
+    }
     return false;
 }
 
-static uint8_t *http_req_raw_ex(const char *method, const char *url, const char *extra_hdr,
-                                const uint8_t *req_body, size_t req_body_len,
-                                size_t max_bytes, size_t *out_len, int *http_code_out,
-                                char *ctype_out, size_t csz, bool allow_err_body,
-                                bool (*url_validator)(const char *url),
-                                char *err, size_t esz) {
+static uint8_t *http_req_raw_timeout(const char *method, const char *url, const char *extra_hdr,
+                                     const uint8_t *req_body, size_t req_body_len,
+                                     size_t max_bytes, size_t *out_len, int *http_code_out,
+                                     char *ctype_out, size_t csz, bool allow_err_body,
+                                     bool (*url_validator)(const char *url),
+                                     int timeout_sec, bool allow_lan,
+                                     char *err, size_t esz) {
+    if (timeout_sec <= 0) timeout_sec = 12;
+    if (timeout_sec < 5) timeout_sec = 5;
+    if (timeout_sec > 120) timeout_sec = 120;
     if (out_len) *out_len = 0;
     if (http_code_out) *http_code_out = 0;
     if (ctype_out && csz) ctype_out[0] = '\0';
@@ -2489,16 +2531,21 @@ static uint8_t *http_req_raw_ex(const char *method, const char *url, const char 
         int fd = -1;
         bool blocked_private = false;
         for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
-            if (!is_test_origin && music_sockaddr_is_private(ai->ai_addr)) {
+            if (!is_test_origin && music_sockaddr_is_blocked(ai->ai_addr, allow_lan)) {
                 blocked_private = true;
                 continue;
             }
             fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
             if (fd < 0) continue;
-            struct timeval tv = { 12, 0 };
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-            if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
+            struct timeval ctv = { 10, 0 };
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &ctv, sizeof(ctv));
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &ctv, sizeof(ctv));
+            if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) {
+                struct timeval tv = { timeout_sec, 0 };
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                break;
+            }
             close(fd); fd = -1;
         }
         freeaddrinfo(res);
@@ -2517,7 +2564,7 @@ static uint8_t *http_req_raw_ex(const char *method, const char *url, const char 
             gnutls_session_set_verify_cert(tls, host, 0);
             gnutls_transport_set_int(tls, fd);
             gnutls_handshake_set_timeout(tls, 12000);
-            gnutls_record_set_timeout(tls, 12000);
+            gnutls_record_set_timeout(tls, (unsigned int)timeout_sec * 1000u);
             int rc;
             do { rc = gnutls_handshake(tls); } while (rc < 0 && gnutls_error_is_fatal(rc) == 0);
             if (rc < 0) {
@@ -2560,10 +2607,13 @@ static uint8_t *http_req_raw_ex(const char *method, const char *url, const char 
 #ifdef KORRA_TLS
             if (is_https) {
                 w = gnutls_record_send(tls, req + sent, (size_t)rlen - sent);
-                if ((w == GNUTLS_E_INTERRUPTED || w == GNUTLS_E_AGAIN) && time(NULL) - t0 < 15) continue;
+                if ((w == GNUTLS_E_INTERRUPTED || w == GNUTLS_E_AGAIN) && time(NULL) - t0 < timeout_sec) continue;
             } else
 #endif
+            {
                 w = write(fd, req + sent, (size_t)rlen - sent);
+                if (w < 0 && errno == EINTR) continue;
+            }
             if (w <= 0) { wok = false; break; }
             sent += (size_t)w;
         }
@@ -2578,10 +2628,13 @@ static uint8_t *http_req_raw_ex(const char *method, const char *url, const char 
 #ifdef KORRA_TLS
                 if (is_https) {
                     w = gnutls_record_send(tls, req_body + bsent, req_body_len - bsent);
-                    if ((w == GNUTLS_E_INTERRUPTED || w == GNUTLS_E_AGAIN) && time(NULL) - t0 < 15) continue;
+                    if ((w == GNUTLS_E_INTERRUPTED || w == GNUTLS_E_AGAIN) && time(NULL) - t0 < timeout_sec) continue;
                 } else
 #endif
+                {
                     w = write(fd, req_body + bsent, req_body_len - bsent);
+                    if (w < 0 && errno == EINTR) continue;
+                }
                 if (w <= 0) { wok = false; break; }
                 bsent += (size_t)w;
             }
@@ -2604,10 +2657,13 @@ static uint8_t *http_req_raw_ex(const char *method, const char *url, const char 
             if (is_https) {
                 r = gnutls_record_recv(tls, raw + got, cap - got - 1);
                 if (r == GNUTLS_E_INTERRUPTED || r == GNUTLS_E_REHANDSHAKE) continue;
-                if (r == GNUTLS_E_AGAIN && ++again_cnt < 16 && time(NULL) - t0 < 15) continue;
+                if (r == GNUTLS_E_AGAIN && ++again_cnt < timeout_sec * 4 && time(NULL) - t0 < timeout_sec) continue;
             } else
 #endif
+            {
                 r = read(fd, raw + got, cap - got - 1);
+                if (r < 0 && errno == EINTR) continue;
+            }
             if (r <= 0) break;
 #ifdef KORRA_TLS
             again_cnt = 0;
@@ -2707,6 +2763,17 @@ static uint8_t *http_req_raw_ex(const char *method, const char *url, const char 
     return NULL;
 }
 
+static uint8_t *http_req_raw_ex(const char *method, const char *url, const char *extra_hdr,
+                                const uint8_t *req_body, size_t req_body_len,
+                                size_t max_bytes, size_t *out_len, int *http_code_out,
+                                char *ctype_out, size_t csz, bool allow_err_body,
+                                bool (*url_validator)(const char *url),
+                                char *err, size_t esz) {
+    return http_req_raw_timeout(method, url, extra_hdr, req_body, req_body_len,
+                                max_bytes, out_len, http_code_out, ctype_out, csz,
+                                allow_err_body, url_validator, 12, false, err, esz);
+}
+
 static uint8_t *http_req_raw(const char *method, const char *url, const char *extra_hdr,
                              const uint8_t *req_body, size_t req_body_len,
                              size_t max_bytes, size_t *out_len, int *http_code_out,
@@ -2737,9 +2804,21 @@ uint8_t *korra_http_req(const char *method, const char *url, const char *extra_h
                         char *ctype_out, size_t csz, bool allow_err_body,
                         bool (*url_validator)(const char *url),
                         char *err, size_t esz) {
-    return http_req_raw_ex(method, url, extra_hdr, req_body, req_body_len,
-                           max_bytes, out_len, http_code_out, ctype_out, csz,
-                           allow_err_body, url_validator, err, esz);
+    return http_req_raw_timeout(method, url, extra_hdr, req_body, req_body_len,
+                                max_bytes, out_len, http_code_out, ctype_out, csz,
+                                allow_err_body, url_validator, 12, false, err, esz);
+}
+
+uint8_t *korra_http_req_ex(const char *method, const char *url, const char *extra_hdr,
+                           const uint8_t *req_body, size_t req_body_len,
+                           size_t max_bytes, size_t *out_len, int *http_code_out,
+                           char *ctype_out, size_t csz, bool allow_err_body,
+                           bool (*url_validator)(const char *url),
+                           int timeout_sec, bool allow_lan,
+                           char *err, size_t esz) {
+    return http_req_raw_timeout(method, url, extra_hdr, req_body, req_body_len,
+                                max_bytes, out_len, http_code_out, ctype_out, csz,
+                                allow_err_body, url_validator, timeout_sec, allow_lan, err, esz);
 }
 
 /* ---- Lightweight JSON Extraction for MusicBrainz / Discogs / iTunes ---- */

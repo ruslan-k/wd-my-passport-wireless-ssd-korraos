@@ -50,6 +50,7 @@ jobs:
           python3 tests/test_korra_debridd.py
           python3 tests/test_korra_search.py
           python3 tests/test_korra_imdb_watchlist.py
+          python3 tests/test_korra_debrid_recs.py
           cc ${SAN_FLAGS:--O2} -D_FILE_OFFSET_BITS=64 tests/test_korra_jacred.c -larchive -lz -lsqlite3 -lcurl -lgnutls -o "$RUNNER_TEMP/check-jacred" && "$RUNNER_TEMP/check-jacred"
           python3 tests/test_korra_knowledge.py
           python3 tests/test_korra_photos.py
@@ -111,6 +112,7 @@ jobs:
           python3 tests/test_korra_debridd.py
           python3 tests/test_korra_search.py
           python3 tests/test_korra_imdb_watchlist.py
+          python3 tests/test_korra_debrid_recs.py
           cc ${SAN_FLAGS:--O2} -D_FILE_OFFSET_BITS=64 tests/test_korra_jacred.c -larchive -lz -lsqlite3 -lcurl -lgnutls -o "$RUNNER_TEMP/check-jacred" && "$RUNNER_TEMP/check-jacred"
           python3 tests/test_korra_knowledge.py
           python3 tests/test_korra_photos.py

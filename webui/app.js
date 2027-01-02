@@ -175,7 +175,7 @@
       slsk_wish_title: 'Список желаний (Wishlist Search)', btn_slsk_wish_add: 'Добавить в Wishlist',
       slsk_browse_title: 'Просмотр шары пользователя', btn_slsk_browse: 'Открыть шару',
       slsk_pm_title: 'Личные сообщения (между пользователями)', slsk_pm_user: 'Получатель (логин)', btn_send: 'Отправить',
-      debrid_tab_dl: 'Загрузки', debrid_tab_wl: 'Список IMDb', debrid_imdb_wl: 'Список IMDb (ur… / ls… или ссылка — синк раз в месяц)', debrid_tab_cfg: 'Настройки', debrid_tab_logs: 'Логи',
+      debrid_tab_dl: 'Загрузки', debrid_tab_wl: 'Список IMDb', debrid_tab_recs: 'Рекомендации', debrid_imdb_wl: 'Список IMDb (ur… / ls… или ссылка — синк раз в месяц)', debrid_tab_cfg: 'Настройки', debrid_tab_logs: 'Логи',
       debrid_add_title: 'Добавить загрузку', debrid_service: 'Сервис Debrid',
       debrid_dest_dir: 'Папка сохранения', debrid_magnet_lbl: 'Ссылка (Magnet, файлообменник, прямая ссылка, NZB)',
       debrid_file_lbl: 'Или прикрепите файл (.torrent / .nzb)', btn_debrid_add: 'Скачать через Debrid',
@@ -284,8 +284,10 @@
     return `${b.toFixed(i >= 3 ? 2 : 1)} ${u[i]}`;
   };
   const fmtUptime = (s) => {
-    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
-    return h > 0 ? `${h}h ${m}m` : `${m}m`;
+    const t = Math.max(0, Math.floor(Number(s) || 0));
+    const d = Math.floor(t / 86400), h = Math.floor((t % 86400) / 3600), m = Math.floor((t % 3600) / 60);
+    const du = tr('d', 'д'), hu = tr('h', 'ч'), mu = tr('m', 'м');
+    return [d && `${d}${du}`, h && `${h}${hu}`, (m || (!d && !h)) && `${m}${mu}`].filter(Boolean).join(' ');
   };
 
   function applyI18n() {
@@ -299,6 +301,7 @@
     });
     if (window.__korraFmDual) window.__korraFmDual.relabel();
     if (window.__korraDebridWl) window.__korraDebridWl.relabel();
+    if (window.__korraDebridRecs) window.__korraDebridRecs.relabel();
   }
 
   const apiAborts = new Map();
@@ -2266,7 +2269,7 @@
         stopSlskAuto();
       }
       if (tab === 'debrid') {
-        refreshDebridStatus(true); refreshDebridTasks(); refreshDebridWlSummary(true);
+        refreshDebridStatus(true); refreshDebridTasks(); refreshDebridWlSummary(true); refreshDebridRecsSummary(debridTab === 'settings');
         startDebridAuto();
       } else {
         stopDebridAuto();
@@ -6216,6 +6219,69 @@ const img = document.createElement('img');
     });
     return debridWlP;
   }
+  let debridRecsP = null, debridRecsOn = false, debridRecsN = 0, debridRecsSyncP = null, debridRecsAuto = false;
+  function syncDebridRecsTab(on, n) {
+    debridRecsOn = !!on; debridRecsN = on ? (n || 0) : 0;
+    const t = $('debrid-tab-recs'), b = $('debrid-badge-recs');
+    if (t) t.classList.toggle('hidden', !debridRecsOn);
+    if (b) b.textContent = debridRecsN > 0 ? String(debridRecsN) : '';
+    if (!debridRecsOn && debridTab === 'recommended') switchDebridTab('downloads');
+  }
+  function triggerDebridRecsSync() {
+    if (debridRecsSyncP) return debridRecsSyncP;
+    debridRecsSyncP = api('/api/debrid/recs/refresh', { method: 'POST', body: '{}' })
+      .then((r) => {
+        if (r && r.ok) {
+          syncDebridRecsTab(r.configured, r.count || (r.items && r.items.length) || 0);
+          if (window.__korraDebridRecs && window.__korraDebridRecs.onData) window.__korraDebridRecs.onData(r);
+        }
+        return r;
+      })
+      .finally(() => { debridRecsSyncP = null; });
+    return debridRecsSyncP;
+  }
+  async function refreshDebridRecsSummary(mc) {
+    try {
+      const r = await api('/api/debrid/recs?summary=1');
+      if (!r || !r.ok) return;
+      syncDebridRecsTab(r.configured, r.count || 0);
+      if (mc) debridLoadRecs().then((m) => m && m.mountSettings(r)).catch(() => {});
+      if (r.configured && (!r.cached || r.stale) && !debridRecsAuto) {
+        debridRecsAuto = true;
+        triggerDebridRecsSync().catch(() => {});
+      }
+    } catch (_) {}
+  }
+  function debridLoadRecs() {
+    if (window.__korraDebridRecs) return Promise.resolve(window.__korraDebridRecs);
+    if (debridRecsP) return debridRecsP;
+    window.__korraDebridRecsCtx = {
+      $, api, tr,
+      setBadge: (n) => syncDebridRecsTab(debridRecsOn, n),
+      getSyncPromise: () => debridRecsSyncP,
+      runRefresh: triggerDebridRecsSync,
+      onCfg: (r, sync) => {
+        if (!r) return;
+        syncDebridRecsTab(r.configured, r.count != null ? r.count : debridRecsN);
+        if (sync && r.configured) { debridRecsAuto = true; triggerDebridRecsSync().catch(() => {}); }
+      },
+      searchTitle: (q, cat) => {
+        switchDebridTab('downloads');
+        $('debrid-search-q').value = q;
+        $('sf-cat').value = cat || '';
+        $('debrid-search-form').requestSubmit();
+        $('debrid-search-form').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      },
+    };
+    const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = '/debrid/recommended.css'; document.head.appendChild(l);
+    debridRecsP = new Promise((ok, bad) => {
+      const s = document.createElement('script'); s.src = '/debrid/recommended.js';
+      s.onload = () => ok(window.__korraDebridRecs);
+      s.onerror = () => { debridRecsP = null; bad(new Error('recs_load')); };
+      document.head.appendChild(s);
+    });
+    return debridRecsP;
+  }
 
   function switchDebridTab(name) {
     debridTab = name;
@@ -6223,7 +6289,8 @@ const img = document.createElement('img');
     document.querySelectorAll('#tab-debrid .subpanel').forEach((p) => p.classList.toggle('active', p.id === `debrid-pane-${name}`));
     if (name === 'downloads') refreshDebridTasks();
     if (name === 'watchlist') debridLoadWl().then((m) => m && m.activate()).catch(() => {});
-    if (name === 'settings') { refreshDebridStatus(true); refreshDebridWlSummary(true); }
+    if (name === 'recommended') debridLoadRecs().then((m) => m && m.activate()).catch(() => {});
+    if (name === 'settings') { refreshDebridStatus(true); refreshDebridWlSummary(true); refreshDebridRecsSummary(true); }
     if (name === 'logs') refreshDebridLogs();
   }
   document.querySelectorAll('#debrid-subtabs .subtab').forEach((b) => {
@@ -6845,6 +6912,7 @@ const img = document.createElement('img');
     refreshDebridStatus(debridTab === 'settings');
     if (debridTab === 'downloads') refreshDebridTasks();
     if (debridTab === 'watchlist' && window.__korraDebridWl) window.__korraDebridWl.refresh();
+    if (debridTab === 'recommended' && window.__korraDebridRecs) window.__korraDebridRecs.refresh();
     if (debridTab === 'logs') refreshDebridLogs();
   };
 
@@ -7189,6 +7257,8 @@ const img = document.createElement('img');
         debridWlAutoTried = true;
         triggerDebridWlSync().catch(() => {});
       }
+      if (window.__korraDebridRecs && window.__korraDebridRecs.saveFromForm) await window.__korraDebridRecs.saveFromForm(idChanged).catch(() => {});
+      else refreshDebridRecsSummary(false);
       refreshDebridStatus(true);
     } else {
       msg.className = 'err-txt';

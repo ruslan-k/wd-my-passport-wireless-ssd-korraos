@@ -5,7 +5,7 @@
 #define KORRA_VIDEO_SUBS_INC
 
 #define VID_SUBS_MAX_RESP (4u * 1024u * 1024u)
-#define VID_OS_UA         "KorraOS v1.9.0"
+#define VID_OS_UA         "KorraOS v1.10.0"
 #define VSUBS_DL_MAX_LINES 512
 
 static void vsubs_dl_src_key(const char *prov, long file_id, const char *url, char *out, size_t osz) {
@@ -1119,7 +1119,7 @@ static void handle_video_subs_download(int fd, const char *body) {
         video_worker_exit(fd);
     }
     int fcode = 0;
-    srt = korra_http_req("GET", dl_url, "User-Agent: KorraOS v1.9.0\r\n", NULL, 0,
+    srt = korra_http_req("GET", dl_url, "User-Agent: KorraOS v1.10.0\r\n", NULL, 0,
                          VID_SUBS_MAX_RESP, &srt_len, &fcode, NULL, 0, false,
                          vsubs_url_allowed, err, sizeof(err));
     if (!srt || srt_len < 4) {

@@ -188,6 +188,13 @@ uint8_t *korra_http_req(const char *method, const char *url, const char *extra_h
                         char *ctype_out, size_t csz, bool allow_err_body,
                         bool (*url_validator)(const char *url),
                         char *err, size_t esz);
+uint8_t *korra_http_req_ex(const char *method, const char *url, const char *extra_hdr,
+                           const uint8_t *req_body, size_t req_body_len,
+                           size_t max_bytes, size_t *out_len, int *http_code_out,
+                           char *ctype_out, size_t csz, bool allow_err_body,
+                           bool (*url_validator)(const char *url),
+                           int timeout_sec, bool allow_lan,
+                           char *err, size_t esz);
 
 /* Album-first disambiguated Radio metadata enricher (Deezer Album + MusicBrainz MBID +
    ListenBrainz Similar Artists & MBID tags + Bandcamp + TheAudioDB + optional Discogs styles).

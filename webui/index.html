@@ -810,6 +810,7 @@
 <div id="debrid-subtabs" class="subtabs">
 <button type="button" class="subtab active" data-debrid-tab="downloads"><span data-i18n="debrid_tab_dl">Downloads</span><span id="debrid-badge-dl" class="badge"></span></button>
 <button type="button" id="debrid-tab-wl" class="subtab hidden" data-debrid-tab="watchlist"><span data-i18n="debrid_tab_wl">Watchlist</span><span id="debrid-badge-wl" class="badge"></span></button>
+<button type="button" id="debrid-tab-recs" class="subtab hidden" data-debrid-tab="recommended"><span data-i18n="debrid_tab_recs">Recommended</span><span id="debrid-badge-recs" class="badge"></span></button>
 <button type="button" class="subtab" data-debrid-tab="settings"><span data-i18n="debrid_tab_cfg">Settings</span></button>
 <button type="button" class="subtab" data-debrid-tab="logs"><span data-i18n="debrid_tab_logs">Logs</span></button>
 </div>
@@ -962,6 +963,7 @@
 </div>
 
 <div id="debrid-pane-watchlist" class="subpanel"><div id="debrid-wl-root"></div></div>
+<div id="debrid-pane-recommended" class="subpanel"><div id="debrid-recs-root"></div></div>
 
 <div id="debrid-pane-settings" class="subpanel">
 <form id="debrid-cfg-form" class="card">
@@ -988,6 +990,7 @@
 <input id="debrid-imdb-id" type="text" autocomplete="off" spellcheck="false" placeholder="ur12345678, ls... or https://www.imdb.com/user/ur.../watchlist/">
 </label>
 </div>
+<div id="debrid-recs-cfg-root"></div>
 <div class="ix-heading">
 <div class="card-h" data-i18n="debrid_provs_hdr">Supported Debrid Services</div>
 <button type="button" id="btn-debrid-prov-add" class="btn sm" data-i18n="debrid_pick_add">+ Add</button>
