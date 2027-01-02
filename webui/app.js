@@ -6604,6 +6604,8 @@ const img = document.createElement('img');
       }
       return (b.id || 0) - (a.id || 0);
     });
+    debridLastTasks = list;
+    if (window.__korraDebridDest) window.__korraDebridDest.seed(list);
     const runCnt = list.filter((t) => ['submitting', 'cloud', 'downloading'].includes(t.state)).length;
     const qCnt = list.filter((t) => t.state === 'queued' || t.state === 'ready').length;
     const activeCnt = runCnt + qCnt;
@@ -6767,60 +6769,53 @@ const img = document.createElement('img');
     tb.appendChild(frag);
   }
 
-  let debridDestTaskId = 0;
+  let debridLastTasks = [];
+  let debridDestP = null;
 
-  function openDebridDestModal(t) {
-    debridDestTaskId = t.id;
-    $('debrid-dest-mtitle').textContent = tr('Move to Directory', 'Переместить в директорию');
-    $('debrid-dest-task').textContent = t.name || `#${t.id}`;
-    $('debrid-dest-hint').textContent = t.state === 'completed'
-      ? tr('Downloaded file/folder on SSD will be moved to the new directory.', 'Скачанный файл/папка на SSD будет перенесён в новую директорию.')
-      : tr('File will be saved to this directory upon completion (created automatically if missing).', 'Файл сохранится в эту директорию по завершении (создастся автоматически, если её нет).');
-    $('debrid-dest-inp').value = (t.dest_dir || debridDefaultDir || '/mnt/data/Downloads/Debrid').replace(/\/+$/, '');
-    $('debrid-dest-err').textContent = '';
-    $('debrid-dest-ok').textContent = tr('Move', 'Переместить');
-    $('debrid-dest-cancel').textContent = tr('Cancel', 'Отмена');
-    $('debrid-dest-modal').classList.remove('hidden');
-    setTimeout(() => { $('debrid-dest-inp').focus(); $('debrid-dest-inp').select(); }, 20);
+  function normDebridDir(raw) {
+    const p = String(raw || '').trim().replace(/\/+$/, '');
+    return (p === '/mnt/data' || p.startsWith('/mnt/data/')) ? p : '';
   }
 
-  function closeDebridDestModal() {
-    $('debrid-dest-modal').classList.add('hidden');
-    debridDestTaskId = 0;
+  function recordDebridRecentDir(raw) {
+    const p = normDebridDir(raw);
+    if (!p) return;
+    try {
+      const cur = JSON.parse(localStorage.getItem('korra_debrid_recent_dirs') || '[]');
+      const next = (Array.isArray(cur) ? cur : []).filter((x) => x && normDebridDir(x.path) && normDebridDir(x.path) !== p);
+      next.unshift({ path: p, ts: Date.now() });
+      next.sort((a, b) => (Number(b.ts) || 0) - (Number(a.ts) || 0));
+      localStorage.setItem('korra_debrid_recent_dirs', JSON.stringify(next.slice(0, 10)));
+    } catch (_) {}
   }
 
-  $('debrid-dest-mclose').onclick = closeDebridDestModal;
-  $('debrid-dest-cancel').onclick = closeDebridDestModal;
-  $('debrid-dest-modal').addEventListener('click', (ev) => {
-    if (ev.target === $('debrid-dest-modal')) closeDebridDestModal();
-  });
-  $('debrid-dest-inp').addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape') closeDebridDestModal();
-  });
-  $('debrid-dest-form').onsubmit = async (ev) => {
-    ev.preventDefault();
-    if (!debridDestTaskId) return;
-    const newDest = $('debrid-dest-inp').value.trim().replace(/\/+$/, '');
-    const errEl = $('debrid-dest-err');
-    if (!newDest || !newDest.startsWith('/mnt/data')) {
-      errEl.textContent = tr('Path must be inside /mnt/data', 'Путь должен находиться внутри /mnt/data');
-      return;
-    }
-    errEl.textContent = '';
-    const r = await api('/api/debrid/dest', {
-      method: 'POST',
-      body: JSON.stringify({ id: debridDestTaskId, dest_dir: newDest })
+  function debridLoadDest() {
+    if (window.__korraDebridDest) return Promise.resolve(window.__korraDebridDest);
+    if (debridDestP) return debridDestP;
+    window.__korraDebridDestCtx = {
+      $, api, tr, debridError,
+      recordDir: recordDebridRecentDir,
+      getDefaultDir: () => debridDefaultDir,
+      getAddDest: () => $('debrid-add-dest').value,
+      getProv: () => $('debrid-add-prov').value,
+      getTasks: () => debridLastTasks,
+      refreshTasks: refreshDebridTasks,
+      submitAdd: submitDebridAdd,
+      searchMsg: (t, c) => msg('debrid-search-msg', t, c),
+    };
+    const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = '/debrid/dest-modal.css'; document.head.appendChild(l);
+    debridDestP = new Promise((ok, bad) => {
+      const s = document.createElement('script'); s.src = '/debrid/dest-modal.js';
+      s.onload = () => ok(window.__korraDebridDest);
+      s.onerror = () => { debridDestP = null; bad(new Error('dest_load')); };
+      document.head.appendChild(s);
     });
-    if (r && r.ok) {
-      closeDebridDestModal();
-      refreshDebridTasks();
-    } else {
-      const code = (r && r.error) || 'move_failed';
-      errEl.textContent = code === 'target_exists'
-        ? tr('A file with the same name already exists in the target directory.', 'Файл с таким именем уже существует в целевой папке.')
-        : `${tr('Error', 'Ошибка')}: ${debridError(code)}`;
-    }
-  };
+    return debridDestP;
+  }
+
+  const openDebridDestModal = (t) => debridLoadDest().then((m) => m.openMove(t)).catch(() => vToast(tr('Load failed', 'Ошибка загрузки'), 'err'));
+  const openDebridAddModal = (res) => debridLoadDest().then((m) => m.openAdd(res)).catch(() => vToast(tr('Load failed', 'Ошибка загрузки'), 'err'));
+  const closeDebridDestModal = () => { if (window.__korraDebridDest) window.__korraDebridDest.close(); };
 
   async function refreshDebridTasks() {
     if (debridTasksInFlight) return;
@@ -6911,22 +6906,23 @@ const img = document.createElement('img');
     msg.textContent = `${tr('Error', 'Ошибка')}: ${debridError(r?.error || 'failed')}`;
   }
 
-  async function submitDebridAdd(force, result) {
+  async function submitDebridAdd(force, result, destOverride, errTarget) {
     const prov = $('debrid-add-prov').value;
     const msg = $(result ? 'debrid-search-msg' : 'debrid-add-msg');
+    const outErr = errTarget || msg;
     if (!prov) {
-      msg.className = 'err-txt';
-      msg.textContent = tr('Add a service in Settings first.', 'Сначала добавьте сервис в настройках.');
-      return;
+      outErr.className = 'err-txt';
+      outErr.textContent = tr('Add a service in Settings first.', 'Сначала добавьте сервис в настройках.');
+      return false;
     }
-    const dest = $('debrid-add-dest').value.trim().replace(/\/+$/, '') || debridDefaultDir;
+    const dest = (destOverride ? normDebridDir(destOverride) : '') || normDebridDir($('debrid-add-dest').value) || normDebridDir(debridDefaultDir) || '/mnt/data/Downloads/Debrid';
     const src = result ? result.link : $('debrid-add-src').value.trim();
     const file = !result && $('debrid-add-file').files[0];
 
     if (!file && !src) {
-      msg.className = 'err-txt';
-      msg.textContent = tr('Paste a link or attach a .torrent / .nzb file.', 'Вставьте ссылку или прикрепите .torrent / .nzb файл.');
-      return;
+      outErr.className = 'err-txt';
+      outErr.textContent = tr('Paste a link or attach a .torrent / .nzb file.', 'Вставьте ссылку или прикрепите .torrent / .nzb файл.');
+      return false;
     }
 
     if (file) {
@@ -6943,6 +6939,7 @@ const img = document.createElement('img');
         try {
           const r = JSON.parse(xhr.responseText);
           if (r.ok) {
+            recordDebridRecentDir(dest);
             msg.className = 'ok-txt';
             msg.textContent = `${tr('Queued task', 'Добавлено в очередь')} #${r.id} → ${dest}`;
             $('debrid-add-file').value = '';
@@ -6958,11 +6955,13 @@ const img = document.createElement('img');
       xhr.onerror = () => { msg.className = 'err-txt'; msg.textContent = tr('Network error', 'Ошибка сети'); };
       xhr.open('POST', `/api/debrid/upload?provider=${encodeURIComponent(prov)}&dest=${encodeURIComponent(dest)}&name=${encodeURIComponent(file.name)}${force ? '&force=1' : ''}`);
       xhr.send(file);
-      return;
+      return true;
     }
 
-    msg.className = 'muted';
-    msg.textContent = tr('Submitting...', 'Отправка...');
+    if (!errTarget) {
+      msg.className = 'muted';
+      msg.textContent = tr('Submitting...', 'Отправка...');
+    }
     const payload = { provider: prov, dest_dir: dest, source: src };
     if (result?.usenet) payload.kind = 'nzb';
     if (result?.title) payload.name = result.title;
@@ -6971,14 +6970,21 @@ const img = document.createElement('img');
       method: 'POST',
       body: JSON.stringify(payload)
     });
-    if (r.ok) {
+    if (r && r.ok) {
+      recordDebridRecentDir(dest);
+      $('debrid-add-dest').value = dest;
       msg.className = 'ok-txt';
       msg.textContent = `${tr('Queued task', 'Добавлено в очередь')} #${r.id} → ${dest}`;
+      if (result) vToast(`${tr('Queued task', 'Добавлено в очередь')} #${r.id} → ${dest === '/mnt/data' ? '/' : dest.replace(/^\/mnt\/data\//, '')}`);
       if (!result) $('debrid-add-src').value = '';
       refreshDebridTasks();
-    } else {
-      showDebridAddError(msg, r, () => submitDebridAdd(true, result));
+      return true;
     }
+    showDebridAddError(outErr, r, async () => {
+      const ok2 = await submitDebridAdd(true, result, dest, errTarget);
+      if (ok2 && errTarget) closeDebridDestModal();
+    });
+    return false;
   }
 
   $('debrid-add-form').onsubmit = async (ev) => {
@@ -7070,11 +7076,7 @@ const img = document.createElement('img');
     btn.className = 'btn sm primary';
     btn.textContent = tr('Download via Debrid', 'Скачать через Debrid');
     btn.disabled = !link;
-    btn.onclick = async () => {
-      btn.disabled = true;
-      try { await submitDebridAdd(false, {link, usenet, title}); }
-      finally { btn.disabled = false; }
-    };
+    btn.onclick = () => openDebridAddModal({ link, usenet, title, meta: meta.join(' · ') });
     row.appendChild(btn);
     return {row, title, size, indexer: aget('indexerId'), protocol: aget('protocol'),
       category: aget('category') || category || '', seeds: usenet ? -1 : +seeders};
