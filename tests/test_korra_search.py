@@ -91,6 +91,12 @@ class Feed(BaseHTTPRequestHandler):
                 body, ct = json.dumps({'results': [
                     {'n': 'Shared Release', 'h': HASH.lower(), 's': 123456, 'se': 7, 'le': 1, 'c': 'Movies', 'u': 'DHT', 'a': 1700000000}
                 ]}), 'application/json'
+            elif 'keywords:Holy Electricity 2024:' in decoded:
+                body, ct = json.dumps({'results': [
+                    {'n': 'Holy Father (2026) 1080p WEBRip', 'h': HASH2.upper(), 's': 4000000000, 'se': 20, 'le': 2, 'c': 'Movies', 'u': 'YTS', 'a': 1700000000},
+                    {'n': 'Holy Cow (2024) 1080p BluRay', 'h': HASH3.upper(), 's': 1800000000, 'se': 15, 'le': 1, 'c': 'Movies', 'u': 'TvTeam', 'a': 1700000000},
+                    {'n': 'Holy.Electricity.2024.1080p.WEB-DL', 'h': HASH.upper(), 's': 3500000000, 'se': 12, 'le': 1, 'c': 'Movies', 'u': 'DHT', 'a': 1700000000},
+                ]}), 'application/json'
             elif 'keywords:CatTest:' in decoded:
                 body, ct = json.dumps({'results': [
                     {'n': 'TRBG "n":"fake" Movie', 'h': HASH.upper(), 's': 2745212114, 'se': 50, 'le': 5, 'c': 'Movies', 'u': 'DHT', 'a': 1700000000},
@@ -375,6 +381,11 @@ def main():
             assert all(i.findtext("title") for i in ET.fromstring(b).findall("./channel/item"))
             # A torrent indexer that is down does not turn the response into a 500.
             srv2 = ThreadingHTTPServer(("127.0.0.1", 0), Feed); threading.Thread(target=srv2.serve_forever, daemon=True).start()
+            # TheRARBG OR-matched multi-word noise must be filtered out server-side
+            st, bh = req(port, "/api/v1/search?apikey=" + key + "&t=search&q=Holy%20Electricity%202024&indexer=tr")
+            assert st == 200, (st, bh[:400])
+            htitles = [i.findtext("title") for i in ET.fromstring(bh).findall("./channel/item")]
+            assert htitles == ["Holy.Electricity.2024.1080p.WEB-DL"], htitles
             # Forced browser-mode rejection
             c = connection(port); c.request("GET", "/api/v1/search?apikey=" + key + "&q=x", headers={"Sec-Fetch-Mode": "cors"}); rr = c.getresponse(); assert rr.status == 403; rr.read(); c.close()
             srv2.shutdown()

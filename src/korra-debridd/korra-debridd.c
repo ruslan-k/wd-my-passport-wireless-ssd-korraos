@@ -129,6 +129,7 @@ typedef struct {
     time_t       updated_at;
     time_t       next_poll_at;
     unsigned     retries;
+    unsigned     retry_max;
     cloud_file_t *ready_files;
     size_t       ready_nfiles;
 } debrid_task_t;
@@ -1273,8 +1274,16 @@ static void discard_upload(const debrid_task_t *t) {
     if (!strncmp(base, ".upload-", 8) || !strncmp(base, ".korra-debrid-upload-", 21)) unlink(t->source);
 }
 
-static int submit_backoff(const debrid_task_t *t, const dhttp_resp_t *r) {
-    /* Never replay a POST after a response (including redirects) or uncertain delivery. */
+static int submit_backoff(const debrid_task_t *t, const dhttp_resp_t *r, unsigned *max_out) {
+    /* Transient HTTP overload / rate-limit explicitly rejected before acceptance: safe to retry. */
+    if (r->status == 503 || r->status == 429) {
+        static const int http_delays[4] = { 15, 30, 60, 120 };
+        if (max_out) *max_out = 4;
+        if (t->retries >= 4) return 0;
+        return g_cfg.api_override[0] ? (1 << t->retries) : http_delays[t->retries];
+    }
+    /* Never replay a POST after other HTTP responses or uncertain delivery. */
+    if (max_out) *max_out = 3;
     if (r->status || t->retries >= 3 ||
         (strcmp(r->error, "dns_failed") && strcmp(r->error, "connect_failed"))) return 0;
     return 2 << (2 * t->retries);
@@ -1541,7 +1550,8 @@ static bool extract_nzb_xml_name(const char *xml, size_t len, char *out, size_t 
     return false;
 }
 
-static bool submit_task_to_cloud(debrid_task_t *t, const char *key, char *err, size_t esz, int *delay) {
+static bool submit_task_to_cloud(debrid_task_t *t, const char *key, char *err, size_t esz, int *delay, unsigned *retry_max) {
+    if (retry_max) *retry_max = 3;
     const char *base = prov_base_url(t->prov);
     char url[640], hdr[384] = "";
     bool is_nzb = (strcmp(t->kind, "nzb") == 0);
@@ -1587,12 +1597,13 @@ static bool submit_task_to_cloud(debrid_task_t *t, const char *key, char *err, s
         }
         dhttp_resp_t fr;
         if (!dhttp_request("GET", fetch_url, NULL, NULL, NULL, 0, 8 * 1024 * 1024, &fr)) {
-            *delay = submit_backoff(t, &fr);
+            *delay = submit_backoff(t, &fr, retry_max);
             snprintf(err, esz, "nzb_fetch_failed: %s", fr.error[0] ? fr.error : "request_failed");
             dhttp_resp_free(&fr);
             return false;
         }
         if (fr.status < 200 || fr.status >= 300 || !fr.body || fr.body_len == 0) {
+            if (fr.status == 503 || fr.status == 429) *delay = submit_backoff(t, &fr, retry_max);
             snprintf(err, esz, "nzb_fetch_failed http=%d", fr.status);
             dhttp_resp_free(&fr);
             return false;
@@ -1798,7 +1809,7 @@ static bool submit_task_to_cloud(debrid_task_t *t, const char *key, char *err, s
     }
 
     free(fdata);
-    if (!req_ok) *delay = submit_backoff(t, &r);
+    if (!req_ok || !t->cloud_id[0]) *delay = submit_backoff(t, &r, retry_max);
     if (!*delay && is_file) discard_upload(t);
 
     if (!req_ok) {
@@ -2797,7 +2808,8 @@ static void *cloud_worker(void *arg) {
             char err[160] = "";
             dlog("Submitting task #%d (%s/%s) to %s...", snap.id, snap.kind, snap.name, g_provs[snap.prov].name);
             int delay = 0;
-            if (submit_task_to_cloud(&snap, key, err, sizeof(err), &delay)) {
+            unsigned rmax = 3;
+            if (submit_task_to_cloud(&snap, key, err, sizeof(err), &delay, &rmax)) {
                 char csig[160];
                 make_cloud_sig(snap.prov, snap.kind, snap.cloud_id, csig, sizeof(csig));
                 int dup_active_id = 0;
@@ -2851,6 +2863,9 @@ static void *cloud_worker(void *arg) {
                     if (snap.orig_file[0]) snprintf(g_tasks[work_idx].orig_file, sizeof(g_tasks[work_idx].orig_file), "%s", snap.orig_file);
                     g_tasks[work_idx].state = DT_CLOUD;
                     snprintf(g_tasks[work_idx].cloud_state, sizeof(g_tasks[work_idx].cloud_state), "queued");
+                    g_tasks[work_idx].error[0] = '\0';
+                    g_tasks[work_idx].retries = 0;
+                    g_tasks[work_idx].retry_max = 0;
                     g_tasks[work_idx].next_poll_at = time(NULL);
                     g_tasks[work_idx].updated_at = time(NULL);
                 }
@@ -2875,6 +2890,7 @@ static void *cloud_worker(void *arg) {
                     snprintf(t->error, sizeof(t->error), "%s", err);
                     t->state = DT_QUEUED;
                     t->next_poll_at = t->updated_at + delay;
+                    t->retry_max = rmax ? rmax : 3;
                     t->retries++;
                 } else {
                     snprintf(t->error, sizeof(t->error), "%s", err);
@@ -2883,7 +2899,7 @@ static void *cloud_worker(void *arg) {
                 }
                 pthread_mutex_unlock(&g_mu);
                 if (saved_fail && !g_stop) queue_save();
-                if (delay) dlog("Task #%d: %s, retry %u/3 in %ds", snap.id, err, snap.retries+1, delay);
+                if (delay) dlog("Task #%d: %s, retry %u/%u in %ds", snap.id, err, snap.retries+1, rmax ? rmax : 3, delay);
                 else if (!g_stop) dlog("Task #%d submit failed (%s): %s", snap.id, g_provs[snap.prov].name, err);
             }
         } else if (snap.state == DT_CLOUD) {
@@ -3085,6 +3101,7 @@ static void handle_cmd(int cfd, char *cmd) {
         }
     } else if (strcmp(cmd, "tasks") == 0) {
         pthread_mutex_lock(&g_mu);
+        time_t now_t = time(NULL);
         sb_add(&out, &olen, &ocap, "{\"ok\":true,\"tasks\":[");
         bool first = true;
         for (int i = 0; i < MAX_TASKS; i++) {
@@ -3097,7 +3114,10 @@ static void handle_cmd(int cfd, char *cmd) {
                     if (g_tasks[j].used && task_is_pending(g_tasks[j].state) && g_tasks[j].priority < t->priority) qpos++;
                 }
             }
-            char en[520], ed[600], ec[128], ee[320], ef[520], row[2600];
+            int retry_in = (t->state == DT_QUEUED && t->retries > 0 && t->next_poll_at > now_t)
+                ? (int)(t->next_poll_at - now_t) : 0;
+            unsigned rmax = t->retry_max ? t->retry_max : 3;
+            char en[520], ed[600], ec[128], ee[320], ef[520], row[2700];
             json_esc(t->name, en, sizeof(en));
             json_esc(t->dest_dir, ed, sizeof(ed));
             json_esc(t->cloud_state, ec, sizeof(ec));
@@ -3106,10 +3126,10 @@ static void handle_cmd(int cfd, char *cmd) {
             snprintf(row, sizeof(row),
                 "%s{\"id\":%d,\"priority\":%d,\"provider\":\"%s\",\"provider_name\":\"%s\",\"kind\":\"%s\","
                 "\"name\":\"%s\",\"dest_dir\":\"%s\",\"current_file\":\"%s\",\"cloud_id\":\"%s\",\"cloud_state\":\"%s\","
-                "\"cloud_pct\":%d,\"queue_pos\":%d,\"retries\":%u,\"size\":%llu,\"done\":%llu,\"speed\":%u,"
+                "\"cloud_pct\":%d,\"queue_pos\":%d,\"retries\":%u,\"max_retries\":%u,\"retry_in\":%d,\"size\":%llu,\"done\":%llu,\"speed\":%u,"
                 "\"files_done\":%d,\"files_total\":%d,\"already_on_ssd\":%s,\"state\":\"%s\",\"error\":\"%s\"}",
                 first ? "" : ",", t->id, t->priority, g_provs[t->prov].id, g_provs[t->prov].name, t->kind,
-                en, ed, ef, t->cloud_id, ec, t->cloud_pct, qpos, t->retries,
+                en, ed, ef, t->cloud_id, ec, t->cloud_pct, qpos, t->retries, rmax, retry_in,
                 (unsigned long long)t->total_bytes, (unsigned long long)t->done_bytes, t->speed_bps,
                 t->files_done, t->files_total, t->skipped_all ? "true" : "false", task_state_str(t->state), ee);
             first = false;
@@ -3501,6 +3521,7 @@ static void handle_cmd(int cfd, char *cmd) {
                     if (strcmp(g_tasks[i].error, "already_downloaded") == 0) g_tasks[i].force = true;
                     g_tasks[i].cancel_req = false;
                     g_tasks[i].retries = 0;
+                    g_tasks[i].retry_max = 0;
                     g_tasks[i].error[0] = '\0';
                     g_tasks[i].state = g_tasks[i].cloud_id[0] ? DT_CLOUD : DT_QUEUED;
                     g_tasks[i].next_poll_at = time(NULL);

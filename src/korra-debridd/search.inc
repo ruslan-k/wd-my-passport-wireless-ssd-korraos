@@ -984,6 +984,75 @@ static int sr_sources(g_br_ctx_t *s, search_indexer_t *out, const search_indexer
     return n;
 }
 
+static void sr_norm_text(const char *src, char *dst, size_t dsz) {
+    size_t w = 0;
+    bool sp = true;
+    const unsigned char *p = (const unsigned char *)src;
+    while (*p && w + 2 < dsz) {
+        unsigned char c = *p;
+        if (c == '\'') { p++; continue; }
+        if (c == 0xE2 && p[1] == 0x80 && p[2] == 0x99) { p += 3; continue; }
+        if (c == 0xD0 && p[1] == 0x81 && w + 2 < dsz) {
+            dst[w++] = (char)0xD1; dst[w++] = (char)0x91; p += 2; sp = false; continue;
+        }
+        if (c == 0xD0 && p[1] >= 0x90 && p[1] <= 0x9F && w + 2 < dsz) {
+            dst[w++] = (char)0xD0; dst[w++] = (char)(p[1] + 0x20); p += 2; sp = false; continue;
+        }
+        if (c == 0xD0 && p[1] >= 0xA0 && p[1] <= 0xAF && w + 2 < dsz) {
+            dst[w++] = (char)0xD1; dst[w++] = (char)(p[1] - 0x20); p += 2; sp = false; continue;
+        }
+        if (c <= 0x20 || c == '.' || c == '-' || c == '_' || c == ':' || c == '/' || c == '\\' ||
+            c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == ',' ||
+            c == '!' || c == '?' || c == ';' || c == '&' || c == '+' || c == '"' || c == '*' || c == '|') {
+            if (!sp) { dst[w++] = ' '; sp = true; }
+            p++;
+            continue;
+        }
+        dst[w++] = (char)((c >= 'A' && c <= 'Z') ? (c + 32) : c);
+        sp = false;
+        p++;
+    }
+    while (w > 0 && dst[w - 1] == ' ') w--;
+    dst[w] = '\0';
+}
+
+static bool sr_is_imdb_tok(const char *t, size_t len) {
+    if (len < 8 || t[0] != 't' || t[1] != 't') return false;
+    for (size_t i = 2; i < len; i++) if (!isdigit((unsigned char)t[i])) return false;
+    return true;
+}
+
+static bool sr_query_match(const char *q, const char *title) {
+    if (!q || !*q || !title) return true;
+    char nq[400];
+    sr_norm_text(q, nq, sizeof(nq));
+    char toks[16][64];
+    int ntok = 0;
+    const char *p = nq;
+    while (*p && ntok < 16) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        const char *e = p;
+        while (*e && *e != ' ') e++;
+        size_t tl = (size_t)(e - p);
+        if (tl > 0 && tl < sizeof(toks[0]) &&
+            !(tl == 1 && !isdigit((unsigned char)p[0])) &&
+            !sr_is_imdb_tok(p, tl)) {
+            memcpy(toks[ntok], p, tl);
+            toks[ntok][tl] = '\0';
+            ntok++;
+        }
+        p = e;
+    }
+    if (ntok < 2) return true;
+    char nt[600];
+    sr_norm_text(title, nt, sizeof(nt));
+    for (int i = 0; i < ntok; i++) {
+        if (!strstr(nt, toks[i])) return false;
+    }
+    return true;
+}
+
 static void sr_query(g_br_ctx_t *s, int fd, const char *t, const char *q, const char *cat, const char *imdb, const char *season, const char *ep, const char *off, const char *lim, const char *indexer, const sr_filters_t *f, const search_indexer_t *probe) {
     int maxlim = lim && *lim ? atoi(lim) : 50; if (maxlim < 1) maxlim = 50; if (maxlim > 100) maxlim = 100;
     int start = off && *off ? atoi(off) : 0; if (start < 0) start = 0;
@@ -1189,6 +1258,7 @@ static void sr_query(g_br_ctx_t *s, int fd, const char *t, const char *q, const 
         nall = first;
         for (int k = first; k < end_count; k++) {
             if ((apib || nyaa || yts || knaben || trbg) && *cat && !sr_cat_match(cat, all[k].category)) continue;
+            if (trbg && !sr_query_match(q, all[k].title)) continue;
             if (!sr_matches(&all[k], f)) continue;
             if (nall != k) all[nall] = all[k];
             nall++;

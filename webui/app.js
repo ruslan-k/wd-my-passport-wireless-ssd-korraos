@@ -182,6 +182,7 @@
       sf_all: 'Все', sf_protocol: 'Протокол', sf_indexer: 'Индексер',
       sf_category: 'Категория', sf_quality: 'Разрешение в названии', sf_minsize: 'Размер от, ГиБ',
       sf_maxsize: 'Размер до, ГиБ', sf_seeds: 'Мин. сидов', sf_sort: 'Сортировка',
+      sf_filter: 'Фильтр результатов (-слово чтобы исключить)',
       sf_reset: 'Сбросить фильтры', sf_movie: 'Фильмы', sf_tv: 'Сериалы',
       sf_audio: 'Аудио', sf_book: 'Книги', sf_default: 'По умолчанию',
       sf_small: 'Сначала маленькие', sf_large: 'Сначала большие', sf_most: 'Больше сидов',
@@ -6678,7 +6679,7 @@ const img = document.createElement('img');
         indet = true;
         label = tr('Submitting to Debrid...', 'Отправка в Debrid...');
       } else if (t.state === 'queued') {
-        label = t.retries ? `${tr('Auto-retry', 'Автоповтор')} ${t.retries}/3 · ${t.error}`
+        label = t.retries ? `${tr('Auto-retry', 'Автоповтор')} ${t.retries}/${t.max_retries || 3}${t.retry_in > 0 ? ` (${t.retry_in}s)` : ''} · ${t.error}`
           : `${tr('Queued', 'В очереди')}${t.queue_pos > 0 ? ` (#${t.queue_pos})` : ''}`;
       } else if (t.state === 'failed') {
         label = `${tr('Failed', 'Ошибка')}: ${debridError(t.error || 'error')}`;
@@ -7021,6 +7022,20 @@ const img = document.createElement('img');
       tr('Maximum is below minimum.', 'Верхняя граница меньше нижней.') : '');
     renderSearchResults();
   };
+  if ($('sf-filter')) $('sf-filter').onkeydown = (ev) => { if (ev.key === 'Enter') ev.preventDefault(); };
+  function parseSearchFilter(raw) {
+    const inc = [], exc = [];
+    const re = /(?:^|\s)(-?)(?:"([^"]+)"|(\S+))/g;
+    const s = String(raw || '').toLowerCase();
+    let m;
+    while ((m = re.exec(s)) !== null) {
+      const neg = m[1] === '-';
+      const tok = (m[2] !== undefined ? m[2] : m[3] || '').trim();
+      if (!tok || (!m[2] && tok === '-')) continue;
+      (neg ? exc : inc).push(tok);
+    }
+    return { inc, exc };
+  }
   function searchFilters() {
     const params = {};
     for (const name of ['indexer','protocol','cat','quality','sort','minsize','maxsize','seeds']) {
@@ -7034,12 +7049,14 @@ const img = document.createElement('img');
   function renderSearchResults() {
     if (!searchRows || $('sf-fields').querySelector(':invalid')) return;
     const f = searchFilters();
+    const qf = parseSearchFilter(($('sf-filter')?.value || '').trim());
     const rows = searchRows.filter(r =>
       (!f.indexer || r.indexer === f.indexer) && (!f.protocol || r.protocol === f.protocol) &&
       (!f.cat || r.category[0] === f.cat[0]) &&
       (!f.quality || r.title.toLowerCase().includes(f.quality) || (f.quality === '2160p' && /4k/i.test(r.title))) &&
       (!f.minsize || r.size >= f.minsize) && (!f.maxsize || (r.size > 0 && r.size <= f.maxsize)) &&
-      (!f.minseeds || r.seeds >= f.minseeds));
+      (!f.minseeds || r.seeds >= f.minseeds) &&
+      qf.inc.every(t => r.hay.includes(t)) && qf.exc.every(t => !r.hay.includes(t)));
     if (f.sort === 'largest') rows.sort((a,b) => b.size - a.size);
     if (f.sort === 'smallest') rows.sort((a,b) => (a.size || Infinity) - (b.size || Infinity));
     if (f.sort === 'title') rows.sort((a,b) => a.title.localeCompare(b.title, undefined, {sensitivity:'base'}));
@@ -7047,7 +7064,8 @@ const img = document.createElement('img');
     const out = $('debrid-search-results');
     out.replaceChildren(...rows.map(r => r.row));
     out.scrollTop = 0;
-    msg('debrid-search-msg', rows.length ? `${rows.length} ${tr('results', 'результатов')}` :
+    const cntLbl = rows.length < searchRows.length ? `${rows.length} / ${searchRows.length}` : `${rows.length}`;
+    msg('debrid-search-msg', rows.length ? `${cntLbl} ${tr('results', 'результатов')}` :
       tr('No matches. Try different filters.', 'Нет совпадений. Попробуйте изменить фильтры.'));
   }
   function debridSearchRow(item, category) {
@@ -7078,7 +7096,7 @@ const img = document.createElement('img');
     btn.disabled = !link;
     btn.onclick = () => openDebridAddModal({ link, usenet, title, meta: meta.join(' · ') });
     row.appendChild(btn);
-    return {row, title, size, indexer: aget('indexerId'), protocol: aget('protocol'),
+    return {row, title, hay: (title + ' ' + meta.join(' ')).toLowerCase(), size, indexer: aget('indexerId'), protocol: aget('protocol'),
       category: aget('category') || category || '', seeds: usenet ? -1 : +seeders};
   }
   function msg(id, text, cls) {

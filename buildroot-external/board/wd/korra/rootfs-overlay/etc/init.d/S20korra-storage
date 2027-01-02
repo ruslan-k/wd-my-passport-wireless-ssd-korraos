@@ -95,11 +95,22 @@ case "$1" in
                 chown -h root:root "${DATA_MNT}/.korraos" 2>/dev/null || true
                 chmod 0711 "${DATA_MNT}/.korraos" 2>/dev/null || true
             fi
-            for d in Downloads Downloads/Debrid Downloads/Soulseek Music Books Audiobooks Videos; do
+            for d in Downloads Downloads/Debrid Downloads/Soulseek Music Books Audiobooks Videos Photos; do
                 [ -d "${DATA_MNT}/${d}" ] && [ ! -L "${DATA_MNT}/${d}" ] || continue
                 chgrp -h korra "${DATA_MNT}/${d}" 2>/dev/null || true
                 chmod 2775 "${DATA_MNT}/${d}" 2>/dev/null || true
             done
+            # Non-blocking repair for pre-existing root:root or non-group-writable trees in shared libraries
+            (
+                for d in Downloads Music Books Audiobooks Videos Photos; do
+                    p="${DATA_MNT}/${d}"
+                    [ -d "$p" ] && [ ! -L "$p" ] || continue
+                    find "$p" -name '.*' -prune -o -type d \( ! -group korra -o ! -perm -2020 \) \
+                        -exec chgrp -h korra {} + -exec chmod g+rwxs {} + 2>/dev/null || true
+                    find "$p" -name '.*' -prune -o -type f \( ! -group korra -o ! -perm -020 \) \
+                        -exec chgrp -h korra {} + -exec chmod g+rw {} + 2>/dev/null || true
+                done
+            ) </dev/null >/dev/null 2>&1 &
         fi
         # Activate optional persistent disk swap now that /mnt/data is mounted (S12korra-zram ran earlier)
         if mountpoint -q "$DATA_MNT" && [ -x /usr/sbin/korra-zram ] && \

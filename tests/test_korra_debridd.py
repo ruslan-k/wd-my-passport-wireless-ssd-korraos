@@ -54,6 +54,7 @@ class MockDebridState:
         self.webdl_submits = 0
         self.get_qs = []
         self.slow_cid = None
+        self.usenet_503_left = 0
         self.items = {
             "101": {"kind": "torrents", "name": "Demo.Movie.2026", "file_id": "1",
                     "fname": "Demo.Movie.2026.mkv", "data": PAYLOAD_MAGNET},
@@ -253,6 +254,9 @@ def make_mock_handler(state: MockDebridState, port: int):
                     return self._send_json(200, {"success": True, "data": {"torrent_id": 101}})
                 return self._send_json(400, {"success": False, "detail": "bad_torrent"})
             if u.path == "/usenet/createusenetdownload":
+                if state.usenet_503_left > 0:
+                    state.usenet_503_left -= 1
+                    return self._send_json(503, {"success": False, "detail": "No servers available for download this usenet file. Please try again later."})
                 filename = body.partition(b'name="file"; filename="')[2].partition(b'"')[0]
                 if not filename.endswith(b'.nzb') or b'&' in filename or b'?' in filename:
                     return self._send_json(400, {"success": False, "detail": "Invalid file type. Please provide a valid nzb file."})
@@ -627,6 +631,34 @@ def main():
         assert t7e4["state"] == "completed" and t7e4["name"] == "Victorian.Psycho.2026.mkv", t7e4
         assert state.nzb_filenames[-1] == "download.nzb", state.nzb_filenames
         print("[PASS] T7e: NZB naming priority (API name, Content-Disposition, XML meta, largest file basename)")
+
+        # T7f: Transient HTTP 503 auto-retry with backoff preserves uploaded NZB and completes
+        state.usenet_503_left = 2
+        st, raw = http_req(
+            web_port, "POST",
+            f"/api/debrid/upload?provider=torbox&dest={urllib.parse.quote(nzb_url_dest)}&name=Retry503.2026.nzb&force=1",
+            body=b'<nzb><file subject="Retry503.2026"></file></nzb>',
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        assert st == 200 and json.loads(raw).get("ok") is True, raw
+        t7f_id = json.loads(raw)["id"]
+        saw_503 = None
+        for _ in range(40):
+            rows = json.loads(http_req(web_port, "GET", "/api/debrid/tasks")[1])["tasks"]
+            cur = next((x for x in rows if x["id"] == t7f_id), None)
+            if cur and cur["retries"] >= 1:
+                saw_503 = cur
+                break
+            time.sleep(0.05)
+        assert saw_503 is not None, "Expected HTTP 503 retry state"
+        assert saw_503["state"] == "queued" and "503" in saw_503["error"], saw_503
+        assert saw_503["max_retries"] == 4 and saw_503["retry_in"] >= 0, saw_503
+        assert list(Path(inc_default).glob(".upload-*")), "Upload file deleted before retry!"
+        t7f = wait_task_done(web_port, t7f_id, timeout=15.0)
+        assert t7f["state"] == "completed" and state.usenet_503_left == 0, (t7f, state.usenet_503_left)
+        assert t7f["retries"] == 0 and t7f["error"] == "", t7f
+        assert not list(Path(inc_default).glob(".upload-*")), "Upload file leaked after completion!"
+        print("[PASS] T7f: HTTP 503 auto-retry with backoff preserves uploaded NZB and completes")
 
         # T8: Parallel cloud submit/poll while SSD download is in progress (2-thread worker)
         out_web.unlink()
