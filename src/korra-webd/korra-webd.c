@@ -995,12 +995,14 @@ static bool send_hwd_cmd(const char *cmd, char *resp, size_t rsz) {
     memset(&sun, 0, sizeof(sun));
     sun.sun_family = AF_UNIX;
     snprintf(sun.sun_path, sizeof(sun.sun_path), "%s", g_hwd_sock);
-    if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0) {
+    while (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0) {
+        if (errno == EINTR && g_running) continue;
         close(fd);
         return false;
     }
     (void)write_all(fd, cmd, strlen(cmd));
-    ssize_t n = read(fd, resp, rsz - 1);
+    ssize_t n;
+    do { n = read(fd, resp, rsz - 1); } while (n < 0 && errno == EINTR && g_running);
     close(fd);
     if (n <= 0) return false;
     resp[n] = '\0';
@@ -4892,7 +4894,11 @@ static bool slsk_ipc_query(const char *cmd, char **out_buf, size_t *out_len) {
     memset(&sa, 0, sizeof(sa));
     sa.sun_family = AF_UNIX;
     snprintf(sa.sun_path, sizeof(sa.sun_path), "/run/korra-slskd.sock");
-    if (connect(sfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) { close(sfd); return false; }
+    while (connect(sfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        if (errno == EINTR && g_running) continue;
+        close(sfd);
+        return false;
+    }
     size_t clen = strlen(cmd);
     if (write_all(sfd, cmd, clen) != (ssize_t)clen) { close(sfd); return false; }
     size_t cap = 8192, len = 0;
@@ -4907,6 +4913,7 @@ static bool slsk_ipc_query(const char *cmd, char **out_buf, size_t *out_len) {
             buf = nb;
         }
         ssize_t n = read(sfd, buf + len, cap - len - 1);
+        if (n < 0 && errno == EINTR && g_running) continue;
         if (n <= 0) break;
         len += (size_t)n;
     }
@@ -5406,7 +5413,11 @@ static bool debrid_ipc_query(const char *cmd, int timeout_sec, char **out_buf, s
     memset(&sa, 0, sizeof(sa));
     sa.sun_family = AF_UNIX;
     snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", g_debrid_sock);
-    if (connect(sfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) { close(sfd); return false; }
+    while (connect(sfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        if (errno == EINTR && g_running) continue;
+        close(sfd);
+        return false;
+    }
     size_t clen = strlen(cmd);
     if (write_all(sfd, cmd, clen) != (ssize_t)clen) { close(sfd); return false; }
     size_t cap = 8192, len = 0;
@@ -5421,6 +5432,7 @@ static bool debrid_ipc_query(const char *cmd, int timeout_sec, char **out_buf, s
             buf = nb;
         }
         ssize_t n = read(sfd, buf + len, cap - len - 1);
+        if (n < 0 && errno == EINTR && g_running) continue;
         if (n <= 0) break;
         len += (size_t)n;
     }
@@ -5537,7 +5549,8 @@ static void handle_debrid_search(int fd, const char *qs, const char *probe) {
     struct timeval tv2 = { 90, 0 };
     setsockopt(sfd, SOL_SOCKET, SO_RCVTIMEO, &tv2, sizeof(tv2));
     setsockopt(sfd, SOL_SOCKET, SO_SNDTIMEO, &tv2, sizeof(tv2));
-    if (connect(sfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+    while (connect(sfd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        if (errno == EINTR && g_running) continue;
         close(sfd);
         send_json(fd, 200, "OK", "{\"ok\":false,\"error\":\"daemon_not_running\"}");
         goto search_done;

@@ -145,7 +145,8 @@ static bool tgd_ipc_call(const char *req_json, char *resp, size_t resp_sz, int t
     memset(&su, 0, sizeof(su));
     su.sun_family = AF_UNIX;
     snprintf(su.sun_path, sizeof(su.sun_path), "%.107s", g_tgd_sock);
-    if (connect(fd, (struct sockaddr *)&su, sizeof(su)) != 0) {
+    while (connect(fd, (struct sockaddr *)&su, sizeof(su)) != 0) {
+        if (errno == EINTR && g_running) continue;
         close(fd);
         return false;
     }
@@ -161,6 +162,7 @@ static bool tgd_ipc_call(const char *req_json, char *resp, size_t resp_sz, int t
         size_t got = 0;
         while (got + 1 < resp_sz) {
             ssize_t n = read(fd, resp + got, resp_sz - 1 - got);
+            if (n < 0 && errno == EINTR && g_running) continue;
             if (n <= 0) break;
             got += (size_t)n;
         }

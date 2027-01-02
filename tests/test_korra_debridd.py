@@ -406,7 +406,7 @@ def main():
         blocked.write_bytes(b'keep')
         _, raw = http_req(web_port, 'POST', '/api/debrid/add', json.dumps({
             'provider':'torbox', 'dest_dir':str(blocked), 'source':'magnet:?xt=urn:btih:'+'e'*40}).encode())
-        assert json.loads(raw).get('error') == 'dest_not_writable' and not state.magnet_submits
+        assert json.loads(raw).get('error') == 'dest_not_writable' and not state.magnet_submits, (raw, state.magnet_submits)
         assert blocked.read_bytes() == b'keep'
         # T3: Magnet add with custom destination folder + .incomplete HTTP Range resume
         Path(inc_default).mkdir(parents=True, exist_ok=True)
