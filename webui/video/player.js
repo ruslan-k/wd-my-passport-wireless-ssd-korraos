@@ -35,8 +35,106 @@
   let vRbuf = 0, vRbufN = 0, vRbufT = 0, vNetB = 0, vNetT = 0, vNetR = 0, vSlowW = 0;
   let vWP = null, vWasmP = null, vSubToolsP = null, vWasmGen = 0;
   let vVol = 1, vMuted = false, vRate = 1;
+  let vLast = null;
+  let vSort = localStorage.getItem('korra_vid_sort') || 'name';
+  let vView = localStorage.getItem('korra_vid_view') || 'grid';
+  if (!['name', 'mtime', 'size'].includes(vSort)) vSort = 'name';
+  if (!['grid', 'list'].includes(vView)) vView = 'grid';
 
   try { Object.assign(vSS, JSON.parse(localStorage.getItem('korra_vsub') || '{}')); } catch (_) {}
+
+  const vHues = [212, 228, 250, 194, 174, 282, 342, 28];
+  const vHueOf = (s) => {
+    let h = 2166136261;
+    const x = String(s || '');
+    for (let i = 0; i < x.length; i++) { h ^= x.charCodeAt(i); h = Math.imul(h, 16777619); }
+    return vHues[(h >>> 0) % vHues.length];
+  };
+  const vParseMeta = (rawName, isDir) => {
+    const nm = String(rawName || '').trim();
+    let stem = nm, ext = '';
+    if (!isDir) {
+      const mExt = nm.match(/\.([a-z0-9]{2,5})$/i);
+      if (mExt && /^(mp4|m4v|mkv|webm|mov|m2ts|mts|ts|avi|mpeg|mpg|ogv|flv|3gp)$/i.test(mExt[1])) {
+        ext = mExt[1].toUpperCase();
+        stem = nm.slice(0, -mExt[0].length);
+      }
+    }
+    const norm = stem.replace(/(\d)\.(\d{3})/g, '$1$2');
+    const epM = stem.match(/(?:^|[\s._\-(])(S\d{1,2}E\d{1,3}|\d{1,2}x\d{2})(?=$|[\s._\-)])/i);
+    const ep = epM ? epM[1].toUpperCase() : '';
+    const yrM = stem.match(/(?:^|[\s._\-(])((?:19[2-9]\d|20[0-3]\d))(?=$|[\s._\-)])/);
+    const year = yrM ? yrM[1] : '';
+    const resM = stem.match(/(?:^|[\s._\-(])(2160p|4k|uhd|1080p|720p|576p|480p)(?=$|[\s._\-)])/i);
+    let res = '';
+    if (resM) {
+      const r = resM[1].toUpperCase();
+      res = (r === '2160P' || r === 'UHD') ? '4K' : r.toLowerCase();
+    }
+    const srcM = stem.match(/(?:^|[\s._\-(])(BDRemux|Remux|BluRay|Blu-Ray|BDRip|BRRip|WEB-DL|WEBRip|WEB|DVDRip|HDTV|HDRip)(?=$|[\s._\-)])/i);
+    let source = '';
+    if (srcM) {
+      const s = srcM[1].toLowerCase();
+      if (s === 'bdremux' || s === 'remux') source = 'Remux';
+      else if (s === 'bluray' || s === 'blu-ray') source = 'BluRay';
+      else if (s === 'bdrip' || s === 'brrip') source = 'BDRip';
+      else if (s === 'web-dl') source = 'WEB-DL';
+      else if (s === 'webrip') source = 'WEBRip';
+      else if (s === 'web') source = 'WEB';
+      else if (s === 'dvdrip') source = 'DVDRip';
+      else if (s === 'hdtv') source = 'HDTV';
+      else source = 'HDRip';
+    }
+    const codM = stem.match(/(?:^|[\s._\-(])(x265|h\.?265|hevc|x264|h\.?264|avc|av1|vc-?1|wmv3?|xvid|divx|mpeg2)(?=$|[\s._\-)])/i);
+    let codec = '';
+    if (codM) {
+      const c = codM[1].toLowerCase().replace('.', '');
+      if (c === 'x265' || c === 'h265' || c === 'hevc') codec = 'HEVC';
+      else if (c === 'x264' || c === 'h264' || c === 'avc') codec = 'H.264';
+      else if (c === 'av1') codec = 'AV1';
+      else if (c === 'vc1' || c === 'vc-1') codec = 'VC-1';
+      else if (c === 'wmv' || c === 'wmv3') codec = 'WMV';
+      else if (c === 'xvid') codec = 'XviD';
+      else if (c === 'divx') codec = 'DivX';
+      else codec = 'MPEG-2';
+    }
+    const hdr = /(?:^|[\s._\-(])(HDR10\+?|HDR|DoVi|DV)(?=$|[\s._\-)])/i.test(stem) ? 'HDR' : '';
+    const bit10 = /(?:^|[\s._\-(])(10-?bit|hi10p)(?=$|[\s._\-)])/i.test(stem) ? '10-bit' : '';
+    const cutRe = /(?:^|[\s._\-(])((?:19[2-9]\d|20[0-3]\d)|S\d{1,2}E\d{1,3}|\d{1,2}x\d{2}|2160p|4k|uhd|1080p|720p|576p|480p|BDRemux|Remux|BluRay|Blu-Ray|BDRip|BRRip|WEB-DL|WEBRip|WEB|DVDRip|HDTV|HDRip|RM4k|x265|h\.?265|hevc|x264|h\.?264|av1|vc-?1|xvid|divx)(?=$|[\s._\-)])/i;
+    const cm = stem.match(cutRe);
+    let title = (cm && cm.index > 0 ? stem.slice(0, cm.index) : stem)
+      .replace(/[._]+/g, ' ')
+      .replace(/\s*\(\s*$/, '')
+      .replace(/[\s\-]+$/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!title) title = stem.replace(/[._]+/g, ' ').replace(/\s+/g, ' ').trim() || nm;
+    const words = title.split(' ').filter(Boolean);
+    const mono = words.length >= 2
+      ? (words[0][0] + words[1][0]).toUpperCase()
+      : title.slice(0, 2).toUpperCase();
+    void norm;
+    return { title, raw: nm, year, ep, res, source, codec, hdr, bit10, ext, mono, hue: vHueOf(title) };
+  };
+  const vSortArr = (arr) => {
+    const out = (arr || []).slice();
+    if (vSort === 'size') out.sort((a, b) => (b.size || 0) - (a.size || 0) || String(a.name || '').localeCompare(String(b.name || ''), undefined, { numeric: true }));
+    else if (vSort === 'mtime') out.sort((a, b) => (b.mtime || 0) - (a.mtime || 0) || String(a.name || '').localeCompare(String(b.name || ''), undefined, { numeric: true }));
+    return out;
+  };
+  const vTagEl = (text, cls) => vMk('span', 'vid-tag' + (cls ? ' ' + cls : ''), text);
+  const vBadgesFor = (m, isBdmv) => {
+    const b = [];
+    if (m.ep) b.push([m.ep, 'ep']);
+    if (m.res) b.push([m.res, m.res === '4K' ? 'uhd' : (m.res === '1080p' ? 'hd' : '')]);
+    if (m.hdr) b.push([m.hdr, 'uhd']);
+    if (m.source) b.push([m.source, '']);
+    if (m.codec) b.push([m.codec, '']);
+    if (m.bit10) b.push([m.bit10, '']);
+    if (isBdmv) b.push(['BDMV', 'bd']);
+    else if (m.ext) b.push([m.ext, '']);
+    return b;
+  };
 
   const G = (i) => $('vid-' + i);
   const vEl = () => G('el');
@@ -610,69 +708,242 @@
     go();
   };
 
-  const vCr = (d, q) => {
+  const vCr = (d, q, statText) => {
     const el = G('crumbs'); el.textContent = '';
     const parts = (d || '').split('/').filter(Boolean);
-    if (!q && !parts.length) { el.classList.add('hidden'); return; }
+    if (!q && !parts.length && !statText) { el.classList.add('hidden'); return; }
     el.classList.remove('hidden');
     if (q) {
       const b = vMk('button', 'books-crumb-btn', tr('✕ Clear', '✕ Сброс'));
       b.type = 'button'; b.onclick = () => { G('search').value = ''; vLD(vD); };
-      el.append(vMk('span', 'muted', tr('Search', 'Поиск')), b); return;
+      el.append(vMk('span', 'muted', tr('Search', 'Поиск')), b);
+      if (statText) el.appendChild(vMk('span', 'vid-stat-pill', statText));
+      return;
     }
-    const up = vMk('button', 'btn ghost sm', '← ' + tr('Back', 'Назад'));
-    up.type = 'button'; up.onclick = () => vLD(parts.slice(0, -1).join('/'));
-    el.appendChild(up);
-    let ac = '';
-    parts.forEach((s, i) => {
-      ac = ac ? ac + '/' + s : s;
-      if (i) el.appendChild(vMk('span', 'muted', '/'));
-      const p = ac, b = vMk('button', 'books-crumb-btn', s);
-      b.type = 'button'; b.onclick = () => vLD(p);
-      el.appendChild(b);
+    if (parts.length) {
+      const up = vMk('button', 'btn ghost sm', '← ' + tr('Back', 'Назад'));
+      up.type = 'button'; up.onclick = () => vLD(parts.slice(0, -1).join('/'));
+      el.appendChild(up);
+      let ac = '';
+      parts.forEach((s, i) => {
+        ac = ac ? ac + '/' + s : s;
+        if (i) el.appendChild(vMk('span', 'muted', '/'));
+        const p = ac, b = vMk('button', 'books-crumb-btn', s);
+        b.type = 'button'; b.onclick = () => vLD(p);
+        el.appendChild(b);
+      });
+    } else {
+      el.appendChild(vMk('span', 'muted', tr('Library', 'Библиотека')));
+    }
+    if (statText) el.appendChild(vMk('span', 'vid-stat-pill', statText));
+  };
+
+  const vDel = async (it, isDir) => {
+    if (!it || !it.path) return;
+    const m = vParseMeta(it.name, isDir);
+    const extra = isDir
+      ? `${it.video_count || 0} ${tr('videos', 'видео')}, ${fmtBytes(it.size || 0)}`
+      : fmtBytes(it.size || 0);
+    const msg = isDir
+      ? tr(
+          `Move folder "${m.title}" (${it.path}, ${extra}) to Trash?`,
+          `Переместить папку "${m.title}" (${it.path}, ${extra}) в корзину?`
+        )
+      : tr(
+          `Move video "${it.name}" (${extra}) to Trash?`,
+          `Переместить видео "${it.name}" (${extra}) в корзину?`
+        );
+    if (!confirm(msg)) return;
+    const r = await vPs('delete', { path: it.path, kind: isDir ? 'folder' : 'file' });
+    if (!r || !r.ok) {
+      toast(tr('Delete failed: ', 'Ошибка удаления: ') + ((r && r.error) || 'error'), 'err');
+      return;
+    }
+    if (vC && vC.path && (vC.path === it.path || (isDir && vC.path.startsWith(it.path + '/')))) {
+      stop(0);
+    }
+    if (ctx.refreshTrash) ctx.refreshTrash();
+    toast(tr('Moved to Trash', 'Перемещено в корзину'), 'ok');
+    vLD(vD);
+  };
+
+  const vRender = (r) => {
+    if (!r || !r.ok) return;
+    const q = (G('search').value || '').trim();
+    vH('remux-badge', !r.remux_active);
+    const folders = vSortArr(r.folders || []);
+    const items = vSortArr(r.items || []);
+    vI = items;
+    const totBytes = folders.reduce((s, f) => s + (f.size || 0), 0) + items.reduce((s, x) => s + (x.size || 0), 0);
+    const statsParts = [];
+    if (folders.length) statsParts.push(`${folders.length} ${tr('folders', 'папок')}`);
+    if (items.length) statsParts.push(`${items.length} ${tr('videos', 'видео')}`);
+    if (totBytes > 0) statsParts.push(fmtBytes(totBytes));
+    vCr(vD, q, statsParts.join(' · '));
+
+    const cr = G('cont-row'), cw = r.continue_watching && r.continue_watching.length && !q;
+    cr.textContent = ''; vH('cont-wrap', !cw);
+    if (cw) r.continue_watching.forEach((it) => {
+      const m = vParseMeta(it.name, false);
+      const pct = it.dur > 0 ? Math.min(100, Math.round((it.pos / it.dur) * 100)) : 10;
+      const fld = it.path && it.path.includes('/') ? it.path.slice(0, it.path.lastIndexOf('/')) : '';
+      const c = vMk('div', 'vid-card');
+      c.style.setProperty('--vh', String(m.hue));
+      c.onclick = () => vOp(it);
+      const x = vMk('button', 'vid-card-x', '×');
+      x.type = 'button';
+      x.title = tr('Remove from Continue Watching', 'Убрать из «Продолжить»');
+      x.onclick = (ev) => { ev.stopPropagation(); vPs('state', { path: it.path, pos: 0, dur: it.dur || 0 }).then(() => vLD(vD)); };
+      const ttl = vMk('div', 'vid-card-t', m.title + (m.year ? ` (${m.year})` : ''));
+      ttl.title = it.name;
+      const br = vMk('div', 'vid-prog'), bf = vMk('div');
+      bf.style.width = pct + '%';
+      br.appendChild(bf);
+      const ft = vMk('div', 'vid-card-foot');
+      ft.append(vMk('span', '', vFTm(it.pos) + (it.dur > 0 ? ' / ' + vFTm(it.dur) : '')), vMk('span', '', it.dur > 0 ? pct + '%' : ''));
+      c.append(ttl, x);
+      if (fld || m.ep) c.appendChild(vMk('div', 'vid-card-sub', [m.ep, fld].filter(Boolean).join(' · ')));
+      c.append(br, ft);
+      cr.appendChild(c);
     });
+
+    const fh = G('f-hdr');
+    if (fh) {
+      fh.textContent = '';
+      fh.classList.toggle('hidden', !folders.length);
+      if (folders.length) {
+        const fb = folders.reduce((s, f) => s + (f.size || 0), 0);
+        fh.append(vMk('span', '', `${tr('Folders', 'Папки')} · ${folders.length}`), vMk('span', 'vid-sec-s', fb > 0 ? fmtBytes(fb) : ''));
+      }
+    }
+    const fd = G('folders'); fd.textContent = '';
+    folders.forEach((f) => {
+      const m = vParseMeta(f.name, true);
+      const c = vMk('div', 'vid-fcard');
+      c.onclick = () => vLD(f.path);
+      const po = vMk('div', 'vid-fposter' + (f.poster ? ' has-img' : ''));
+      po.style.setProperty('--vh', String(m.hue));
+      if (f.poster) {
+        po.appendChild(Object.assign(vMk('img'), { loading: 'lazy', alt: m.title, src: `/api/video/poster?path=${vE(f.poster)}` }));
+      } else {
+        const art = vMk('div', 'vid-art');
+        art.append(vMk('div', 'vid-art-mono', m.mono), vMk('div', 'vid-art-sub', m.res || m.source || m.title));
+        po.appendChild(art);
+      }
+      po.appendChild(vMk('span', 'vid-fbadge', `${f.video_count} ${tr('vid.', 'видео')}`));
+      if (m.year) po.appendChild(vMk('span', 'vid-fyr', m.year));
+
+      const fm = vMk('div', 'vid-fmeta');
+      const fn = vMk('div', 'vid-fname', m.title); fn.title = f.name;
+      fm.appendChild(fn);
+      if (m.title.toLowerCase() !== f.name.toLowerCase()) {
+        const rw = vMk('div', 'vid-raw', f.name); rw.title = f.name;
+        fm.appendChild(rw);
+      }
+      const ft = vMk('div', 'vid-foot');
+      ft.appendChild(vMk('span', '', f.size > 0 ? fmtBytes(f.size) : `${f.video_count} ${tr('vid.', 'видео')}`));
+      const del = vMk('button', 'vid-del', '×');
+      del.type = 'button'; del.title = tr('Delete folder', 'Удалить папку');
+      del.onclick = (ev) => { ev.stopPropagation(); vDel(f, true); };
+      ft.appendChild(del);
+      fm.appendChild(ft);
+      c.append(po, fm); fd.appendChild(c);
+    });
+
+    const ih = G('i-hdr');
+    if (ih) {
+      ih.textContent = '';
+      ih.classList.toggle('hidden', !items.length);
+      if (items.length) {
+        const ib = items.reduce((s, x) => s + (x.size || 0), 0);
+        ih.append(vMk('span', '', `${tr('Videos', 'Видео')} · ${items.length}`), vMk('span', 'vid-sec-s', ib > 0 ? fmtBytes(ib) : ''));
+      }
+    }
+    const ls = G('list'); ls.textContent = '';
+    ls.classList.toggle('vid-grid', vView === 'grid');
+    if (G('v-grid')) G('v-grid').classList.toggle('active', vView === 'grid');
+    if (G('v-list')) G('v-list').classList.toggle('active', vView === 'list');
+
+    items.forEach((it) => {
+      const m = vParseMeta(it.name, false);
+      const badges = vBadgesFor(m, it.bdmv);
+      const pct = it.pos > 3 && it.dur > 0 ? Math.min(100, Math.round((it.pos / it.dur) * 100)) : 0;
+      const canDel = !it.bdmv;
+      if (vView === 'grid') {
+        const c = vMk('div', 'vid-gcard');
+        c.onclick = () => vOp(it);
+        const th = vMk('div', 'vid-gthumb');
+        th.style.setProperty('--vh', String(m.hue));
+        const art = vMk('div', 'vid-art');
+        art.append(vMk('div', 'vid-art-mono', m.ep || m.year || m.mono), vMk('div', 'vid-art-sub', m.title));
+        const bars = vMk('div', 'vid-gbars');
+        badges.slice(0, 4).forEach(([tx, cl]) => bars.appendChild(vTagEl(tx, cl)));
+        th.append(art, bars, vMk('div', 'vid-gplay', '▶'));
+        if (pct > 0) {
+          const gp = vMk('div', 'vid-gprog'), gf = vMk('div');
+          gf.style.width = pct + '%'; gp.appendChild(gf); th.appendChild(gp);
+        }
+        const bd = vMk('div', 'vid-gbody');
+        const nm = vMk('div', 'vid-fname', m.title + (m.year ? ` (${m.year})` : ''));
+        nm.title = it.name;
+        bd.appendChild(nm);
+        if (m.title.toLowerCase() !== it.name.toLowerCase()) {
+          const rw = vMk('div', 'vid-raw', it.name); rw.title = it.name;
+          bd.appendChild(rw);
+        }
+        const ft = vMk('div', 'vid-foot');
+        ft.appendChild(vMk('span', '', fmtBytes(it.size || 0) + (it.pos > 3 ? ` · ${vFTm(it.pos)}` : '')));
+        if (canDel) {
+          const del = vMk('button', 'vid-del', '×');
+          del.type = 'button'; del.title = tr('Delete video', 'Удалить видео');
+          del.onclick = (ev) => { ev.stopPropagation(); vDel(it, false); };
+          ft.appendChild(del);
+        }
+        bd.appendChild(ft);
+        c.append(th, bd); ls.appendChild(c);
+      } else {
+        const rw = vMk('div', 'vid-row'), mn = vMk('div', 'vid-row-main');
+        rw.onclick = () => vOp(it);
+        const top = vMk('div', 'vid-row-top');
+        const nm = vMk('span', 'vid-row-name', m.title + (m.year ? ` (${m.year})` : ''));
+        nm.title = it.name;
+        top.appendChild(nm);
+        badges.slice(0, 5).forEach(([tx, cl]) => top.appendChild(vTagEl(tx, cl)));
+        mn.appendChild(top);
+        if (m.title.toLowerCase() !== it.name.toLowerCase()) {
+          const sub = vMk('div', 'vid-raw', it.name + (it.pos > 3 ? ` · ${vFTm(it.pos)}` : ''));
+          sub.title = it.name;
+          mn.appendChild(sub);
+        } else if (it.pos > 3) {
+          mn.appendChild(vMk('div', 'vid-raw', vFTm(it.pos) + (it.dur > 0 ? ' / ' + vFTm(it.dur) : '')));
+        }
+        if (pct > 0) {
+          const br = vMk('div', 'vid-prog'), bf = vMk('div');
+          br.style.maxWidth = '200px'; bf.style.width = pct + '%';
+          br.appendChild(bf); mn.appendChild(br);
+        }
+        const meta = vMk('div', 'vid-row-meta');
+        meta.appendChild(vMk('span', 'vid-row-sz', fmtBytes(it.size || 0)));
+        if (canDel) {
+          const del = vMk('button', 'vid-del', '×');
+          del.type = 'button'; del.title = tr('Delete video', 'Удалить видео');
+          del.onclick = (ev) => { ev.stopPropagation(); vDel(it, false); };
+          meta.appendChild(del);
+        }
+        rw.append(vMk('div', 'vid-play-ico', it.bdmv ? '💿' : '▶'), mn, meta);
+        ls.appendChild(rw);
+      }
+    });
+    vH('empty', folders.length || items.length);
   };
 
   const vLD = async (dir) => {
     const q = (G('search').value || '').trim();
     if (!q) vD = dir || '';
-    vCr(vD, q);
     const r = await api(`/api/video/list?dir=${vE(vD)}&q=${vE(q)}`);
     if (!r || !r.ok) return;
-    vH('remux-badge', !r.remux_active);
-    const cr = G('cont-row'), cw = r.continue_watching && r.continue_watching.length && !q;
-    cr.textContent = ''; vH('cont-wrap', !cw);
-    if (cw) r.continue_watching.forEach((it) => {
-      const c = vMk('div', 'vid-card'), x = vMk('button', 'vid-card-x', '×'), br = vMk('div', 'vid-prog'), bf = vMk('div');
-      c.onclick = () => vOp(it); x.type = 'button';
-      x.onclick = (ev) => { ev.stopPropagation(); vPs('state', { path: it.path, pos: 0, dur: it.dur || 0 }).then(() => vLD(vD)); };
-      bf.style.width = (it.dur > 0 ? Math.min(100, Math.round((it.pos / it.dur) * 100)) : 10) + '%';
-      br.appendChild(bf);
-      c.append(vMk('div', 'vid-card-t', it.name), x, br, vMk('div', 'muted', vFTm(it.pos) + (it.dur > 0 ? ' / ' + vFTm(it.dur) : '')));
-      cr.appendChild(c);
-    });
-    const fd = G('folders'); fd.textContent = '';
-    (r.folders || []).forEach((f) => {
-      const c = vMk('div', 'vid-fcard'), po = vMk('div', 'vid-fposter'), fm = vMk('div', 'vid-fmeta');
-      c.onclick = () => vLD(f.path);
-      if (f.poster) po.appendChild(Object.assign(vMk('img'), { loading: 'lazy', src: `/api/video/poster?path=${vE(f.poster)}` }));
-      else po.textContent = '🎬';
-      fm.append(vMk('div', 'vid-fname', f.name), vMk('div', 'muted', f.video_count + ' ' + tr('videos', 'видео')));
-      c.append(po, fm); fd.appendChild(c);
-    });
-    const ls = G('list'); ls.textContent = ''; vI = r.items || [];
-    vI.forEach((it) => {
-      const rw = vMk('div', 'vid-row'), mn = vMk('div', 'vid-row-main');
-      rw.onclick = () => vOp(it);
-      mn.append(vMk('div', 'vid-row-name', it.name), vMk('div', 'muted', fmtBytes(it.size || 0) + (it.pos > 3 ? ' · ' + vFTm(it.pos) : '')));
-      if (it.pos > 3 && it.dur > 0) {
-        const br = vMk('div', 'vid-prog'), bf = vMk('div');
-        br.style.maxWidth = '180px'; bf.style.width = Math.min(100, (it.pos / it.dur) * 100) + '%';
-        br.appendChild(bf); mn.appendChild(br);
-      }
-      rw.append(vMk('span', '', it.bdmv ? '💿' : '▶'), mn); ls.appendChild(rw);
-    });
-    vH('empty', (r.folders && r.folders.length) || vI.length);
+    vLast = r;
+    vRender(r);
   };
 
   const getBridge = () => ({
@@ -715,6 +986,27 @@
       vSyncSP(); vSetSO(0, 0, 1);
       $('btn-vid-refresh').onclick = () => vLD(vD);
       G('search').oninput = () => { clearTimeout(vSchT); vSchT = setTimeout(() => vLD(vD), 250); };
+      if (G('sort')) {
+        G('sort').value = vSort;
+        G('sort').options[0].textContent = tr('Name', 'Имя');
+        G('sort').options[1].textContent = tr('Newest', 'Новые');
+        G('sort').options[2].textContent = tr('Size', 'Размер');
+        G('sort').onchange = (ev) => {
+          vSort = ev.target.value;
+          try { localStorage.setItem('korra_vid_sort', vSort); } catch (_) {}
+          if (vLast) vRender(vLast);
+        };
+      }
+      if (G('v-grid')) G('v-grid').onclick = () => {
+        vView = 'grid';
+        try { localStorage.setItem('korra_vid_view', vView); } catch (_) {}
+        if (vLast) vRender(vLast);
+      };
+      if (G('v-list')) G('v-list').onclick = () => {
+        vView = 'list';
+        try { localStorage.setItem('korra_vid_view', vView); } catch (_) {}
+        if (vLast) vRender(vLast);
+      };
       G('close').onclick = () => stop(1);
       G('prev').onclick = () => { const i = vI.findIndex((x) => vC && x.path === vC.path); if (i > 0) vOp(vI[i - 1]); };
       G('next').onclick = () => { const i = vI.findIndex((x) => vC && x.path === vC.path); if (i >= 0 && i < vI.length - 1) vOp(vI[i + 1]); };
@@ -850,5 +1142,5 @@
     vLD(vD);
   };
 
-  window.__korraVideo = { init, stop };
+  window.__korraVideo = { init, stop, parseMeta: vParseMeta };
 })();

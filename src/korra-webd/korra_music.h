@@ -118,6 +118,11 @@ size_t korra_music_list_folders(const char *cache_dir, int root_filter, const ch
                                 size_t offset, size_t limit,
                                 korra_music_folder_t *out, size_t *total_matched);
 
+/* Remove a folder (and any subfolders) from cache_dir/music.idx atomically, unlink cached covers,
+   and recompute header stats. Returns number of removed track entries. */
+size_t korra_music_remove_folder(const char *cache_dir, uint8_t root_idx,
+                                 const char *folder, const char *folder_id);
+
 /* Lookup single track by 16-hex id */
 bool korra_music_get_by_id(const char *cache_dir, const char *id, korra_track_t *out);
 

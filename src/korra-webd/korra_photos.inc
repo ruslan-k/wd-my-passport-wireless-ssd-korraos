@@ -619,16 +619,23 @@ static void handle_photos_rate(int fd, const char *body) {
     send_json(fd, 200, "OK", out);
 }
 
-static bool delete_one_photo_id(const char *db_path, int64_t id) {
+static bool delete_one_photo_id(const char *db_path, int64_t id, bool *trashed_out) {
     korra_photo_row_t row;
     if (!korra_photos_get_by_id(db_path, id, &row)) return false;
     char full[PATH_MAX];
     if (!photo_resolve_jailed(row.rel_path, full, sizeof(full))) return false;
     struct stat lst;
     if (lstat(full, &lst) != 0 || !S_ISREG(lst.st_mode)) return false;
-    if (unlink(full) != 0 && errno != ENOENT) return false;
+    char terr[64] = "";
+    if (trash_move_path(full, NULL, 0, terr, sizeof(terr)) == 0) {
+        if (trashed_out) *trashed_out = true;
+    } else if (strcmp(terr, "outside_data_root") == 0) {
+        if (unlink(full) != 0 && errno != ENOENT) return false;
+    } else if (strcmp(terr, "not_found") != 0) {
+        return false;
+    }
 
-    /* Remove matching .xmp sidecar if it exists and is a regular file */
+    /* Move matching .xmp sidecar to Trash if it exists and is a regular file */
     const char *dot = strrchr(full, '.');
     const char *sl  = strrchr(full, '/');
     if (dot && (!sl || dot > sl)) {
@@ -637,7 +644,12 @@ static bool delete_one_photo_id(const char *db_path, int64_t id) {
         if (slen + 5 < sizeof(xp)) {
             memcpy(xp, full, slen);
             memcpy(xp + slen, ".xmp", 5);
-            if (lstat(xp, &lst) == 0 && S_ISREG(lst.st_mode)) unlink(xp);
+            if (lstat(xp, &lst) == 0 && S_ISREG(lst.st_mode)) {
+                char xerr[64] = "";
+                if (trash_move_path(xp, NULL, 0, xerr, sizeof(xerr)) != 0 &&
+                    strcmp(xerr, "outside_data_root") == 0)
+                    unlink(xp);
+            }
         }
     }
     return korra_photos_delete_row(db_path, id);
@@ -649,8 +661,9 @@ static void handle_photos_delete(int fd, const char *body) {
 
     long id = 0, del_rej = 0;
     int deleted = 0;
+    bool trashed = false;
     if (json_get_int(body, "id", &id) && id > 0) {
-        if (delete_one_photo_id(db_path, (int64_t)id)) deleted = 1;
+        if (delete_one_photo_id(db_path, (int64_t)id, &trashed)) deleted = 1;
     } else if (json_get_int(body, "delete_rejected", &del_rej) && del_rej) {
         /* Batch-delete all photos flagged rating = -1 (Rejected) */
         char *j = korra_photos_list_json(db_path, 0, 0, 500, NULL, 0, -1, NULL, NULL);
@@ -659,7 +672,7 @@ static void handle_photos_delete(int fd, const char *body) {
             while ((p = strstr(p, "\"id\":")) != NULL) {
                 p += 5;
                 int64_t rid = strtoll(p, NULL, 10);
-                if (rid > 0 && delete_one_photo_id(db_path, rid)) deleted++;
+                if (rid > 0 && delete_one_photo_id(db_path, rid, &trashed)) deleted++;
             }
             free(j);
         }
@@ -668,8 +681,8 @@ static void handle_photos_delete(int fd, const char *body) {
         return;
     }
 
-    char out[96];
-    snprintf(out, sizeof(out), "{\"ok\":true,\"deleted\":%d}", deleted);
+    char out[128];
+    snprintf(out, sizeof(out), "{\"ok\":true,\"deleted\":%d,\"trashed\":%s}", deleted, trashed ? "true" : "false");
     send_json(fd, 200, "OK", out);
 }
 
@@ -746,10 +759,11 @@ static void handle_photos_delete_folder(int fd, const char *body) {
     char db_path[640];
     web_photos_db_path(db_path, sizeof(db_path));
     int deleted = 0;
-    bool removed_dir = false;
+    bool removed_dir = false, trashed = false;
+    char tid[40] = "";
 
     if (is_root_dir) {
-        /* Never delete a configured root directory itself or its subfolders; unlink only photos directly inside it */
+        /* Never delete a configured root directory itself or its subfolders; trash only photos directly inside it */
         DIR *d = opendir(full);
         if (!d) {
             send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"delete_failed\"}");
@@ -764,7 +778,15 @@ static void handle_photos_delete_folder(int fd, const char *body) {
             if (fn <= 0 || (size_t)fn >= sizeof(fpath)) continue;
             struct stat fst;
             if (lstat(fpath, &fst) != 0 || !S_ISREG(fst.st_mode)) continue;
-            if (unlink(fpath) == 0) {
+            char ferr[64] = "";
+            bool ok = false;
+            if (trash_move_path(fpath, NULL, 0, ferr, sizeof(ferr)) == 0) {
+                trashed = true;
+                ok = true;
+            } else if (strcmp(ferr, "outside_data_root") == 0 && unlink(fpath) == 0) {
+                ok = true;
+            }
+            if (ok) {
                 const char *dot = strrchr(fpath, '.');
                 const char *sl  = strrchr(fpath, '/');
                 if (dot && (!sl || dot > sl)) {
@@ -773,7 +795,12 @@ static void handle_photos_delete_folder(int fd, const char *body) {
                     if (slen + 5 < sizeof(xp)) {
                         memcpy(xp, fpath, slen);
                         memcpy(xp + slen, ".xmp", 5);
-                        if (lstat(xp, &fst) == 0 && S_ISREG(fst.st_mode)) unlink(xp);
+                        if (lstat(xp, &fst) == 0 && S_ISREG(fst.st_mode)) {
+                            char xerr[64] = "";
+                            if (trash_move_path(xp, NULL, 0, xerr, sizeof(xerr)) != 0 &&
+                                strcmp(xerr, "outside_data_root") == 0)
+                                unlink(xp);
+                        }
                     }
                 }
             }
@@ -781,7 +808,15 @@ static void handle_photos_delete_folder(int fd, const char *body) {
         closedir(d);
         deleted = korra_photos_delete_folder_rows(db_path, folder, false);
     } else {
-        if (remove_tree_jailed(full, 0) != 0) {
+        char terr[64] = "";
+        if (trash_move_path(full, tid, sizeof(tid), terr, sizeof(terr)) == 0) {
+            trashed = true;
+        } else if (strcmp(terr, "outside_data_root") == 0) {
+            if (remove_tree_jailed(full, 0) != 0) {
+                send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"delete_failed\"}");
+                return;
+            }
+        } else {
             send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"delete_failed\"}");
             return;
         }
@@ -789,9 +824,13 @@ static void handle_photos_delete_folder(int fd, const char *body) {
         deleted = korra_photos_delete_folder_rows(db_path, folder, true);
     }
 
-    char out[128];
-    snprintf(out, sizeof(out), "{\"ok\":true,\"deleted\":%d,\"removed_dir\":%s}",
-             deleted > 0 ? deleted : 0, removed_dir ? "true" : "false");
+    char out[192];
+    if (trashed && tid[0])
+        snprintf(out, sizeof(out), "{\"ok\":true,\"deleted\":%d,\"removed_dir\":%s,\"trashed\":true,\"id\":\"%s\"}",
+                 deleted > 0 ? deleted : 0, removed_dir ? "true" : "false", tid);
+    else
+        snprintf(out, sizeof(out), "{\"ok\":true,\"deleted\":%d,\"removed_dir\":%s,\"trashed\":%s}",
+                 deleted > 0 ? deleted : 0, removed_dir ? "true" : "false", trashed ? "true" : "false");
     send_json(fd, 200, "OK", out);
 }
 

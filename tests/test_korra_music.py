@@ -1057,7 +1057,72 @@ def main():
         ], disk_bt
         print("  [PASS] T10: Online tracklist lookup (6 sources), ref_id validation & batch per-track tag fill")
 
-        print("ALL MUSIC PLAYER TESTS PASSED (10/10)!")
+        # T11: Music album folder delete (instant index update, cover cleanup, empty parent prune, root guard)
+        # 1) Reject bad/missing folder_id
+        st, _, raw = req(web_port, "POST", "/api/music/folder/delete", {"folder_id": "bad"})
+        assert st == 400, (st, raw)
+        st, _, raw = req(web_port, "POST", "/api/music/folder/delete", {"folder_id": "0000000000000000"})
+        assert st == 404, (st, raw)
+
+        # 2) Root-level folder (folder == "") must NEVER be deleted
+        root_mp3 = os.path.join(music_dir, "loose_root_track.mp3")
+        make_mp3(root_mp3, "Loose Root", "Solo", "Root Single", "2025", 1, seed_byte=0x77)
+        assert req(web_port, "POST", "/api/music/rescan")[0] == 200
+        wait_scan_done(web_port)
+        st, _, raw = req(web_port, "GET", "/api/music/folders?root=0&limit=50")
+        root_flds = [f for f in json.loads(raw)["folders"] if f["folder"] == ""]
+        assert len(root_flds) == 1, root_flds
+        st, _, raw = req(web_port, "POST", "/api/music/folder/delete", {"folder_id": root_flds[0]["folder_id"]})
+        assert st == 403 and b"cannot_delete_root" in raw, (st, raw)
+        assert os.path.isdir(music_dir) and os.path.exists(root_mp3)
+
+        # 3) Delete Kino/Gruppa Krovi under Music (verifies empty parent Kino/ pruned, Music/ kept, cover removed, instant index update)
+        st, _, raw = req(web_port, "GET", "/api/music/folders?limit=50")
+        all_flds = json.loads(raw)["folders"]
+        kino_fld = [f for f in all_flds if f["folder"] == "Kino/Gruppa Krovi"][0]
+        kino_cov = os.path.join(data_root, ".korraos", "music", "covers", f"{kino_fld['folder_id']}.jpg")
+        st_before = json.loads(req(web_port, "GET", "/api/music/status")[2])
+        st, _, raw = req(web_port, "POST", "/api/music/folder/delete", {"folder_id": kino_fld["folder_id"]})
+        j = json.loads(raw)
+        assert st == 200 and j["ok"] and j["deleted_tracks"] == 2 and j["trashed"] is True and j["id"], (st, raw)
+        assert not os.path.exists(os.path.join(music_dir, "Kino", "Gruppa Krovi"))
+        assert not os.path.exists(os.path.join(music_dir, "Kino")), "Empty parent artist dir should be pruned"
+        assert os.path.isdir(music_dir)
+        assert not os.path.exists(kino_cov), "Cached cover should be removed"
+        # Instant index update without calling rescan
+        st, _, raw = req(web_port, "GET", "/api/music/folders?limit=50")
+        assert all(f["folder_id"] != kino_fld["folder_id"] for f in json.loads(raw)["folders"])
+        st, _, raw = req(web_port, "GET", f"/api/music/tracks?folder={kino_fld['folder_id']}")
+        assert json.loads(raw)["total"] == 0
+        st_after = json.loads(req(web_port, "GET", "/api/music/status")[2])
+        assert st_after["total_tracks"] == st_before["total_tracks"] - 2
+        assert st_after["total_folders"] == st_before["total_folders"] - 1
+        # Verify album is in Files Trash and restoring recreates parent dir + triggers rescan
+        tl = json.loads(req(web_port, "GET", "/api/files/trash/list")[2])["items"]
+        assert any(it["id"] == j["id"] and it["path"] == "/Music/Kino/Gruppa Krovi" for it in tl), tl
+        st, _, rraw = req(web_port, "POST", "/api/files/trash/restore", {"id": j["id"]})
+        assert st == 200 and json.loads(rraw)["ok"] is True, (st, rraw)
+        assert os.path.isdir(os.path.join(music_dir, "Kino", "Gruppa Krovi"))
+        wait_scan_done(web_port)
+        restored_t = 0
+        for _ in range(30):
+            restored_t = json.loads(req(web_port, "GET", f"/api/music/tracks?folder={kino_fld['folder_id']}")[2])["total"]
+            if restored_t == 2:
+                break
+            time.sleep(0.1)
+        assert restored_t == 2, f"Expected restored album tracks re-indexed, got {restored_t}"
+
+        # 4) Delete Aphex Twin album under Soulseek root (verifies root1 works, trashed, & empty parent pruned while slsk_dir kept)
+        slsk_fld = [f for f in all_flds if f["root"] == 1 and "Aphex Twin" in f["folder"]][0]
+        st, _, raw = req(web_port, "POST", "/api/music/folder/delete", {"folder_id": slsk_fld["folder_id"]})
+        j = json.loads(raw)
+        assert st == 200 and j["ok"] and j["deleted_tracks"] >= 1 and j["trashed"] is True, (st, raw)
+        assert not os.path.exists(os.path.join(slsk_dir, slsk_fld["folder"]))
+        assert os.path.isdir(slsk_dir)
+        os.unlink(root_mp3)
+        print("  [PASS] T11: Music album folder delete to Trash, restore + auto-rescan, cover cleanup, parent prune & root guard")
+
+        print("ALL MUSIC PLAYER TESTS PASSED (11/11)!")
     finally:
         if proc:
             proc.terminate()

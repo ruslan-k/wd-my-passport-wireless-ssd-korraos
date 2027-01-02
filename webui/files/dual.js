@@ -851,11 +851,19 @@
 
   async function mkdirPane(p) {
     if (p.root === 'sd') return;
-    const name = prompt(tr('Folder name:', 'Имя папки:'));
-    if (!name || name.includes('/')) return;
-    const r = await ctx().api('/api/files/mkdir', { method: 'POST', body: JSON.stringify({ path: joinPath(p.path, name) }) });
-    if (r && r.ok) refreshBoth();
-    else ctx().toast(`${tr('Error', 'Ошибка')}: ${(r && r.error) || 'mkdir_failed'}`, 'err');
+    const name = (prompt(tr('Folder name:', 'Имя папки:')) || '').trim();
+    if (!name || name.includes('/') || name === '.' || name === '..') return;
+    const parentPath = p.path;
+    const dst = joinPath(parentPath, name);
+    const r = await ctx().api('/api/files/mkdir', { method: 'POST', body: JSON.stringify({ path: dst }) });
+    if (r && r.ok) {
+      if (p.inSearch || p.searchOpen) closeSearch(p, false);
+      loadPane(p, dst, 0);
+      const other = panes[1 - p.idx];
+      if (other && other.root === 'ssd' && (other.path === parentPath || other.inSearch)) reloadPane(other);
+    } else {
+      ctx().toast(`${tr('Error', 'Ошибка')}: ${(r && r.error) || 'mkdir_failed'}`, 'err');
+    }
   }
 
   async function uploadToPane(p, fileList, inp) {

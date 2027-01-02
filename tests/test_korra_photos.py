@@ -401,8 +401,12 @@ def main():
         assert os.path.exists(xmp_rej) and 'xmp:Label="Rejected"' in open(xmp_rej).read()
 
         st, _, raw = req(port, "POST", "/api/photos/delete", {"delete_rejected": 1}, headers=auth)
-        assert st == 200 and json.loads(raw)["deleted"] == 1
+        dp = json.loads(raw)
+        assert st == 200 and dp["deleted"] == 1 and dp["trashed"] is True, dp
         assert not os.path.exists(os.path.join(ph_dir, "shot_06.png")) and not os.path.exists(xmp_rej)
+        tl_p = json.loads(req(port, "GET", "/api/files/trash/list", headers=auth)[2])["items"]
+        assert any(it["name"] == "shot_06.png" for it in tl_p), tl_p
+        assert any(it["name"] == "shot_06.xmp" for it in tl_p), tl_p
 
         # Config save + backup allowlist check
         st, _, raw = req(port, "POST", "/api/photos/config", {"auto_xmp": 0}, headers=auth)
@@ -424,8 +428,10 @@ def main():
         st, _, raw = req(port, "POST", "/api/photos/delete-folder", {"folder": "Imports/SD_01"}, headers=auth)
         assert st == 200, (st, raw)
         df = json.loads(raw)
-        assert df["ok"] and df["removed_dir"] is True and df["deleted"] == 2, df
+        assert df["ok"] and df["removed_dir"] is True and df["deleted"] == 2 and df["trashed"] is True and df["id"], df
         assert not os.path.exists(imp_dir)
+        tl_pf = json.loads(req(port, "GET", "/api/files/trash/list", headers=auth)[2])["items"]
+        assert any(it["id"] == df["id"] and it["path"] == "/Imports/SD_01" for it in tl_pf), tl_pf
 
         root_png = os.path.join(data_dir, "Photos", "root_only.png")
         open(root_png, "wb").write(build_png(320, 240))
@@ -433,10 +439,12 @@ def main():
         st, _, raw = req(port, "POST", "/api/photos/delete-folder", {"folder": "Photos"}, headers=auth)
         assert st == 200, (st, raw)
         rf = json.loads(raw)
-        assert rf["ok"] and rf["removed_dir"] is False and rf["deleted"] == 1, rf
+        assert rf["ok"] and rf["removed_dir"] is False and rf["deleted"] == 1 and rf["trashed"] is True, rf
         assert not os.path.exists(root_png) and os.path.isdir(os.path.join(data_dir, "Photos"))
         assert os.path.isdir(ph_dir) and os.path.exists(os.path.join(ph_dir, "DSC00001.JPG"))
-        print("  [PASS] Folder delete (jailed guard, subfolder removal & safe root-dir cleanup)")
+        tl_pr = json.loads(req(port, "GET", "/api/files/trash/list", headers=auth)[2])["items"]
+        assert any(it["name"] == "root_only.png" for it in tl_pr), tl_pr
+        print("  [PASS] Folder delete to Trash (jailed guard, subfolder removal & safe root-dir cleanup)")
 
         # 8. SD Card browsing in Files + Photos (strictly read-only!) + Unmount / Remount
         assert req(port, "GET", "/api/sd/status")[0] == 401

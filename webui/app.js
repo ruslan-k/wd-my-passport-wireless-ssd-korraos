@@ -4722,8 +4722,8 @@ del.title = tr('Delete folder', 'Удалить папку');
 del.onclick = async (ev) => {
 ev.stopPropagation();
 const msg = tr(
-`Are you sure you want to permanently delete folder "${f.name}" (${fmtBookCount(f.book_count)}, ${fmtBytes(f.total_bytes || 0)}) from disk?`,
-`Вы точно хотите безвозвратно удалить папку "${f.name}" (${fmtBookCount(f.book_count)}, ${fmtBytes(f.total_bytes || 0)}) с диска?`
+`Move folder "${f.name}" (${fmtBookCount(f.book_count)}, ${fmtBytes(f.total_bytes || 0)}) to Trash?`,
+`Переместить папку "${f.name}" (${fmtBookCount(f.book_count)}, ${fmtBytes(f.total_bytes || 0)}) в корзину?`
 );
 if (!confirm(msg)) return;
 const r = await api('/api/books/folder/delete', { method: 'POST', body: JSON.stringify({ dir: f.path }) });
@@ -4731,6 +4731,7 @@ if (!r || !r.ok) {
 alert(tr('Failed to delete folder: ', 'Не удалось удалить папку: ') + ((r && r.error) || 'error'));
 return;
 }
+refreshFmTrash(false);
 setTimeout(() => { refreshBooksStatus(); loadBooks(0); }, 500);
 };
 
@@ -4852,8 +4853,9 @@ const img = document.createElement('img');
     del.title = tr('Delete', 'Удалить');
     del.onclick = async (ev) => {
       ev.stopPropagation();
-      if (!confirm(`${tr('Delete book', 'Удалить книгу')} "${b.title}"?`)) return;
+      if (!confirm(`${tr('Move book to Trash?', 'Переместить книгу в корзину?')}\n"${b.title}"`)) return;
       await api('/api/books/delete', { method: 'POST', body: JSON.stringify({ id: b.id }) });
+      refreshFmTrash(false);
       setTimeout(() => { refreshBooksStatus(); loadBooks(booksOffset); }, 600);
     };
     acts.append(markBtn, dl, del);
@@ -7671,6 +7673,11 @@ const img = document.createElement('img');
       playMusicAt(0);
     };
     $('btn-music-fld-tag').onclick = () => openMusicTagEditor({ type: 'folder', folder: f, sample: tracks[0], tracks });
+    if ($('btn-music-fld-del')) {
+      $('btn-music-fld-del').classList.toggle('hidden', !f.folder);
+      $('btn-music-fld-del').title = tr('Delete folder', 'Удалить папку');
+      $('btn-music-fld-del').onclick = () => deleteMusicFolder(f);
+    }
     if ($('btn-music-fld-radio')) {
       const ar = f.artist || (tracks[0] && (tracks[0].album_artist || tracks[0].artist)) || '';
       const isMusicRoot = (f.root === undefined || f.root === 0);
@@ -8124,6 +8131,47 @@ const img = document.createElement('img');
     });
   }
 
+  async function deleteMusicFolder(f) {
+    if (!f || !f.folder) return;
+    const label = f.title || f.folder;
+    const pth = `${f.root_name || 'Music'}/${f.folder}`;
+    const msg = tr(
+      `Move album folder "${label}" (${pth}, ${f.track_count} tracks) to Trash?`,
+      `Переместить папку альбома "${label}" (${pth}, ${f.track_count} треков) в корзину?`
+    );
+    if (!confirm(msg)) return;
+    const r = await api('/api/music/folder/delete', { method: 'POST', body: JSON.stringify({ folder_id: f.folder_id }) });
+    if (!r || !r.ok) {
+      alert(tr('Failed to delete folder: ', 'Не удалось удалить папку: ') + ((r && r.error) || 'error'));
+      return;
+    }
+    refreshFmTrash(false);
+    const cur = musicQueue[musicIdx];
+    if (cur && cur.folder_id === f.folder_id) {
+      mAudio.pause();
+      mAudio.removeAttribute('src');
+      mAudio.load();
+      musicIdx = -1;
+    }
+    musicQueue = musicQueue.filter((x) => x.folder_id !== f.folder_id);
+    musicSavedQueue = musicSavedQueue.filter((x) => x.folder_id !== f.folder_id);
+    if (musicOpenFolder && musicOpenFolder.folder_id === f.folder_id) {
+      musicOpenFolder = null;
+      $('music-folder-detail').classList.add('hidden');
+    }
+    if (musicEditTarget && ((musicEditTarget.type === 'folder' && musicEditTarget.folder.folder_id === f.folder_id) ||
+        (musicEditTarget.type === 'track' && musicEditTarget.track.folder_id === f.folder_id))) {
+      musicEditTarget = null;
+      if (window.__korraMusicTagPreview) window.__korraMusicTagPreview.clearPending();
+    }
+    const lim = parseInt(($('music-fld-limit') && $('music-fld-limit').value) || '48', 10) || 48;
+    refreshMusicStatus();
+    await loadMusicFolders(musicFldOffset);
+    if (!$('music-folders-grid').querySelector('.music-card') && musicFldOffset > 0) {
+      loadMusicFolders(Math.max(0, musicFldOffset - lim));
+    }
+  }
+
   async function loadMusicFolders(offset) {
     musicFldOffset = offset || 0;
     const root = $('music-fld-root').value;
@@ -8177,10 +8225,19 @@ const img = document.createElement('img');
 
       const info = document.createElement('div');
       info.className = 'music-card-info';
-      const ti = document.createElement('div'); ti.className = 'book-title'; ti.textContent = f.title || f.folder;
+      const ti = document.createElement('div'); ti.className = 'book-title'; ti.textContent = f.title || f.folder; ti.title = f.title || f.folder;
       const ar = document.createElement('div'); ar.className = 'book-author'; ar.textContent = [f.artist, f.year].filter(Boolean).join(' · ') || f.folder;
+      const foot = document.createElement('div'); foot.className = 'book-foot';
       const ct = document.createElement('div'); ct.className = 't-sub'; ct.textContent = `${f.track_count} ${tr('tracks', 'треков')}`;
-      info.append(ti, ar, ct);
+      foot.appendChild(ct);
+      if (f.folder) {
+        const del = document.createElement('button');
+        del.type = 'button'; del.className = 'btn ghost sm'; del.textContent = '×';
+        del.title = tr('Delete folder', 'Удалить папку');
+        del.onclick = (ev) => { ev.stopPropagation(); deleteMusicFolder(f); };
+        foot.appendChild(del);
+      }
+      info.append(ti, ar, foot);
       card.append(cov, info);
       grid.appendChild(card);
     });
@@ -8883,11 +8940,17 @@ const img = document.createElement('img');
     loadFiles(p);
   };
   $('fm-mkdir').onclick = async () => {
-    const name = prompt(tr('Folder name:', 'Имя папки:'));
-    if (!name) return;
+    if (fmRoot === 'sd' || fmInTrash) return;
+    const name = (prompt(tr('Folder name:', 'Имя папки:')) || '').trim();
+    if (!name || name.includes('/') || name === '.' || name === '..') return;
     const full = curPath === '/' ? `/${name}` : `${curPath}/${name}`;
-    await api('/api/files/mkdir', { method: 'POST', body: JSON.stringify({ path: full }) });
-    loadFiles(curPath);
+    const r = await api('/api/files/mkdir', { method: 'POST', body: JSON.stringify({ path: full }) });
+    if (r && r.ok) {
+      if (fmInSearch) exitFmSearch(false);
+      loadFiles(full, 0);
+    } else {
+      vToast(`${tr('Error', 'Ошибка')}: ${(r && r.error) || 'mkdir_failed'}`, 'err');
+    }
   };
   $('fm-upload').onchange = (ev) => uploadFmFiles(ev.target.files);
   $('fm-view-list').onclick = () => { fmView = 'list'; localStorage.setItem('korra_fm_view', 'list'); renderFilesTable(); };
@@ -11048,8 +11111,8 @@ const img = document.createElement('img');
     const label = trackObj.folder ? `${trackObj.folder}/${trackObj.name}` : trackObj.name;
     const sz = trackObj.size ? ` (${fmtBytes(trackObj.size)})` : '';
     const msg = tr(
-      `Are you sure you want to permanently delete track "${label}"${sz} from disk?`,
-      `Вы точно хотите безвозвратно удалить трек "${label}"${sz} с диска?`
+      `Move track "${label}"${sz} to Trash?`,
+      `Переместить трек "${label}"${sz} в корзину?`
     );
     if (!confirm(msg)) return;
     const r = await api('/api/audiobooks/delete-track', {
@@ -11060,6 +11123,7 @@ const img = document.createElement('img');
       alert(tr('Failed to delete track: ', 'Не удалось удалить трек: ') + ((r && r.error) || 'error'));
       return;
     }
+    refreshFmTrash(false);
 
     if (abState.books && abState.books[bookName] && abState.books[bookName].track === trackObj.rel) {
       delete abState.books[bookName];
@@ -11109,8 +11173,8 @@ const img = document.createElement('img');
   async function deleteAudiobook(bookName, tracksCnt, sizeBytes) {
     const info = tracksCnt ? ` (${tracksCnt} ${tr('tracks', 'треков')}, ${fmtBytes(sizeBytes || 0)})` : '';
     const msg = tr(
-      `Are you sure you want to permanently delete audiobook "${bookName}"${info} from disk?`,
-      `Вы точно хотите безвозвратно удалить аудиокнигу "${bookName}"${info} с диска?`
+      `Move audiobook "${bookName}"${info} to Trash?`,
+      `Переместить аудиокнигу "${bookName}"${info} в корзину?`
     );
     if (!confirm(msg)) return;
     const r = await api('/api/audiobooks/delete', { method: 'POST', body: JSON.stringify({ book: bookName }) });
@@ -11118,6 +11182,7 @@ const img = document.createElement('img');
       alert(tr('Failed to delete audiobook: ', 'Не удалось удалить аудиокнигу: ') + ((r && r.error) || 'error'));
       return;
     }
+    refreshFmTrash(false);
     if (abCurBook === bookName) {
       abAudio.pause();
       abAudio.removeAttribute('src');
@@ -12256,9 +12321,10 @@ const img = document.createElement('img');
       bDel.textContent = '✕';
       bDel.title = tr('Delete ZIM file', 'Удалить ZIM-файл');
       bDel.onclick = async () => {
-        if (!confirm(tr(`Delete "${z.filename}" (${fmtBytes(z.size)}) from SSD?`, `Удалить «${z.filename}» (${fmtBytes(z.size)}) с диска?`))) return;
+        if (!confirm(tr(`Move "${z.filename}" (${fmtBytes(z.size)}) to Trash?`, `Переместить «${z.filename}» (${fmtBytes(z.size)}) в корзину?`))) return;
         const r = await api('/api/knowledge/delete', { method: 'POST', body: JSON.stringify({ kind: 'zim', id: z.id }) });
         if (r.ok) {
+          refreshFmTrash(false);
           if (knCurZimId === z.id) { $('kn-zim-reader').classList.add('hidden'); $('kn-zim-frame').src = 'about:blank'; }
           refreshKnowledgeZims();
           refreshKnowledgeStatus();
@@ -13758,8 +13824,8 @@ ev.stopPropagation();
 const hasSub = allFolders.some((x) => x.folder && x.folder.startsWith(`${f.folder}/`));
 const subNote = hasSub ? tr(' and its subfolders', ' и все вложенные подпапки') : '';
 const msg = tr(
-`Are you sure you want to permanently delete folder "${f.folder}" (${f.count} photos)${subNote} from disk?`,
-`Вы точно хотите безвозвратно удалить папку "${f.folder}" (${f.count} фото)${subNote} с диска?`
+`Move folder "${f.folder}" (${f.count} photos)${subNote} to Trash?`,
+`Переместить папку "${f.folder}" (${f.count} фото)${subNote} в корзину?`
 );
 if (!confirm(msg)) return;
 const r = await api('/api/photos/delete-folder', { method: 'POST', body: JSON.stringify({ folder: f.folder }) });
@@ -13767,6 +13833,7 @@ if (!r || !r.ok) {
 alert(tr('Failed to delete folder: ', 'Не удалось удалить папку: ') + ((r && r.error) || 'error'));
 return;
 }
+refreshFmTrash(false);
 if (phFolder && (phFolder === f.folder || phFolder.startsWith(`${f.folder}/`))) {
 phFolder = '';
 $('ph-folder-pill').classList.add('hidden');
@@ -14093,9 +14160,10 @@ $('ph-lb-del').onclick = async () => {
 if (phSource === 'sd') return;
 if (phLbIdx < 0 || phLbIdx >= phItems.length) return;
 const it = phItems[phLbIdx];
-if (!confirm(`${tr('Delete photo from disk?', 'Удалить фото с диска?')}\n${it.name}`)) return;
+if (!confirm(`${tr('Move photo to Trash?', 'Переместить фото в корзину?')}\n${it.name}`)) return;
 const r = await api('/api/photos/delete', { method: 'POST', body: JSON.stringify({ id: it.id }) });
 if (r && r.ok) {
+refreshFmTrash(false);
 phItems.splice(phLbIdx, 1);
 const card = $('ph-grid').querySelector(`.ph-card[data-pid="${it.id}"]`);
 if (card) card.remove();
@@ -15211,7 +15279,7 @@ const vToast = (msg, kind) => {
 const vLoadMod = () => {
   if (window.__korraVideo) return Promise.resolve(window.__korraVideo);
   if (vModP) return vModP;
-  window.__korraVidCtx = { $, api, tr, toast: vToast, fmtBytes };
+  window.__korraVidCtx = { $, api, tr, toast: vToast, fmtBytes, refreshTrash: () => refreshFmTrash(false) };
   const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = '/video/video.css'; document.head.appendChild(l);
   vModP = new Promise((ok, bad) => {
     const s = document.createElement('script'); s.src = '/video/player.js';

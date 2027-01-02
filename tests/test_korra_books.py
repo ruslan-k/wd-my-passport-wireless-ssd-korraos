@@ -374,8 +374,11 @@ def main():
                 time.sleep(0.1)
             assert new_id, "Uploaded book not indexed"
             st, _, body = req(port, "POST", "/api/books/delete", {"id": new_id}, headers={"Cookie": cookie})
-            assert st == 200 and json.loads(body)["ok"] is True
-            print("5. Book upload + auto-rescan + delete: PASS")
+            del_b = json.loads(body)
+            assert st == 200 and del_b["ok"] is True and del_b["trashed"] is True and del_b["id"], del_b
+            tl = json.loads(req(port, "GET", "/api/files/trash/list", headers={"Cookie": cookie})[2])["items"]
+            assert any(it["id"] == del_b["id"] for it in tl), tl
+            print("5. Book upload + auto-rescan + delete to Trash: PASS")
 
             # 6. Zero-idle inotify auto-rescan on external create/delete + incremental cache hit
             auto_dir = os.path.join(books_dir, "AutoShelf")
@@ -732,13 +735,17 @@ def main():
             assert req(port, "POST", "/api/books/folder/delete", {"dir": ""}, headers={"Cookie": cookie})[0] == 400
             assert req(port, "GET", "/api/books/folder/download?dir=../cfg", headers={"Cookie": cookie})[0] == 400
 
-            # Delete entire SoloFolder from disk
+            # Delete entire SoloFolder -> moved to Trash, then restore back
             st, _, body = req(port, "POST", "/api/books/folder/delete", {"dir": "SoloFolder"}, headers={"Cookie": cookie})
             assert st == 200, (st, body)
             fd_res = json.loads(body)
-            assert fd_res["ok"] and fd_res["deleted"] >= 1, fd_res
+            assert fd_res["ok"] and fd_res["deleted"] >= 1 and fd_res["trashed"] is True and fd_res["id"], fd_res
             assert not os.path.exists(os.path.join(books_dir, "SoloFolder"))
-            print("14. Folder actions (recursive mark-all read/unread, streaming ZIP download, folder delete): PASS")
+            tl = json.loads(req(port, "GET", "/api/files/trash/list", headers={"Cookie": cookie})[2])["items"]
+            assert any(it["id"] == fd_res["id"] and it["path"] == "/Books/SoloFolder" for it in tl), tl
+            st, _, rbody = req(port, "POST", "/api/files/trash/restore", {"id": fd_res["id"]}, headers={"Cookie": cookie})
+            assert st == 200 and json.loads(rbody)["ok"] is True and os.path.isdir(os.path.join(books_dir, "SoloFolder")), (st, rbody)
+            print("14. Folder actions (recursive mark-all read/unread, streaming ZIP download, folder delete to Trash & restore): PASS")
 
             print("ALL 14 KORRA-BOOKS / READER / FOLDERS / PROGRESS / OPDS / KOREADER TESTS PASSED!")
         finally:

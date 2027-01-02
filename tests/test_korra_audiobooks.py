@@ -245,7 +245,10 @@ def main():
             assert st == 404, st
 
             st, _, body = req(port2, "POST", "/api/audiobooks/delete-track", {"path": "Dune/CD1/2.mp3"}, headers={"Cookie": cookie2})
-            assert st == 200 and json.loads(body)["ok"] is True, (st, body)
+            dt = json.loads(body)
+            assert st == 200 and dt["ok"] is True and dt["trashed"] is True and dt["id"], (st, body)
+            tl = json.loads(req(port2, "GET", "/api/files/trash/list", headers={"Cookie": cookie2})[2])["items"]
+            assert any(it["id"] == dt["id"] and it["path"] == "/Audiobooks/Dune/CD1/2.mp3" for it in tl), tl
             assert not os.path.exists(os.path.join(data_root, "Audiobooks", "Dune", "CD1", "2.mp3"))
             assert os.path.exists(os.path.join(data_root, "Audiobooks", "Dune", "CD1", "01.mp3"))
 
@@ -268,12 +271,17 @@ def main():
             assert st == 404, st
 
             st, _, body = req(port2, "POST", "/api/audiobooks/delete", {"book": "Dune"}, headers={"Cookie": cookie2})
-            assert st == 200 and json.loads(body)["ok"] is True, (st, body)
+            db = json.loads(body)
+            assert st == 200 and db["ok"] is True and db["trashed"] is True and db["id"], (st, body)
             assert not os.path.exists(os.path.join(data_root, "Audiobooks", "Dune"))
 
             st, _, body = req(port2, "POST", "/api/audiobooks/delete", {"book": "Standalone.m4b"}, headers={"Cookie": cookie2})
-            assert st == 200 and json.loads(body)["ok"] is True
+            ds = json.loads(body)
+            assert st == 200 and ds["ok"] is True and ds["trashed"] is True and ds["id"], (st, body)
             assert not os.path.exists(os.path.join(data_root, "Audiobooks", "Standalone.m4b"))
+            tl = json.loads(req(port2, "GET", "/api/files/trash/list", headers={"Cookie": cookie2})[2])["items"]
+            assert any(it["id"] == db["id"] and it["path"] == "/Audiobooks/Dune" for it in tl), tl
+            assert any(it["id"] == ds["id"] and it["path"] == "/Audiobooks/Standalone.m4b" for it in tl), tl
 
             st, _, body = req(port2, "GET", "/api/audiobooks/list", headers={"Cookie": cookie2})
             names = [b["name"] for b in json.loads(body)["books"]]

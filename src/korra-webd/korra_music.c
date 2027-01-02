@@ -1618,6 +1618,90 @@ size_t korra_music_shuffle(const char *cache_dir, bool mode_folders, int root_fi
 
 /* ---- In-Place Index Patch Helper ---- */
 
+size_t korra_music_remove_folder(const char *cache_dir, uint8_t root_idx,
+                                 const char *folder, const char *folder_id) {
+    if (!cache_dir || !cache_dir[0] || !folder || !folder[0]) return 0;
+    const music_mmap_t *m = music_mmap_get(cache_dir);
+    if (!m || m->count == 0) return 0;
+
+    size_t flen = strlen(folder);
+    korra_track_t *kept = malloc(m->count * sizeof(*kept));
+    if (!kept) return 0;
+
+    size_t kcnt = 0, removed = 0;
+    for (size_t i = 0; i < m->count; i++) {
+        const korra_track_t *t = &m->tracks[i];
+        bool match = (t->root_idx == root_idx) &&
+                     (strcmp(t->folder, folder) == 0 ||
+                      (strncmp(t->folder, folder, flen) == 0 && t->folder[flen] == '/'));
+        if (match) {
+            char cpath[PATH_MAX];
+            if (t->cover_id[0]) {
+                snprintf(cpath, sizeof(cpath), "%s/covers/%s.jpg", cache_dir, t->cover_id); unlink(cpath);
+                snprintf(cpath, sizeof(cpath), "%s/covers/%s.png", cache_dir, t->cover_id); unlink(cpath);
+            }
+            if (t->id[0]) {
+                snprintf(cpath, sizeof(cpath), "%s/covers/%s.jpg", cache_dir, t->id); unlink(cpath);
+                snprintf(cpath, sizeof(cpath), "%s/covers/%s.png", cache_dir, t->id); unlink(cpath);
+            }
+            removed++;
+        } else {
+            kept[kcnt++] = *t;
+        }
+    }
+    if (folder_id && folder_id[0]) {
+        char cpath[PATH_MAX];
+        snprintf(cpath, sizeof(cpath), "%s/covers/%s.jpg", cache_dir, folder_id); unlink(cpath);
+        snprintf(cpath, sizeof(cpath), "%s/covers/%s.png", cache_dir, folder_id); unlink(cpath);
+    }
+    if (removed == 0) { free(kept); return 0; }
+
+    music_idx_hdr_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = MUSIC_IDX_MAGIC;
+    hdr.version = MUSIC_IDX_VERSION;
+    hdr.stats.total_tracks = (uint32_t)kcnt;
+    hdr.stats.built_at = (int64_t)time(NULL);
+    char prev_fid[17] = "";
+    for (size_t i = 0; i < kcnt; i++) {
+        const korra_track_t *t = &kept[i];
+        hdr.stats.total_bytes += t->size;
+        hdr.stats.total_duration_s += t->duration_s;
+        if (strcmp(t->fmt, "mp3") == 0) hdr.stats.fmt_mp3++;
+        else if (strcmp(t->fmt, "flac") == 0) hdr.stats.fmt_flac++;
+        else hdr.stats.fmt_other++;
+        if (strcmp(prev_fid, t->folder_id) != 0) {
+            hdr.stats.total_folders++;
+            snprintf(prev_fid, sizeof(prev_fid), "%s", t->folder_id);
+        }
+    }
+
+    char idx_path[PATH_MAX], tmp_path[PATH_MAX];
+    snprintf(idx_path, sizeof(idx_path), "%s/music.idx", cache_dir);
+    snprintf(tmp_path, sizeof(tmp_path), "%s/.music.idx.tmp.%d", cache_dir, (int)getpid());
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (fd < 0) { free(kept); return 0; }
+    bool ok = (write(fd, &hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr));
+    if (ok && kcnt > 0) {
+        size_t total_b = kcnt * sizeof(*kept), sent = 0;
+        const uint8_t *p = (const uint8_t *)kept;
+        while (sent < total_b) {
+            ssize_t w = write(fd, p + sent, total_b - sent);
+            if (w <= 0) { ok = false; break; }
+            sent += (size_t)w;
+        }
+    }
+    if (fsync(fd) != 0) ok = false;
+    if (close(fd) != 0) ok = false;
+    free(kept);
+    if (!ok || rename(tmp_path, idx_path) != 0) {
+        unlink(tmp_path);
+        return 0;
+    }
+    music_mmap_clear();
+    return removed;
+}
+
 static void patch_index_entry(const char *cache_dir, const char *old_id, const korra_track_t *updated) {
     music_mmap_clear();
     char path[PATH_MAX];

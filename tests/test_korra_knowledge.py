@@ -824,11 +824,14 @@ shutil.copyfile(src, p)
         assert st == 200 and 'text/css' in rh.get('content-type', '') and b'body{color:#222}' in craw, (st, rh)
         print('  [PASS] Lastbook catalog.json Unicode/dedup, /items pagination & /lastbook/ inline viewer route')
 
-        # Delete ZIM cleanly
+        # Delete ZIM cleanly -> moved to Files Trash
         st, _, raw = req(port, "POST", "/api/knowledge/delete", {"kind": "zim", "id": zid}, headers=auth)
-        assert st == 200 and json.loads(raw)["ok"]
+        dz = json.loads(raw)
+        assert st == 200 and dz["ok"] and dz["trashed"] is True and dz["id"], dz
         assert not os.path.exists(zim_path)
-        print("  [PASS] Pack Catalog, Download Queue (reorder/remove/clear/0600), HTTPS validation & ZIM delete")
+        tl_k = json.loads(req(port, "GET", "/api/files/trash/list", headers=auth)[2])["items"]
+        assert any(it["id"] == dz["id"] for it in tl_k), tl_k
+        print("  [PASS] Pack Catalog, Download Queue (reorder/remove/clear/0600), HTTPS validation & ZIM delete to Trash")
 
         print("ALL KNOWLEDGE SUBSYSTEM TESTS PASSED!")
         return 0

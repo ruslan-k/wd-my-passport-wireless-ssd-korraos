@@ -859,6 +859,71 @@ def main():
             st, _, _ = req(port, "GET", "/api/video/asr-asset?name=../evil.wasm", headers=auth)
             assert st == 404, st
 
+            # /api/video/delete: folder sizes, security negative tests, file & folder delete + state/token cleanup
+            del_dir = os.path.join(videos, "DeleteMeDir")
+            os.makedirs(del_dir, exist_ok=True)
+            del_f1 = os.path.join(del_dir, "clip1.mp4")
+            del_f2 = os.path.join(del_dir, "clip2.mp4")
+            del_single = os.path.join(videos, "single_del.mp4")
+            del_txt = os.path.join(videos, "notes.txt")
+            del_sym = os.path.join(videos, "sym_del.mp4")
+            sample_mp4 = os.path.join(videos, "SyncTest.mp4")
+            for p_dst in (del_f1, del_f2, del_single):
+                with open(sample_mp4, "rb") as sf, open(p_dst, "wb") as df:
+                    df.write(sf.read())
+            with open(del_txt, "w", encoding="utf-8") as tf:
+                tf.write("not a video")
+            os.symlink(del_single, del_sym)
+
+            st, _, body = req(port, "GET", "/api/video/list", headers=auth)
+            jlist = json.loads(body)
+            df_entry = [f for f in jlist["folders"] if f["name"] == "DeleteMeDir"][0]
+            assert df_entry["size"] > 0 and df_entry["mtime"] > 0, df_entry
+
+            # Security checks on /api/video/delete
+            for bad_body, want in [
+                ({"path": ""}, 400),
+                ({"path": "../secret.mp4"}, 400),
+                ({"path": ".korraos/video/state.conf"}, 400),
+                ({"path": "notes.txt", "kind": "file"}, 403),
+                ({"path": "sym_del.mp4", "kind": "file"}, 403),
+                ({"path": "single_del.mp4", "kind": "folder"}, 403),
+                ({"path": "DeleteMeDir", "kind": "file"}, 403),
+            ]:
+                st, _, b = req(port, "POST", "/api/video/delete", bad_body, headers=auth)
+                assert st == want, (bad_body, st, b)
+
+            # Save resume state & mint play token for single_del.mp4, then delete file
+            assert req(port, "POST", "/api/video/state", {"path": "single_del.mp4", "pos": 45.0, "dur": 120.0}, headers=auth)[0] == 200
+            st, _, t_body = req(port, "POST", "/api/video/token", {"path": "single_del.mp4"}, headers=auth)
+            del_tok = json.loads(t_body)["token"]
+            st, _, d_body = req(port, "POST", "/api/video/delete", {"path": "single_del.mp4", "kind": "file"}, headers=auth)
+            dj = json.loads(d_body)
+            assert st == 200 and dj["deleted_kind"] == "file" and dj["trashed"] is True and dj["id"], (st, d_body)
+            assert not os.path.exists(del_single)
+            tl = json.loads(req(port, "GET", "/api/files/trash/list", headers=auth)[2])["items"]
+            assert any(it["id"] == dj["id"] and it["path"] == "/Videos/single_del.mp4" for it in tl), tl
+            st, _, _ = req(port, "HEAD", f"/api/video/direct?path=single_del.mp4&tok={del_tok}")
+            assert st in (401, 404), f"deleted file token should fail: {st}"
+            cw_after = json.loads(req(port, "GET", "/api/video/list", headers=auth)[2])["continue_watching"]
+            assert all(x["path"] != "single_del.mp4" for x in cw_after), cw_after
+            # Restore video file from Trash & confirm it returns to ~/Videos
+            st, _, r_body = req(port, "POST", "/api/files/trash/restore", {"id": dj["id"]}, headers=auth)
+            assert st == 200 and json.loads(r_body)["ok"] is True and os.path.exists(del_single), (st, r_body)
+
+            # Save resume state for file inside DeleteMeDir, then delete folder -> moved to Trash
+            assert req(port, "POST", "/api/video/state", {"path": "DeleteMeDir/clip1.mp4", "pos": 30.0, "dur": 120.0}, headers=auth)[0] == 200
+            st, _, d_body = req(port, "POST", "/api/video/delete", {"path": "DeleteMeDir", "kind": "folder"}, headers=auth)
+            dfj = json.loads(d_body)
+            assert st == 200 and dfj["deleted_kind"] == "folder" and dfj["trashed"] is True and dfj["id"], (st, d_body)
+            assert not os.path.exists(del_dir)
+            tl2 = json.loads(req(port, "GET", "/api/files/trash/list", headers=auth)[2])["items"]
+            assert any(it["id"] == dfj["id"] and it["path"] == "/Videos/DeleteMeDir" for it in tl2), tl2
+            cw_after2 = json.loads(req(port, "GET", "/api/video/list", headers=auth)[2])["continue_watching"]
+            assert all(not x["path"].startswith("DeleteMeDir/") for x in cw_after2), cw_after2
+            os.unlink(del_sym)
+            os.unlink(del_txt)
+
             # Logout invalidates play token!
             st, _, _ = req(port, "POST", "/api/auth/logout", headers=auth)
             assert st == 200

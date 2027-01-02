@@ -3184,6 +3184,79 @@ static bool trash_pick_free_dest(const char *orig_full, bool is_dir, char *out, 
     return false;
 }
 
+static void trash_notify_restored_media(const char *dst_full);
+
+/* Move an existing regular file or directory inside g_data_root into <g_data_root>/.korra-trash/.
+   Returns 0 on success (writing trash ID into id_out if non-NULL),
+   or -1 on failure (writing error code into err_out if non-NULL, leaving source intact). */
+static int trash_move_path(const char *full, char *id_out, size_t isz, char *err_out, size_t esz) {
+    if (id_out && isz > 0) id_out[0] = '\0';
+    if (err_out && esz > 0) err_out[0] = '\0';
+    if (!full || !full[0]) {
+        if (err_out && esz > 0) snprintf(err_out, esz, "invalid_path");
+        return -1;
+    }
+    struct stat st;
+    if (lstat(full, &st) != 0) {
+        if (err_out && esz > 0) snprintf(err_out, esz, "not_found");
+        return -1;
+    }
+    if (S_ISLNK(st.st_mode)) {
+        if (err_out && esz > 0) snprintf(err_out, esz, "symlink_forbidden");
+        return -1;
+    }
+    char root_real[PATH_MAX];
+    if (!realpath(g_data_root, root_real)) {
+        if (err_out && esz > 0) snprintf(err_out, esz, "outside_data_root");
+        return -1;
+    }
+    size_t rlen = strlen(root_real);
+    while (rlen > 1 && root_real[rlen - 1] == '/') root_real[--rlen] = '\0';
+    if (strncmp(full, root_real, rlen) != 0 || full[rlen] != '/' || full[rlen + 1] == '\0') {
+        if (err_out && esz > 0) snprintf(err_out, esz, "outside_data_root");
+        return -1;
+    }
+    const char *orig_rel = full + rlen;
+    if (path_has_forbidden_internal_dir(orig_rel)) {
+        if (err_out && esz > 0) snprintf(err_out, esz, "invalid_path");
+        return -1;
+    }
+    char files_dir[PATH_MAX], info_dir[PATH_MAX], id[40];
+    if (!trash_ensure_dirs(files_dir, sizeof(files_dir), info_dir, sizeof(info_dir)) || !trash_gen_id(id)) {
+        if (err_out && esz > 0) snprintf(err_out, esz, "trash_init_failed");
+        return -1;
+    }
+    const char *sl = strrchr(orig_rel, '/');
+    const char *leaf = (sl && sl[1]) ? (sl + 1) : orig_rel;
+    bool is_dir = S_ISDIR(st.st_mode);
+    int64_t sz = 0;
+    int entries = 0;
+    bool partial = false;
+    if (is_dir) {
+        trash_calc_size_bounded(full, &sz, &entries, 0);
+        if (entries >= 2048) partial = true;
+    } else if (st.st_size > 0) {
+        sz = (int64_t)st.st_size;
+    }
+    char dst_file[PATH_MAX], info_path[PATH_MAX];
+    if (snprintf(dst_file, sizeof(dst_file), "%s/%s", files_dir, id) >= (int)sizeof(dst_file) ||
+        snprintf(info_path, sizeof(info_path), "%s/%s", info_dir, id) >= (int)sizeof(info_path)) {
+        if (err_out && esz > 0) snprintf(err_out, esz, "path_too_long");
+        return -1;
+    }
+    if (rename(full, dst_file) != 0) {
+        if (err_out && esz > 0) snprintf(err_out, esz, "trash_failed");
+        return -1;
+    }
+    if (!trash_write_info(info_path, orig_rel, leaf, is_dir, sz, partial, (int64_t)time(NULL))) {
+        (void)rename(dst_file, full);
+        if (err_out && esz > 0) snprintf(err_out, esz, "trash_meta_failed");
+        return -1;
+    }
+    if (id_out && isz > 0) snprintf(id_out, isz, "%s", id);
+    return 0;
+}
+
 static void handle_files_delete(int fd, const char *body) {
     char rel[PATH_MAX] = "";
     long recursive = 0, permanent = 0;
@@ -3208,43 +3281,19 @@ static void handle_files_delete(int fd, const char *body) {
                   rc == 0 ? "{\"ok\":true,\"trashed\":false}" : "{\"ok\":false,\"error\":\"remove_failed\"}");
         return;
     }
-    struct stat st;
-    if (lstat(full, &st) != 0 || S_ISLNK(st.st_mode)) {
-        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}");
-        return;
-    }
-    char files_dir[PATH_MAX], info_dir[PATH_MAX], id[40];
-    if (!trash_ensure_dirs(files_dir, sizeof(files_dir), info_dir, sizeof(info_dir)) || !trash_gen_id(id)) {
-        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"trash_init_failed\"}");
-        return;
-    }
-    size_t rlen = strlen(root_real);
-    const char *orig_rel = (strlen(full) > rlen && full[rlen] == '/') ? (full + rlen) : "/";
-    const char *sl = strrchr(orig_rel, '/');
-    const char *leaf = (sl && sl[1]) ? (sl + 1) : orig_rel;
-    bool is_dir = S_ISDIR(st.st_mode);
-    int64_t sz = 0;
-    int entries = 0;
-    bool partial = false;
-    if (is_dir) {
-        trash_calc_size_bounded(full, &sz, &entries, 0);
-        if (entries >= 2048) partial = true;
-    } else if (st.st_size > 0) {
-        sz = (int64_t)st.st_size;
-    }
-    char dst_file[PATH_MAX], info_path[PATH_MAX];
-    if (snprintf(dst_file, sizeof(dst_file), "%s/%s", files_dir, id) >= (int)sizeof(dst_file) ||
-        snprintf(info_path, sizeof(info_path), "%s/%s", info_dir, id) >= (int)sizeof(info_path)) {
-        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"path_too_long\"}");
-        return;
-    }
-    if (rename(full, dst_file) != 0) {
-        send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"trash_failed\"}");
-        return;
-    }
-    if (!trash_write_info(info_path, orig_rel, leaf, is_dir, sz, partial, (int64_t)time(NULL))) {
-        (void)rename(dst_file, full);
-        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"trash_meta_failed\"}");
+    char id[40] = "", err[64] = "";
+    if (trash_move_path(full, id, sizeof(id), err, sizeof(err)) != 0) {
+        if (strcmp(err, "not_found") == 0 || strcmp(err, "symlink_forbidden") == 0)
+            send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}");
+        else if (strcmp(err, "outside_data_root") == 0 || strcmp(err, "invalid_path") == 0)
+            send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        else if (strcmp(err, "trash_failed") == 0)
+            send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"trash_failed\"}");
+        else {
+            char out[128];
+            snprintf(out, sizeof(out), "{\"ok\":false,\"error\":\"%s\"}", err[0] ? err : "trash_failed");
+            send_json(fd, 500, "Error", out);
+        }
         return;
     }
     char resp[128];
@@ -3388,6 +3437,7 @@ static void handle_files_trash_restore(int fd, const char *body) {
     }
     fm_align_shared_path(dst_full);
     unlink(ipath);
+    trash_notify_restored_media(dst_full);
     size_t rlen = strlen(root_real);
     const char *out_rel = (strlen(dst_full) > rlen && dst_full[rlen] == '/') ? (dst_full + rlen) : "/";
     char erel[PATH_MAX + 256], resp[PATH_MAX + 320];
@@ -7953,7 +8003,16 @@ static void handle_books_delete(int fd, const char *body) {
         send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
         return;
     }
-    if (unlink(full) != 0) {
+    char tid[40] = "", terr[64] = "";
+    bool trashed = false;
+    if (trash_move_path(full, tid, sizeof(tid), terr, sizeof(terr)) == 0) {
+        trashed = true;
+    } else if (strcmp(terr, "outside_data_root") == 0) {
+        if (unlink(full) != 0) {
+            send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"delete_failed\"}");
+            return;
+        }
+    } else {
         send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"delete_failed\"}");
         return;
     }
@@ -7964,7 +8023,13 @@ static void handle_books_delete(int fd, const char *body) {
     }
     books_prog_remove(b.id);
     books_trigger_scan();
-    send_json(fd, 200, "OK", "{\"ok\":true}");
+    if (trashed) {
+        char out[128];
+        snprintf(out, sizeof(out), "{\"ok\":true,\"trashed\":true,\"id\":\"%s\"}", tid);
+        send_json(fd, 200, "OK", out);
+    } else {
+        send_json(fd, 200, "OK", "{\"ok\":true,\"trashed\":false}");
+    }
 }
 
 static bool books_normalize_folder_rel(const char *raw, char *out, size_t osz) {
@@ -8109,7 +8174,17 @@ static void handle_books_folder_delete(int fd, const char *body) {
     korra_book_t *books = NULL;
     size_t cnt = korra_books_in_folder(cache_dir, dir, &books);
 
-    if (remove_tree_jailed(full, 0) != 0) {
+    char tid[40] = "", terr[64] = "";
+    bool trashed = false;
+    if (trash_move_path(full, tid, sizeof(tid), terr, sizeof(terr)) == 0) {
+        trashed = true;
+    } else if (strcmp(terr, "outside_data_root") == 0) {
+        if (remove_tree_jailed(full, 0) != 0) {
+            free(books);
+            send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"delete_failed\"}");
+            return;
+        }
+    } else {
         free(books);
         send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"delete_failed\"}");
         return;
@@ -8127,8 +8202,11 @@ static void handle_books_folder_delete(int fd, const char *body) {
     if (cnt > 0) (void)books_prog_save();
     books_trigger_scan();
 
-    char out[96];
-    snprintf(out, sizeof(out), "{\"ok\":true,\"deleted\":%zu}", cnt);
+    char out[160];
+    if (trashed)
+        snprintf(out, sizeof(out), "{\"ok\":true,\"deleted\":%zu,\"trashed\":true,\"id\":\"%s\"}", cnt, tid);
+    else
+        snprintf(out, sizeof(out), "{\"ok\":true,\"deleted\":%zu,\"trashed\":false}", cnt);
     send_json(fd, 200, "OK", out);
 }
 
@@ -9454,6 +9532,90 @@ static void handle_music_tags(int fd, const char *body) {
     send_json(fd, 200, "OK", out);
 }
 
+static void handle_music_folder_delete(int fd, const char *body) {
+    char fid[32] = "";
+    if (!json_get_top_str(body, "folder_id", fid, sizeof(fid)) || strlen(fid) != 16) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_folder_id\"}");
+        return;
+    }
+    web_music_cfg_t c;
+    web_music_cfg_load(&c);
+    char cache_dir[540];
+    web_music_cache_dir(cache_dir, sizeof(cache_dir));
+
+    korra_track_t sample;
+    size_t total = 0;
+    if (korra_music_query(cache_dir, -1, fid, NULL, 0, 1, &sample, &total) == 0) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"folder_not_found\"}");
+        return;
+    }
+    if (!sample.folder[0]) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"cannot_delete_root\"}");
+        return;
+    }
+    const char *root = (sample.root_idx == 1) ? c.slsk_dir : c.music_dir;
+    char raw_full[PATH_MAX], root_real[PATH_MAX], full[PATH_MAX];
+    int rn = snprintf(raw_full, sizeof(raw_full), "%s/%s", root, sample.folder);
+    if (rn <= 0 || (size_t)rn >= sizeof(raw_full)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_folder\"}");
+        return;
+    }
+    struct stat lst;
+    if (lstat(raw_full, &lst) != 0) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"folder_not_found\"}");
+        return;
+    }
+    if (S_ISLNK(lst.st_mode)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"symlink_forbidden\"}");
+        return;
+    }
+    if (!S_ISDIR(lst.st_mode)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"not_a_directory\"}");
+        return;
+    }
+    if (!realpath(root, root_real) ||
+        !resolve_jailed_path(root, sample.folder, full, sizeof(full), false) ||
+        strcmp(full, root_real) == 0) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_folder\"}");
+        return;
+    }
+    char tid[40] = "", terr[64] = "";
+    bool trashed = false;
+    if (trash_move_path(full, tid, sizeof(tid), terr, sizeof(terr)) == 0) {
+        trashed = true;
+    } else if (strcmp(terr, "outside_data_root") == 0) {
+        if (remove_tree_jailed(full, 0) != 0) {
+            send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"delete_failed\"}");
+            return;
+        }
+    } else {
+        send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"delete_failed\"}");
+        return;
+    }
+
+    /* Prune empty parent directories strictly inside root_real */
+    char parent[PATH_MAX];
+    snprintf(parent, sizeof(parent), "%s", full);
+    size_t rlen = strlen(root_real);
+    while (rlen > 1 && root_real[rlen - 1] == '/') rlen--;
+    for (int i = 0; i < 8; i++) {
+        char *sl = strrchr(parent, '/');
+        if (!sl || sl == parent) break;
+        *sl = '\0';
+        if (strlen(parent) <= rlen || strncmp(parent, root_real, rlen) != 0 || parent[rlen] != '/')
+            break;
+        if (rmdir(parent) != 0) break;
+    }
+
+    size_t removed = korra_music_remove_folder(cache_dir, sample.root_idx, sample.folder, fid);
+    char out[160];
+    if (trashed)
+        snprintf(out, sizeof(out), "{\"ok\":true,\"deleted_tracks\":%zu,\"trashed\":true,\"id\":\"%s\"}", removed, tid);
+    else
+        snprintf(out, sizeof(out), "{\"ok\":true,\"deleted_tracks\":%zu,\"trashed\":false}", removed);
+    send_json(fd, 200, "OK", out);
+}
+
 static void handle_music_lookup(int fd, const char *body) {
     char source[32] = "itunes", mode[16] = "", query[256] = "", artist[128] = "", album[160] = "", title[192] = "";
     long exp_tracks = 0;
@@ -10539,14 +10701,29 @@ static void handle_audiobooks_delete(int fd, const char *body) {
         send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"symlink_forbidden\"}");
         return;
     }
-    if (remove_tree_jailed(full, 0) != 0) {
+    char tid[40] = "", terr[64] = "";
+    bool trashed = false;
+    if (trash_move_path(full, tid, sizeof(tid), terr, sizeof(terr)) == 0) {
+        trashed = true;
+    } else if (strcmp(terr, "outside_data_root") == 0) {
+        if (remove_tree_jailed(full, 0) != 0) {
+            send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"delete_failed\"}");
+            return;
+        }
+    } else {
         send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"delete_failed\"}");
         return;
     }
 
     (void)ab_clear_resume(book);
 
-    send_json(fd, 200, "OK", "{\"ok\":true}");
+    if (trashed) {
+        char out[128];
+        snprintf(out, sizeof(out), "{\"ok\":true,\"trashed\":true,\"id\":\"%s\"}", tid);
+        send_json(fd, 200, "OK", out);
+    } else {
+        send_json(fd, 200, "OK", "{\"ok\":true,\"trashed\":false}");
+    }
 }
 
 static bool ab_valid_track_path(const char *p) {
@@ -10592,7 +10769,16 @@ static void handle_audiobooks_delete_track(int fd, const char *body) {
         send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"not_file\"}");
         return;
     }
-    if (unlink(full) != 0) {
+    char tid[40] = "", terr[64] = "";
+    bool trashed = false;
+    if (trash_move_path(full, tid, sizeof(tid), terr, sizeof(terr)) == 0) {
+        trashed = true;
+    } else if (strcmp(terr, "outside_data_root") == 0) {
+        if (unlink(full) != 0) {
+            send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"delete_failed\"}");
+            return;
+        }
+    } else {
         send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"delete_failed\"}");
         return;
     }
@@ -10630,7 +10816,13 @@ static void handle_audiobooks_delete_track(int fd, const char *body) {
     }
     if (changed) (void)ab_state_save(&abst);
 
-    send_json(fd, 200, "OK", "{\"ok\":true}");
+    if (trashed) {
+        char out[128];
+        snprintf(out, sizeof(out), "{\"ok\":true,\"trashed\":true,\"id\":\"%s\"}", tid);
+        send_json(fd, 200, "OK", out);
+    } else {
+        send_json(fd, 200, "OK", "{\"ok\":true,\"trashed\":false}");
+    }
 }
 
 /* ---- System & Kernel Logs (/api/system/logs) ---- */
@@ -14992,12 +15184,38 @@ static void handle_knowledge_delete(int fd, const char *body) {
         send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}");
         return;
     }
-    korra_knowledge_zim_cache_clear();
-    if (unlink(path) != 0) {
-        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"unlink_failed\"}");
+    struct stat lst;
+    if (lstat(path, &lst) != 0) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}");
         return;
     }
-    send_json(fd, 200, "OK", "{\"ok\":true}");
+    if (S_ISLNK(lst.st_mode)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"symlink_forbidden\"}");
+        return;
+    }
+    char real_p[PATH_MAX];
+    const char *del_p = realpath(path, real_p) ? real_p : path;
+    korra_knowledge_zim_cache_clear();
+    char tid[40] = "", terr[64] = "";
+    bool trashed = false;
+    if (trash_move_path(del_p, tid, sizeof(tid), terr, sizeof(terr)) == 0) {
+        trashed = true;
+    } else if (strcmp(terr, "outside_data_root") == 0) {
+        if (unlink(del_p) != 0) {
+            send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"unlink_failed\"}");
+            return;
+        }
+    } else {
+        send_json(fd, 500, "Error", "{\"ok\":false,\"error\":\"trash_failed\"}");
+        return;
+    }
+    if (trashed) {
+        char out[128];
+        snprintf(out, sizeof(out), "{\"ok\":true,\"trashed\":true,\"id\":\"%s\"}", tid);
+        send_json(fd, 200, "OK", out);
+    } else {
+        send_json(fd, 200, "OK", "{\"ok\":true,\"trashed\":false}");
+    }
 }
 
 /* ---- Audiobookshelf-compatible API ---- */
@@ -15005,6 +15223,44 @@ static void handle_knowledge_delete(int fd, const char *body) {
 
 /* ---- Photos & Zero-Copy Camera RAW API ---- */
 #include "korra_photos.inc"
+
+static bool trash_path_under_dir(const char *dst_full, const char *dir_cfg) {
+    if (!dst_full || !dir_cfg || !dir_cfg[0]) return false;
+    char rd[PATH_MAX];
+    if (!realpath(dir_cfg, rd)) return false;
+    size_t l = strlen(rd);
+    while (l > 1 && rd[l - 1] == '/') rd[--l] = '\0';
+    return strncmp(dst_full, rd, l) == 0 && dst_full[l] == '/';
+}
+
+static void trash_notify_restored_media(const char *dst_full) {
+    if (!dst_full || !dst_full[0]) return;
+    web_books_cfg_t bc;
+    web_books_cfg_load(&bc);
+    if (trash_path_under_dir(dst_full, bc.books_dir)) books_trigger_scan();
+
+    web_music_cfg_t mc;
+    web_music_cfg_load(&mc);
+    if (trash_path_under_dir(dst_full, mc.music_dir) ||
+        trash_path_under_dir(dst_full, mc.slsk_dir))
+        music_trigger_scan();
+
+    web_photos_cfg_t pc;
+    web_photos_cfg_load(&pc);
+    char roots_copy[512];
+    snprintf(roots_copy, sizeof(roots_copy), "%s", pc.roots);
+    char *save = NULL;
+    for (char *tok = strtok_r(roots_copy, ",;\r\n", &save); tok; tok = strtok_r(NULL, ",;\r\n", &save)) {
+        while (*tok == ' ' || *tok == '\t') tok++;
+        if (trash_path_under_dir(dst_full, tok)) { photos_start_scan(false); break; }
+    }
+
+    web_knowledge_cfg_t kc;
+    web_knowledge_cfg_load(&kc);
+    if (trash_path_under_dir(dst_full, kc.knowledge_dir) ||
+        trash_path_under_dir(dst_full, kc.lastbook_dir))
+        korra_knowledge_zim_cache_clear();
+}
 
 static void handle_sd_status_override(int fd) {
     bool mounted = sd_is_mounted();
@@ -15706,6 +15962,8 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         send_json(cfd, 200, "OK", "{\"ok\":true,\"scanning\":true}");
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/folders") == 0) {
         handle_music_folders(cfd, qs);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/music/folder/delete") == 0) {
+        handle_music_folder_delete(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/tracks") == 0) {
         handle_music_tracks(cfd, qs);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/music/shuffle") == 0) {

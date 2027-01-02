@@ -946,6 +946,8 @@ typedef struct {
     char    rel[768];
     char    poster[768];
     int     video_count;
+    int64_t size;
+    time_t  mtime;
 } vid_dir_entry_t;
 
 typedef struct {
@@ -978,7 +980,7 @@ static int cmp_vid_cont(const void *a, const void *b) {
     return video_natcmp(fa->name, fb->name);
 }
 
-static void video_count_rec(const char *abs_dir, int depth, int *count, int *visited) {
+static void video_count_rec(const char *abs_dir, int depth, int *count, int64_t *total_bytes, int *visited) {
     if (depth > 6 || *count >= VID_COUNT_CAP || *visited >= 1500) return;
     DIR *d = opendir(abs_dir);
     if (!d) return;
@@ -993,9 +995,10 @@ static void video_count_rec(const char *abs_dir, int depth, int *count, int *vis
         struct stat st;
         if (lstat(child, &st) != 0 || S_ISLNK(st.st_mode)) continue;
         if (S_ISDIR(st.st_mode)) {
-            video_count_rec(child, depth + 1, count, visited);
+            video_count_rec(child, depth + 1, count, total_bytes, visited);
         } else if (S_ISREG(st.st_mode) && video_is_video_ext(de->d_name)) {
             (*count)++;
+            if (total_bytes) *total_bytes += (int64_t)st.st_size;
         }
     }
     closedir(d);
@@ -1193,13 +1196,16 @@ static void handle_video_list(int fd, const char *qs) {
                 if (S_ISDIR(st.st_mode)) {
                     if (dir_n >= VID_LIST_MAX_DIRS) continue;
                     int vc = 0, visited = 0;
-                    video_count_rec(child_abs, 0, &vc, &visited);
+                    int64_t vbytes = 0;
+                    video_count_rec(child_abs, 0, &vc, &vbytes, &visited);
                     if (vc == 0) continue; /* hide pure audio/subtitle sidecar folders */
                     vid_dir_entry_t *dr = &dirs[dir_n++];
                     memset(dr, 0, sizeof(*dr));
                     snprintf(dr->name, sizeof(dr->name), "%.255s", de->d_name);
                     snprintf(dr->rel, sizeof(dr->rel), "%.767s", child_rel);
                     dr->video_count = vc;
+                    dr->size = vbytes;
+                    dr->mtime = st.st_mtime;
                     (void)video_find_dir_poster(child_abs, child_rel, dr->poster, sizeof(dr->poster));
                 } else if (S_ISREG(st.st_mode) && video_is_video_ext(de->d_name)) {
                     if (item_n >= VID_LIST_MAX_ITEMS) continue;
@@ -1277,8 +1283,9 @@ static void handle_video_list(int fd, const char *qs) {
         json_escape(dirs[i].rel, er, sizeof(er));
         json_escape(dirs[i].poster, ep, sizeof(ep));
         int n = snprintf(row, sizeof(row),
-                         "%s{\"name\":\"%s\",\"path\":\"%s\",\"video_count\":%d,\"poster\":\"%s\"}",
-                         first ? "" : ",", en, er, dirs[i].video_count, ep);
+                         "%s{\"name\":\"%s\",\"path\":\"%s\",\"video_count\":%d,\"size\":%lld,\"mtime\":%lld,\"poster\":\"%s\"}",
+                         first ? "" : ",", en, er, dirs[i].video_count,
+                         (long long)dirs[i].size, (long long)dirs[i].mtime, ep);
         if (n > 0 && (size_t)n < sizeof(row)) {
             (void)sb_append(&buf, &len, &cap, row, (size_t)n);
             first = false;
@@ -2667,11 +2674,146 @@ static void handle_video_playlist_m3u(int fd, const char *qs, const char *hdrs) 
 
 /* ---- Router Dispatch ---- */
 
+static bool video_rel_matches(const char *entry_rel, const char *target_rel, bool is_dir) {
+    if (!entry_rel || !target_rel || !target_rel[0]) return false;
+    if (strcmp(entry_rel, target_rel) == 0) return true;
+    if (!is_dir) return false;
+    size_t tl = strlen(target_rel);
+    return strncmp(entry_rel, target_rel, tl) == 0 && entry_rel[tl] == '/';
+}
+
+static void video_probe_cache_purge(const char *norm, bool is_dir) {
+    if (!g_video_probe_cache) return;
+    for (int i = 0; i < VID_PROBE_CACHE_MAX; i++) {
+        if (!g_video_probe_cache[i].rel[0]) continue;
+        if (video_rel_matches(g_video_probe_cache[i].rel, norm, is_dir)) {
+            free(g_video_probe_cache[i].json);
+            memset(&g_video_probe_cache[i], 0, sizeof(g_video_probe_cache[i]));
+        }
+    }
+}
+
+static void video_tokens_purge(const char *norm, bool is_dir) {
+    for (int i = 0; i < VID_TOKEN_SLOTS; i++) {
+        if (!g_video_tokens[i].token[0]) continue;
+        if (video_rel_matches(g_video_tokens[i].rel, norm, is_dir)) {
+            secure_zero(&g_video_tokens[i], sizeof(g_video_tokens[i]));
+        }
+    }
+}
+
+static void video_state_purge(const char *norm, bool is_dir) {
+    vid_prog_t *arr = malloc(VID_MAX_STATE * sizeof(*arr));
+    if (!arr) return;
+    size_t cnt = vid_state_load(arr, VID_MAX_STATE);
+    size_t w = 0;
+    bool changed = false;
+    for (size_t i = 0; i < cnt; i++) {
+        if (strncmp(arr[i].path, "Videos/", 7) == 0 &&
+            video_rel_matches(arr[i].path + 7, norm, is_dir)) {
+            changed = true;
+            continue;
+        }
+        if (w != i) arr[w] = arr[i];
+        w++;
+    }
+    if (changed) (void)vid_state_save(arr, w);
+    free(arr);
+}
+
+static void handle_video_delete(int fd, const char *body) {
+    char raw_p[800] = "", norm[768] = "", kind[16] = "";
+    if (!json_get_str(body, "path", raw_p, sizeof(raw_p)) ||
+        !video_norm_rel(raw_p, norm, sizeof(norm), false)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+    (void)json_get_str(body, "kind", kind, sizeof(kind));
+
+    char vroot[600], vroot_real[PATH_MAX], raw_full[PATH_MAX], full[PATH_MAX];
+    video_get_root(vroot, sizeof(vroot));
+    if (!realpath(vroot, vroot_real)) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}");
+        return;
+    }
+    int rn = snprintf(raw_full, sizeof(raw_full), "%s/%s", vroot, norm);
+    if (rn <= 0 || (size_t)rn >= sizeof(raw_full)) {
+        send_json(fd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+    struct stat lst;
+    if (lstat(raw_full, &lst) != 0) {
+        send_json(fd, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}");
+        return;
+    }
+    if (S_ISLNK(lst.st_mode)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"symlink_forbidden\"}");
+        return;
+    }
+    if (!resolve_jailed_path(vroot, norm, full, sizeof(full), false) ||
+        strcmp(full, vroot_real) == 0) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"invalid_path\"}");
+        return;
+    }
+
+    bool is_dir = S_ISDIR(lst.st_mode);
+    bool is_reg = S_ISREG(lst.st_mode);
+    if (strcmp(kind, "folder") == 0 && !is_dir) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"not_a_directory\"}");
+        return;
+    }
+    if (strcmp(kind, "file") == 0 && !is_reg) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"not_a_file\"}");
+        return;
+    }
+    if (is_reg && !video_is_video_ext(full)) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"not_a_video\"}");
+        return;
+    }
+    if (!is_dir && !is_reg) {
+        send_json(fd, 403, "Forbidden", "{\"ok\":false,\"error\":\"unsupported_type\"}");
+        return;
+    }
+
+    if (g_video_remux_pid > 0 || g_video_sub_pid > 0 || g_video_sync_pid > 0)
+        video_kill_all();
+
+    char tid[40] = "", terr[64] = "";
+    bool trashed = false;
+    if (trash_move_path(full, tid, sizeof(tid), terr, sizeof(terr)) == 0) {
+        trashed = true;
+    } else if (strcmp(terr, "outside_data_root") == 0) {
+        int rc = is_dir ? remove_tree_jailed(full, 0) : unlink(full);
+        if (rc != 0) {
+            send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"delete_failed\"}");
+            return;
+        }
+    } else {
+        send_json(fd, 409, "Conflict", "{\"ok\":false,\"error\":\"delete_failed\"}");
+        return;
+    }
+
+    video_probe_cache_purge(norm, is_dir);
+    video_tokens_purge(norm, is_dir);
+    video_state_purge(norm, is_dir);
+
+    char out[160];
+    if (trashed)
+        snprintf(out, sizeof(out), "{\"ok\":true,\"deleted_kind\":\"%s\",\"trashed\":true,\"id\":\"%s\"}",
+                 is_dir ? "folder" : "file", tid);
+    else
+        snprintf(out, sizeof(out), "{\"ok\":true,\"deleted_kind\":\"%s\",\"trashed\":false}",
+                 is_dir ? "folder" : "file");
+    send_json(fd, 200, "OK", out);
+}
+
 static bool video_dispatch(int cfd, const char *method, const char *target,
                            const char *qs, const char *hdrs, const char *body) {
     if (strncmp(target, "/api/video/", 11) != 0) return false;
     if (strcmp(method, "GET") == 0 && strcmp(target, "/api/video/list") == 0) {
         handle_video_list(cfd, qs);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/video/delete") == 0) {
+        handle_video_delete(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/video/poster") == 0) {
         handle_video_poster(cfd, qs);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/video/probe") == 0) {
