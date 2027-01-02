@@ -268,6 +268,7 @@ static bool sr_apibay(const char *body, size_t bl, const search_indexer_t *ix, s
 
 static const char *json_find_key(const char *, const char *);
 static bool json_get_str(const char *, const char *, char *, size_t);
+static void json_esc(const char *, char *, size_t);
 
 /* Isolate each element before reading fields: a movie has one entry per quality. */
 static char *sr_next_object(char *p, char **after) {
@@ -372,6 +373,354 @@ static bool sr_rutor(char *body, const search_indexer_t *ix, sr_result_t *all, i
         all[(*count)++] = r;
     }
     return *count > first || empty;
+}
+
+/* Quote-aware, depth-aware JSON object helpers for native torrent search APIs. */
+static const char *sr_json_skip_val(const char *p) {
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p == '"') {
+        p++;
+        while (*p && *p != '"') {
+            if (*p == '\\') {
+                if (!p[1]) return NULL;
+                p += 2;
+            } else {
+                p++;
+            }
+        }
+        return *p == '"' ? p + 1 : NULL;
+    }
+    if (*p == '{' || *p == '[') {
+        int depth = 0;
+        bool quoted = false;
+        for (; *p; p++) {
+            if (quoted) {
+                if (*p == '\\') { if (!p[1]) return NULL; p++; }
+                else if (*p == '"') quoted = false;
+                continue;
+            }
+            if (*p == '"') quoted = true;
+            else if (*p == '{' || *p == '[') depth++;
+            else if (*p == '}' || *p == ']') {
+                if (--depth == 0) return p + 1;
+            }
+        }
+        return NULL;
+    }
+    const char *start = p;
+    while (*p && *p != ',' && *p != '}' && *p != ']' && !isspace((unsigned char)*p)) p++;
+    return p > start ? p : NULL;
+}
+
+static const char *sr_json_field(const char *obj, const char *key) {
+    if (!obj || !key) return NULL;
+    const char *p = obj;
+    size_t target_len = strlen(key);
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p != '{') return NULL;
+    p++;
+    for (;;) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p || *p == '}') return NULL;
+        if (*p != '"') return NULL;
+        const char *ks = p + 1;
+        const char *ke = sr_json_skip_val(p);
+        if (!ke || ke <= ks + 1) return NULL;
+        size_t klen = (size_t)(ke - ks - 1);
+        p = ke;
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (*p != ':') return NULL;
+        p++;
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (klen == target_len && !memcmp(ks, key, target_len)) return p;
+        p = sr_json_skip_val(p);
+        if (!p) return NULL;
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (*p == ',') { p++; continue; }
+        return NULL;
+    }
+}
+
+static bool sr_hex4(const char *p, uint32_t *out) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (!c || !isxdigit(c)) return false;
+        v = (v << 4) | (uint32_t)(c <= '9' ? c - '0' : (tolower(c) - 'a' + 10));
+    }
+    *out = v;
+    return true;
+}
+
+static bool sr_utf8_put(uint32_t cp, char *out, size_t *w, size_t osz) {
+    if (cp < 0x80) {
+        if (*w + 1 >= osz) return false;
+        out[(*w)++] = (char)cp;
+    } else if (cp < 0x800) {
+        if (*w + 2 >= osz) return false;
+        out[(*w)++] = (char)(0xC0 | (cp >> 6));
+        out[(*w)++] = (char)(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        if (*w + 3 >= osz) return false;
+        out[(*w)++] = (char)(0xE0 | (cp >> 12));
+        out[(*w)++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[(*w)++] = (char)(0x80 | (cp & 0x3F));
+    } else if (cp < 0x110000) {
+        if (*w + 4 >= osz) return false;
+        out[(*w)++] = (char)(0xF0 | (cp >> 18));
+        out[(*w)++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        out[(*w)++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[(*w)++] = (char)(0x80 | (cp & 0x3F));
+    }
+    return true;
+}
+
+static bool sr_json_str(const char *obj, const char *key, char *out, size_t osz) {
+    if (osz) out[0] = 0;
+    const char *v = sr_json_field(obj, key);
+    if (!v || *v != '"' || !osz) return false;
+    v++;
+    size_t w = 0;
+    while (*v && *v != '"' && w + 1 < osz) {
+        if (*v == '\\') {
+            if (!v[1]) break;
+            v++;
+            if (*v == 'n') { out[w++] = '\n'; v++; }
+            else if (*v == 'r') { out[w++] = '\r'; v++; }
+            else if (*v == 't') { out[w++] = '\t'; v++; }
+            else if (*v == 'b' || *v == 'f') { out[w++] = ' '; v++; }
+            else if (*v == '/' || *v == '\\' || *v == '"') { out[w++] = *v++; }
+            else if (*v == 'u') {
+                uint32_t u1 = 0, u2 = 0;
+                if (!sr_hex4(v + 1, &u1)) { v++; continue; }
+                uint32_t cp = u1;
+                if (u1 >= 0xD800 && u1 <= 0xDBFF) {
+                    if (v[5] == '\\' && v[6] == 'u' && sr_hex4(v + 7, &u2) && u2 >= 0xDC00 && u2 <= 0xDFFF) {
+                        cp = 0x10000U + ((u1 - 0xD800U) << 10) + (u2 - 0xDC00U);
+                        v += 11;
+                    } else {
+                        v += 5;
+                        continue;
+                    }
+                } else if (u1 >= 0xDC00 && u1 <= 0xDFFF) {
+                    v += 5;
+                    continue;
+                } else {
+                    v += 5;
+                }
+                if (cp < 0x20 && cp != '\t' && cp != '\n') cp = ' ';
+                if (!sr_utf8_put(cp, out, &w, osz)) break;
+            } else {
+                out[w++] = *v++;
+            }
+        } else {
+            unsigned char c = (unsigned char)*v;
+            if (c >= 0x80) {
+                size_t seq = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 1;
+                size_t avail = 0;
+                while (avail < seq && v[avail] && v[avail] != '"') avail++;
+                if (avail != seq || w + seq >= osz) {
+                    if (avail != seq) { out[w++] = (char)*v++; continue; }
+                    break;
+                }
+                memcpy(out + w, v, seq);
+                w += seq;
+                v += seq;
+            } else {
+                out[w++] = (c < 0x20 && c != '\t' && c != '\n') ? ' ' : (char)c;
+                v++;
+            }
+        }
+    }
+    out[w] = 0;
+    return true;
+}
+
+static bool sr_json_i64(const char *obj, const char *key, int64_t *out) {
+    const char *v = sr_json_field(obj, key);
+    if (!v) return false;
+    bool quoted = (*v == '"');
+    if (quoted) v++;
+    if (*v != '-' && !isdigit((unsigned char)*v)) return false;
+    errno = 0;
+    char *end = NULL;
+    long long val = strtoll(v, &end, 10);
+    if (end == v || errno == ERANGE) return false;
+    if (quoted) {
+        if (*end != '"') return false;
+    } else if (*end && *end != ',' && *end != '}' && *end != ']' && !isspace((unsigned char)*end)) {
+        return false;
+    }
+    *out = (int64_t)val;
+    return true;
+}
+
+static bool sr_unix_pubdate(int64_t ts, char *out, size_t osz) {
+    if (ts > 100000000000LL) ts /= 1000;
+    int64_t max_ts = (sizeof(time_t) <= 4) ? 2147483647LL : 4102444800LL;
+    if (ts <= 0 || ts > max_ts) return false;
+    time_t tt = (time_t)ts;
+    struct tm tm_s;
+    if (!gmtime_r(&tt, &tm_s)) return false;
+    return strftime(out, osz, "%a, %d %b %Y %H:%M:%S GMT", &tm_s) > 0;
+}
+
+static bool sr_lower_hex40(const char *in, char *out, size_t osz) {
+    if (!in || osz < 41 || !sr_hex(in) || strspn(in, "0") == 40) return false;
+    for (int i = 0; i < 40; i++) out[i] = (char)tolower((unsigned char)in[i]);
+    out[40] = 0;
+    return true;
+}
+
+static bool sr_extract_btih(const char *mag, char *ih, size_t ihsz) {
+    if (!mag || ihsz < 41) return false;
+    const char *p = strcasestr(mag, "urn:btih:");
+    if (!p) return false;
+    p += 9;
+    char tmp[41];
+    for (int i = 0; i < 40; i++) {
+        if (!p[i] || !isxdigit((unsigned char)p[i])) return false;
+        tmp[i] = p[i];
+    }
+    if (p[40] && p[40] != '&') return false;
+    tmp[40] = 0;
+    return sr_lower_hex40(tmp, ih, ihsz);
+}
+
+static bool sr_cat_match(const char *filter_cat, const char *item_cat) {
+    if (!filter_cat || !*filter_cat) return true;
+    if (!item_cat || !*item_cat) return false;
+    size_t il = strlen(item_cat);
+    const char *p = filter_cat;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t tl = comma ? (size_t)(comma - p) : strlen(p);
+        if (tl == il && !strncmp(p, item_cat, tl)) return true;
+        if (tl == 4 && isdigit((unsigned char)p[0]) && !strncmp(p + 1, "000", 3) && item_cat[0] == p[0]) return true;
+        p = comma ? comma + 1 : p + tl;
+    }
+    return false;
+}
+
+static bool sr_knaben(char *body, const search_indexer_t *ix, sr_result_t *all, int *count, int limit) {
+    char *p = (char *)sr_json_field(body, "hits");
+    if (!p || *p++ != '[') return false;
+    char *obj;
+    while (*count < limit && (obj = sr_next_object(p, &p))) {
+        sr_result_t r = {0};
+        if (!sr_json_str(obj, "title", r.title, sizeof(r.title)) || !r.title[0]) continue;
+        char raw_hash[64] = {0}, mag[1024] = {0}, link[1024] = {0}, tracker[64] = {0}, cat[64] = {0};
+        bool have_ih = (sr_json_str(obj, "hash", raw_hash, sizeof(raw_hash)) && sr_lower_hex40(raw_hash, r.ih, sizeof(r.ih))) ||
+                       (sr_json_str(obj, "magnetUrl", mag, sizeof(mag)) && sr_extract_btih(mag, r.ih, sizeof(r.ih)));
+        if (have_ih) {
+            snprintf(r.dl, sizeof(r.dl), "magnet:?xt=urn:btih:%s", r.ih);
+        } else if (sr_json_str(obj, "link", link, sizeof(link)) && sr_url(link)) {
+            snprintf(r.dl, sizeof(r.dl), "%.1023s", link);
+        } else {
+            continue;
+        }
+        int64_t sz = 0, sd = 0, lc = 0;
+        if (sr_json_i64(obj, "bytes", &sz) && sz > 0) r.size = sz;
+        if (!sr_json_i64(obj, "seeders", &sd)) (void)sr_json_i64(obj, "liveSeeders", &sd);
+        if (!sr_json_i64(obj, "peers", &lc)) (void)sr_json_i64(obj, "livePeers", &lc);
+        r.seeds = sd > 0 ? sd : 0;
+        r.peers = r.seeds + (lc > 0 ? lc : 0);
+        if (sr_json_str(obj, "category", cat, sizeof(cat)) && cat[0]) {
+            if (!strncasecmp(cat, "Movies", 6)) strcpy(r.category, "2000");
+            else if (!strncasecmp(cat, "TV", 2)) strcpy(r.category, "5000");
+            else if (!strncasecmp(cat, "Anime", 5)) strcpy(r.category, "5070");
+            else if (!strncasecmp(cat, "Audio", 5)) strcpy(r.category, "3000");
+            else if (!strncasecmp(cat, "PC", 2)) strcpy(r.category, "4000");
+            else if (!strncasecmp(cat, "Console", 7)) strcpy(r.category, "6000");
+            else if (!strncasecmp(cat, "Books", 5)) strcpy(r.category, "7000");
+        }
+        if (!r.category[0]) {
+            const char *cid = sr_json_field(obj, "categoryId");
+            if (cid && *cid == '[') {
+                cid++;
+                while (*cid && isspace((unsigned char)*cid)) cid++;
+                long long code = strtoll(cid, NULL, 10);
+                if (code >= 3000000 && code < 4000000) strcpy(r.category, "2000");
+                else if (code >= 2000000 && code < 3000000) strcpy(r.category, "5000");
+                else if (code >= 6000000 && code < 7000000) strcpy(r.category, "5070");
+                else if (code >= 1000000 && code < 2000000) strcpy(r.category, "3000");
+                else if (code >= 4000000 && code < 5000000) strcpy(r.category, "4000");
+                else if (code >= 7000000 && code < 8000000) strcpy(r.category, "6000");
+                else if (code >= 9000000 && code < 11000000) strcpy(r.category, "7000");
+            }
+        }
+        (void)sr_json_str(obj, "date", r.pubdate, sizeof(r.pubdate));
+        if (!r.pubdate[0]) snprintf(r.pubdate, sizeof(r.pubdate), "Thu, 01 Jan 2026 00:00:00 GMT");
+        snprintf(r.idx_id, sizeof(r.idx_id), "%.47s", ix->id);
+        if (sr_json_str(obj, "tracker", tracker, sizeof(tracker)) && tracker[0])
+            snprintf(r.idx_name, sizeof(r.idx_name), "%.44s · %.44s", ix->name, tracker);
+        else
+            snprintf(r.idx_name, sizeof(r.idx_name), "%.95s", ix->name);
+        strcpy(r.protocol, "torrent");
+        all[(*count)++] = r;
+    }
+    return true;
+}
+
+static bool sr_torrentscsv(char *body, const search_indexer_t *ix, sr_result_t *all, int *count, int limit) {
+    char *p = (char *)sr_json_field(body, "torrents");
+    if (!p || *p++ != '[') return false;
+    char *obj;
+    while (*count < limit && (obj = sr_next_object(p, &p))) {
+        sr_result_t r = {0};
+        char raw_hash[64] = {0};
+        if (!sr_json_str(obj, "name", r.title, sizeof(r.title)) || !r.title[0]) continue;
+        if (!sr_json_str(obj, "infohash", raw_hash, sizeof(raw_hash)) || !sr_lower_hex40(raw_hash, r.ih, sizeof(r.ih))) continue;
+        int64_t sz = 0, sd = 0, lc = 0, ts = 0;
+        if (sr_json_i64(obj, "size_bytes", &sz) && sz > 0) r.size = sz;
+        if (sr_json_i64(obj, "seeders", &sd) && sd > 0) r.seeds = sd;
+        if (sr_json_i64(obj, "leechers", &lc) && lc > 0) r.peers = r.seeds + lc;
+        else r.peers = r.seeds;
+        if (!sr_json_i64(obj, "created_unix", &ts) || !sr_unix_pubdate(ts, r.pubdate, sizeof(r.pubdate)))
+            snprintf(r.pubdate, sizeof(r.pubdate), "Thu, 01 Jan 2026 00:00:00 GMT");
+        snprintf(r.dl, sizeof(r.dl), "magnet:?xt=urn:btih:%s", r.ih);
+        snprintf(r.idx_id, sizeof(r.idx_id), "%.47s", ix->id);
+        snprintf(r.idx_name, sizeof(r.idx_name), "%.95s", ix->name);
+        strcpy(r.protocol, "torrent");
+        all[(*count)++] = r;
+    }
+    return true;
+}
+
+static bool sr_therarbg(char *body, const search_indexer_t *ix, sr_result_t *all, int *count, int limit) {
+    char *p = (char *)sr_json_field(body, "results");
+    if (!p || *p++ != '[') return false;
+    char *obj;
+    while (*count < limit && (obj = sr_next_object(p, &p))) {
+        sr_result_t r = {0};
+        char raw_hash[64] = {0}, cat[64] = {0}, orig[64] = {0};
+        if (!sr_json_str(obj, "n", r.title, sizeof(r.title)) || !r.title[0]) continue;
+        if (!sr_json_str(obj, "h", raw_hash, sizeof(raw_hash)) || !sr_lower_hex40(raw_hash, r.ih, sizeof(r.ih))) continue;
+        int64_t sz = 0, sd = 0, lc = 0, ts = 0;
+        if (sr_json_i64(obj, "s", &sz) && sz > 0) r.size = sz;
+        if (sr_json_i64(obj, "se", &sd) && sd > 0) r.seeds = sd;
+        if (sr_json_i64(obj, "le", &lc) && lc > 0) r.peers = r.seeds + lc;
+        else r.peers = r.seeds;
+        if (!sr_json_i64(obj, "a", &ts) || !sr_unix_pubdate(ts, r.pubdate, sizeof(r.pubdate)))
+            snprintf(r.pubdate, sizeof(r.pubdate), "Thu, 01 Jan 2026 00:00:00 GMT");
+        if (sr_json_str(obj, "c", cat, sizeof(cat)) && cat[0]) {
+            if (!strcasecmp(cat, "Movies")) strcpy(r.category, "2000");
+            else if (!strcasecmp(cat, "TV")) strcpy(r.category, "5000");
+            else if (!strcasecmp(cat, "Anime")) strcpy(r.category, "5070");
+            else if (!strcasecmp(cat, "Music")) strcpy(r.category, "3000");
+            else if (!strcasecmp(cat, "Apps") || !strcasecmp(cat, "Games") || !strcasecmp(cat, "Software")) strcpy(r.category, "4000");
+            else if (!strcasecmp(cat, "Books") || !strcasecmp(cat, "E-books")) strcpy(r.category, "7000");
+        }
+        snprintf(r.dl, sizeof(r.dl), "magnet:?xt=urn:btih:%s", r.ih);
+        snprintf(r.idx_id, sizeof(r.idx_id), "%.47s", ix->id);
+        if (sr_json_str(obj, "u", orig, sizeof(orig)) && orig[0])
+            snprintf(r.idx_name, sizeof(r.idx_name), "%.44s · %.44s", ix->name, orig);
+        else
+            snprintf(r.idx_name, sizeof(r.idx_name), "%.95s", ix->name);
+        strcpy(r.protocol, "torrent");
+        all[(*count)++] = r;
+    }
+    return true;
 }
 
 static size_t sr_esc(const char *in, char *out, size_t osz) {
@@ -690,14 +1039,87 @@ static void sr_query(g_br_ctx_t *s, int fd, const char *t, const char *q, const 
         bool apib = !strcasecmp(ix->type, "apibay");
         bool yts = !strcmp(ix->type, "yts"), nyaa = !strcmp(ix->type, "nyaa");
         bool rutor = !strcmp(ix->type, "rutor");
-        char u[2048];
-        if (apib || yts || nyaa || rutor) {
-            char eq[1200]; dhttp_url_encode(q, eq, sizeof(eq));
+        bool knaben = !strcmp(ix->type, "knaben");
+        bool tcsv = !strcmp(ix->type, "torrentscsv");
+        bool trbg = !strcmp(ix->type, "therarbg");
+        char u[2048], post_body[1200] = {0};
+        if (apib || yts || nyaa || rutor || knaben || tcsv || trbg) {
             size_t end = strlen(ix->url);
             while (end && ix->url[end-1] == '/') ix->url[--end] = 0;
-            const char *path = yts ? "/api/v2/list_movies.json?query_term=" : nyaa ? "/?page=rss&q=" : "/q.php?q=";
-            if (rutor) snprintf(u, sizeof(u), "%s/search/0/0/100/0/%s/", ix->url, eq);
-            else snprintf(u, sizeof(u), "%s%s%s", ix->url, path, eq);
+            if (knaben) {
+                const char *sp = strstr(ix->url, "://");
+                bool has_path = sp && strchr(sp + 3, '/') != NULL;
+                snprintf(u, sizeof(u), "%s%s", ix->url, has_path ? "" : "/v1");
+                char jq[840], cbuf[160] = {0};
+                json_esc(q, jq, sizeof(jq));
+                if (!probe && cat && *cat) {
+                    long kcats[8];
+                    int nkcats = 0;
+                    const char *cp = cat;
+                    while (*cp && nkcats < 8) {
+                        const char *comma = strchr(cp, ',');
+                        size_t tl = comma ? (size_t)(comma - cp) : strlen(cp);
+                        long kc = 0;
+                        if (tl == 4) {
+                            if (!strncmp(cp, "2000", 4)) kc = 3000000;
+                            else if (!strncmp(cp, "5000", 4)) kc = 2000000;
+                            else if (!strncmp(cp, "5070", 4)) kc = 6000000;
+                            else if (!strncmp(cp, "3000", 4)) kc = 1000000;
+                            else if (!strncmp(cp, "4000", 4)) kc = 4000000;
+                            else if (!strncmp(cp, "6000", 4)) kc = 7000000;
+                            else if (!strncmp(cp, "7000", 4)) kc = 9000000;
+                        }
+                        if (kc) {
+                            bool dup = false;
+                            for (int j = 0; j < nkcats; j++) if (kcats[j] == kc) dup = true;
+                            if (!dup) kcats[nkcats++] = kc;
+                        }
+                        cp = comma ? comma + 1 : cp + tl;
+                    }
+                    if (nkcats > 0) {
+                        size_t cw = (size_t)snprintf(cbuf, sizeof(cbuf), ",\"categories\":[");
+                        for (int j = 0; j < nkcats && cw + 16 < sizeof(cbuf); j++)
+                            cw += (size_t)snprintf(cbuf + cw, sizeof(cbuf) - cw, "%s%ld", j ? "," : "", kcats[j]);
+                        snprintf(cbuf + cw, sizeof(cbuf) - cw, "]");
+                    }
+                }
+                snprintf(post_body, sizeof(post_body),
+                         "{\"query\":\"%s\",\"size\":%d,\"order_by\":\"seeders\",\"order_direction\":\"desc\",\"hide_unsafe\":true,\"hide_xxx\":false%s}",
+                         jq, probe ? 1 : perlim, cbuf);
+            } else if (tcsv) {
+                char eq[480];
+                dhttp_url_encode(q, eq, sizeof(eq));
+                size_t ul = strlen(ix->url);
+                bool has_ep = ul >= 15 && !strcmp(ix->url + ul - 15, "/service/search");
+                snprintf(u, sizeof(u), "%s%s?q=%s&size=%d", ix->url, has_ep ? "" : "/service/search", eq, probe ? 1 : perlim);
+            } else if (trbg) {
+                char sq[400], eq[480];
+                size_t sw = 0;
+                bool prev_sp = true;
+                for (const char *qp = q; *qp && sw + 1 < sizeof(sq); qp++) {
+                    char ch = *qp;
+                    if (ch == ':' || ch == '/' || ch == '\\' || ch == '?' || ch == '#') ch = ' ';
+                    if (ch == ' ') { if (prev_sp) continue; prev_sp = true; }
+                    else prev_sp = false;
+                    sq[sw++] = ch;
+                }
+                while (sw && sq[sw - 1] == ' ') sw--;
+                sq[sw] = 0;
+                dhttp_url_encode(sq, eq, sizeof(eq));
+                const char *cseg = "";
+                if (!probe && cat) {
+                    if (!strcmp(cat, "2000")) cseg = "category:Movies:";
+                    else if (!strcmp(cat, "5000")) cseg = "category:TV:";
+                    else if (!strcmp(cat, "5070")) cseg = "category:Anime:";
+                    else if (!strcmp(cat, "3000")) cseg = "category:Music:";
+                }
+                snprintf(u, sizeof(u), "%s/get-posts/%skeywords:%s:order:-se:format:json/", ix->url, cseg, eq);
+            } else {
+                char eq[1200]; dhttp_url_encode(q, eq, sizeof(eq));
+                const char *path = yts ? "/api/v2/list_movies.json?query_term=" : nyaa ? "/?page=rss&q=" : "/q.php?q=";
+                if (rutor) snprintf(u, sizeof(u), "%s/search/0/0/100/0/%s/", ix->url, eq);
+                else snprintf(u, sizeof(u), "%s%s%s", ix->url, path, eq);
+            }
         } else {
             char b[512], eq[360], ec[180], ek[256]; snprintf(b, sizeof(b), "%.480s", ix->url); size_t l = strlen(b); while (l && b[l-1] == '/') b[--l] = 0;
             dhttp_url_encode(q, eq, sizeof(eq)); dhttp_url_encode(cat ? cat : "", ec, sizeof(ec)); dhttp_url_encode(ix->key, ek, sizeof(ek));
@@ -709,13 +1131,27 @@ static void sr_query(g_br_ctx_t *s, int fd, const char *t, const char *q, const 
             if (ek[0]) snprintf(u + w, sizeof(u) - w, "%sapikey=%s", strchr(u, '?') ? "&" : "?", ek);
         }
         dhttp_resp_t r; memset(&r, 0, sizeof(r));
-        bool ok = dhttp_request("GET", u, NULL, NULL, NULL, 0, 2 * 1024 * 1024, &r);
+        bool ok = dhttp_request(knaben ? "POST" : "GET", u, NULL,
+                                knaben ? "application/json" : NULL,
+                                knaben ? post_body : NULL,
+                                knaben ? strlen(post_body) : 0,
+                                2 * 1024 * 1024, &r);
         int st = r.status; char *body = (ok && r.body && st == 200) ? strdup(r.body) : NULL;
         dhttp_resp_free(&r);
-        bool ru_ok = rutor && body && sr_rutor(body, ix, all, &nall, nall + perlim < 500 ? nall + perlim : 500);
+        int stop = nall + perlim < 500 ? nall + perlim : 500;
+        bool ru_ok = rutor && body && sr_rutor(body, ix, all, &nall, stop);
+        bool j_ok = false;
+        if (body) {
+            if (knaben) j_ok = sr_knaben(body, ix, all, &nall, stop);
+            else if (tcsv) j_ok = sr_torrentscsv(body, ix, all, &nall, stop);
+            else if (trbg) j_ok = sr_therarbg(body, ix, all, &nall, stop);
+        }
         if (probe) {
             char status[16];
-            bool valid = body && (rutor ? ru_ok && nall > 0 : yts ? (json_get_str(body, "status", status, sizeof(status)) && !strcmp(status,"ok") && json_find_key(body,"movie_count")) : apib ? (strchr(body, '[') && strstr(body, "\"info_hash\"")) :
+            bool valid = body && ((knaben || tcsv || trbg) ? j_ok :
+                rutor ? ru_ok && nall > 0 :
+                yts ? (json_get_str(body, "status", status, sizeof(status)) && !strcmp(status,"ok") && json_find_key(body,"movie_count")) :
+                apib ? (strchr(body, '[') && strstr(body, "\"info_hash\"")) :
                 (strstr(body, "<rss") && strstr(body, "<channel") && strstr(body, "</rss>") && !strstr(body, "<error")));
             char msg[144];
             snprintf(msg, sizeof(msg), "{\"ok\":%s,\"status\":%d,\"error\":\"%s\"}", valid ? "true" : "false", st,
@@ -728,9 +1164,12 @@ static void sr_query(g_br_ctx_t *s, int fd, const char *t, const char *q, const 
         }
         if (!body) { dlog("Search indexer '%s' failed (ok=%d status=%d)", ix->id, ok, st); continue; }
         if (rutor && !ru_ok) { free(body); continue; }
+        if ((knaben || tcsv || trbg) && !j_ok) { dlog("Search indexer '%s' invalid JSON feed", ix->id); free(body); continue; }
         any_ok = true;
-        if (yts) {
-            sr_yts(body, ix, all, &nall, nall + perlim < 500 ? nall + perlim : 500);
+        if (knaben || tcsv || trbg) {
+            /* already parsed above */
+        } else if (yts) {
+            sr_yts(body, ix, all, &nall, stop);
         } else if (apib) {
             sr_result_t tmp[120]; int nn = 0;
             if (sr_apibay(body, strlen(body), ix, tmp, &nn, 120)) {  for (int k = 0; k < nn && nall < 500; k++) all[nall++] = tmp[k]; }
@@ -749,7 +1188,7 @@ static void sr_query(g_br_ctx_t *s, int fd, const char *t, const char *q, const 
         int end_count = nall;
         nall = first;
         for (int k = first; k < end_count; k++) {
-            if ((apib || nyaa || yts) && *cat && strlen(cat) == 4 && cat[0] != all[k].category[0]) continue;
+            if ((apib || nyaa || yts || knaben || trbg) && *cat && !sr_cat_match(cat, all[k].category)) continue;
             if (!sr_matches(&all[k], f)) continue;
             if (nall != k) all[nall] = all[k];
             nall++;

@@ -54,6 +54,12 @@ static enum AVCodecID ld_map_codec(int codec_id) {
 #ifdef CONFIG_MJPEG_DECODER
         case 5: return AV_CODEC_ID_MJPEG;
 #endif
+#ifdef CONFIG_VC1_DECODER
+        case 6: return AV_CODEC_ID_VC1;
+#endif
+#ifdef CONFIG_WMV3_DECODER
+        case 7: return AV_CODEC_ID_WMV3;
+#endif
         default: return AV_CODEC_ID_NONE;
     }
 }

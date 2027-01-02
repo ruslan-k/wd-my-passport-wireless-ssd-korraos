@@ -369,6 +369,8 @@ form.grid > .field { min-width: 0; }
 .pager-info { color: var(--muted); font-size: 12px; margin-left: 6px; font-variant-numeric: tabular-nums; }
 .pager-jump { width: 58px; padding: 4px 7px; font-size: 12.5px; text-align: center; background: var(--panel-2); border: 1px solid var(--border); color: var(--text); border-radius: 8px; }
 .fm-topbar :is(.fm-search-box, .fm-sel, .btn) { min-height: 34px; }
+.fm-ico { width: 15px; height: 15px; display: block; }
+.app:has(#tab-files.active.fm-dual-on) .main { max-width: 100%; }
 .fm-topbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 13px; padding: 8px 10px; }
 .fm-nav-left { display: flex; align-items: center; gap: 6px; min-width: 140px; flex: 1 1 220px; }
 .fm-crumbs { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; font-size: 13px; }

@@ -49,6 +49,7 @@ jobs:
           python3 tests/test_korra_slsk_recs.py
           python3 tests/test_korra_debridd.py
           python3 tests/test_korra_search.py
+          python3 tests/test_korra_imdb_watchlist.py
           cc ${SAN_FLAGS:--O2} -D_FILE_OFFSET_BITS=64 tests/test_korra_jacred.c -larchive -lz -lsqlite3 -lcurl -lgnutls -o "$RUNNER_TEMP/check-jacred" && "$RUNNER_TEMP/check-jacred"
           python3 tests/test_korra_knowledge.py
           python3 tests/test_korra_photos.py
@@ -109,6 +110,7 @@ jobs:
           python3 tests/test_korra_slsk_recs.py
           python3 tests/test_korra_debridd.py
           python3 tests/test_korra_search.py
+          python3 tests/test_korra_imdb_watchlist.py
           cc ${SAN_FLAGS:--O2} -D_FILE_OFFSET_BITS=64 tests/test_korra_jacred.c -larchive -lz -lsqlite3 -lcurl -lgnutls -o "$RUNNER_TEMP/check-jacred" && "$RUNNER_TEMP/check-jacred"
           python3 tests/test_korra_knowledge.py
           python3 tests/test_korra_photos.py
@@ -137,13 +139,13 @@ jobs:
             sh -n "$s"
             shellcheck -S error "$s"
           done
-      - name: Verify frontend asset size budget (core < 1 MiB, total < 5 MiB)
+      - name: Verify frontend asset size budget (core < 1 MiB, total < 6 MiB)
         run: |
           CORE_SZ=$(find webui -maxdepth 1 -type f ! -name 'pdf*.min.js' ! -name 'maplibre-gl*' ! -name 'pmtiles.min.js' -printf '%s\n' | awk '{s+=$1} END{print s+0}')
           SZ=$(du -sb webui | awk '{print $1}')
           echo "webui core bytes: $CORE_SZ, total bytes (with lazy PDF.js + MapLibre + PMTiles + offline glyphs): $SZ"
           test "$CORE_SZ" -lt 1048576
-          test "$SZ" -lt 5242880
+          test "$SZ" -lt 6291456
       - name: Check for accidental secrets / private identifiers
         run: |
           ! grep -rnE "welc0me|B1801260|S5SSNJ|1820B180" . --exclude-dir=.git --exclude-dir=.github

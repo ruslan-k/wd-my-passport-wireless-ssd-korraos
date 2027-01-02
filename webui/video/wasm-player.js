@@ -79,6 +79,8 @@ window.KorraWasmPlayer = (() => {
     if (n === 'mpeg1video' || n === 'mp1v') return 3;
     if (n === 'h263' || n === 's263') return 4;
     if (n === 'mjpeg' || n === 'jpeg') return 5;
+    if (n === 'vc1' || n === 'vc-1' || n === 'wvc1') return 6;
+    if (n === 'wmv3') return 7;
     return 1;
   }
 
@@ -138,6 +140,7 @@ window.KorraWasmPlayer = (() => {
                           tk.h = u16(b, es + 34);
                           walkChildren(es + 86, ee, (t6, s6, e6) => {
                             if (t6 === 'esds') tk.extra = parseEsds(b, s6, e6);
+                            else if (t6 === 'dvc1' && e6 - s6 > 7) tk.extra = b.slice(s6 + 7, e6);
                           });
                         } else if (tk.handler === 'soun' && es + 36 <= ee) {
                           walkChildren(es + 36, ee, (t6, s6, e6) => {
@@ -258,18 +261,24 @@ window.KorraWasmPlayer = (() => {
       texU = mkT(1, 'uT');
       texV = mkT(2, 'vT');
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      let texW = 0, texH = 0, texCW = 0, texCH = 0;
       return {
         draw(f) {
           if (canvas.width !== f.w || canvas.height !== f.h) {
             canvas.width = f.w; canvas.height = f.h;
             gl.viewport(0, 0, f.w, f.h);
           }
+          const resize = (f.w !== texW || f.h !== texH || f.cw !== texCW || f.ch !== texCH);
+          if (resize) { texW = f.w; texH = f.h; texCW = f.cw; texCH = f.ch; }
           gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texY);
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, f.w, f.h, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, f.y);
+          if (resize) gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, f.w, f.h, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, f.y);
+          else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, f.w, f.h, gl.LUMINANCE, gl.UNSIGNED_BYTE, f.y);
           gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texU);
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, f.cw, f.ch, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, f.u);
+          if (resize) gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, f.cw, f.ch, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, f.u);
+          else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, f.cw, f.ch, gl.LUMINANCE, gl.UNSIGNED_BYTE, f.u);
           gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, texV);
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, f.cw, f.ch, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, f.v);
+          if (resize) gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, f.cw, f.ch, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, f.v);
+          else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, f.cw, f.ch, gl.LUMINANCE, gl.UNSIGNED_BYTE, f.v);
           gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
         },
         clear() { gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); },
@@ -626,7 +635,7 @@ window.KorraWasmPlayer = (() => {
 
     function maybeExitBufferingFallback() {
       if (!buffering || paused || destroyed) return;
-      if (eof || ((!hasAudio || !actx || actx.state !== 'running') && vFrames.length >= 2) || vFrames.length >= 24) {
+      if (eof || ((!hasAudio || !actx || actx.state !== 'running') && vFrames.length >= 2) || vFrames.length >= 12) {
         buffering = false;
         reanchorClock(vFrames.length ? vFrames[0].ptsSec : mediaBase);
         if (opts.onSpin) opts.onSpin(false);
@@ -723,7 +732,7 @@ window.KorraWasmPlayer = (() => {
           if (opts.onTime) opts.onTime(baseOffset + mt);
           checkEof();
         }
-      } else if (!started && ((!hasAudio && vFrames.length >= 2) || (eof && vFrames.length >= 1) || ((!actx || actx.state !== 'running') && vFrames.length >= 4) || vFrames.length >= 24)) {
+      } else if (!started && ((!hasAudio && vFrames.length >= 2) || (eof && vFrames.length >= 1) || ((!actx || actx.state !== 'running') && vFrames.length >= 4) || vFrames.length >= 12)) {
         startClockAt(vFrames[0].ptsSec);
       }
     }
@@ -791,9 +800,16 @@ window.KorraWasmPlayer = (() => {
           buf = nb;
         };
 
+        const isHd = () => {
+          const w = (vTrack && vTrack.w) || opts.width || 0;
+          const h = (vTrack && vTrack.h) || opts.height || 0;
+          return w * h >= 1280 * 720;
+        };
         const waitBackpressure = async () => {
+          const maxBuf = isHd() ? 24 : 60;
+          const maxInF = isHd() ? 8 : 12;
           while (!destroyed && !ac.signal.aborted &&
-                 (vFrames.length + vInFlight > 60 || vInFlight > 12 || (started && !buffering && vBufferedEnd - mediaTime() > 5 && (!hasAudio || aBufferedEnd - mediaTime() > 5)))) {
+                 (vFrames.length + vInFlight > maxBuf || vInFlight > maxInF || (started && !buffering && vBufferedEnd - mediaTime() > 5 && (!hasAudio || aBufferedEnd - mediaTime() > 5)))) {
             await new Promise((res) => { streamWake = res; setTimeout(res, 120); });
           }
         };

@@ -21,7 +21,7 @@ All notable changes to KorraOS are documented here.
 - **Soulseek UI Polish (`webui/app.js`, `webui/app.css`):**
   - Persistent folder/file queue state (`slskQueuedDirs`, `slskQueuedFiles`, `slskTransferMap`) surviving 3-second search poll updates across Search, Wishlist, and Browse Shares, live `Queuing… i/N` progress, distinct green `✓ Queued (N)` / `✓ In queue` / `✓ Already exists` and retryable error states, transfer cancel/clear sync, and instant optimistic loading state on Recommendations refresh/period switches.
 - **Browser-Side LGPL WASM Legacy Video Decoder (`src/korra-video-wasm/legacy_dec.c`, `webui/video/wasm-player.js`, `webui/video/legacy-dec.wasm`):**
-  - Offloads legacy video codecs (`mpeg4`/XviD/DivX, `mpeg2video`, `mpeg1video`, `h263`, `mjpeg`) to a `442 KiB` LGPL-2.1 FFmpeg `6.1.5` WASM Web Worker (zero server CPU video transcoding).
+  - Offloads legacy video codecs (`mpeg4`/XviD/DivX, `mpeg2video`, `mpeg1video`, `h263`, `mjpeg`, `vc1`, `wmv3`) to a `633 KiB` LGPL-2.1 FFmpeg `6.1.5` WASM Web Worker (zero server CPU video transcoding), including `delay_moov` / `dvc1` atom support and WebGL rendering for 1080p Blu-ray VC-1.
   - PTS-aligned `AudioContext` scheduling with gapless stitching, continuous background-tab playback (`src.onended` + worker pump + `250 ms` timer + `visibilitychange`), freeze/underrun re-anchor, fixed pause/resume/speed changes, and bounded MP4 demux backpressure (`<= 60` in-flight/queued frames).
 - **Online Subtitles (`src/korra-webd/korra_video_subs.inc`, `webui/video/sub-tools.js`):**
   - Built-in online subtitle search & download via **OpenSubtitles.com REST API v1** with keyless **Stremio OpenSubtitles v3 / Cinemeta** fallback, homonym movie-match switcher pills, 2-layer deduplication, and `0600` credentials excluded from backups.
@@ -37,7 +37,13 @@ All notable changes to KorraOS are documented here.
   - `is_default_ap_pass()` suppresses the default-AP warning when STA home Wi-Fi uplink is connected or local `hostapd` is inactive.
 - **Unified WebUI Form Styling (`webui/index.html`, `webui/app.css`, `webui/video/video.css`):**
   - Fixed unstyled `#vid-search` (`Search videos...`), `#cl-pkce-in` (Cloud Backup OAuth PKCE), and Online Subtitles API key (`cKey`); removed 19 redundant inline `<select>` styles; added a zero-specificity `:where(...)` safeguard (preserving compact `.fm-sel`/`.vid-sel`/`.br-sel`/`.ab-rate-sel` heights) and uniform `:focus` / `:focus-within` accent rings.
-- **CI Coverage:** added `tests/test_korra_video.py` (with `ffmpeg` installed) and `tests/test_korra_slsk_recs.py` to both normal and ASan/UBSan GitHub Actions jobs.
+- **Files Dual Panel Mode (`webui/files/dual.{js,css}`):**
+  - Solid Explorer-style split dual-pane manager (`Alt+2` toggle, independent left/right SSD/SD navigation, copy/move/swap between panes, lazy-loaded outside the core WebUI budget).
+- **Debrid Additional Search Indexers (`src/korra-debridd/search.inc`, `src/korra-webd/korra-webd.c`, `webui/app.js`):**
+  - Native direct JSON search & probe support for **Knaben**, **Torrents-CSV**, and **TheRARBG** with 64-bit sizes, UTF-8 `\uXXXX` decoding, category mapping, and infohash deduplication.
+- **Debrid Direct IMDb Watchlist / Public Lists (`src/korra-webd/korra_debrid_imdb.inc`, `webui/debrid/watchlist.{js,css}`):**
+  - Direct `api.graphql.imdb.com` integration (`ur...` watchlists and `ls...` public lists or IMDb URLs) configured in `Debrid → Settings`, hidden `Watchlist` subtab until configured, `0600` SSD cache with 30-day monthly auto-sync + manual `Refresh`, type/sort/live filters, and 1-click `Search` / `Orig` search in Debrid.
+- **CI Coverage:** added `tests/test_korra_video.py` (with `ffmpeg` installed), `tests/test_korra_slsk_recs.py`, and `tests/test_korra_imdb_watchlist.py` to both normal and ASan/UBSan GitHub Actions jobs; raised lazy WebUI total budget to `6 MiB` (`core < 1 MiB`).
 
 ## [1.8.0] — 2026-12-29 (Remote Access: Tailscale + Funnel, Cloudflare/Pinggy Quick Tunnels, Telegram Alerts/ChatOps & Telegram 2FA)
 

@@ -175,7 +175,7 @@
       slsk_wish_title: 'Список желаний (Wishlist Search)', btn_slsk_wish_add: 'Добавить в Wishlist',
       slsk_browse_title: 'Просмотр шары пользователя', btn_slsk_browse: 'Открыть шару',
       slsk_pm_title: 'Личные сообщения (между пользователями)', slsk_pm_user: 'Получатель (логин)', btn_send: 'Отправить',
-      debrid_tab_dl: 'Загрузки', debrid_tab_cfg: 'Настройки', debrid_tab_logs: 'Логи',
+      debrid_tab_dl: 'Загрузки', debrid_tab_wl: 'Список IMDb', debrid_imdb_wl: 'Список IMDb (ur… / ls… или ссылка — синк раз в месяц)', debrid_tab_cfg: 'Настройки', debrid_tab_logs: 'Логи',
       debrid_add_title: 'Добавить загрузку', debrid_service: 'Сервис Debrid',
       debrid_dest_dir: 'Папка сохранения', debrid_magnet_lbl: 'Ссылка (Magnet, файлообменник, прямая ссылка, NZB)',
       debrid_file_lbl: 'Или прикрепите файл (.torrent / .nzb)', btn_debrid_add: 'Скачать через Debrid',
@@ -296,6 +296,8 @@
       if (isRu && d[k]) el.textContent = d[k];
       else if (!isRu) el.textContent = el._en;
     });
+    if (window.__korraFmDual) window.__korraFmDual.relabel();
+    if (window.__korraDebridWl) window.__korraDebridWl.relabel();
   }
 
   const apiAborts = new Map();
@@ -1130,6 +1132,9 @@
   let fmScrollMap = {};
   let fmPreviewList = [];
   let fmPreviewIdx = -1;
+  let fmPreviewOpts = null;
+  let fmDualOn = localStorage.getItem('korra_fm_dual') === '1';
+  let fmDualP = null;
   let fmEditorPath = null;
   let fmSearchTimer = null;
   let fmActiveVidSave = null;
@@ -1198,6 +1203,7 @@
     }
     if ($('btn-ph-cfg')) $('btn-ph-cfg').classList.toggle('hidden', phSource === 'sd');
     if (phSource === 'sd' && $('ph-cfg-card')) $('ph-cfg-card').classList.add('hidden');
+    if (window.__korraFmDual) window.__korraFmDual.onSdChange(sdState);
   }
 
   async function refreshSdStatus() {
@@ -1579,17 +1585,18 @@
     if (fmActiveVidSave) { try { fmActiveVidSave(true, true); } catch (_) {} }
   });
 
-  async function showFmInfo(it) {
+  async function showFmInfo(it, opts) {
+    const rqs = ((opts && opts.root) || fmRoot) === 'sd' ? '&root=sd' : '';
     $('fm-m-title').textContent = `${fmIcon(it)} ${it.name}`;
     $('fm-m-sub').textContent = it.path;
     $('fm-m-msg').textContent = '';
     ['fm-m-prev', 'fm-m-next', 'fm-m-save', 'fm-m-open'].forEach((id) => $(id).classList.add('hidden'));
     $('fm-m-dl').classList.toggle('hidden', it.type === 'dir');
-    if (it.type !== 'dir') $('fm-m-dl').href = `/api/files/download?path=${encodeURIComponent(it.path)}${fmRootQs('&')}`;
+    if (it.type !== 'dir') $('fm-m-dl').href = `/api/files/download?path=${encodeURIComponent(it.path)}${rqs}`;
     const body = $('fm-m-body');
     body.textContent = tr('Calculating size & metadata...', 'Подсчёт размера и метаданных...');
     $('fm-modal').classList.remove('hidden');
-    const r = await api(`/api/files/stat?path=${encodeURIComponent(it.path)}${fmRootQs('&')}`);
+    const r = await api(`/api/files/stat?path=${encodeURIComponent(it.path)}${rqs}`);
     body.textContent = '';
     const kv = document.createElement('div');
     kv.className = 'kv';
@@ -1612,9 +1619,11 @@
     body.appendChild(kv);
   }
 
-  async function openFmPreview(e) {
-    const path = fmEntryPath(e);
-    const isSd = fmRoot === 'sd';
+  async function openFmPreview(e, opts) {
+    fmPreviewOpts = opts || null;
+    const path = e.path || fmEntryPath(e);
+    const isSd = ((opts && opts.root) || fmRoot) === 'sd';
+    const rqs = isSd ? '&root=sd' : '';
     if (!isSd && /\.kdbx$/i.test(e.name)) {
       const btn = document.querySelector('#nav button[data-tab="vault"]');
       if (btn) btn.click();
@@ -1622,8 +1631,8 @@
       if ($('vault-pass')) $('vault-pass').focus();
       return;
     }
-    const rawUrl = `/api/files/raw?path=${encodeURIComponent(path)}${fmRootQs('&')}`;
-    const dlUrl = `/api/files/download?path=${encodeURIComponent(path)}${fmRootQs('&')}`;
+    const rawUrl = `/api/files/raw?path=${encodeURIComponent(path)}${rqs}`;
+    const dlUrl = `/api/files/download?path=${encodeURIComponent(path)}${rqs}`;
     const isImg = FM_IMG_EXT.test(e.name);
     const isVid = FM_VID_EXT.test(e.name);
     const isAud = FM_AUD_EXT.test(e.name);
@@ -1636,8 +1645,9 @@
     }
 
     if (isImg) {
-      fmPreviewList = fmRendered.filter((x) => x.type !== 'dir' && FM_IMG_EXT.test(x.name));
-      fmPreviewIdx = fmPreviewList.findIndex((x) => fmEntryPath(x) === path);
+      const srcList = (opts && opts.entries) || fmRendered;
+      fmPreviewList = srcList.filter((x) => x.type !== 'dir' && FM_IMG_EXT.test(x.name));
+      fmPreviewIdx = fmPreviewList.findIndex((x) => (x.path || fmEntryPath(x)) === path);
     } else {
       fmPreviewList = [];
       fmPreviewIdx = -1;
@@ -1797,7 +1807,8 @@
     });
     if (r && r.ok) {
       $('fm-m-msg').textContent = `${tr('Saved', 'Сохранено')} (${fmtBytes(r.bytes)}).`;
-      if (fmInSearch) runFmSearch(); else loadFiles(curPath);
+      if (fmDualOn && window.__korraFmDual) window.__korraFmDual.refreshBoth();
+      else if (fmInSearch) runFmSearch(); else loadFiles(curPath);
     } else {
       $('fm-m-msg').textContent = `${tr('Error', 'Ошибка')}: ${(r && r.error) || 'save_failed'}`;
     }
@@ -1806,7 +1817,59 @@
   function stepFmPreview(delta) {
     if (fmPreviewList.length <= 1 || fmPreviewIdx < 0) return;
     const next = (fmPreviewIdx + delta + fmPreviewList.length) % fmPreviewList.length;
-    openFmPreview(fmPreviewList[next]);
+    openFmPreview(fmPreviewList[next], fmPreviewOpts);
+  }
+
+  function fmLoadDual() {
+    if (window.__korraFmDual) return Promise.resolve(window.__korraFmDual);
+    if (fmDualP) return fmDualP;
+    window.__korraFmCtx = {
+      $, api, tr, fmtBytes, fmIcon, fmFmtDate,
+      openPreview: openFmPreview, showInfo: showFmInfo,
+      toast: (m, k) => vToast(m, k),
+      getCurPath: () => curPath, setCurPath: (p) => { curPath = p || '/'; },
+      getRoot: () => fmRoot, setRoot: (r) => { fmRoot = r; renderSdBars(); },
+      getShowHidden: () => showHiddenFiles,
+      setShowHidden: (v) => { showHiddenFiles = !!v; if ($('fm-hidden')) $('fm-hidden').checked = showHiddenFiles; localStorage.setItem('korra_show_hidden', showHiddenFiles ? '1' : '0'); },
+      getSdState: () => sdState, refreshSdStatus, mountSdCard,
+      getTrashCount: () => fmTrashCount, refreshFmTrash,
+      openTrash: () => { setFmDualMode(false, false); setFmTrashMode(true, true); },
+      exitDual: () => setFmDualMode(false, true),
+    };
+    const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = '/files/dual.css'; document.head.appendChild(l);
+    fmDualP = new Promise((ok, bad) => {
+      const s = document.createElement('script'); s.src = '/files/dual.js';
+      s.onload = () => ok(window.__korraFmDual);
+      s.onerror = () => { fmDualP = null; bad(new Error('dual_load')); };
+      document.head.appendChild(s);
+    });
+    return fmDualP;
+  }
+
+  function setFmDualMode(on, syncBack = true) {
+    fmDualOn = !!on;
+    localStorage.setItem('korra_fm_dual', fmDualOn ? '1' : '0');
+    if (fmDualOn && fmInTrash) { fmInTrash = false; $('fm-trash-bar')?.classList.add('hidden'); }
+    $('tab-files')?.classList.toggle('fm-dual-on', fmDualOn);
+    const btn = $('fm-dual-btn');
+    if (btn) { btn.classList.toggle('active-toggle', fmDualOn); btn.setAttribute('aria-pressed', fmDualOn ? 'true' : 'false'); }
+    ['#fm-sd-bar', '.fm-topbar', '#fm-ctxbar', '#fm-search-banner', '#fm-dropzone', '#fm-prog-wrap'].forEach((sel) => {
+      const el = document.querySelector(`#tab-files ${sel}`);
+      if (el) el.classList.toggle('hidden', fmDualOn);
+    });
+    $('fm-dual-root')?.classList.toggle('hidden', !fmDualOn);
+    if (fmDualOn) {
+      fmLoadDual().then((m) => m && m.activate()).catch(() => {
+        fmDualOn = false;
+        setFmDualMode(false, false);
+        vToast(tr('Dual panel load failed', 'Ошибка загрузки двух панелей'), 'err');
+      });
+    } else {
+      if (window.__korraFmDual) window.__korraFmDual.deactivate(syncBack);
+      renderSdBars();
+      updFmTrashBadge();
+      if (syncBack) loadFiles(curPath);
+    }
   }
 
   function syncFmSelectionDom() {
@@ -2169,7 +2232,7 @@
       pt._en = btn._en !== undefined ? btn._en : btn.textContent;
       pt.textContent = btn.textContent;
       if (tab === 'dashboard' && lastOverviewHw) refreshResources(lastOverviewHw);
-      if (tab === 'files') { refreshSdStatus(); refreshFmTrash(fmInTrash); if (!fmInTrash) loadFiles(curPath); }
+      if (tab === 'files') { refreshSdStatus(); refreshFmTrash(fmInTrash); if (fmDualOn) setFmDualMode(true, false); else if (!fmInTrash) loadFiles(curPath); }
       if (tab === 'sync') {
         refreshSyncStatus(true); refreshSyncLogs();
         startSyncAuto();
@@ -2202,7 +2265,7 @@
         stopSlskAuto();
       }
       if (tab === 'debrid') {
-        refreshDebridStatus(true); refreshDebridTasks();
+        refreshDebridStatus(true); refreshDebridTasks(); refreshDebridWlSummary(true);
         startDebridAuto();
       } else {
         stopDebridAuto();
@@ -6088,13 +6151,76 @@ const img = document.createElement('img');
   let debridDefaultDir = '/mnt/data/Downloads/Debrid';
   let debridDestTouched = false;
   let debridLastProvs = [];
+  let debridWlP = null, debridWlId = '', debridWlCount = 0, debridWlSyncP = null, debridWlAutoTried = false;
+  function syncDebridWlTab(id, count) {
+    const changed = (id || '') !== debridWlId;
+    debridWlId = id || '';
+    debridWlCount = debridWlId ? (count || 0) : 0;
+    const t = $('debrid-tab-wl'), b = $('debrid-badge-wl');
+    if (t) t.classList.toggle('hidden', !debridWlId);
+    if (b) b.textContent = debridWlCount > 0 ? String(debridWlCount) : '';
+    if (changed && window.__korraDebridWl && window.__korraDebridWl.reset) window.__korraDebridWl.reset();
+    if (!debridWlId && debridTab === 'watchlist') switchDebridTab('downloads');
+  }
+  function triggerDebridWlSync() {
+    if (debridWlSyncP) return debridWlSyncP;
+    debridWlSyncP = api('/api/debrid/watchlist/refresh', { method: 'POST', body: '{}' })
+      .then((r) => {
+        if (r && r.ok) {
+          syncDebridWlTab(r.imdb_id || debridWlId, r.count || (r.items && r.items.length) || 0);
+          if (window.__korraDebridWl && window.__korraDebridWl.onData) window.__korraDebridWl.onData(r);
+        }
+        return r;
+      })
+      .finally(() => { debridWlSyncP = null; });
+    return debridWlSyncP;
+  }
+  async function refreshDebridWlSummary(updateInput) {
+    try {
+      const r = await api('/api/debrid/watchlist?summary=1');
+      if (!r || !r.ok) return;
+      syncDebridWlTab(r.imdb_id || '', r.count || 0);
+      const inp = $('debrid-imdb-id');
+      if (updateInput && inp && document.activeElement !== inp) inp.value = r.imdb_id || '';
+      if (r.imdb_id && (!r.cached || r.stale) && !debridWlAutoTried) {
+        debridWlAutoTried = true;
+        triggerDebridWlSync().catch(() => {});
+      }
+    } catch (_) {}
+  }
+  function debridLoadWl() {
+    if (window.__korraDebridWl) return Promise.resolve(window.__korraDebridWl);
+    if (debridWlP) return debridWlP;
+    window.__korraDebridWlCtx = {
+      $, api, tr,
+      setBadge: (n) => syncDebridWlTab(debridWlId, n),
+      getSyncPromise: () => debridWlSyncP,
+      runRefresh: triggerDebridWlSync,
+      searchTitle: (q, cat) => {
+        switchDebridTab('downloads');
+        $('debrid-search-q').value = q;
+        $('sf-cat').value = cat || '';
+        $('debrid-search-form').requestSubmit();
+        $('debrid-search-form').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      },
+    };
+    const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = '/debrid/watchlist.css'; document.head.appendChild(l);
+    debridWlP = new Promise((ok, bad) => {
+      const s = document.createElement('script'); s.src = '/debrid/watchlist.js';
+      s.onload = () => ok(window.__korraDebridWl);
+      s.onerror = () => { debridWlP = null; bad(new Error('wl_load')); };
+      document.head.appendChild(s);
+    });
+    return debridWlP;
+  }
 
   function switchDebridTab(name) {
     debridTab = name;
     document.querySelectorAll('#debrid-subtabs .subtab').forEach((b) => b.classList.toggle('active', b.dataset.debridTab === name));
     document.querySelectorAll('#tab-debrid .subpanel').forEach((p) => p.classList.toggle('active', p.id === `debrid-pane-${name}`));
     if (name === 'downloads') refreshDebridTasks();
-    if (name === 'settings') refreshDebridStatus(true);
+    if (name === 'watchlist') debridLoadWl().then((m) => m && m.activate()).catch(() => {});
+    if (name === 'settings') { refreshDebridStatus(true); refreshDebridWlSummary(true); }
     if (name === 'logs') refreshDebridLogs();
   }
   document.querySelectorAll('#debrid-subtabs .subtab').forEach((b) => {
@@ -6270,6 +6396,9 @@ const img = document.createElement('img');
   function jacredId(slug) { return slug === 'rutracker' ? slug : `jr_${slug}`; }
   const ixCatalog = [
     ['JacRed', 'jacred', 'https://jacred.su/database/latest.tar.zst'],
+    ['Knaben', 'knaben', 'https://api.knaben.org/v1'],
+    ['Torrents-CSV', 'torrentscsv', 'https://torrents-csv.com'],
+    ['TheRARBG', 'therarbg', 'https://therarbg.to'],
     ['The Pirate Bay · Apibay', 'apibay', 'https://apibay.org'],
     ['Nyaa.si', 'nyaa', 'https://nyaa.si'],
     ['RuTor', 'rutor', 'https://rutor.is'],
@@ -6305,6 +6434,9 @@ const img = document.createElement('img');
   function ixKind(ix) {
     if (ix.type === 'jacred') return tr('Torrent · Local JacRed', 'Торренты · Локальный JacRed');
     if (ix.type === 'rutracker') return tr('Torrent · Local FTS5 cache','Торренты · Локальный кэш FTS5');
+    if (ix.type === 'knaben') return 'Torrent · Knaben';
+    if (ix.type === 'torrentscsv') return 'Torrent · Torrents-CSV';
+    if (ix.type === 'therarbg') return 'Torrent · TheRARBG';
     return ix.type === 'newznab' ? 'Usenet · Newznab' : ix.type === 'torznab' ? 'Torrent · Torznab' : 'Torrent · ' + ix.type.toUpperCase();
   }
   function pickDebrid(services) {
@@ -6361,7 +6493,7 @@ const img = document.createElement('img');
     key.placeholder = ix.has_key ? tr('Leave blank to keep the key','Пустое поле сохранит ключ') : '';
     $('ix-apply').textContent = adding ? tr('Add','Добавить') : tr('Apply','Применить');
     feedback.className = 'ix-result muted';
-    feedback.textContent = ix.type === 'jacred' ? tr('Weekly update · Trackers are detected from the snapshot.', 'Обновление раз в неделю. Трекеры определяются по снимку.') : url.readOnly ? tr('Yandex Disk · checked daily after saving. Test checks the local cache.', 'Яндекс Диск · проверка раз в сутки после сохранения. Тест проверяет локальный кэш.') : '';
+    feedback.textContent = ix.type === 'jacred' ? tr('Weekly update · Trackers are detected from the snapshot.', 'Обновление раз в неделю. Трекеры определяются по снимку.') : url.readOnly ? tr('Yandex Disk · checked daily after saving. Test checks the local cache.', 'Яндекс Диск · проверка раз в сутки после сохранения. Тест проверяет локальный кэш.') : ix.type === 'knaben' ? tr('Multi-tracker global JSON search (1337x, TPB, Nyaa, etc.).', 'Глобальный мультитрекерный поиск (1337x, TPB, Nyaa и др.).') : '';
     editor.oninput = () => { feedback.textContent = ''; };
     const draft = () => {
       if (!editor.reportValidity()) return null;
@@ -6714,6 +6846,7 @@ const img = document.createElement('img');
   $('btn-debrid-refresh').onclick = () => {
     refreshDebridStatus(debridTab === 'settings');
     if (debridTab === 'downloads') refreshDebridTasks();
+    if (debridTab === 'watchlist' && window.__korraDebridWl) window.__korraDebridWl.refresh();
     if (debridTab === 'logs') refreshDebridLogs();
   };
 
@@ -6993,6 +7126,20 @@ const img = document.createElement('img');
 
   $('debrid-cfg-form').onsubmit = async (ev) => {
     ev.preventDefault();
+    const msg = $('debrid-cfg-msg');
+    const imdbInp = $('debrid-imdb-id');
+    const imdbVal = imdbInp ? imdbInp.value.trim() : '';
+    const wr = await api('/api/debrid/watchlist/config', { method: 'POST', body: JSON.stringify({ imdb_id: imdbVal }) });
+    if (!wr || !wr.ok) {
+      msg.className = 'err-txt';
+      msg.textContent = wr && wr.error === 'invalid_imdb_id'
+        ? tr('Invalid IMDb ID (use ur..., ls... or IMDb URL).', 'Некорректный ID IMDb (ur..., ls... или ссылка IMDb).')
+        : `${tr('Error', 'Ошибка')}: ${(wr && wr.error) || 'save_failed'}`;
+      return;
+    }
+    const newId = wr.imdb_id || '';
+    const idChanged = newId !== debridWlId;
+    if (imdbInp) imdbInp.value = newId;
     const payload = {
       active: $('debrid-active').value,
       download_dir: $('debrid-dl-dir').value.trim(),
@@ -7010,11 +7157,15 @@ const img = document.createElement('img');
       payload.search_indexers = rows.map(ixLine).join(';');
     }
     const r = await api('/api/debrid/config', { method: 'POST', body: JSON.stringify(payload) });
-    const msg = $('debrid-cfg-msg');
     if (r && r.ok) {
       msg.className = 'ok-txt';
       msg.textContent = tr('Saved and reloaded.', 'Сохранено и применено.');
       debridDestTouched = false;
+      syncDebridWlTab(newId, idChanged ? 0 : debridWlCount);
+      if (newId && idChanged) {
+        debridWlAutoTried = true;
+        triggerDebridWlSync().catch(() => {});
+      }
       refreshDebridStatus(true);
     } else {
       msg.className = 'err-txt';
@@ -8727,6 +8878,7 @@ const img = document.createElement('img');
   $('fm-upload').onchange = (ev) => uploadFmFiles(ev.target.files);
   $('fm-view-list').onclick = () => { fmView = 'list'; localStorage.setItem('korra_fm_view', 'list'); renderFilesTable(); };
   $('fm-view-grid').onclick = () => { fmView = 'grid'; localStorage.setItem('korra_fm_view', 'grid'); renderFilesTable(); };
+  if ($('fm-dual-btn')) $('fm-dual-btn').onclick = () => setFmDualMode(!fmDualOn);
   document.querySelectorAll('.fm-sort').forEach((th) => {
     th.onclick = () => {
       if (fmInTrash) return;
@@ -8829,7 +8981,8 @@ const img = document.createElement('img');
       } else {
         fmSelected.clear();
         closeFmMoveModal();
-        if (fmInSearch) runFmSearch(); else loadFiles(curPath);
+        if (fmDualOn && window.__korraFmDual) window.__korraFmDual.refreshBoth();
+      else if (fmInSearch) runFmSearch(); else loadFiles(curPath);
       }
     } finally {
       $('fm-mv-ok').disabled = false;
@@ -8904,6 +9057,8 @@ const img = document.createElement('img');
       if (ev.key === 'Escape' && ev.target === $('fm-search')) { $('fm-search').blur(); exitFmSearch(true); }
       return;
     }
+    if (ev.altKey && ev.key === '2') { ev.preventDefault(); setFmDualMode(!fmDualOn); return; }
+    if (fmDualOn && window.__korraFmDual) { window.__korraFmDual.onKey(ev); return; }
     if (ev.key === '/' && !fmInTrash) { ev.preventDefault(); $('fm-search').focus(); }
     else if (ev.key === 'Backspace' && !fmInTrash) { ev.preventDefault(); $('fm-up').click(); }
     else if (ev.key === 'Escape') { if (fmSelected.size) { fmSelected.clear(); syncFmSelectionDom(); } else if (fmInTrash) setFmTrashMode(false); else if (fmInSearch) exitFmSearch(true); }

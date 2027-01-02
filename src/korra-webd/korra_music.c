@@ -2313,6 +2313,13 @@ static bool music_url_matches_test_base(const char *url) {
             (url[slen] == '/' || url[slen] == '\0' || url[slen] == '?'))
             return true;
     }
+    const char *ib = getenv("KORRA_IMDB_API_URL");
+    if (ib && (strncmp(ib, "http://127.0.0.1:", 17) == 0 || strncmp(ib, "http://localhost:", 17) == 0)) {
+        size_t ilen = strlen(ib);
+        if (strncmp(url, ib, ilen) == 0 &&
+            (url[ilen] == '/' || url[ilen] == '\0' || url[ilen] == '?'))
+            return true;
+    }
     return false;
 }
 

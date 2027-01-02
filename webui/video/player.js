@@ -365,7 +365,7 @@
     const v = vP.video || {};
     vWP = mod.create({
       canvas: vCv(),
-      url: vSU(vO, false),
+      url: vSU(vO, false) + (v.codec === 'vc1' || v.codec === 'wmv3' ? '&dmoov=1' : ''),
       startOffset: vO,
       codecName: v.codec || 'mpeg4',
       width: v.width || 0,

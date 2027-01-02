@@ -5509,7 +5509,10 @@ static bool web_debrid_ix_split(char *rec, char *id, size_t idsz, char *nm, size
     if (!web_debrid_ix_id_ok(id) || !web_debrid_ix_field_ok(nm, false) ||
         (strcmp(proto, "torrent") && strcmp(proto, "usenet")) ||
         (strcmp(typ, "torznab") && strcmp(typ, "newznab") && strcmp(typ, "apibay") &&
-         strcmp(typ, "yts") && strcmp(typ, "nyaa") && strcmp(typ, "rutor") && strcmp(typ, "rutracker") && strcmp(typ, "jacred")) ||
+         strcmp(typ, "yts") && strcmp(typ, "nyaa") && strcmp(typ, "rutor") &&
+         strcmp(typ, "rutracker") && strcmp(typ, "jacred") &&
+         strcmp(typ, "knaben") && strcmp(typ, "torrentscsv") &&
+         strcmp(typ, "therarbg")) ||
         (!strcmp(typ, "rutracker") && (strcmp(url, "https://disk.yandex.ru/d/EPd4aUMWzv2aSQ") || *key)) ||
         (!strcmp(proto, "usenet") != !strcmp(typ, "newznab")) ||
         !url_ok || !strcspn(strstr(url, "://") + 3, "/:?#") || strpbrk(url, "@?#\\\"") ||
@@ -14766,6 +14769,7 @@ static void handle_import_eject(int fd, const char *body) {
 #include "korra_cloud.inc"
 #include "korra_video.inc"
 #include "korra_slsk_recs.inc"
+#include "korra_debrid_imdb.inc"
 
 static void remote_close_listeners(void) {
     if (g_ts_tunnel_sfd >= 0) { close(g_ts_tunnel_sfd); g_ts_tunnel_sfd = -1; }
@@ -15277,6 +15281,12 @@ static void handle_client(int cfd, uint32_t peer_ip) {
         handle_debrid_proxy_simple(cfd, "logs\n", 4, "{\"ok\":true,\"lines\":[]}");
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/debrid/logs/clear") == 0) {
         handle_debrid_proxy_simple(cfd, "logs_clear\n", 4, "{\"ok\":true}");
+    } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/debrid/watchlist") == 0) {
+        handle_debrid_watchlist_get(cfd, qs);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/debrid/watchlist/config") == 0) {
+        handle_debrid_watchlist_config(cfd, body);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/debrid/watchlist/refresh") == 0) {
+        handle_debrid_watchlist_refresh(cfd, body);
     } else if (strcmp(method, "GET") == 0 && strcmp(target, "/api/books/status") == 0) {
         handle_books_status(cfd);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/books/config") == 0) {

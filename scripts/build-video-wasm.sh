@@ -10,7 +10,7 @@ OUT_DIR="${REPO_DIR}/webui/video"
 WORK_DIR="${WORK_DIR:-/tmp/korra-wasm-build}"
 IMAGE="${EMSDK_IMAGE:-docker.io/emscripten/emsdk:3.1.74}"
 
-DECODERS="${DECODERS:-mpeg4,mpeg2video,mpeg1video,h263,mjpeg}"
+DECODERS="${DECODERS:-mpeg4,mpeg2video,mpeg1video,h263,mjpeg,vc1,wmv3}"
 
 if [ ! -f "$FFMPEG_TAR" ]; then
     echo "ERROR: FFmpeg tarball not found: $FFMPEG_TAR" >&2
@@ -35,16 +35,15 @@ podman run --rm \
         IFS="$OLD_IFS"
         emconfigure ./configure \
             --target-os=none \
-            --arch=x86_32 \
+            --arch=generic \
             --enable-cross-compile \
             --cc=emcc --cxx=em++ --ar=emar --ranlib=emranlib --nm=llvm-nm \
-            --extra-cflags="-Oz -flto -D__STDC_CONSTANT_MACROS" \
-            --extra-ldflags="-Oz -flto" \
+            --extra-cflags="-Oz -msimd128 -flto -D__STDC_CONSTANT_MACROS" \
+            --extra-ldflags="-Oz -msimd128 -flto" \
             --disable-everything \
             --enable-avcodec \
             --enable-avutil \
             --enable-small \
-            --disable-x86asm \
             --disable-inline-asm \
             --disable-stripping \
             --disable-programs \
@@ -71,7 +70,9 @@ podman run --rm \
         EXTRA_DEFS=""
         case ",$DECODERS," in *,h263,*) EXTRA_DEFS="$EXTRA_DEFS -DCONFIG_H263_DECODER=1" ;; esac
         case ",$DECODERS," in *,mjpeg,*) EXTRA_DEFS="$EXTRA_DEFS -DCONFIG_MJPEG_DECODER=1" ;; esac
-        emcc -Oz -flto -I/tmp/ff $EXTRA_DEFS /in/src/legacy_dec.c \
+        case ",$DECODERS," in *,vc1,*) EXTRA_DEFS="$EXTRA_DEFS -DCONFIG_VC1_DECODER=1" ;; esac
+        case ",$DECODERS," in *,wmv3,*) EXTRA_DEFS="$EXTRA_DEFS -DCONFIG_WMV3_DECODER=1" ;; esac
+        emcc -Oz -msimd128 -flto -I/tmp/ff $EXTRA_DEFS /in/src/legacy_dec.c \
             libavcodec/libavcodec.a libavutil/libavutil.a \
             -sSTANDALONE_WASM=1 --no-entry \
             -sASSERTIONS=0 \
@@ -82,5 +83,6 @@ podman run --rm \
             -sSTACK_SIZE=2097152 \
             -sEXPORTED_FUNCTIONS="[\"_ld_alloc\",\"_ld_free\",\"_ld_open\",\"_ld_decode\",\"_ld_receive_next\",\"_ld_drain\",\"_ld_flush\",\"_ld_close\",\"_ld_width\",\"_ld_height\",\"_ld_pts_ms\",\"_ld_stride_y\",\"_ld_stride_u\",\"_ld_stride_v\",\"_ld_plane_y\",\"_ld_plane_u\",\"_ld_plane_v\",\"_ld_pix_fmt\"]" \
             -o /out/legacy-dec.wasm
+        chmod 644 /out/legacy-dec.wasm
         ls -lh /out/legacy-dec.wasm
     '

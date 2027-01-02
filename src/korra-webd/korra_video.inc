@@ -40,6 +40,7 @@ typedef struct {
     size_t  json_len;
     bool    acopy_ok;
     bool    has_hevc;
+    bool    delay_moov;
     char    audio_codecs[VID_MAX_TRACKS][24];
     int     audio_channels[VID_MAX_TRACKS];
     int     audio_cnt;
@@ -1557,7 +1558,8 @@ static bool video_codec_wasm_legacy(const char *codec) {
     if (!codec || !codec[0]) return false;
     return (strcmp(codec, "mpeg4") == 0 || strcmp(codec, "mpeg2video") == 0 ||
             strcmp(codec, "mpeg1video") == 0 || strcmp(codec, "h263") == 0 ||
-            strcmp(codec, "mjpeg") == 0);
+            strcmp(codec, "mjpeg") == 0 || strcmp(codec, "vc1") == 0 ||
+            strcmp(codec, "wmv3") == 0);
 }
 
 static bool video_audio_native_for_container(const char *codec, const char *path) {
@@ -1701,6 +1703,7 @@ static bool video_probe_build_json(const char *norm, const char *full, const str
                         }
                     }
                     if (strcmp(v_codec, "hevc") == 0) slot->has_hevc = true;
+                    if (strcmp(v_codec, "vc1") == 0 || strcmp(v_codec, "wmv3") == 0) slot->delay_moov = true;
                     video_build_rfc6381(v_codec, v_profile, v_level, v_bits, v_cstr, sizeof(v_cstr));
                     if (v_dovi == 5) snprintf(v_warn, sizeof(v_warn), "dovi5");
                     else if (strcmp(v_codec, "h264") == 0 && (v_bits >= 10 || strcasestr(v_profile, "High 10")))
@@ -2060,7 +2063,7 @@ static void handle_video_stream(int fd, const char *qs) {
         return;
     }
 
-    char t_buf[32] = "", a_buf[16] = "", hevc_buf[8] = "", acopy_buf[8] = "";
+    char t_buf[32] = "", a_buf[16] = "", hevc_buf[8] = "", acopy_buf[8] = "", dm_buf[8] = "";
     double seek_t = 0.0;
     if (query_param(qs, "t", t_buf, sizeof(t_buf))) seek_t = strtod(t_buf, NULL);
     if (seek_t < 0.0 || seek_t != seek_t) seek_t = 0.0;
@@ -2073,12 +2076,14 @@ static void handle_video_stream(int fd, const char *qs) {
 
     bool want_hevc = (query_param(qs, "hevc", hevc_buf, sizeof(hevc_buf)) && hevc_buf[0] == '1');
     bool want_acopy = (query_param(qs, "acopy", acopy_buf, sizeof(acopy_buf)) && acopy_buf[0] == '1');
+    bool want_delay_moov = (query_param(qs, "dmoov", dm_buf, sizeof(dm_buf)) && dm_buf[0] == '1');
 
     /* Re-verify acopy & hevc flags safely on server side */
     if (has_ext_a || !video_is_acopy_container(full) || a_idx < 0) want_acopy = false;
     vid_probe_cache_t *pc = video_probe_cache_find(norm, st.st_mtime, (int64_t)st.st_size, video_parent_mtime(full));
     if (pc) {
         if (want_hevc && !pc->has_hevc) want_hevc = false;
+        if (pc->delay_moov) want_delay_moov = true;
         if (want_acopy) {
             if (a_idx < pc->audio_cnt &&
                 video_audio_copyable(pc->audio_codecs[a_idx], pc->audio_channels[a_idx], pc->acopy_ok)) {
@@ -2163,7 +2168,10 @@ static void handle_video_stream(int fd, const char *qs) {
         argv[k++] = "-map_metadata"; argv[k++] = "-1";
         argv[k++] = "-avoid_negative_ts"; argv[k++] = "make_zero";
         argv[k++] = "-max_muxing_queue_size"; argv[k++] = "512";
-        argv[k++] = "-movflags"; argv[k++] = "frag_keyframe+empty_moov+default_base_moof+skip_sidx+skip_trailer";
+        argv[k++] = "-movflags";
+        argv[k++] = want_delay_moov
+            ? "frag_keyframe+delay_moov+default_base_moof+skip_sidx+skip_trailer"
+            : "frag_keyframe+empty_moov+default_base_moof+skip_sidx+skip_trailer";
         argv[k++] = "-frag_duration"; argv[k++] = "2000000";
         argv[k++] = "-f"; argv[k++] = "mp4";
         argv[k++] = "pipe:1";

@@ -99,6 +99,14 @@ def make_mock_handler(state: MockDebridState, port: int):
         def do_GET(self):
             u = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(u.query)
+            if u.path == '/tcsv/service/search':
+                return self._send_json(200, {'torrents': [
+                    {'infohash': 'c'*40, 'name': 'Fixture TCSV', 'size_bytes': 6000000000, 'seeders': 12, 'leechers': 2, 'created_unix': 1700000000}
+                ]})
+            if u.path.startswith('/trbg/get-posts/'):
+                return self._send_json(200, {'results': [
+                    {'n': 'Fixture TRBG', 'h': ('d'*40).upper(), 's': 7000000000, 'se': 21, 'le': 4, 'c': 'Movies', 'u': 'DHT', 'a': 1700000000}
+                ]})
             if u.path == '/api/v2/list_movies.json' and qs.get('query_term'):
                 return self._send_json(200, {'status':'ok','data':{'movie_count':1,'movies':[
                     {'title_long':'Fixture Movie (2021)','torrents':[{'quality':'720p','hash':'a'*40,
@@ -213,10 +221,14 @@ def make_mock_handler(state: MockDebridState, port: int):
 
         def do_POST(self):
             u = urllib.parse.urlparse(self.path)
-            if not self._auth_ok():
-                return self._send_json(401, {"success": False, "detail": "invalid_token"})
             clen = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(clen) if clen > 0 else b""
+            if u.path == '/knaben':
+                return self._send_json(200, {'hits': [
+                    {'title': 'Fixture Knaben', 'hash': ('f'*40).upper(), 'bytes': 5000000000, 'seeders': 44, 'peers': 6, 'category': 'Movies / HD', 'tracker': '1337x'}
+                ]})
+            if not self._auth_ok():
+                return self._send_json(401, {"success": False, "detail": "invalid_token"})
             if u.path == "/torrents/createtorrent":
                 if b'name="file"' in body:
                     state.torrent_uploads += 1
@@ -881,6 +893,26 @@ def main():
         for args in ('minsize=100&maxsize=50', 'minseeds=-1', 'protocol=wrong', 'indexer=y%26cat%3D2000'):
             filtered(args, 400)
         print('[PASS] T16: source, protocol, category, size, resolution and seed filters')
+        extra = [
+            f'kb|Knaben|torrent|knaben|{local}/knaben|',
+            f'tc|Torrents-CSV|torrent|torrentscsv|{local}/tcsv|',
+            f'tr|TheRARBG|torrent|therarbg|{local}/trbg|',
+        ]
+        code, _ = http_req(web_port, 'POST', '/api/debrid/config', json.dumps({'search_indexers': f'bad|Bad|usenet|knaben|{local}/knaben|'}).encode())
+        assert code == 400, code
+        code, _ = http_req(web_port, 'POST', '/api/debrid/config', json.dumps({'search_indexers': f'bad|Bad|torrent|rats|{local}/rats|'}).encode())
+        assert code == 400, code
+        code, _ = http_req(web_port, 'POST', '/api/debrid/config', json.dumps({'search_indexers': ';'.join(extra)}).encode())
+        assert code == 200, code
+        for row in extra:
+            assert probe(row)['ok'], row
+        code, data = http_req(web_port, 'GET', '/api/debrid/search?q=Fixture')
+        assert code == 200, (code, data[:300])
+        for needle in (b'Fixture Knaben', b'Fixture TCSV', b'Fixture TRBG',
+                       b'urn:btih:' + b'c'*40, b'urn:btih:' + b'd'*40,
+                       b'urn:btih:' + b'f'*40):
+            assert needle in data, (needle, data[:600])
+        print('[PASS] T17: Knaben, Torrents-CSV, and TheRARBG end-to-end')
         print("ALL DEBRID TESTS PASSED")
     finally:
         for p in (webd_proc, debrid_proc):
