@@ -55,6 +55,7 @@ class MockDebridState:
         self.get_qs = []
         self.slow_cid = None
         self.usenet_503_left = 0
+        self.fail_polls = {}
         self.items = {
             "101": {"kind": "torrents", "name": "Demo.Movie.2026", "file_id": "1",
                     "fname": "Demo.Movie.2026.mkv", "data": PAYLOAD_MAGNET},
@@ -146,6 +147,23 @@ def make_mock_handler(state: MockDebridState, port: int):
                 if not self._auth_ok():
                     return self._send_json(401, {"success": False})
                 cid = (qs.get("id") or [""])[0]
+                if cid == "209":
+                    n = state.fail_polls.get(cid, 0) + 1
+                    state.fail_polls[cid] = n
+                    dstate = "failed" if n == 1 else "failed (Aborted, cannot be completed - https://sabnzbd.org/not-complete)"
+                    return self._send_json(200, {
+                        "success": True,
+                        "data": {
+                            "id": 209,
+                            "name": "Incomplete.Release.2026",
+                            "download_state": dstate,
+                            "progress": 1.0,
+                            "size": 100000,
+                            "download_present": False,
+                            "download_finished": True,
+                            "files": [],
+                        },
+                    })
                 it = state.items.get(cid)
                 if not it:
                     return self._send_json(404, {"success": False})
@@ -267,7 +285,12 @@ def make_mock_handler(state: MockDebridState, port: int):
                 state.nzb_names.append(tb_name.decode("utf-8", "replace"))
                 if b"<nzb>" in body:
                     state.nzb_uploads += 1
-                    cid = 202 if (b'subject="download"' in body or b'RoboDoc.2023.1080p' in body) else 201
+                    if b"fail_delayed" in body:
+                        cid = 209
+                    elif b'subject="download"' in body or b'RoboDoc.2023.1080p' in body:
+                        cid = 202
+                    else:
+                        cid = 201
                     return self._send_json(200, {"success": True, "data": {"usenetdownload_id": cid}})
                 return self._send_json(400, {"success": False, "detail": "bad_nzb"})
             if u.path == "/webdl/createwebdownload":
@@ -1073,6 +1096,21 @@ def main():
             time.sleep(0.05)
         assert not qfile.exists(), "queue.tsv should be removed once queue is empty"
         print("[PASS] T18: Persistent active queue across SIGTERM restart (0600, HTTP Range resume, cleanup)")
+
+        # T19: TorBox delayed Usenet failure reason (>64 B) re-poll & unwrap
+        fail_nzb = b'<?xml version="1.0" encoding="UTF-8"?><nzb><file subject="fail_delayed.mkv"/></nzb>'
+        st, raw = http_req(
+            web_port, "POST",
+            f"/api/debrid/upload?provider=torbox&dest={urllib.parse.quote(dl_default)}&name=Incomplete.Release.2026.nzb",
+            body=fail_nzb, headers={"Content-Type": "application/octet-stream"},
+        )
+        assert st == 200 and json.loads(raw)["ok"] is True, raw
+        t19_id = json.loads(raw)["id"]
+        t19 = wait_task_done(web_port, t19_id, timeout=15)
+        expected_err = "Aborted, cannot be completed - https://sabnzbd.org/not-complete"
+        assert t19["state"] == "failed" and t19["error"] == expected_err, t19
+        assert state.fail_polls.get("209", 0) >= 2, state.fail_polls
+        print("[PASS] T19: TorBox delayed Usenet failure reason (>64 B) re-polled & unwrapped")
         print("ALL DEBRID TESTS PASSED")
     finally:
         for p in (webd_proc, debrid_proc):

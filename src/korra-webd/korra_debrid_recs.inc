@@ -27,16 +27,19 @@
 #define DREC_MAX_RATED          3000
 #define DREC_RAT_PAGE_SIZE      250
 #define DREC_RAT_MAX_PAGES      12
-#define DREC_MAX_MOV_SEEDS_HI   140
+#define DREC_MAX_MOV_SEEDS_HI   200
 #define DREC_MAX_MOV_SEEDS_8    100
-#define DREC_MAX_SER_SEEDS      45
+#define DREC_MAX_SER_SEEDS      65
+#define DREC_POOL_MOV_HI        600
+#define DREC_POOL_SER_HI        200
+#define DREC_POOL_FAVS          600
 #define DREC_MAX_NEG_MOV        35
 #define DREC_MAX_NEG_SER        10
 #define DREC_MAX_CANDS          3072
 #define DREC_HASH_SIZE          8192
 #define DREC_MAX_SIM_MOV        120
 #define DREC_MAX_SIM_SER        80
-#define DREC_MAX_DISC_ITEMS     100
+#define DREC_MAX_DISC_ITEMS     140
 #define DREC_MAX_AI_ITEMS       40
 #define DREC_MAX_RERANK         60
 #define DREC_MAX_OUTPUT         300
@@ -110,6 +113,8 @@ typedef struct {
     int year;
     int val;
     bool is_series;
+    int prio;
+    int order;
     char interests[256];
     char director[96];
 } DrecSeed;
@@ -283,6 +288,48 @@ static bool drec_ci_contains(const char *hay, const char *needle) {
     return false;
 }
 
+static bool drec_is_non_narrative_interest(const char *s) {
+    if (!s || !s[0]) return false;
+    if (drec_ci_contains(s, "documentary") || drec_ci_contains(s, "docuseries")) return true;
+    static const char *const skip[] = {
+        "Concert", "Stand-Up", "Musical", "Classic Musical", "Pop Musical",
+        "Rock Musical", "Music", "Talk Show", "Game Show", "Reality TV",
+        "News", "Short", "Biography"
+    };
+    for (size_t i = 0; i < sizeof(skip) / sizeof(skip[0]); i++) {
+        if (strcasecmp(s, skip[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool drec_is_disc_junk_item(const DrecItem *c, const DrecConfig *cfg, const char *watched_langs) {
+    static const char *const junk[] = {
+        "Concert", "Music Documentary", "Talk Show", "Game Show", "Reality TV", "News"
+    };
+    const char *p = c->interests;
+    char tok[96];
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (!*p) break;
+        size_t w = 0;
+        while (*p && *p != ',' && w + 1 < sizeof(tok)) tok[w++] = *p++;
+        while (*p && *p != ',') p++;
+        while (w > 0 && (tok[w - 1] == ' ' || tok[w - 1] == '\t')) w--;
+        tok[w] = '\0';
+        if (!tok[0]) continue;
+        for (size_t i = 0; i < sizeof(junk) / sizeof(junk[0]); i++) {
+            if (strcasecmp(tok, junk[i]) == 0 && !drec_csv_has(cfg->pin_interests, tok)) return true;
+        }
+        if (watched_langs && watched_langs[0] && drec_is_lang_interest(tok) &&
+            strcasecmp(tok, "English") != 0 &&
+            !drec_csv_has(watched_langs, tok) &&
+            !drec_csv_has(cfg->pin_interests, tok)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static uint32_t drec_interest_fam_mask(const char *tok) {
     if (!tok || !tok[0]) return 0u;
     uint32_t m = 0u;
@@ -341,6 +388,15 @@ static uint32_t drec_interest_fam_mask(const char *tok) {
         drec_ci_contains(tok, "coming-of-age"))
         m |= (1u << 16);
     return m;
+}
+
+static int drec_primary_fam_idx(const char *tok) {
+    uint32_t m = drec_interest_fam_mask(tok);
+    if (!m) return -1;
+    for (int i = 0; i < 17; i++) {
+        if (m & (1u << i)) return i;
+    }
+    return -1;
 }
 
 static double drec_sim_coherence_mult(const DrecSeed *seed, const DrecItem *cand) {
@@ -1195,15 +1251,16 @@ static bool drec_item_blocked(const DrecItem *c, const DrecConfig *cfg) {
 }
 
 static int drec_min_votes_for_niche(int niche_level, bool is_series) {
+    if (niche_level >= 75) return 500;
     if (is_series) return (niche_level >= 70) ? 800 : 1200;
-    if (niche_level >= 70) return 1500;
+    if (niche_level >= 70) return 1200;
     if (niche_level >= 35) return 2000;
     return 15000;
 }
 
 static bool drec_passes_quality(const DrecItem *c, const DrecConfig *cfg, bool allow_meta_grace) {
     bool is_ser = (strcmp(c->kind, "series") == 0);
-    if (!is_ser && c->runtime > 0 && c->runtime < 3600) return false;
+    if (!is_ser && c->runtime > 0 && c->runtime < 2700) return false;
     double floor_r = cfg->min_rating;
     if (allow_meta_grace && c->metascore >= 70) floor_r -= 0.2;
     if (c->rating < floor_r) return false;
@@ -1456,6 +1513,35 @@ static int drec_find_seed(const DrecSeed *seeds, int cnt, const char *tt) {
     return -1;
 }
 
+static int drec_cmp_seed_prio(const void *a, const void *b) {
+    const DrecSeed *x = (const DrecSeed *)a, *y = (const DrecSeed *)b;
+    if (x->prio != y->prio) return y->prio - x->prio;
+    return x->order - y->order;
+}
+
+static void drec_select_seeds(DrecSeed *pool, int n_pool, DrecSeed *out, int *n_out, int max_out) {
+    *n_out = 0;
+    if (!pool || n_pool <= 0 || max_out <= 0) return;
+    if (n_pool > 1) qsort(pool, (size_t)n_pool, sizeof(*pool), drec_cmp_seed_prio);
+    int i = 0;
+    while (i < n_pool && *n_out < max_out) {
+        int tier_start = i;
+        int tp = pool[i].prio;
+        while (i < n_pool && pool[i].prio == tp) i++;
+        int tier_len = i - tier_start;
+        int rem = max_out - *n_out;
+        if (tier_len <= rem) {
+            for (int k = 0; k < tier_len; k++) out[(*n_out)++] = pool[tier_start + k];
+        } else {
+            for (int k = 0; k < rem; k++) {
+                int idx = tier_start + (int)(((long long)k * (long long)tier_len) / (long long)rem);
+                out[(*n_out)++] = pool[idx];
+            }
+            break;
+        }
+    }
+}
+
 static void drec_imdb_fetch_ratings_profile(
     const char *imdb_id, const DrecConfig *cfg,
     DrecTtSet *rated_out,
@@ -1469,8 +1555,10 @@ static void drec_imdb_fetch_ratings_profile(
     DrecStat *prof_int, int *n_pi,
     DrecStat *prof_dir, int *n_pd,
     double *mu_out,
+    char *watched_langs, size_t wlsz,
     char *warn_out, size_t wsz)
 {
+    if (watched_langs && wlsz) watched_langs[0] = '\0';
     const char *ep = imdb_wl_endpoint();
     const char *hdr =
         "Content-Type: application/json\r\n"
@@ -1494,9 +1582,16 @@ static void drec_imdb_fetch_ratings_profile(
 
     int *ht_int = malloc(DREC_PROF_INT_HT * sizeof(int));
     int *ht_dir = malloc(DREC_PROF_DIR_HT * sizeof(int));
-    if (!ht_int || !ht_dir) { free(ht_int); free(ht_dir); return; }
+    DrecSeed *mov_hi_pool = calloc(DREC_POOL_MOV_HI, sizeof(*mov_hi_pool));
+    DrecSeed *ser_hi_pool = calloc(DREC_POOL_SER_HI, sizeof(*ser_hi_pool));
+    DrecSeed *favs_pool = calloc(DREC_POOL_FAVS, sizeof(*favs_pool));
+    if (!ht_int || !ht_dir || !mov_hi_pool || !ser_hi_pool || !favs_pool) {
+        free(ht_int); free(ht_dir); free(mov_hi_pool); free(ser_hi_pool); free(favs_pool);
+        return;
+    }
     for (int i = 0; i < DREC_PROF_INT_HT; i++) ht_int[i] = -1;
     for (int i = 0; i < DREC_PROF_DIR_HT; i++) ht_dir[i] = -1;
+    int n_mhi_pool = 0, n_shi_pool = 0, n_favs_pool = 0, seq = 0;
 
     double sum_all = 0.0;
     int cnt_all = 0;
@@ -1595,6 +1690,8 @@ static void drec_imdb_fetch_ratings_profile(
                             if (strcasecmp(iname, "Documentary") == 0) is_doc = true;
                             if (iname[0]) {
                                 drec_append_csv(ints_csv, sizeof(ints_csv), iname, 8);
+                                if (val >= 7 && watched_langs && wlsz && drec_is_lang_interest(iname))
+                                    drec_append_csv(watched_langs, wlsz, iname, 32);
                                 if (drec_valid_in_id(iid) && !drec_is_lang_interest(iname))
                                     drec_stat_add(prof_int, n_pi, DREC_MAX_PROF_INT, ht_int, DREC_PROF_INT_HT, iid, iname, val);
                             }
@@ -1610,12 +1707,15 @@ static void drec_imdb_fetch_ratings_profile(
                 if (!is_movie && !is_series) continue;
                 bool pinned_hit = (cfg->pin_directors[0] && dname[0] && drec_csv_has(cfg->pin_directors, dname)) ||
                                   (cfg->pin_interests[0] && drec_list_intersects_csv(ints_csv, cfg->pin_interests));
+                int my_order = seq++;
 
-                if (val >= 9 && *n_favs < DREC_MAX_FAVS && (!is_doc || pinned_hit)) {
-                    DrecSeed *f = &favs_out[(*n_favs)++];
+                if (val >= 9 && n_favs_pool < DREC_POOL_FAVS && (!is_doc || pinned_hit)) {
+                    DrecSeed *f = &favs_pool[n_favs_pool++];
                     drec_copy(f->tt, sizeof(f->tt), tt);
                     drec_copy(f->title, sizeof(f->title), title);
                     f->year = yr; f->val = val; f->is_series = is_series;
+                    f->prio = (val >= 10 ? 40 : 20) + (pinned_hit ? 10 : 0);
+                    f->order = my_order;
                 } else if (val <= 3 && *n_low < DREC_MAX_LOW) {
                     DrecSeed *l = &low_out[(*n_low)++];
                     drec_copy(l->tt, sizeof(l->tt), tt);
@@ -1626,25 +1726,30 @@ static void drec_imdb_fetch_ratings_profile(
                 if (is_movie && is_doc && !pinned_hit && !drec_csv_has(cfg->pin_interests, "Documentary")) continue;
                 if (is_movie && rt > 0 && rt < 2700) continue;
 
-                if (is_movie && val >= 9 && *n_mhi < DREC_MAX_MOV_SEEDS_HI) {
-                    DrecSeed *s = &mov_hi[(*n_mhi)++];
+                if (is_movie && (val >= 9 || (val == 8 && pinned_hit)) && n_mhi_pool < DREC_POOL_MOV_HI) {
+                    DrecSeed *s = &mov_hi_pool[n_mhi_pool++];
                     drec_copy(s->tt, sizeof(s->tt), tt);
                     drec_copy(s->title, sizeof(s->title), title);
                     s->year = yr; s->val = val; s->is_series = false;
+                    s->prio = (val >= 10 ? 40 : (val == 9 ? 20 : 15)) + (pinned_hit ? 10 : 0);
+                    s->order = my_order;
                     drec_copy(s->interests, sizeof(s->interests), ints_csv);
                     drec_copy(s->director, sizeof(s->director), dname);
-                } else if (is_movie && val == 8 && *n_m8 < DREC_MAX_MOV_SEEDS_8) {
+                } else if (is_movie && val == 8 && !pinned_hit && *n_m8 < DREC_MAX_MOV_SEEDS_8) {
                     DrecSeed *s = &mov_8[(*n_m8)++];
                     drec_copy(s->tt, sizeof(s->tt), tt);
                     drec_copy(s->title, sizeof(s->title), title);
                     s->year = yr; s->val = val; s->is_series = false;
+                    s->order = my_order;
                     drec_copy(s->interests, sizeof(s->interests), ints_csv);
                     drec_copy(s->director, sizeof(s->director), dname);
-                } else if (is_series && val >= 8 && *n_shi < DREC_MAX_SER_SEEDS) {
-                    DrecSeed *s = &ser_hi[(*n_shi)++];
+                } else if (is_series && val >= 8 && n_shi_pool < DREC_POOL_SER_HI) {
+                    DrecSeed *s = &ser_hi_pool[n_shi_pool++];
                     drec_copy(s->tt, sizeof(s->tt), tt);
                     drec_copy(s->title, sizeof(s->title), title);
                     s->year = yr; s->val = val; s->is_series = true;
+                    s->prio = (val >= 10 ? 40 : (val == 9 ? 20 : 10)) + (pinned_hit ? 10 : 0);
+                    s->order = my_order;
                     drec_copy(s->interests, sizeof(s->interests), ints_csv);
                     drec_copy(s->director, sizeof(s->director), dname);
                 } else if (is_movie && val <= 3 && *n_nmov < DREC_MAX_NEG_MOV) {
@@ -1670,6 +1775,13 @@ static void drec_imdb_fetch_ratings_profile(
         if (!has_next) break;
         drec_copy(cursor, sizeof(cursor), ncur);
     }
+
+    drec_select_seeds(mov_hi_pool, n_mhi_pool, mov_hi, n_mhi, DREC_MAX_MOV_SEEDS_HI);
+    drec_select_seeds(ser_hi_pool, n_shi_pool, ser_hi, n_shi, DREC_MAX_SER_SEEDS);
+    drec_select_seeds(favs_pool, n_favs_pool, favs_out, n_favs, DREC_MAX_FAVS);
+    free(mov_hi_pool);
+    free(ser_hi_pool);
+    free(favs_pool);
 
     free(ht_int);
     free(ht_dir);
@@ -1899,34 +2011,44 @@ static void drec_imdb_fetch_similar(
 static void drec_imdb_fetch_discovery(
     const DrecConfig *cfg, const DrecTtSet *rated, const DrecDismissed *dis,
     const DrecStat *prof_int, int n_pi,
+    const char *watched_langs,
     DrecItem *out_arr, int *out_cnt)
 {
     *out_cnt = 0;
-    char target_ids[5][20];
-    char target_names[5][96];
+    char target_ids[7][20];
+    char target_names[7][96];
     int n_targets = 0;
 
-    /* First pick any pinned interests present in the user's IMDb stats */
+    /* Pass 1: up to 4 pinned interests present anywhere in user's full IMDb stats */
     if (cfg->pin_interests[0]) {
-        for (int i = 0; i < n_pi && n_targets < 5; i++) {
+        for (int i = 0; i < n_pi && n_targets < 4; i++) {
             if (!drec_valid_in_id(prof_int[i].id)) continue;
             if (!drec_csv_has(cfg->pin_interests, prof_int[i].name)) continue;
             if (drec_csv_has(cfg->block_interests, prof_int[i].name)) continue;
+            bool dup = false;
+            for (int j = 0; j < n_targets; j++) if (strcmp(target_ids[j], prof_int[i].id) == 0) { dup = true; break; }
+            if (dup) continue;
             drec_copy(target_ids[n_targets], 20, prof_int[i].id);
             drec_copy(target_names[n_targets], 96, prof_int[i].name);
             n_targets++;
         }
     }
-    /* Fill remaining slots with highest-lift non-generic interests */
-    for (int i = 0; i < n_pi && n_targets < 5; i++) {
+    /* Pass 2: fill remaining slots up to 7 with diverse highest-lift non-generic interests (max 1 per family) */
+    uint32_t auto_fams = 0u;
+    for (int i = 0; i < n_pi && n_targets < 7; i++) {
         if (!drec_valid_in_id(prof_int[i].id) || prof_int[i].lift <= 0.05) continue;
         if (drec_csv_has(cfg->block_interests, prof_int[i].name)) continue;
         if (strcasecmp(prof_int[i].name, "Drama") == 0 ||
             strcasecmp(prof_int[i].name, "Comedy") == 0 ||
-            strcasecmp(prof_int[i].name, "Action") == 0) continue;
+            strcasecmp(prof_int[i].name, "Action") == 0 ||
+            strcasecmp(prof_int[i].name, "Short") == 0 ||
+            drec_is_non_narrative_interest(prof_int[i].name)) continue;
         bool dup = false;
         for (int j = 0; j < n_targets; j++) if (strcmp(target_ids[j], prof_int[i].id) == 0) { dup = true; break; }
         if (dup) continue;
+        uint32_t fm = drec_interest_fam_mask(prof_int[i].name);
+        if (fm && (auto_fams & fm) != 0u) continue;
+        auto_fams |= fm;
         drec_copy(target_ids[n_targets], 20, prof_int[i].id);
         drec_copy(target_names[n_targets], 96, prof_int[i].name);
         n_targets++;
@@ -1952,7 +2074,7 @@ static void drec_imdb_fetch_discovery(
         char req_body[4096];
         int rbn = snprintf(req_body, sizeof(req_body),
             "{\"operationName\":\"DiscoverInterest\",\"query\":\"query DiscoverInterest {"
-            " advancedTitleSearch(first: 35, constraints: {"
+            " advancedTitleSearch(first: 25, constraints: {"
             "  interestConstraint: { allInterestIds: [\\\"%s\\\"] },"
             "  titleTypeConstraint: { anyTitleTypeIds: [\\\"movie\\\", \\\"tvSeries\\\", \\\"tvMiniSeries\\\"] },"
             "  userRatingsConstraint: { ratingsCountRange: %s, aggregateRatingRange: { min: %.1f } }"
@@ -1996,6 +2118,7 @@ static void drec_imdb_fetch_discovery(
                 if (drec_ttset_has(rated, tmp.id) || drec_dis_has(dis, tmp.id)) continue;
                 if (drec_item_blocked(&tmp, cfg)) continue;
                 if (!drec_passes_quality(&tmp, cfg, false)) continue;
+                if (drec_is_disc_junk_item(&tmp, cfg, watched_langs)) continue;
 
                 bool dup = false;
                 for (int j = 0; j < *out_cnt; j++) if (strcmp(out_arr[j].id, tmp.id) == 0) { dup = true; break; }
@@ -2397,7 +2520,7 @@ static void drec_score_item(DrecItem *d, const DrecConfig *cfg,
     double nf = ((double)cfg->niche_level - 50.0) / 50.0;
     double niche_adj = 0.0;
     if (d->votes > 0) {
-        if (d->votes >= 1500 && d->votes <= 80000) niche_adj = 0.8 * nf;
+        if (d->votes >= 500 && d->votes <= 80000) niche_adj = 0.8 * nf;
         else if (d->votes > 300000) niche_adj = -1.0 * nf;
     }
     double budget_adj = 0.0;
@@ -2577,6 +2700,8 @@ static bool drec_refresh_all(char **json_out, size_t *json_len_out, char *err_ou
     char warn_imdb[128] = "", warn_ai[128] = "";
 
     /* Stage 1: Fetch ratings + compute taste profile whenever IMDb ur... is present */
+    DrecStat *sorted_pi = NULL;
+    char watched_langs[512] = "";
     if (imdb_can) {
         drec_imdb_fetch_ratings_profile(
             imdb_id, &cfg, &rated,
@@ -2584,15 +2709,25 @@ static bool drec_refresh_all(char **json_out, size_t *json_len_out, char *err_ou
             neg_mov, &n_nmov, neg_ser, &n_nser,
             favs, &n_favs, low, &n_low,
             prof_int, &n_pi, prof_dir, &n_pd, &mu,
+            watched_langs, sizeof(watched_langs),
             warn_imdb, sizeof(warn_imdb));
 
-        /* Sort and extract liked / disliked chips */
+        /* Sort and extract diverse liked / disliked chips while keeping full sorted list for Discovery */
+        sorted_pi = calloc((size_t)(n_pi > 0 ? n_pi : 1), sizeof(*sorted_pi));
         DrecStat *tmp_i = calloc((size_t)(n_pi > 0 ? n_pi : 1), sizeof(*tmp_i));
         if (tmp_i && n_pi > 0) {
             memcpy(tmp_i, prof_int, (size_t)n_pi * sizeof(*tmp_i));
             qsort(tmp_i, (size_t)n_pi, sizeof(*tmp_i), drec_cmp_stat_desc);
-            for (int i = 0; i < n_pi && n_li < 18; i++)
-                if (tmp_i[i].count >= 3 && tmp_i[i].lift > 0.15) liked_i[n_li++] = tmp_i[i];
+            if (sorted_pi) memcpy(sorted_pi, tmp_i, (size_t)n_pi * sizeof(*tmp_i));
+            int fam_cnt[17] = {0};
+            for (int i = 0; i < n_pi && n_li < 18; i++) {
+                if (tmp_i[i].count < 3 || tmp_i[i].lift <= 0.15) continue;
+                if (strcasecmp(tmp_i[i].name, "Short") == 0) continue;
+                int f = drec_primary_fam_idx(tmp_i[i].name);
+                if (f >= 0 && fam_cnt[f] >= 2) continue;
+                if (f >= 0) fam_cnt[f]++;
+                liked_i[n_li++] = tmp_i[i];
+            }
             qsort(tmp_i, (size_t)n_pi, sizeof(*tmp_i), drec_cmp_stat_asc);
             for (int i = 0; i < n_pi && n_di < 10; i++)
                 if (tmp_i[i].count >= 3 && tmp_i[i].lift < -0.15) dis_i[n_di++] = tmp_i[i];
@@ -2637,6 +2772,7 @@ static bool drec_refresh_all(char **json_out, size_t *json_len_out, char *err_ou
     DrecItem *merged = calloc((size_t)max_merged, sizeof(*merged));
     if (!sim_mov || !sim_ser || !disc || !ai_items || !merged) {
         free(sim_mov); free(sim_ser); free(disc); free(ai_items); free(merged);
+        free(sorted_pi);
         free(pos_seeds); free(neg_seeds); free(favs); free(low);
         free(prof_int); free(prof_dir); free(liked_i); free(dis_i); free(liked_d); free(dis_d);
         free(vids); drec_ttset_free(&rated); drec_ttset_free(&wl); drec_dis_free(&dis);
@@ -2650,9 +2786,11 @@ static bool drec_refresh_all(char **json_out, size_t *json_len_out, char *err_ou
         /* Stage 2: IMDb Similar */
         drec_imdb_fetch_similar(&cfg, &rated, &dis, pos_seeds, n_pos, neg_seeds, n_neg,
                                 sim_mov, &n_smov, sim_ser, &n_sser);
-        /* Stage 3: IMDb Discovery on top/pinned interests */
-        drec_imdb_fetch_discovery(&cfg, &rated, &dis, liked_i, n_li, disc, &n_disc);
+        /* Stage 3: IMDb Discovery on full sorted interests (pinned + diverse auto-lift) */
+        if (sorted_pi) drec_imdb_fetch_discovery(&cfg, &rated, &dis, sorted_pi, n_pi, watched_langs, disc, &n_disc);
+        else drec_imdb_fetch_discovery(&cfg, &rated, &dis, liked_i, n_li, watched_langs, disc, &n_disc);
     }
+    free(sorted_pi);
     free(pos_seeds);
     free(neg_seeds);
 

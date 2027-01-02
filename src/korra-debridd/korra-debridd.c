@@ -112,7 +112,7 @@ typedef struct {
     char         extra_btih[48];
     char         saved_path[1040];
     char         cloud_id[128];
-    char         cloud_state[64];
+    char         cloud_state[160];
     char         current_file[256];
     int          cloud_pct;     /* 0..100 */
     uint64_t     total_bytes;
@@ -1914,7 +1914,7 @@ static int poll_cloud_task(debrid_task_t *t, const char *key, cloud_file_t *file
         if (r.status < 200 || r.status >= 300 || !r.body) {
             snprintf(err, esz, "poll_http_%d", r.status); dhttp_resp_free(&r); return 0;
         }
-        char nm[256] = "", dst[64] = "", thash[64] = "";
+        char nm[256] = "", dst[160] = "", thash[64] = "";
         double prog = 0, sz = 0;
         bool dl_present = false, dl_fin = false;
         if (json_get_str(r.body, "name", nm, sizeof(nm)) && nm[0] &&
@@ -1938,8 +1938,39 @@ static int poll_cloud_task(debrid_task_t *t, const char *key, cloud_file_t *file
         (void)json_get_bool(r.body, "download_finished", &dl_fin);
 
         if (strncasecmp(dst, "error", 5) == 0 || strncasecmp(dst, "failed", 6) == 0) {
-            snprintf(err, esz, "%.159s", dst);
             dhttp_resp_free(&r);
+            if (strchr(dst, '(') == NULL && !g_stop) {
+                for (int w = 0; w < 20 && !g_stop; w++) usleep(100000);
+                if (!g_stop) {
+                    dhttp_resp_t r2;
+                    if (dhttp_request("GET", url, hdr, NULL, NULL, 0, 2 * 1024 * 1024, &r2)) {
+                        if (r2.status >= 200 && r2.status < 300 && r2.body) {
+                            char dst2[160] = "";
+                            if (json_get_str(r2.body, "download_state", dst2, sizeof(dst2)) &&
+                                dst2[0] && (strchr(dst2, '(') != NULL || strlen(dst2) > strlen(dst))) {
+                                snprintf(dst, sizeof(dst), "%s", dst2);
+                                snprintf(t->cloud_state, sizeof(t->cloud_state), "%s", dst2);
+                            }
+                        }
+                        dhttp_resp_free(&r2);
+                    }
+                }
+            }
+            const char *open_p = NULL;
+            if (strncasecmp(dst, "failed (", 8) == 0) open_p = dst + 8;
+            else if (strncasecmp(dst, "error (", 7) == 0) open_p = dst + 7;
+            if (open_p) {
+                char inner[160];
+                snprintf(inner, sizeof(inner), "%s", open_p);
+                size_t il = strlen(inner);
+                while (il > 0 && (inner[il - 1] == ' ' || inner[il - 1] == '\t')) inner[--il] = '\0';
+                if (il > 0 && inner[il - 1] == ')') inner[--il] = '\0';
+                snprintf(err, esz, "%.159s", inner[0] ? inner : dst);
+            } else if (strcasecmp(dst, "failed") == 0 && is_nzb) {
+                snprintf(err, esz, "Usenet download failed on TorBox (incomplete / DMCA / unpack error)");
+            } else {
+                snprintf(err, esz, "%.159s", dst);
+            }
             return -1;
         }
         if (dl_present || dl_fin || t->cloud_pct >= 100 || strcasecmp(dst, "cached") == 0 || strcasecmp(dst, "completed") == 0) {
@@ -3117,7 +3148,7 @@ static void handle_cmd(int cfd, char *cmd) {
             int retry_in = (t->state == DT_QUEUED && t->retries > 0 && t->next_poll_at > now_t)
                 ? (int)(t->next_poll_at - now_t) : 0;
             unsigned rmax = t->retry_max ? t->retry_max : 3;
-            char en[520], ed[600], ec[128], ee[320], ef[520], row[2700];
+            char en[520], ed[600], ec[320], ee[320], ef[520], row[3072];
             json_esc(t->name, en, sizeof(en));
             json_esc(t->dest_dir, ed, sizeof(ed));
             json_esc(t->cloud_state, ec, sizeof(ec));
@@ -3690,6 +3721,8 @@ int main(int argc, char **argv) {
         perror("open_ctrl_sock");
         return 1;
     }
+    struct stat ctrl_st;
+    bool ctrl_st_ok = (lstat(g_cfg.sock_path, &ctrl_st) == 0);
     if (!drop_privileges(drop_user, g_cfg.sock_path)) {
         close(g_ctrl_fd);
         return 1;
@@ -3769,7 +3802,13 @@ int main(int argc, char **argv) {
     queue_save();
     for (int i = 0; i < MAX_TASKS; i++) task_free_files(&g_tasks[i]);
     close(g_ctrl_fd);
-    unlink(g_cfg.sock_path);
+    {
+        struct stat cur_st;
+        if (!ctrl_st_ok || (lstat(g_cfg.sock_path, &cur_st) == 0 &&
+            cur_st.st_dev == ctrl_st.st_dev && cur_st.st_ino == ctrl_st.st_ino)) {
+            unlink(g_cfg.sock_path);
+        }
+    }
     search_stop(g_search); search_destroy(g_search); g_search = NULL;
     dhttp_global_cleanup();
     return 0;

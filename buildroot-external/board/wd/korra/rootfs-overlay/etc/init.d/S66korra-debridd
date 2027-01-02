@@ -54,11 +54,17 @@ case "$1" in
         kill "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null || true
     fi
     i=0
-    while [ "$i" -lt 20 ]; do
+    while [ "$i" -lt 120 ]; do
         pidof korra-debridd >/dev/null 2>&1 || break
         sleep 0.1 2>/dev/null || sleep 1
         i=$((i + 1))
     done
+    if pidof korra-debridd >/dev/null 2>&1; then
+        for p in $(pidof korra-debridd 2>/dev/null); do
+            kill -9 "$p" 2>/dev/null || true
+        done
+        sleep 1
+    fi
     rm -f "$PIDFILE" "$SOCK"
     ;;
   reload)

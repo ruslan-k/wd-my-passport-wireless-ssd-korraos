@@ -107,6 +107,21 @@ CATALOG = {
         interests=[("in0000007", "Drama"), ("in0000024", "War")],
         keywords=["auteur"], director=("nm1111111", "Panos Cosmatos"),
     ),
+    "tt3000010": make_rich_title(
+        "tt3000010", "Cult Anime OVA Feature", None, "movie", 1995, 7.3, 650, 2880, 0, 0,
+        interests=[("in0000116", "Folk Horror"), ("in0000201", "Anime")],
+        keywords=["ova"], director=("nm1212121", "OVA Dir"),
+    ),
+    "tt3000011": make_rich_title(
+        "tt3000011", "Pop Band Concert Film", None, "movie", 2026, 9.1, 2500, 6200, 0, 0,
+        interests=[("in0000301", "Concert"), ("in0000302", "Music Documentary"), ("in0000060", "Documentary")],
+        keywords=["concert"], director=("nm1313131", "Tour Dir"),
+    ),
+    "tt3000012": make_rich_title(
+        "tt3000012", "Unwatched Region Musical", None, "movie", 2022, 8.9, 3100, 6500, 0, 0,
+        interests=[("in0000303", "Telugu"), ("in0000116", "Folk Horror")],
+        keywords=["regional"], director=("nm1414141", "Reg Dir"),
+    ),
 }
 
 
@@ -166,6 +181,7 @@ class MockImdb(BaseHTTPRequestHandler):
                         {"node": CATALOG["tt3000005"]},
                         {"node": CATALOG["tt3000007"]},
                         {"node": CATALOG["tt3000009"]},
+                        {"node": CATALOG["tt3000010"]},
                     ]}})
                 elif sid == "tt1000002":
                     titles.append({"id": sid, "moreLikeThisTitles": {"edges": [
@@ -185,6 +201,8 @@ class MockImdb(BaseHTTPRequestHandler):
                 {"node": {"title": CATALOG["tt3000001"]}},
                 {"node": {"title": CATALOG["tt3000002"]}},
                 {"node": {"title": CATALOG["tt3000004"]}},
+                {"node": {"title": CATALOG["tt3000011"]}},
+                {"node": {"title": CATALOG["tt3000012"]}},
             ]}}})
 
         if op == "EnrichAI":
@@ -385,6 +403,11 @@ def main():
             assert "tt3000007" not in ids, "Dutch language-only cross-genre leak must be dropped"
             assert "tt3000008" not in ids, "Drama-only disjoint-genre leak must be dropped"
             assert "tt3000009" in by_id, "Same-director genre shift must be preserved"
+            # 48-min OVA feature with 650 votes kept at niche_level=85
+            assert "tt3000010" in by_id, "48m / 650-vote cult feature must pass high-niche filter"
+            # Discovery junk filtering (concert film + unwatched-language brigade noise)
+            assert "tt3000011" not in ids, "Concert/Music Documentary noise must be dropped from Discovery"
+            assert "tt3000012" not in ids, "Unwatched-language regional title must be dropped from Discovery"
             # Discovery query constrained movie/tvSeries/tvMiniSeries
             assert STATE["imdb_adv_queries"] and "tvSeries" in STATE["imdb_adv_queries"][0]
             # Hallucinated, rated, and blocked items excluded

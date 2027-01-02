@@ -18,6 +18,9 @@ struct g_br_ctx {
     search_indexer_t idx[SI_MAX];
     int nidx;
     char socket_path[108], cache_db[560], jac_db[560];
+    dev_t sock_dev;
+    ino_t sock_ino;
+    bool sock_stat_ok;
     char key[96], key_path[540], cfg_path[512];
     int fd;
     pthread_t thr;
@@ -1500,6 +1503,16 @@ int search_start(g_br_ctx_t *s) {
         return -1;
     }
     memcpy(s->socket_path, a.sun_path, sizeof(a.sun_path));
+    {
+        struct stat sst;
+        if (lstat(a.sun_path, &sst) == 0) {
+            s->sock_dev = sst.st_dev;
+            s->sock_ino = sst.st_ino;
+            s->sock_stat_ok = true;
+        } else {
+            s->sock_stat_ok = false;
+        }
+    }
     s->fd = fd;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -1510,6 +1523,6 @@ int search_start(g_br_ctx_t *s) {
     return 0;
 }
 void search_stop(g_br_ctx_t *s) { if (s && s->thr) { s->stop = true; shutdown(s->fd, 2); pthread_join(s->thr, NULL); s->thr = 0; } }
-void search_destroy(g_br_ctx_t *s) { if (!s) return; search_stop(s); if (s->fd >= 0) close(s->fd); if (s->socket_path[0]) unlink(s->socket_path); pthread_mutex_destroy(&s->mu); free(s); }
+void search_destroy(g_br_ctx_t *s) { if (!s) return; search_stop(s); if (s->fd >= 0) close(s->fd); if (s->socket_path[0]) { struct stat cur; if (!s->sock_stat_ok || (lstat(s->socket_path, &cur) == 0 && cur.st_dev == s->sock_dev && cur.st_ino == s->sock_ino)) unlink(s->socket_path); } pthread_mutex_destroy(&s->mu); free(s); }
 void search_reload(g_br_ctx_t *s) { if (s) sr_load(s); }
 bool search_authorize(g_br_ctx_t *s, const char *key, uint32_t ip) { (void)ip; if (!s || !key || !key[0]) return false; pthread_mutex_lock(&s->mu); bool ok = sr_const_eq(key, s->key); pthread_mutex_unlock(&s->mu); return ok; }
